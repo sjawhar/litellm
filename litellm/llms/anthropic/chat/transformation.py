@@ -97,10 +97,12 @@ from litellm.utils import (
 )
 
 from ..common_utils import (
+    REFUSAL_STOP_FIELDS,
     AnthropicError,
     AnthropicModelInfo,
     eager_input_streaming_flag,
     process_anthropic_headers,
+    refusal_provider_specific_fields,
     requires_native_compaction_beta,
     strip_advisor_blocks_from_messages,
     tools_marked_for_a_tool_config_point,
@@ -2669,7 +2671,10 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         if compaction_blocks is not None:
             provider_specific_fields["compaction_blocks"] = compaction_blocks
 
-        return provider_specific_fields
+        refusal_fields: Final = refusal_provider_specific_fields(
+            REFUSAL_STOP_FIELDS.validate_python(completion_response)
+        )
+        return {**provider_specific_fields, **refusal_fields}
 
     def transform_parsed_response(
         self,
@@ -2752,7 +2757,12 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         _message.provider_specific_fields = provider_specific_fields
 
         if json_mode_message is not None:
+            refusal_fields: Final = refusal_provider_specific_fields(
+                REFUSAL_STOP_FIELDS.validate_python(completion_response)
+            )
             completion_response["stop_reason"] = "stop"
+            if refusal_fields:
+                json_mode_message.provider_specific_fields = dict(refusal_fields)
             _message = json_mode_message
 
         model_response.choices[0].message = _message
