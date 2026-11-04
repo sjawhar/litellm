@@ -708,6 +708,64 @@ def _fix_enum_types(schema, depth=0):
                 _fix_enum_types(item, depth=depth + 1)
 
 
+def _without_boolean_subschemas(schema: object, depth: int = 0) -> object:
+    """Rewrite the boolean subschemas JSON Schema allows into what Vertex AI's Schema can hold.
+
+    The later steps of build_vertex_schema read every subschema as a dict, and Vertex AI's
+    Schema has no boolean form. `true` admits any value: it becomes the empty schema `{}`,
+    which those steps turn into an object. `false` admits no value, which Vertex AI's Schema
+    cannot say, so the place that holds it changes instead:
+    - a property is dropped from `properties` and from `required`. Leaving out an optional
+      property is the only way to meet it. A required one cannot be met at all, so there the
+      Vertex AI schema is looser than the original, which admits no object;
+    - `items` is removed and `maxItems` set to 0, since only the empty array is valid;
+    - an `anyOf` member is dropped, since it matches nothing.
+    A schema whose `anyOf` keeps no member admits no value either: it is returned as `False`,
+    and the place that holds it changes the same way.
+
+    `additionalProperties`, `oneOf` and `allOf` keep their booleans: no later step reads them
+    as dicts, and filter_schema_fields drops them, since Vertex AI's Schema has none of them.
+
+    Returns the schema rewritten in place, `{}` for `true`, or `False`.
+    """
+    if depth > DEFAULT_MAX_RECURSE_DEPTH:
+        raise ValueError(
+            f"Max depth of {DEFAULT_MAX_RECURSE_DEPTH} exceeded while processing schema. Please check the schema for excessive nesting."
+        )
+    if schema is True:
+        return {}
+    if not isinstance(schema, dict):
+        return schema
+
+    properties: Final = schema.get("properties")
+    if isinstance(properties, dict):
+        for name in list(properties):
+            value = _without_boolean_subschemas(properties[name], depth + 1)
+            if value is not False:
+                properties[name] = value
+                continue
+            del properties[name]
+            required = schema.get("required")
+            if isinstance(required, list):
+                required[:] = [field for field in required if field != name]
+
+    if "items" in schema:
+        items: Final = _without_boolean_subschemas(schema["items"], depth + 1)
+        if items is False:
+            del schema["items"]  # rebind-ok: build_vertex_schema rewrites the schema in place
+            schema["maxItems"] = 0  # rebind-ok: build_vertex_schema rewrites the schema in place
+        else:
+            schema["items"] = items  # rebind-ok: build_vertex_schema rewrites the schema in place
+
+    any_of: Final = schema.get("anyOf")
+    if isinstance(any_of, list) and any_of:
+        rewritten: Final = (_without_boolean_subschemas(member, depth + 1) for member in any_of)
+        any_of[:] = [member for member in rewritten if member is not False]
+        if not any_of:
+            return False
+    return schema
+
+
 def build_vertex_schema(parameters: dict, add_property_ordering: bool = False):
     """
     This is a modified version of https://github.com/google-gemini/generative-ai-python/blob/8f77cc6ac99937cd3a81299ecf79608b91b06bbb/google/generativeai/types/content_types.py#L419
@@ -730,6 +788,14 @@ def build_vertex_schema(parameters: dict, add_property_ordering: bool = False):
     # with circular references (see issue #19098). unpack_defs handles nested
     # refs recursively and correctly detects/skips circular references.
     unpack_defs(parameters, defs)
+
+    # JSON Schema allows `true` and `false` as subschemas, and every step below reads a
+    # subschema as a dict. This runs after unpack_defs, so it also sees the booleans a $ref
+    # brings in from $defs.
+    if _without_boolean_subschemas(parameters) is False:
+        raise ValueError(
+            "Invalid input: the schema admits no value (an anyOf whose members are all false). Vertex AI's Schema cannot express that."
+        )
 
     # 5. Nullable fields:
     #     * https://github.com/pydantic/pydantic/issues/1270

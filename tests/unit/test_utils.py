@@ -77,6 +77,7 @@ from litellm.types.utils import (
 )
 from litellm.types.videos.main import VideoObject
 from litellm.utils import (
+    AvailableModelsCache,
     _invalidate_model_cost_lowercase_map,
     add_custom_logger_callback_to_specific_event,
     check_valid_key,
@@ -9232,18 +9233,43 @@ def test_get_provider_audio_transcription_config_resolves_for_every_provider() -
     assert isinstance(configs[LlmProviders.OPENAI], litellm.OpenAIWhisperAudioTranscriptionConfig)
 
 
-def test_get_valid_models_from_provider_cache_invalidation(monkeypatch):
-    """
-    Test that get_valid_models returns the correct models for a given provider
-    """
-    from litellm.utils import _model_cache
+def test_available_models_cache_recovers_after_environment_change(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.utils import AvailableModelsCache
 
-    monkeypatch.setenv("OPENAI_API_KEY", "123")
+    monkeypatch.setenv("OPENAI_AVAILABLE_MODELS_CACHE_TEST", "initial")
+    cache: Final = AvailableModelsCache()
+    initial_models: Final = ["openai/initial-model"]
+    replacement_models: Final = ["openai/replacement-model"]
 
-    _model_cache.set_cached_model_info("openai", litellm_params=None, available_models=["gpt-5-mini"])
-    monkeypatch.delenv("OPENAI_API_KEY")
+    cache.set_cached_model_info("openai", None, initial_models)
+    assert cache.get_cached_model_info("openai", None) is None
+    cache.set_cached_model_info("openai", None, initial_models)
+    assert cache.get_cached_model_info("openai", None) == initial_models
 
-    assert _model_cache.get_cached_model_info("openai") is None
+    monkeypatch.setenv("OPENAI_AVAILABLE_MODELS_CACHE_TEST", "changed")
+    assert cache.get_cached_model_info("openai", None) is None
+    cache.set_cached_model_info("openai", None, replacement_models)
+    assert cache.get_cached_model_info("openai", None) == replacement_models
+    assert cache.get_cached_model_info("openai", None) == replacement_models
+
+
+def test_available_models_cache_respects_ttl_and_capacity() -> None:
+    with patch("litellm.caching.in_memory_cache.time.time", return_value=1000.0) as clock:
+        cache: Final = AvailableModelsCache(ttl_seconds=7, max_size=13)
+        params: Final = LiteLLM_Params(model="test-model")
+        models: Final = ["test-model"]
+
+        assert cache.default_ttl == 7
+        assert cache.max_size_in_memory == 13
+
+        cache.set_cached_model_info("openai", params, models)
+        assert cache.get_cached_model_info("openai", params) == models
+
+        clock.return_value = 1006.999
+        assert cache.get_cached_model_info("openai", params) == models
+
+        clock.return_value = 1007.001
+        assert cache.get_cached_model_info("openai", params) is None
 
 
 def test_delta_tool_calls_sequential_indices():
@@ -9370,7 +9396,6 @@ def my_pre_call_rule(input: str):
     return True
 
 
-
 def test_get_optional_params_keeps_a_tool_config_cache_point_out_of_the_openai_extra_body():
     """LIT-9880: the hook hands a tool_config point on for the provider step, and OpenAI has no
     step that consumes it, so it must not ride along in extra_body and 400 at OpenAI."""
@@ -9400,6 +9425,7 @@ def test_get_optional_params_forwards_a_tool_config_cache_point_to_a_downstream_
 
     assert optional_params["extra_body"] == {"kept": True, "cache_control_injection_points": [point]}
 
+
 @pytest.mark.parametrize(
     "key", ("openai.test-converse", "bedrock/openai.test-converse", "bedrock/converse/openai.test-converse")
 )
@@ -9417,3 +9443,34 @@ def test_runtime_model_cost_registrations_resolve_bedrock_routing(monkeypatch: p
     )
     assert registrations[key] == rates
     assert model_utils.runtime_model_cost_registrations("bedrock/converse/openai.other-converse", "bedrock") == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deferred", (False, True))
+async def test_success_enqueue_is_tracked_without_starting_callbacks_synchronously(deferred: bool) -> None:
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+    from litellm.responses.streaming_iterator import drain_logging_tasks
+    from litellm.utils import _schedule_async_success_logging
+
+    now: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    logging_obj: Final = Logging(
+        model="gpt-4o-mini",
+        messages=[],
+        stream=False,
+        call_type="acompletion",
+        start_time=now,
+        litellm_call_id="shutdown-enqueue",
+        function_id="shutdown-enqueue",
+    )
+    logging_obj.defer_async_logging = deferred
+    _schedule_async_success_logging(logging_obj, ModelResponse(), now, now, False)
+    if deferred:
+        assert not logging_obj.async_success_log_enqueued
+        assert logging_obj.enqueue_deferred_logging is not None
+        logging_obj.enqueue_deferred_logging()
+    assert "has_logged_async_success" not in logging_obj.model_call_details
+    await drain_logging_tasks()
+    assert GLOBAL_LOGGING_WORKER.pending_count > 0, "Tracked enqueue must finish before worker draining starts"
+    await GLOBAL_LOGGING_WORKER.flush()
+    assert logging_obj.model_call_details["has_logged_async_success"] is True
