@@ -445,13 +445,19 @@ db:
 # seconds above GRACEFUL_SHUTDOWN_TIMEOUT to leave room for teardown before
 # SIGKILL.
 #
+# Each HTTP/1.x response that starts during the drain carries
+# `Connection: close`, so clients open their next connection to another pod.
+# The drain also waits at least GRACEFUL_SHUTDOWN_MIN_SECONDS (default 0) after
+# it starts and after the last response sent without that header ended, still
+# bounded by GRACEFUL_SHUTDOWN_TIMEOUT.
+#
 # /health/drain is off by default; enable it with
 # general_settings.enable_drain_endpoint: true. The kubelet calls preStop
-# hooks without proxy credentials, so when the health port is reachable from
-# other pods (the common case) also set
-# general_settings.drain_endpoint_token (or the DRAIN_ENDPOINT_TOKEN env
-# var) and send the same value on the X-Drain-Token header from the hook.
-# Calls missing/wrong the token get a 401 and have no side effect.
+# hooks without proxy credentials, so whenever enable_drain_endpoint is on the
+# endpoint requires general_settings.drain_endpoint_token (or the
+# DRAIN_ENDPOINT_TOKEN env var): send the same value on the X-Drain-Token
+# header from the hook. Calls get a 401 and have no side effect when no token
+# is configured or the header is missing or wrong.
 # Example:
 # lifecycle:
 #   preStop:

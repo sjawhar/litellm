@@ -1,5 +1,6 @@
 import json
 import traceback
+from typing import Final
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -429,6 +430,8 @@ def test_azure_ai_strips_non_openai_spec_message_fields():
     signature at tool_calls[].function.provider_specific_fields, and Anthropic
     cache_control annotations. transform_request must strip all of these before
     the request reaches the upstream.
+    Fireworks-hosted FW- models, such as this test's fw-glm-5.2, accept
+    reasoning_content, so it is kept for them.
     """
     config = AzureAIStudioConfig()
 
@@ -473,13 +476,68 @@ def test_azure_ai_strips_non_openai_spec_message_fields():
     transformed_messages = request["messages"]
 
     assert not _find_key_anywhere(transformed_messages, "thinking_blocks")
-    assert not _find_key_anywhere(transformed_messages, "reasoning_content")
+    assert transformed_messages[1]["reasoning_content"] == "The user wants me to read a file."
     assert not _find_key_anywhere(transformed_messages, "provider_specific_fields")
     assert not _find_key_anywhere(transformed_messages, "cache_control")
 
     assistant_message = transformed_messages[1]
     assert assistant_message["content"] == "I can help."
     assert assistant_message["tool_calls"][0]["function"]["name"] == "read_file"
+
+
+@pytest.mark.parametrize(
+    ("model", "base_model", "replayed"),
+    [
+        pytest.param("FW-Kimi-K3", None, "I will pick the code word ZEBRAFINCH-42.", id="fireworks"),
+        pytest.param("fw-kimi-k3", None, "I will pick the code word ZEBRAFINCH-42.", id="fireworks-lowercase"),
+        pytest.param(
+            "k3-prod", "FW-Kimi-K3", "I will pick the code word ZEBRAFINCH-42.", id="fireworks-base-model"
+        ),
+        pytest.param("kimi-k2.6", None, "I will pick the code word ZEBRAFINCH-42.", id="moonshot-kimi"),
+        pytest.param("Kimi-K3.1-Pro", None, "I will pick the code word ZEBRAFINCH-42.", id="moonshot-kimi-mixed-case"),
+        pytest.param(
+            "k26-prod", "azure_ai/kimi-k2.6", "I will pick the code word ZEBRAFINCH-42.", id="moonshot-kimi-base-model"
+        ),
+        pytest.param("Mistral-Large-3", None, None, id="not-fireworks"),
+        pytest.param("my-kimi-k2.6", None, None, id="kimi-not-at-start"),
+        pytest.param("k3-prod", "Mistral-Large-3", None, id="not-fireworks-base-model"),
+        pytest.param(
+            "FW-Kimi-K3.1-Pro", None, "I will pick the code word ZEBRAFINCH-42.", id="fireworks-kimi-k3.1-pro"
+        ),
+    ],
+)
+def test_azure_ai_replays_reasoning_content_only_to_fireworks_and_kimi_models(
+    model: str, base_model: str | None, replayed: str | None
+) -> None:
+    request: Final = AzureAIStudioConfig().transform_request(
+        model=model,
+        messages=[
+            {"role": "user", "content": "Pick a code word, then check the weather."},
+            {
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": "I will pick the code word ZEBRAFINCH-42.",
+                "thinking_blocks": [
+                    {"type": "thinking", "thinking": "I will pick the code word ZEBRAFINCH-42.", "signature": "sig-abc"}
+                ],
+                "provider_specific_fields": {"thought_signature": "sig-top"},
+                "cache_control": {"type": "ephemeral"},
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "72F"},
+        ],
+        optional_params={},
+        litellm_params={"base_model": base_model} if base_model else {},
+        headers={},
+    )
+
+    sent_messages: Final = request["messages"]
+    assert sent_messages[1].get("reasoning_content") == replayed
+    assert not _find_key_anywhere(sent_messages, "thinking_blocks")
+    assert not _find_key_anywhere(sent_messages, "provider_specific_fields")
+    assert not _find_key_anywhere(sent_messages, "cache_control")
 
 
 def test_azure_ai_stripping_does_not_mutate_caller_messages():

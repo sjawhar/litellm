@@ -10,15 +10,67 @@ ARG UI_BUILD_IMAGE=node:24.19-alpine3.24@sha256:d32cdf619f63fe0471182d08996dd516
 ARG PGBOUNCER_VERSION=1.26.0
 ARG PGBOUNCER_SHA256=afd25dd61ee6775d37b40629b87ce08736b3e6955f3057bb212e410fbf21c71d
 
+# Retries of network fetches. Each RUN that fetches from the network defines
+# the same shell function, fetch, at its start, and runs each fetching command
+# as "fetch <bound> <label> <command> [args...]". fetch makes at most 5
+# attempts, with waits of 10, 20, 40 and 60 s between them. It stops each
+# attempt at its call's bound, in seconds, by signalling the attempt's whole
+# process group (TERM, then KILL 5 s later). It prints one line per failed
+# attempt and fails the RUN after the fifth. The function text is the same,
+# byte for byte, in every RUN on purpose: a RUN cannot call a function that
+# another RUN defines, so each RUN carries a copy, and a change to one copy
+# must be made to all of them.
+#
+# Each bound comes from BuildKit's step times in five CI builds of this file in
+# November 2026: 3 times the longest healthy run of the step, rounded up to a
+# whole minute, and never under 300 s (the floor). The comment above each RUN
+# gives its measurement. The RUN that builds litellm has a bound shorter than
+# this rule gives, and its comment says why.
+
 FROM $UV_IMAGE AS uvbin
 
 FROM $LITELLM_BUILD_IMAGE AS pgbouncer-builder
 ARG PGBOUNCER_VERSION
 ARG PGBOUNCER_SHA256
 USER root
-RUN apk add --no-cache build-base pkgconf libevent-dev openssl-dev curl
+# fetch bound 300 s: the longest healthy run of this step measured 54.0 s;
+# 3 times that is under the 300 s floor.
+RUN fetch() { \
+      b=$1; l=$2; shift 2; n=1; \
+      for w in 10 20 40 60 -; do \
+        t=$(date +%s); \
+        setsid "$@" & p=$!; \
+        (sleep "$b"; kill -TERM "-$p"; sleep 5; kill -KILL "-$p") 2>/dev/null & d=$!; \
+        wait "$p"; s=$?; \
+        kill "$d" 2>/dev/null; kill -KILL "-$p" 2>/dev/null; \
+        [ "$s" -eq 0 ] && return 0; \
+        why=""; [ $(( $(date +%s) - t )) -ge "$b" ] && why=", stopped at its bound of $b s"; \
+        if [ "$w" = - ]; then echo "fetch: $l: all 5 attempts failed, the last with status $s$why" >&2; return "$s"; fi; \
+        echo "fetch: $l: attempt $n of 5 failed with status $s$why; attempt $((n + 1)) in $w s" >&2; \
+        sleep "$w"; n=$((n + 1)); \
+      done; \
+    }; \
+    fetch 300 pgbouncer-build-tools apk add --no-cache build-base pkgconf libevent-dev openssl-dev curl
 WORKDIR /build
-RUN curl -fsSL -o pgbouncer.tar.gz "https://www.pgbouncer.org/downloads/files/${PGBOUNCER_VERSION}/pgbouncer-${PGBOUNCER_VERSION}.tar.gz" && \
+# fetch bound 300 s for the download: the longest healthy run of the whole step
+# (download, check, configure and build) measured 62.7 s; 3 times that is under
+# the 300 s floor. Only the download retries.
+RUN fetch() { \
+      b=$1; l=$2; shift 2; n=1; \
+      for w in 10 20 40 60 -; do \
+        t=$(date +%s); \
+        setsid "$@" & p=$!; \
+        (sleep "$b"; kill -TERM "-$p"; sleep 5; kill -KILL "-$p") 2>/dev/null & d=$!; \
+        wait "$p"; s=$?; \
+        kill "$d" 2>/dev/null; kill -KILL "-$p" 2>/dev/null; \
+        [ "$s" -eq 0 ] && return 0; \
+        why=""; [ $(( $(date +%s) - t )) -ge "$b" ] && why=", stopped at its bound of $b s"; \
+        if [ "$w" = - ]; then echo "fetch: $l: all 5 attempts failed, the last with status $s$why" >&2; return "$s"; fi; \
+        echo "fetch: $l: attempt $n of 5 failed with status $s$why; attempt $((n + 1)) in $w s" >&2; \
+        sleep "$w"; n=$((n + 1)); \
+      done; \
+    }; \
+    fetch 300 pgbouncer-tarball curl -fsSL -o pgbouncer.tar.gz "https://www.pgbouncer.org/downloads/files/${PGBOUNCER_VERSION}/pgbouncer-${PGBOUNCER_VERSION}.tar.gz" && \
     echo "${PGBOUNCER_SHA256}  pgbouncer.tar.gz" | sha256sum -c - && \
     tar xzf pgbouncer.tar.gz --strip-components=1 && \
     ./configure --prefix=/usr/local --with-openssl=/usr && \
@@ -37,10 +89,46 @@ ENV NEXT_TELEMETRY_DISABLED=1 \
 WORKDIR /ui
 
 COPY ui/litellm-dashboard/package.json ui/litellm-dashboard/package-lock.json ./
-RUN --mount=type=cache,target=/root/.npm npm ci --prefer-offline
+# fetch bound 300 s: the longest healthy run of this step measured 45.3 s;
+# 3 times that is under the 300 s floor.
+RUN --mount=type=cache,target=/root/.npm \
+    fetch() { \
+      b=$1; l=$2; shift 2; n=1; \
+      for w in 10 20 40 60 -; do \
+        t=$(date +%s); \
+        setsid "$@" & p=$!; \
+        (sleep "$b"; kill -TERM "-$p"; sleep 5; kill -KILL "-$p") 2>/dev/null & d=$!; \
+        wait "$p"; s=$?; \
+        kill "$d" 2>/dev/null; kill -KILL "-$p" 2>/dev/null; \
+        [ "$s" -eq 0 ] && return 0; \
+        why=""; [ $(( $(date +%s) - t )) -ge "$b" ] && why=", stopped at its bound of $b s"; \
+        if [ "$w" = - ]; then echo "fetch: $l: all 5 attempts failed, the last with status $s$why" >&2; return "$s"; fi; \
+        echo "fetch: $l: attempt $n of 5 failed with status $s$why; attempt $((n + 1)) in $w s" >&2; \
+        sleep "$w"; n=$((n + 1)); \
+      done; \
+    }; \
+    fetch 300 ui-npm-ci npm ci --prefer-offline
 
 COPY ui/litellm-dashboard/ ./
-RUN npm run build
+# fetch bound 540 s: the longest healthy run of this step measured 175.9 s;
+# 3 times that (527.7 s), rounded up to a whole minute. Each attempt deletes
+# .next and out first, so it starts without a partial build.
+RUN fetch() { \
+      b=$1; l=$2; shift 2; n=1; \
+      for w in 10 20 40 60 -; do \
+        t=$(date +%s); \
+        setsid "$@" & p=$!; \
+        (sleep "$b"; kill -TERM "-$p"; sleep 5; kill -KILL "-$p") 2>/dev/null & d=$!; \
+        wait "$p"; s=$?; \
+        kill "$d" 2>/dev/null; kill -KILL "-$p" 2>/dev/null; \
+        [ "$s" -eq 0 ] && return 0; \
+        why=""; [ $(( $(date +%s) - t )) -ge "$b" ] && why=", stopped at its bound of $b s"; \
+        if [ "$w" = - ]; then echo "fetch: $l: all 5 attempts failed, the last with status $s$why" >&2; return "$s"; fi; \
+        echo "fetch: $l: attempt $n of 5 failed with status $s$why; attempt $((n + 1)) in $w s" >&2; \
+        sleep "$w"; n=$((n + 1)); \
+      done; \
+    }; \
+    fetch 540 ui-build sh -c 'rm -rf .next out && npm run build'
 
 FROM $LITELLM_BUILD_IMAGE AS builder
 WORKDIR /app
@@ -49,7 +137,24 @@ USER root
 COPY --from=uvbin /uv /usr/local/bin/uv
 COPY --from=uvbin /uvx /usr/local/bin/uvx
 
-RUN for i in 1 2 3; do \
+# fetch bound 300 s: the longest healthy run of this step measured 44.3 s;
+# 3 times that is under the 300 s floor.
+RUN fetch() { \
+      b=$1; l=$2; shift 2; n=1; \
+      for w in 10 20 40 60 -; do \
+        t=$(date +%s); \
+        setsid "$@" & p=$!; \
+        (sleep "$b"; kill -TERM "-$p"; sleep 5; kill -KILL "-$p") 2>/dev/null & d=$!; \
+        wait "$p"; s=$?; \
+        kill "$d" 2>/dev/null; kill -KILL "-$p" 2>/dev/null; \
+        [ "$s" -eq 0 ] && return 0; \
+        why=""; [ $(( $(date +%s) - t )) -ge "$b" ] && why=", stopped at its bound of $b s"; \
+        if [ "$w" = - ]; then echo "fetch: $l: all 5 attempts failed, the last with status $s$why" >&2; return "$s"; fi; \
+        echo "fetch: $l: attempt $n of 5 failed with status $s$why; attempt $((n + 1)) in $w s" >&2; \
+        sleep "$w"; n=$((n + 1)); \
+      done; \
+    }; \
+    fetch 300 builder-packages \
       apk add --no-cache \
         python-3.13 \
         python-3.13-dev \
@@ -62,8 +167,7 @@ RUN for i in 1 2 3; do \
         libssl3 \
         libsndfile \
         nodejs \
-        npm && break || sleep 5; \
-    done
+        npm
 
 ENV UV_PROJECT_ENVIRONMENT=/app/.venv \
     UV_LINK_MODE=copy \
@@ -78,8 +182,25 @@ COPY enterprise/pyproject.toml enterprise/
 COPY litellm-proxy-extras/pyproject.toml litellm-proxy-extras/
 
 # Install third-party dependencies (cached unless pyproject.toml/uv.lock change)
+# fetch bound 360 s: the longest healthy run of this step measured 100.8 s;
+# 3 times that (302.4 s), rounded up to a whole minute.
 RUN --mount=type=cache,target=/app/.cache/uv,id=litellm-uv-cache \
-    uv sync --frozen --no-install-project --no-install-workspace --no-default-groups --no-editable \
+    fetch() { \
+      b=$1; l=$2; shift 2; n=1; \
+      for w in 10 20 40 60 -; do \
+        t=$(date +%s); \
+        setsid "$@" & p=$!; \
+        (sleep "$b"; kill -TERM "-$p"; sleep 5; kill -KILL "-$p") 2>/dev/null & d=$!; \
+        wait "$p"; s=$?; \
+        kill "$d" 2>/dev/null; kill -KILL "-$p" 2>/dev/null; \
+        [ "$s" -eq 0 ] && return 0; \
+        why=""; [ $(( $(date +%s) - t )) -ge "$b" ] && why=", stopped at its bound of $b s"; \
+        if [ "$w" = - ]; then echo "fetch: $l: all 5 attempts failed, the last with status $s$why" >&2; return "$s"; fi; \
+        echo "fetch: $l: attempt $n of 5 failed with status $s$why; attempt $((n + 1)) in $w s" >&2; \
+        sleep "$w"; n=$((n + 1)); \
+      done; \
+    }; \
+    fetch 360 python-dependencies uv sync --frozen --no-install-project --no-install-workspace --no-default-groups --no-editable \
     --extra proxy \
     --extra proxy-runtime \
     --group admin-mcp \
@@ -106,8 +227,28 @@ RUN mkdir -p /var/lib/litellm/ui /var/lib/litellm/assets && \
     cp /app/litellm/proxy/logo.png /var/lib/litellm/assets/logo.png && \
     touch /var/lib/litellm/ui/.litellm_ui_ready
 
+# fetch bound 3000 s (50 min), not 3 times the longest healthy run of this step
+# (1570.9 s, so 79 min). This step builds litellm and its Rust crates. The
+# longest whole image build measured 2208 s, and one attempt that runs to its
+# bound must still let the build finish inside the 90-minute limit of the CI
+# job that builds this image: so 50 min, 1.9 times the longest healthy run.
 RUN --mount=type=cache,target=/app/.cache/uv,id=litellm-uv-cache \
-    uv sync --frozen --no-default-groups --no-editable \
+    fetch() { \
+      b=$1; l=$2; shift 2; n=1; \
+      for w in 10 20 40 60 -; do \
+        t=$(date +%s); \
+        setsid "$@" & p=$!; \
+        (sleep "$b"; kill -TERM "-$p"; sleep 5; kill -KILL "-$p") 2>/dev/null & d=$!; \
+        wait "$p"; s=$?; \
+        kill "$d" 2>/dev/null; kill -KILL "-$p" 2>/dev/null; \
+        [ "$s" -eq 0 ] && return 0; \
+        why=""; [ $(( $(date +%s) - t )) -ge "$b" ] && why=", stopped at its bound of $b s"; \
+        if [ "$w" = - ]; then echo "fetch: $l: all 5 attempts failed, the last with status $s$why" >&2; return "$s"; fi; \
+        echo "fetch: $l: attempt $n of 5 failed with status $s$why; attempt $((n + 1)) in $w s" >&2; \
+        sleep "$w"; n=$((n + 1)); \
+      done; \
+    }; \
+    fetch 3000 litellm-build uv sync --frozen --no-default-groups --no-editable \
       --extra proxy \
       --extra proxy-runtime \
       --group admin-mcp \
@@ -117,9 +258,28 @@ RUN --mount=type=cache,target=/app/.cache/uv,id=litellm-uv-cache \
       --extra bedrock-realtime \
       --python python3.13
 
-RUN HOME=/opt/prisma XDG_CACHE_HOME=/opt/prisma/.cache PRISMA_BINARY_CACHE_DIR=/opt/prisma/binaries \
-    npm_config_cache=/root/.npm \
-    prisma generate --schema=./schema.prisma
+# fetch bound 300 s: the longest healthy run of this step measured 11.7 s;
+# 3 times that is under the 300 s floor. Each attempt deletes /opt/prisma
+# first, so it starts without a partial download.
+RUN fetch() { \
+      b=$1; l=$2; shift 2; n=1; \
+      for w in 10 20 40 60 -; do \
+        t=$(date +%s); \
+        setsid "$@" & p=$!; \
+        (sleep "$b"; kill -TERM "-$p"; sleep 5; kill -KILL "-$p") 2>/dev/null & d=$!; \
+        wait "$p"; s=$?; \
+        kill "$d" 2>/dev/null; kill -KILL "-$p" 2>/dev/null; \
+        [ "$s" -eq 0 ] && return 0; \
+        why=""; [ $(( $(date +%s) - t )) -ge "$b" ] && why=", stopped at its bound of $b s"; \
+        if [ "$w" = - ]; then echo "fetch: $l: all 5 attempts failed, the last with status $s$why" >&2; return "$s"; fi; \
+        echo "fetch: $l: attempt $n of 5 failed with status $s$why; attempt $((n + 1)) in $w s" >&2; \
+        sleep "$w"; n=$((n + 1)); \
+      done; \
+    }; \
+    fetch 300 prisma-generate sh -c 'rm -rf /opt/prisma && \
+      HOME=/opt/prisma XDG_CACHE_HOME=/opt/prisma/.cache PRISMA_BINARY_CACHE_DIR=/opt/prisma/binaries \
+      npm_config_cache=/root/.npm \
+      prisma generate --schema=./schema.prisma'
 
 RUN sed -i 's/\r$//' docker/entrypoint.sh && chmod +x docker/entrypoint.sh && \
     sed -i 's/\r$//' docker/prod_entrypoint.sh && chmod +x docker/prod_entrypoint.sh
@@ -130,12 +290,25 @@ ENV LITELLM_RELEASE_TAG=${LITELLM_RELEASE_TAG}
 WORKDIR /app
 USER root
 
-RUN for i in 1 2 3; do \
-      apk upgrade --no-cache && break || sleep 5; \
-    done && \
-    for i in 1 2 3; do \
-      apk add --no-cache python-3.13 bash openssl libssl3 tzdata libsndfile nodejs libevent && break || sleep 5; \
-    done
+# fetch bound 300 s for each of the two calls: the longest healthy run of the
+# whole step measured 45.3 s; 3 times that is under the 300 s floor.
+RUN fetch() { \
+      b=$1; l=$2; shift 2; n=1; \
+      for w in 10 20 40 60 -; do \
+        t=$(date +%s); \
+        setsid "$@" & p=$!; \
+        (sleep "$b"; kill -TERM "-$p"; sleep 5; kill -KILL "-$p") 2>/dev/null & d=$!; \
+        wait "$p"; s=$?; \
+        kill "$d" 2>/dev/null; kill -KILL "-$p" 2>/dev/null; \
+        [ "$s" -eq 0 ] && return 0; \
+        why=""; [ $(( $(date +%s) - t )) -ge "$b" ] && why=", stopped at its bound of $b s"; \
+        if [ "$w" = - ]; then echo "fetch: $l: all 5 attempts failed, the last with status $s$why" >&2; return "$s"; fi; \
+        echo "fetch: $l: attempt $n of 5 failed with status $s$why; attempt $((n + 1)) in $w s" >&2; \
+        sleep "$w"; n=$((n + 1)); \
+      done; \
+    }; \
+    fetch 300 runtime-upgrade apk upgrade --no-cache && \
+    fetch 300 runtime-packages apk add --no-cache python-3.13 bash openssl libssl3 tzdata libsndfile nodejs libevent
 COPY --from=pgbouncer-builder /usr/local/bin/pgbouncer /usr/local/bin/pgbouncer
 
 # Copy only what runtime needs. The application is installed inside the venv;
