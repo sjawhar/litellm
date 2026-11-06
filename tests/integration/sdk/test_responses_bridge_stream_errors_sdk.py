@@ -4,9 +4,15 @@ from typing import Final
 import pytest
 from integration._support.responses_stream import (
     AZURE_TARGET,
+    OPENAI_TARGET,
     RATE_LIMIT_MESSAGE,
+    created,
+    error_event,
+    failed,
+    frame,
     function_tools,
     healthy_stream,
+    openai_error_event,
     openai_error_stream,
     rate_limited_stream,
     serve,
@@ -263,4 +269,33 @@ async def test_async_responses_stream_top_level_insufficient_quota_raises_a_rate
             async for _ in response:
                 pass
         _provider_rate_limit(raised.value, quota)
+        _assert_one_attempt(wire, marker)
+
+
+@pytest.mark.parametrize("envelope", ("top-level", "nested", "response.failed"))
+async def test_async_responses_stream_flex_unavailable_raises_a_rate_limit(envelope: str) -> None:
+    marker: Final = uuid.uuid4().hex
+    identity: Final = f"resp_{marker}"
+    message: Final = "Flex processing is temporarily unavailable. Please try again later or use standard processing."
+    event: Final = (
+        openai_error_event("flex_unavailable", message)
+        if envelope == "top-level"
+        else error_event({"type": "resource_unavailable", "code": "unrecognized", "message": message})
+        if envelope == "nested"
+        else failed(identity, "flex_unavailable", message)
+    )
+    stream: Final = (frame(created(identity)), frame(event))
+    with wire_server(serve(stream, OPENAI_TARGET)) as wire:
+        response: Final = await litellm.aresponses(
+            model="openai/gpt-5.3-codex",
+            input=marker,
+            stream=True,
+            service_tier="flex",
+            api_base=wire.url,
+            api_key="synthetic-openai-key",
+        )
+        with pytest.raises((MidStreamFallbackError, RateLimitError)) as raised:
+            async for _ in response:
+                pass
+        _provider_rate_limit(raised.value, message)
         _assert_one_attempt(wire, marker)
