@@ -2399,3 +2399,25 @@ def test_missing_aws_dependency_is_not_mapped_to_provider_failure(provider, depe
 def test_non_aws_import_failure_keeps_provider_mapping(failure):
     with pytest.raises(litellm.APIConnectionError):
         exception_type(model="test-model", original_exception=failure, custom_llm_provider="openai")
+
+
+def test_azure_responses_failure_logs_its_status() -> None:
+    import json
+
+    from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+    from litellm.llms.azure.responses.transformation import AzureOpenAIResponsesAPIConfig
+    from litellm.llms.base_llm.chat.transformation import BaseLLMException
+
+    provider_error: Final = {
+        "message": "rejected",
+        "type": "invalid_request_error",
+        "param": "temperature",
+        "code": "provider_code",
+    }
+    with pytest.raises(BaseLLMException) as upstream:
+        AzureOpenAIResponsesAPIConfig().get_error_class(json.dumps({"error": provider_error}), 400, {})
+
+    with pytest.raises(litellm.BadRequestError) as caught:
+        exception_type(model="gpt-5.6", original_exception=upstream.value, custom_llm_provider="azure")
+
+    assert StandardLoggingPayloadSetup.get_error_information(original_exception=caught.value)["error_code"] == "400"
