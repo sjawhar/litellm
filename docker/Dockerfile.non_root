@@ -49,12 +49,59 @@ USER root
 COPY --from=uvbin /uv /usr/local/bin/uv
 COPY --from=uvbin /uvx /usr/local/bin/uvx
 
+# The toolchain that compiles and links litellm/rust_bridge/_native.abi3.so is pinned to one Wolfi version of each
+# package: rust-1.100, libLLVM-22, gcc and binutils, and each package of their run-time dependency closure that
+# this apk add installs (the rest of the closure is in $LITELLM_BUILD_IMAGE, pinned by its digest). An unpinned
+# package takes whatever revision Wolfi serves on the build day, so two builds of one commit can run different
+# native code. Move the toolchain by changing these pins together.
 RUN for i in 1 2 3; do \
       apk add --no-cache \
         python-3.13 \
         python-3.13-dev \
-        gcc \
-        rust \
+        ncurses-terminfo-base=6.6.20261121-r0 \
+        ncurses=6.6.20261121-r0 \
+        krb5-conf=1.0-r11 \
+        libcom_err=1.47.4-r6 \
+        keyutils-libs=1.6.3-r42 \
+        libverto=0.3.2-r12 \
+        krb5-libs=1.22.3-r0 \
+        libunistring=1.5-r1 \
+        libidn2=2.3.8-r13 \
+        openssl-3.6-libcrypto=3.6.5-r7 \
+        gdbm=1.26-r10 \
+        lmdb=0.9.35-r4 \
+        readline=8.3-r4 \
+        sqlite-libs=3.54.1-r1 \
+        heimdal-libs=7.8.0-r56 \
+        cyrus-sasl-heimdal-libs=2.1.28-r59 \
+        openssl-3.6-libssl=3.6.5-r7 \
+        libldap-2.6=2.6.14-r0 \
+        libnghttp2-14=1.71.0-r2 \
+        nghttp3=1.19.0-r1 \
+        ngtcp2=1.26.0-r1 \
+        libpsl=0.23.3-r5 \
+        libcurl-openssl4=8.23.0-r4 \
+        libstdc++=16.2.0-r5 \
+        libzstd1=1.6.0-r0 \
+        binutils=2.47-r4 \
+        libxcrypt-dev=4.5.2-r6 \
+        linux-headers=7.3.6-r0 \
+        glibc-2.44-dev=2.44-r8 \
+        libquadmath=16.2.0-r5 \
+        libstdc++-dev=16.2.0-r5 \
+        openssf-compiler-options=20250904-r12 \
+        posix-cc-wrappers=2-r11 \
+        libatomic=16.2.0-r5 \
+        gmp=6.3.0-r14 \
+        libgomp=16.2.0-r5 \
+        isl=0.28-r7 \
+        mpfr=4.2.2-r6 \
+        mpc=1.4.1-r4 \
+        gcc=16.2.0-r1 \
+        libffi=3.8.2-r0 \
+        libxml2=2.15.0-r0 \
+        libLLVM-22=22.1.8-r9 \
+        rust-1.100=1.100.0-r0 \
         bash \
         coreutils \
         curl \
