@@ -373,6 +373,18 @@ async def test_drain_min_seconds_hold_is_capped_by_the_shutdown_timeout(monkeypa
 
 
 @pytest.mark.asyncio
+async def test_drain_with_a_nan_timeout_times_out_at_the_default_and_warns(monkeypatch):
+    logged: list[tuple[object, ...]] = []
+    monkeypatch.setattr(verbose_proxy_logger, "warning", lambda *args, **kwargs: logged.append(args))
+    monkeypatch.setenv("GRACEFUL_SHUTDOWN_TIMEOUT", "nan")
+    clock = _Clock()
+    GracefulShutdownManager.start_shutdown(clock=clock)
+    await _drain(clock, count_fn=lambda: 1, timeout=None)
+    assert DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT <= clock.now < DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT + _POLL
+    assert any("'nan'" in repr(args) for args in logged), logged
+
+
+@pytest.mark.asyncio
 async def test_drain_with_min_seconds_still_waits_for_in_flight_requests():
     clock = _Clock()
     GracefulShutdownManager.start_shutdown(clock=clock)
