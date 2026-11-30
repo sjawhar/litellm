@@ -423,15 +423,14 @@ def test_azure_ai_strips_non_openai_spec_message_fields():
     """
     Regression for https://github.com/BerriAI/litellm/issues/33961.
 
-    Azure AI Foundry backends set additionalProperties=false, so any message
-    field outside the OpenAI chat-completions schema causes a 400 "Extra inputs
-    are not permitted". Anthropic-format clients (e.g. Claude Code) echo prior
-    assistant turns back as history carrying thinking_blocks, a nested thought
-    signature at tool_calls[].function.provider_specific_fields, and Anthropic
-    cache_control annotations. transform_request must strip all of these before
-    the request reaches the upstream.
-    Fireworks-hosted FW- models, such as this test's fw-glm-5.2, accept
-    reasoning_content, so it is kept for them.
+    Azure AI Foundry backends set additionalProperties=false, so a message field
+    the deployment does not accept causes a 400 "Extra inputs are not permitted".
+    Anthropic-format clients (e.g. Claude Code) echo prior assistant turns back as
+    history carrying thinking_blocks, a nested thought signature at
+    tool_calls[].function.provider_specific_fields, and Anthropic cache_control
+    annotations, which no Foundry deployment accepts, so transform_request strips
+    them before the request reaches the upstream. Fireworks-hosted FW- models,
+    such as this test's fw-glm-5.2, accept reasoning_content, so it is kept for them.
     """
     config = AzureAIStudioConfig()
 
@@ -538,6 +537,30 @@ def test_azure_ai_replays_reasoning_content_only_to_fireworks_and_kimi_models(
     assert not _find_key_anywhere(sent_messages, "thinking_blocks")
     assert not _find_key_anywhere(sent_messages, "provider_specific_fields")
     assert not _find_key_anywhere(sent_messages, "cache_control")
+
+
+@pytest.mark.parametrize("model", ["Kimiko-7B", "fwd-large"])
+def test_azure_ai_strips_reasoning_content_when_the_name_lacks_the_prefix_hyphen(model: str) -> None:
+    request: Final = AzureAIStudioConfig().transform_request(
+        model=model,
+        messages=[
+            {"role": "user", "content": "Pick a code word, then check the weather."},
+            {
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": "I will pick the code word ZEBRAFINCH-42.",
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "72F"},
+        ],
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert "reasoning_content" not in request["messages"][1]
 
 
 def test_azure_ai_stripping_does_not_mutate_caller_messages():
