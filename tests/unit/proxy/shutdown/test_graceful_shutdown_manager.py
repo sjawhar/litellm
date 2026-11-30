@@ -9,6 +9,7 @@ sleeping for a fixed worst-case duration.
 import asyncio
 import time
 from collections.abc import Awaitable, Callable, Sequence
+from typing import Final
 
 import httpx
 import pytest
@@ -444,6 +445,87 @@ async def test_lifespan_drain_does_not_hold_the_minimum_from_the_environment(mon
     )
     assert drained == 0
     assert clock.now == 0.0
+
+
+def _drain_call_at(clock: _Clock, at: float, *, exclude_self: bool) -> asyncio.Task[tuple[int, float]]:
+    """A drain call that starts once the injected clock reaches ``at``, with the clock reading at its return."""
+    started: Final = asyncio.Event()
+
+    async def start() -> None:
+        started.set()
+        await asyncio.sleep(0)
+
+    async def call() -> tuple[int, float]:
+        await started.wait()
+        drained: Final = await _drain(clock, count_fn=lambda: 99, exclude_self=exclude_self, timeout=0)
+        return drained, clock.now
+
+    clock.at(at, start)
+    return asyncio.create_task(call())
+
+
+@pytest.mark.asyncio
+async def test_a_second_exclude_self_drain_joins_the_running_wait_and_returns_the_same_count():
+    clock: Final = _Clock()
+    GracefulShutdownManager.start_shutdown(clock=clock)
+    second_call: Final = _drain_call_at(clock, 1.0, exclude_self=True)
+
+    def count_fn() -> int:
+        other_requests: Final = 2 if clock.now < 3.0 else 0
+        drain_calls: Final = 1 if clock.now < 1.0 else 2
+        return other_requests + drain_calls
+
+    first: Final = await _drain(clock, count_fn=count_fn, exclude_self=True)
+    first_at: Final = clock.now
+    second, second_at = await asyncio.wait_for(second_call, timeout=5)
+
+    assert first == 2
+    assert second == 2
+    assert 3.0 <= first_at < 3.0 + _POLL
+    assert second_at == first_at
+
+
+@pytest.mark.asyncio
+async def test_lifespan_drain_returns_zero_at_once_while_a_drain_is_running():
+    clock: Final = _Clock()
+    GracefulShutdownManager.start_shutdown(clock=clock)
+    lifespan_call: Final = _drain_call_at(clock, 1.0, exclude_self=False)
+
+    def count_fn() -> int:
+        other_requests: Final = 1 if clock.now < 3.0 else 0
+        return other_requests + 1
+
+    drained: Final = await _drain(clock, count_fn=count_fn, exclude_self=True)
+
+    assert await asyncio.wait_for(lifespan_call, timeout=5) == (0, 1.0)
+    assert drained == 1
+    assert 3.0 <= clock.now < 3.0 + _POLL
+
+
+@pytest.mark.asyncio
+async def test_cancelling_one_waiting_drain_caller_does_not_cancel_the_others():
+    clock: Final = _Clock()
+    GracefulShutdownManager.start_shutdown(clock=clock)
+    second_call: Final = _drain_call_at(clock, 1.0, exclude_self=True)
+
+    def count_fn() -> int:
+        other_requests: Final = 2 if clock.now < 3.0 else 0
+        drain_calls: Final = 2 if 1.0 <= clock.now < 2.0 else 1
+        return other_requests + drain_calls
+
+    first_call: Final = asyncio.create_task(_drain(clock, count_fn=count_fn, exclude_self=True))
+
+    async def cancel_first_call() -> None:
+        first_call.cancel()
+        await asyncio.sleep(0)
+
+    clock.at(2.0, cancel_first_call)
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(first_call, timeout=5)
+    second, second_at = await asyncio.wait_for(second_call, timeout=5)
+
+    assert second == 2
+    assert 3.0 <= second_at < 3.0 + _POLL
 
 
 # ── remaining budget ──────────────────────────────────────────────────────────
