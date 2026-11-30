@@ -33,8 +33,13 @@ jobs:
       # Built through the image stage rather than the checkout, because the
       # stage copies ui/litellm-dashboard/ alone: an import reaching above the
       # dashboard root resolves in a checkout and fails in every image we ship.
-      # Dockerfile, docker/Dockerfile.non_root and ui/Dockerfile share this
-      # stage verbatim, so building one covers all three.
+      # The dashboard stages of Dockerfile and docker/Dockerfile.non_root (both
+      # named ui-builder) and of ui/Dockerfile (named builder) share their two
+      # COPY lines: package.json and package-lock.json first, then all of
+      # ui/litellm-dashboard/. The stages are not the same text: the ui-builder
+      # of docker/Dockerfile.non_root runs npm ci and npm run build under its
+      # fetch retry function. This step builds the stage of Dockerfile, and
+      # through the shared COPY lines it still checks the imports of all three.
       - name: Build the dashboard as the shipped images build it
         if: steps.changes.outputs.decision != 'skip'
         run: docker build --target ui-builder -f Dockerfile .

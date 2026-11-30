@@ -21,10 +21,10 @@ ARG PGBOUNCER_SHA256=afd25dd61ee6775d37b40629b87ce08736b3e6955f3057bb212e410fbf2
 # to 130 s, so that the 5 attempts against a failing host span at least 120 s.
 # Each attempt runs in a process group of its own, which a watchdog stops at
 # the bound, and not under timeout: busybox timeout signals only the program
-# it starts, and next build leaves child processes running. An attempt that
-# writes a directory first removes what an earlier attempt left there: the UI
-# build removes .next and out, prisma generate removes /opt/prisma, and the uv
-# install of the third-party dependencies removes /app/.venv.
+# it starts, and next build leaves child processes running. An attempt must
+# not pass on output that a stopped attempt left half written: where a step's
+# tool would take such output as complete, the RUN deletes it before each
+# attempt, and the comment above that RUN says why.
 #
 # Each bound comes from BuildKit's step times in five CI builds of this file in
 # November 2026: 3 times the longest healthy run of the step, rounded up to a
@@ -197,10 +197,9 @@ COPY litellm-proxy-extras/pyproject.toml litellm-proxy-extras/
 # /app/.venv first: an attempt stopped while uv copies wheels can leave a
 # package with its .dist-info directory but not all its files, and uv takes a
 # registry package as installed from that directory's name and version alone,
-# so the next attempt would keep it. Nothing before this step writes
-# /app/.venv (the COPY lines above take only the pyproject.toml files and
-# uv.lock, and .dockerignore excludes .venv/), and the uv cache at
-# /app/.cache/uv is outside it.
+# so the next attempt would keep it. The delete takes all of /app/.venv, so no
+# step before this one may write there; the uv cache mount at /app/.cache/uv is
+# outside it.
 RUN --mount=type=cache,target=/app/.cache/uv,id=litellm-uv-cache \
     fetch() { \
       b=$1; l=$2; shift 2; n=1; \
@@ -254,7 +253,13 @@ RUN mkdir -p /var/lib/litellm/ui /var/lib/litellm/assets && \
 # litellm-enterprise, litellm-proxy-extras), and uv takes a local package as
 # installed only once its direct_url.json and uv_cache.json, which it writes
 # after the package's files, are in place, so a stopped attempt's
-# half-installed package is installed again.
+# half-installed package is installed again. Cargo keeps its target directory
+# (/app/litellm-rust/target) across attempts and records a unit as built only
+# once it is, so a later attempt builds again only what the stopped one left
+# unfinished. One case fails the step instead of passing it: cargo writes a
+# downloaded .crate straight to its final path and reuses any non-empty file
+# there, so a download stopped mid-write leaves a short .crate that every later
+# attempt reuses and fails to unpack.
 RUN --mount=type=cache,target=/app/.cache/uv,id=litellm-uv-cache \
     fetch() { \
       b=$1; l=$2; shift 2; n=1; \
