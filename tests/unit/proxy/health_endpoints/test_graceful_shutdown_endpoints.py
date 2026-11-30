@@ -9,6 +9,7 @@ app, in process and over a real uvicorn socket.
 
 import asyncio
 import socket
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -360,6 +361,14 @@ def test_drain_with_token_configured_accepts_correct_header(
     assert resp.status_code == 200
     assert resp.json()["status"] == "drained"
     assert GracefulShutdownManager.is_shutting_down() is True
+
+
+def test_drain_endpoint_holds_for_min_seconds_from_the_environment(client, enable_drain_with_token, monkeypatch):
+    monkeypatch.setenv("GRACEFUL_SHUTDOWN_MIN_SECONDS", "2")
+    start = time.monotonic()
+    resp = client.get("/health/drain", headers={"X-Drain-Token": "secret-123"})
+    assert resp.status_code == 200, resp.text
+    assert time.monotonic() - start >= 2.0
 
 
 def test_drain_with_token_from_env_var(client, enable_drain, no_database, monkeypatch):

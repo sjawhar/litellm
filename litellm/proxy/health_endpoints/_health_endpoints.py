@@ -2000,7 +2000,9 @@ async def health_drain(request: Request):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
     _authorize_drain_request(request)
     GracefulShutdownManager.start_shutdown()
-    drained: Final = await GracefulShutdownManager.wait_for_drain(exclude_self=True)
+    drained: Final = await GracefulShutdownManager.wait_for_drain(
+        exclude_self=True, min_seconds=GracefulShutdownManager.get_min_seconds()
+    )
     return {"status": "drained", "drained_requests": drained}
 
 

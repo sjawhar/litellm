@@ -15,8 +15,10 @@ in-flight work is done — and never waits longer than ``GRACEFUL_SHUTDOWN_TIMEO
 
 During the drain each HTTP/1.x response that starts carries ``Connection: close``,
 so clients open their next connection to another pod. With
-``GRACEFUL_SHUTDOWN_MIN_SECONDS`` set, the drain also waits that long after it
-starts and after the last response sent without that header ended.
+``GRACEFUL_SHUTDOWN_MIN_SECONDS`` set, the ``/health/drain`` wait also holds that
+long after the drain starts and after the last response sent without that header
+ended. The lifespan teardown's wait at ``SIGTERM`` does not hold it, because
+uvicorn starts that teardown only after it closed every connection.
 
 The state is process-scoped (class-level), matching the per-uvicorn-worker
 granularity of ``InFlightRequestsMiddleware``.
@@ -160,14 +162,14 @@ class GracefulShutdownManager:
         poll_interval: float = _DRAIN_POLL_INTERVAL,
         log_interval: float = _DRAIN_LOG_INTERVAL,
         *,
+        min_seconds: float = 0.0,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> int:
         """
-        Poll the in-flight request counter until it reaches the drain target or
-        ``timeout`` seconds elapse. With ``get_min_seconds()`` above 0, also wait
-        until that many seconds passed since the shutdown started and since the
-        last kept-alive response ended, with none still open.
+        Poll the in-flight request counter until it reaches the drain target and
+        ``min_seconds`` no longer holds the drain, or until ``timeout`` seconds
+        elapse.
 
         Args:
             timeout: Max seconds to wait. Defaults to ``get_timeout()``.
@@ -178,6 +180,10 @@ class GracefulShutdownManager:
                 live ``InFlightRequestsMiddleware`` counter; injectable for tests.
             poll_interval: Seconds between counter polls.
             log_interval: Minimum seconds between ``drain_waiting`` log lines.
+            min_seconds: Hold the drain until this many seconds passed since the
+                shutdown started and since the last kept-alive response ended,
+                with none still open; the /health/drain endpoint passes
+                ``get_min_seconds()``.
             clock: Monotonic time source; injectable for tests.
             sleep: Waits between polls; injectable for tests.
 
@@ -208,7 +214,6 @@ class GracefulShutdownManager:
         if timeout <= 0:
             return max(0, initial - target)
 
-        min_seconds: Final = cls.get_min_seconds()
         drain_start: Final = start if cls._shutdown_started_at is None else cls._shutdown_started_at
 
         while True:

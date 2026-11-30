@@ -144,7 +144,12 @@ class _HeldResponse:
 
 
 async def _drain(
-    clock: _Clock, count_fn: Callable[[], int], *, exclude_self: bool = False, timeout: float | None = 10
+    clock: _Clock,
+    count_fn: Callable[[], int],
+    *,
+    exclude_self: bool = False,
+    timeout: float | None = 10,
+    min_seconds: float = 0.0,
 ) -> int:
     return await asyncio.wait_for(
         GracefulShutdownManager.wait_for_drain(
@@ -152,6 +157,7 @@ async def _drain(
             exclude_self=exclude_self,
             count_fn=count_fn,
             poll_interval=_POLL,
+            min_seconds=min_seconds,
             clock=clock,
             sleep=clock.sleep,
         ),
@@ -334,101 +340,98 @@ async def test_drain_without_min_seconds_returns_at_once_on_the_injected_clock()
 
 
 @pytest.mark.asyncio
-async def test_drain_holds_until_min_seconds_since_shutdown_started(monkeypatch):
-    monkeypatch.setenv("GRACEFUL_SHUTDOWN_MIN_SECONDS", "2")
+async def test_drain_holds_until_min_seconds_since_shutdown_started():
     clock = _Clock()
     GracefulShutdownManager.start_shutdown(clock=clock)
-    await _drain(clock, count_fn=lambda: 0)
+    await _drain(clock, count_fn=lambda: 0, min_seconds=2)
     assert 2.0 <= clock.now < 2.0 + _POLL
 
 
 @pytest.mark.asyncio
-async def test_drain_holds_until_min_seconds_after_the_last_kept_alive_response_ends(monkeypatch):
-    monkeypatch.setenv("GRACEFUL_SHUTDOWN_MIN_SECONDS", "2")
+async def test_drain_holds_until_min_seconds_after_the_last_kept_alive_response_ends():
     clock = _Clock()
     response = _HeldResponse(clock)
     await response.open()
     GracefulShutdownManager.start_shutdown(clock=clock)
     clock.at(3.0, response.finish)
-    await _drain(clock, count_fn=lambda: 2 if response.is_open() else 1, exclude_self=True)
+    await _drain(clock, count_fn=lambda: 2 if response.is_open() else 1, exclude_self=True, min_seconds=2)
     assert 5.0 <= clock.now < 5.0 + _POLL
 
 
 @pytest.mark.asyncio
 async def test_drain_min_seconds_hold_is_capped_by_the_shutdown_timeout(monkeypatch):
-    monkeypatch.setenv("GRACEFUL_SHUTDOWN_MIN_SECONDS", "2")
     monkeypatch.setenv("GRACEFUL_SHUTDOWN_TIMEOUT", "4")
     clock = _Clock()
     response = _HeldResponse(clock)
     await response.open()
     GracefulShutdownManager.start_shutdown(clock=clock)
     clock.at(3.0, response.finish)
-    await _drain(clock, count_fn=lambda: 2 if response.is_open() else 1, exclude_self=True, timeout=None)
+    await _drain(
+        clock, count_fn=lambda: 2 if response.is_open() else 1, exclude_self=True, timeout=None, min_seconds=2
+    )
     assert 4.0 <= clock.now < 4.0 + _POLL
 
 
 @pytest.mark.asyncio
-async def test_drain_with_min_seconds_still_waits_for_in_flight_requests(monkeypatch):
-    monkeypatch.setenv("GRACEFUL_SHUTDOWN_MIN_SECONDS", "2")
+async def test_drain_with_min_seconds_still_waits_for_in_flight_requests():
     clock = _Clock()
     GracefulShutdownManager.start_shutdown(clock=clock)
-    await _drain(clock, count_fn=lambda: 1 if clock.now < 6.0 else 0)
+    await _drain(clock, count_fn=lambda: 1 if clock.now < 6.0 else 0, min_seconds=2)
     assert 6.0 <= clock.now < 6.0 + _POLL
 
 
 @pytest.mark.asyncio
-async def test_drain_does_not_hold_after_a_response_that_closed_its_connection(monkeypatch):
-    monkeypatch.setenv("GRACEFUL_SHUTDOWN_MIN_SECONDS", "2")
+async def test_drain_does_not_hold_after_a_response_that_closed_its_connection():
     clock = _Clock()
     GracefulShutdownManager.start_shutdown(clock=clock)
     response = _HeldResponse(clock)
     await response.open()
     clock.at(3.0, response.finish)
-    await _drain(clock, count_fn=lambda: 1 if response.is_open() else 0)
+    await _drain(clock, count_fn=lambda: 1 if response.is_open() else 0, min_seconds=2)
     assert 3.0 <= clock.now < 3.0 + _POLL
 
 
 @pytest.mark.asyncio
-async def test_drain_counts_min_seconds_from_shutdown_when_the_last_kept_alive_response_ended_earlier(monkeypatch):
-    monkeypatch.setenv("GRACEFUL_SHUTDOWN_MIN_SECONDS", "2")
+async def test_drain_counts_min_seconds_from_shutdown_when_the_last_kept_alive_response_ended_earlier():
     clock = _Clock(now=-1.0)
     await _send_through_middleware([_start(), _body(b"done", more_body=False)], clock=clock)
     assert GracefulShutdownManager.last_kept_alive_response_ended_at() == -1.0
     clock.now = 0.0
     GracefulShutdownManager.start_shutdown(clock=clock)
-    await _drain(clock, count_fn=lambda: 0)
+    await _drain(clock, count_fn=lambda: 0, min_seconds=2)
     assert 2.0 <= clock.now < 2.0 + _POLL
 
 
 @pytest.mark.asyncio
-async def test_drain_with_min_seconds_and_zero_timeout_returns_at_once(monkeypatch):
-    monkeypatch.setenv("GRACEFUL_SHUTDOWN_MIN_SECONDS", "2")
+async def test_drain_with_min_seconds_and_zero_timeout_returns_at_once():
     clock = _Clock()
     GracefulShutdownManager.start_shutdown(clock=clock)
-    drained = await _drain(clock, count_fn=lambda: 0, timeout=0)
+    drained = await _drain(clock, count_fn=lambda: 0, timeout=0, min_seconds=2)
     assert drained == 0
     assert clock.now == 0.0
 
 
 @pytest.mark.asyncio
-async def test_drain_holds_for_min_seconds_on_the_real_clock(monkeypatch):
-    monkeypatch.setenv("GRACEFUL_SHUTDOWN_MIN_SECONDS", "2")
-    start = time.monotonic()
-    GracefulShutdownManager.start_shutdown()
-    await GracefulShutdownManager.wait_for_drain(timeout=10, count_fn=lambda: 0, poll_interval=0.05)
-    assert time.monotonic() - start >= 2.0
-
-
-@pytest.mark.asyncio
-async def test_drain_holds_after_an_http2_response_started_during_the_drain(monkeypatch):
-    monkeypatch.setenv("GRACEFUL_SHUTDOWN_MIN_SECONDS", "2")
+async def test_drain_holds_after_an_http2_response_started_during_the_drain():
     clock = _Clock()
     GracefulShutdownManager.start_shutdown(clock=clock)
     response = _HeldResponse(clock, http_version="2")
     await response.open()
     clock.at(3.0, response.finish)
-    await _drain(clock, count_fn=lambda: 1 if response.is_open() else 0)
+    await _drain(clock, count_fn=lambda: 1 if response.is_open() else 0, min_seconds=2)
     assert 5.0 <= clock.now < 5.0 + _POLL
+
+
+@pytest.mark.asyncio
+async def test_lifespan_drain_does_not_hold_the_minimum_from_the_environment(monkeypatch):
+    monkeypatch.setenv("GRACEFUL_SHUTDOWN_MIN_SECONDS", "2")
+    clock = _Clock()
+    GracefulShutdownManager.start_shutdown(clock=clock)
+    drained = await asyncio.wait_for(
+        GracefulShutdownManager.wait_for_drain(count_fn=lambda: 0, clock=clock, sleep=clock.sleep), timeout=5
+    )
+    assert drained == 0
+    assert clock.now == 0.0
 
 
 # ── remaining budget ──────────────────────────────────────────────────────────
