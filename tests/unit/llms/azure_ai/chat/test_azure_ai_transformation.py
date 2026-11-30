@@ -430,6 +430,8 @@ def test_azure_ai_strips_non_openai_spec_message_fields():
     signature at tool_calls[].function.provider_specific_fields, and Anthropic
     cache_control annotations. transform_request must strip all of these before
     the request reaches the upstream.
+    Fireworks-hosted FW- models, such as this test's fw-glm-5.2, accept
+    reasoning_content, so it is kept for them.
     """
     config = AzureAIStudioConfig()
 
@@ -499,7 +501,9 @@ def test_azure_ai_strips_non_openai_spec_message_fields():
         pytest.param("Mistral-Large-3", None, None, id="not-fireworks"),
         pytest.param("my-kimi-k2.6", None, None, id="kimi-not-at-start"),
         pytest.param("k3-prod", "Mistral-Large-3", None, id="not-fireworks-base-model"),
-        pytest.param("FW-Kimi-K3.1-Pro", None, "I will pick the code word ZEBRAFINCH-42.", id="gateway-kimi-k3.1-pro"),
+        pytest.param(
+            "FW-Kimi-K3.1-Pro", None, "I will pick the code word ZEBRAFINCH-42.", id="fireworks-kimi-k3.1-pro"
+        ),
     ],
 )
 def test_azure_ai_replays_reasoning_content_only_to_fireworks_and_kimi_models(
