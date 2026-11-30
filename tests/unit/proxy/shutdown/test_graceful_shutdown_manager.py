@@ -7,6 +7,7 @@ sleeping for a fixed worst-case duration.
 """
 
 import asyncio
+import sys
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Final
@@ -537,6 +538,20 @@ async def test_cancelling_one_waiting_drain_caller_does_not_cancel_the_others():
 
     assert second == 1
     assert 3.0 <= second_at < 3.0 + _POLL
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="asyncio.eager_task_factory is new in Python 3.12")
+async def test_exclude_self_drain_returns_at_once_when_its_drain_task_starts_eagerly():
+    clock: Final = _Clock()
+    loop: Final = asyncio.get_running_loop()
+    loop.set_task_factory(asyncio.eager_task_factory)
+    try:
+        drained: Final = await _drain(clock, count_fn=lambda: 1, exclude_self=True)
+    finally:
+        loop.set_task_factory(None)
+    assert drained == 0
+    assert clock.now == 0.0
 
 
 # ── remaining budget ──────────────────────────────────────────────────────────
