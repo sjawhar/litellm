@@ -839,7 +839,7 @@ from litellm.proxy.response_api_endpoints.endpoints import router as response_ro
 from litellm.proxy.route_llm_request import route_request
 from litellm.proxy.route_priority import hot_routes_first
 from litellm.proxy.search_endpoints.endpoints import router as search_router
-from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
+from litellm.proxy.shutdown.graceful_shutdown_manager import DrainingFastAPI, GracefulShutdownManager
 from litellm.proxy.shutdown.scheduled_jobs import (
     AwaitableAsyncIOExecutor,
     pause_scheduled_jobs,
@@ -1963,7 +1963,7 @@ def ensure_unique_openapi_operation_ids(
     return openapi_schema
 
 
-app = FastAPI(
+app = DrainingFastAPI(
     docs_url=get_docs_url(),
     redoc_url=get_redoc_url(),
     openapi_url=get_openapi_url(),
