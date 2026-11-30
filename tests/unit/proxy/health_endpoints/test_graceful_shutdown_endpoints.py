@@ -353,10 +353,12 @@ def test_drain_with_a_non_ascii_token_configured_accepts_its_utf8_bytes(client, 
     assert GracefulShutdownManager.is_shutting_down() is True
 
 
-def test_drain_with_a_non_utf8_env_token_accepts_its_raw_bytes(client, enable_drain, no_database, monkeypatch):
+@pytest.mark.asyncio
+async def test_drain_with_a_non_utf8_env_token_accepts_its_raw_bytes(client, enable_drain, no_database, monkeypatch):
     token: Final = b"tok\xff"
     monkeypatch.setenv("DRAIN_ENDPOINT_TOKEN", os.fsdecode(token))
-    resp: Final = client.get("/health/drain", headers={b"X-Drain-Token": token})
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=client.app), base_url="http://testserver") as asgi:
+        resp: Final = await asgi.get("/health/drain", headers={b"X-Drain-Token": token})
     assert resp.status_code == 200, resp.text
     assert resp.json()["status"] == "drained"
     assert GracefulShutdownManager.is_shutting_down() is True
