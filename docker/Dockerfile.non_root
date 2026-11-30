@@ -12,14 +12,19 @@ ARG PGBOUNCER_SHA256=afd25dd61ee6775d37b40629b87ce08736b3e6955f3057bb212e410fbf2
 
 # Retries of network fetches. Each RUN that fetches from the network defines
 # the same shell function, fetch, at its start, and runs each fetching command
-# as "fetch <bound> <label> <command> [args...]". fetch makes at most 5
-# attempts, with waits of 10, 20, 40 and 60 s between them. It stops each
-# attempt at its call's bound, in seconds, by signalling the attempt's whole
-# process group (TERM, then KILL 5 s later). It prints one line per failed
-# attempt and fails the RUN after the fifth. The function text is the same,
-# byte for byte, in every RUN on purpose: a RUN cannot call a function that
-# another RUN defines, so each RUN carries a copy, and a change to one copy
-# must be made to all of them.
+# as "fetch <bound> <label> <command> [args...]". The function text is the
+# same, byte for byte, in every RUN on purpose: a RUN cannot call a function
+# that another RUN defines, so each RUN carries a copy, and a change to one
+# copy must be made to all of them.
+#
+# A later change must keep three things. The waits between the attempts sum
+# to 130 s, so that the 5 attempts against a failing host span at least 120 s.
+# Each attempt runs in a process group of its own, which a watchdog stops at
+# the bound, and not under timeout: busybox timeout signals only the program
+# it starts, and next build leaves child processes running. An attempt that
+# writes a directory first removes what an earlier attempt left there: the UI
+# build removes .next and out, prisma generate removes /opt/prisma, and the uv
+# install of the third-party dependencies removes /app/.venv.
 #
 # Each bound comes from BuildKit's step times in five CI builds of this file in
 # November 2026: 3 times the longest healthy run of the step, rounded up to a
@@ -112,7 +117,12 @@ RUN --mount=type=cache,target=/root/.npm \
 COPY ui/litellm-dashboard/ ./
 # fetch bound 540 s: the longest healthy run of this step measured 175.9 s;
 # 3 times that (527.7 s), rounded up to a whole minute. Each attempt deletes
-# .next and out first, so it starts without a partial build.
+# .next and out first, so it starts without a partial build. This step is a
+# fetch because ui/litellm-dashboard/src/app/layout.tsx imports Inter from
+# next/font/google, and Next.js downloads that font from Google Fonts at build
+# time; the wrapper can go when that import goes. Under a stalled fonts host,
+# Next.js gives up on the font fetch by itself about 50 s after it asks
+# (measured), well before the bound.
 RUN fetch() { \
       b=$1; l=$2; shift 2; n=1; \
       for w in 10 20 40 60 -; do \
@@ -183,7 +193,14 @@ COPY litellm-proxy-extras/pyproject.toml litellm-proxy-extras/
 
 # Install third-party dependencies (cached unless pyproject.toml/uv.lock change)
 # fetch bound 360 s: the longest healthy run of this step measured 100.8 s;
-# 3 times that (302.4 s), rounded up to a whole minute.
+# 3 times that (302.4 s), rounded up to a whole minute. Each attempt deletes
+# /app/.venv first: an attempt stopped while uv copies wheels can leave a
+# package with its .dist-info directory but not all its files, and uv takes a
+# registry package as installed from that directory's name and version alone,
+# so the next attempt would keep it. Nothing before this step writes
+# /app/.venv (the COPY lines above take only the pyproject.toml files and
+# uv.lock, and .dockerignore excludes .venv/), and the uv cache at
+# /app/.cache/uv is outside it.
 RUN --mount=type=cache,target=/app/.cache/uv,id=litellm-uv-cache \
     fetch() { \
       b=$1; l=$2; shift 2; n=1; \
@@ -200,7 +217,7 @@ RUN --mount=type=cache,target=/app/.cache/uv,id=litellm-uv-cache \
         sleep "$w"; n=$((n + 1)); \
       done; \
     }; \
-    fetch 360 python-dependencies uv sync --frozen --no-install-project --no-install-workspace --no-default-groups --no-editable \
+    fetch 360 python-dependencies sh -c 'rm -rf /app/.venv && uv sync --frozen --no-install-project --no-install-workspace --no-default-groups --no-editable \
     --extra proxy \
     --extra proxy-runtime \
     --group admin-mcp \
@@ -208,7 +225,7 @@ RUN --mount=type=cache,target=/app/.cache/uv,id=litellm-uv-cache \
     --extra semantic-router \
     --extra saml \
     --extra bedrock-realtime \
-    --python python3.13
+    --python python3.13'
 
 # Copy full source tree
 COPY . .
@@ -229,9 +246,15 @@ RUN mkdir -p /var/lib/litellm/ui /var/lib/litellm/assets && \
 
 # fetch bound 3000 s (50 min), not 3 times the longest healthy run of this step
 # (1570.9 s, so 79 min). This step builds litellm and its Rust crates. The
-# longest whole image build measured 2208 s, and one attempt that runs to its
-# bound must still let the build finish inside the 90-minute limit of the CI
-# job that builds this image: so 50 min, 1.9 times the longest healthy run.
+# longest whole run of the CI job that builds this image measured 2208 s (its
+# image build step: 1862 s), and one attempt that runs to its bound must still
+# let the job finish inside its 90-minute limit: so 50 min, 1.9 times the
+# longest healthy run. This step deletes nothing before an attempt: after the
+# uv install above, it installs only the three local packages (litellm,
+# litellm-enterprise, litellm-proxy-extras), and uv takes a local package as
+# installed only once its direct_url.json and uv_cache.json, which it writes
+# after the package's files, are in place, so a stopped attempt's
+# half-installed package is installed again.
 RUN --mount=type=cache,target=/app/.cache/uv,id=litellm-uv-cache \
     fetch() { \
       b=$1; l=$2; shift 2; n=1; \
