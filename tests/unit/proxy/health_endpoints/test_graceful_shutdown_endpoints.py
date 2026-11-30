@@ -9,7 +9,6 @@ app, in process and over a real uvicorn socket.
 
 import asyncio
 import socket
-import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -38,6 +37,7 @@ from litellm.proxy.middleware.redis_request_batch_middleware import RedisRequest
 from litellm.proxy.middleware.request_size_limit_middleware import RequestSizeLimitMiddleware
 from litellm.proxy.middleware.security_headers_middleware import SecurityHeadersMiddleware
 from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
+from tests._wait_helpers import await_until
 
 _RESPONSE_STARTING_MIDDLEWARE = frozenset(
     {CORSMiddleware, PrometheusAuthMiddleware, RequestSizeLimitMiddleware, AdmissionControlMiddleware}
@@ -257,21 +257,13 @@ async def _uvicorn_proxy() -> AsyncIterator[str]:
     )
     serving = asyncio.create_task(server.serve(sockets=[sock]))
     try:
-        await _wait_until(lambda: server.started or serving.done())
+        await await_until(lambda: server.started or serving.done(), message="uvicorn did not start serving")
         assert server.started, "uvicorn exited before it started serving"
         yield f"http://127.0.0.1:{sock.getsockname()[1]}"
     finally:
         server.should_exit = True
         await serving
         sock.close()
-
-
-async def _wait_until(condition: Callable[[], bool]) -> None:
-    deadline = time.monotonic() + 10
-    while not condition():
-        if time.monotonic() > deadline:
-            pytest.fail("timed out waiting for the condition")
-        await asyncio.sleep(0.01)
 
 
 def _socket_client(base_url: str) -> httpx.AsyncClient:
@@ -316,8 +308,7 @@ def test_drain_disabled_ignores_token_header(client, monkeypatch):
     [{}, {"X-Drain-Token": ""}, {"X-Drain-Token": "x"}],
     ids=["no-header", "empty-header", "any-header"],
 )
-def test_drain_without_a_configured_token_is_rejected(client, enable_drain, no_database, monkeypatch, headers):
-    monkeypatch.delenv("DRAIN_ENDPOINT_TOKEN", raising=False)
+def test_drain_without_a_configured_token_is_rejected(client, enable_drain, no_database, headers):
     resp = client.get("/health/drain", headers=headers)
     assert resp.status_code == 401, resp.text
     assert GracefulShutdownManager.is_shutting_down() is False
@@ -340,14 +331,6 @@ def test_drain_with_an_empty_configured_token_is_rejected(
     if env_token is not None:
         monkeypatch.setenv("DRAIN_ENDPOINT_TOKEN", env_token)
     resp = client.get("/health/drain", headers={"X-Drain-Token": ""})
-    assert resp.status_code == 401, resp.text
-    assert GracefulShutdownManager.is_shutting_down() is False
-    assert client.get("/health/readiness").status_code == 200
-
-
-def test_drain_with_env_token_rejects_missing_header(client, enable_drain, no_database, monkeypatch):
-    monkeypatch.setenv("DRAIN_ENDPOINT_TOKEN", "env-token")
-    resp = client.get("/health/drain")
     assert resp.status_code == 401, resp.text
     assert GracefulShutdownManager.is_shutting_down() is False
     assert client.get("/health/readiness").status_code == 200
@@ -379,10 +362,12 @@ def test_drain_with_token_configured_accepts_correct_header(
     assert GracefulShutdownManager.is_shutting_down() is True
 
 
-def test_drain_with_token_from_env_var(client, enable_drain, monkeypatch):
+def test_drain_with_token_from_env_var(client, enable_drain, no_database, monkeypatch):
     monkeypatch.setenv("DRAIN_ENDPOINT_TOKEN", "env-token")
     resp = client.get("/health/drain")
     assert resp.status_code == 401
+    assert GracefulShutdownManager.is_shutting_down() is False
+    assert client.get("/health/readiness").status_code == 200
     resp = client.get("/health/drain", headers={"X-Drain-Token": "env-token"})
     assert resp.status_code == 200
 
@@ -530,7 +515,7 @@ async def test_drain_closes_a_keep_alive_connection_after_its_in_flight_stream_e
                 chunks = stream.aiter_bytes()
                 first_chunk = await anext(chunks)
                 drain_task = asyncio.create_task(client2.get("/health/drain", headers={"X-Drain-Token": "secret-123"}))
-                await _wait_until(GracefulShutdownManager.is_shutting_down)
+                await await_until(GracefulShutdownManager.is_shutting_down, message="the drain did not start")
                 gate.release.set()
                 rest = b"".join([chunk async for chunk in chunks])
         finally:

@@ -81,15 +81,15 @@ class GracefulShutdownManager:
         raw: Final = os.getenv("GRACEFUL_SHUTDOWN_TIMEOUT")
         if raw is None:
             return DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT
-        try:
-            return float(raw)
-        except (TypeError, ValueError):
-            verbose_proxy_logger.warning(
-                "GRACEFUL_SHUTDOWN_TIMEOUT=%r is not a number; using default %ss",
-                raw,
-                DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT,
-            )
-            return DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT
+        value: Final = _parse_float(raw)
+        if value is not None:
+            return value
+        verbose_proxy_logger.warning(
+            "GRACEFUL_SHUTDOWN_TIMEOUT=%r is not a number; using default %ss",
+            raw,
+            DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT,
+        )
+        return DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT
 
     @classmethod
     def get_min_seconds(cls) -> float:
@@ -266,7 +266,7 @@ class GracefulShutdownManager:
 
 
 def _closes_connection(headers: Iterable[tuple[bytes, bytes]]) -> bool:
-    return any(name.lower() == _CONNECTION and value.strip().lower() == b"close" for name, value in headers)
+    return any((name.lower(), value.strip().lower()) == _CONNECTION_CLOSE for name, value in headers)
 
 
 def _with_connection_close(message: Message) -> Message:

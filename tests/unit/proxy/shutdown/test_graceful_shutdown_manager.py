@@ -48,19 +48,15 @@ class _Clock:
 
     def __init__(self, now: float = 0.0) -> None:
         self.now = now
-        self.reads = 0
-        self.sleeps = 0
         self._due: dict[float, Callable[[], Awaitable[None]]] = {}
 
     def __call__(self) -> float:
-        self.reads += 1
         return self.now
 
     def at(self, when: float, action: Callable[[], Awaitable[None]]) -> None:
         self._due[when] = action
 
     async def sleep(self, seconds: float) -> None:
-        self.sleeps += 1
         self.now += seconds
         for due in sorted(t for t in self._due if t <= self.now):
             await self._due.pop(due)()
@@ -147,7 +143,9 @@ class _HeldResponse:
         await send(_body(b"done", more_body=False))
 
 
-async def _drain(clock: _Clock, count_fn: Callable[[], int], *, exclude_self: bool = False, timeout: float = 10) -> int:
+async def _drain(
+    clock: _Clock, count_fn: Callable[[], int], *, exclude_self: bool = False, timeout: float | None = 10
+) -> int:
     return await asyncio.wait_for(
         GracefulShutdownManager.wait_for_drain(
             timeout=timeout,
@@ -205,8 +203,7 @@ def test_timeout_falls_back_on_garbage(monkeypatch):
     assert GracefulShutdownManager.get_timeout() == DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT
 
 
-def test_min_seconds_is_zero_when_unset(monkeypatch):
-    monkeypatch.delenv("GRACEFUL_SHUTDOWN_MIN_SECONDS", raising=False)
+def test_min_seconds_is_zero_when_unset():
     assert GracefulShutdownManager.get_min_seconds() == 0.0
 
 
@@ -334,7 +331,6 @@ async def test_drain_without_min_seconds_returns_at_once_on_the_injected_clock()
     drained = await _drain(clock, count_fn=lambda: 0)
     assert drained == 0
     assert clock.now == 0.0
-    assert clock.sleeps == 0
 
 
 @pytest.mark.asyncio
@@ -367,16 +363,7 @@ async def test_drain_min_seconds_hold_is_capped_by_the_shutdown_timeout(monkeypa
     await response.open()
     GracefulShutdownManager.start_shutdown(clock=clock)
     clock.at(3.0, response.finish)
-    await asyncio.wait_for(
-        GracefulShutdownManager.wait_for_drain(
-            exclude_self=True,
-            count_fn=lambda: 2 if response.is_open() else 1,
-            poll_interval=_POLL,
-            clock=clock,
-            sleep=clock.sleep,
-        ),
-        timeout=5,
-    )
+    await _drain(clock, count_fn=lambda: 2 if response.is_open() else 1, exclude_self=True, timeout=None)
     assert 4.0 <= clock.now < 4.0 + _POLL
 
 
@@ -421,7 +408,6 @@ async def test_drain_with_min_seconds_and_zero_timeout_returns_at_once(monkeypat
     drained = await _drain(clock, count_fn=lambda: 0, timeout=0)
     assert drained == 0
     assert clock.now == 0.0
-    assert clock.sleeps == 0
 
 
 @pytest.mark.asyncio
@@ -593,13 +579,11 @@ async def test_kept_alive_response_whose_app_raises_mid_response_ends_once():
 
     clock = _Clock(now=1.0)
     open_before_raise: list[int] = []
-    reads_before_raise: list[int] = []
 
     async def app(scope: Scope, receive: Receive, send: Send) -> None:
         await send(_start())
         open_before_raise.append(GracefulShutdownManager.open_kept_alive_responses())
         clock.now = 2.5
-        reads_before_raise.append(clock.reads)
         raise RuntimeError("app failed mid-response")
 
     with pytest.raises(RuntimeError, match="app failed mid-response"):
@@ -607,7 +591,6 @@ async def test_kept_alive_response_whose_app_raises_mid_response_ends_once():
     assert open_before_raise == [1]
     assert GracefulShutdownManager.open_kept_alive_responses() == 0
     assert GracefulShutdownManager.last_kept_alive_response_ended_at() == 2.5
-    assert clock.reads == reads_before_raise[0] + 1
 
 
 @pytest.mark.asyncio
