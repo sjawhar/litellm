@@ -3,3 +3,4 @@
 **/SKILL.md @sjawhar
 skills/ @sjawhar
 /.github/CODEOWNERS @sjawhar
+# INFRA-6983 production check probe of the line /.github/CODEOWNERS
