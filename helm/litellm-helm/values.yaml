@@ -439,19 +439,19 @@ db:
 #
 # Prefer the native /health/drain preStop hook over a fixed `sleep`: it marks
 # the pod NotReady and blocks until no request other than the drain calls is
-# open, a websocket counting only until its handshake is answered, and the
-# minimum below has passed (bounded by GRACEFUL_SHUTDOWN_TIMEOUT, default 30s),
-# instead of always waiting the worst-case duration. The drain runs once (the
-# preStop hook and the SIGTERM handler share it), so set
-# terminationGracePeriodSeconds a few seconds above GRACEFUL_SHUTDOWN_TIMEOUT
-# to leave room for teardown before SIGKILL.
+# open and the minimum below has passed (bounded by GRACEFUL_SHUTDOWN_TIMEOUT,
+# default 30s), instead of always waiting the worst-case duration. A websocket
+# counts until it is accepted or closed, or until the last body message of the
+# HTTP response that denies it is sent. The drain runs once (the preStop hook
+# and the SIGTERM handler share it), so set terminationGracePeriodSeconds a few
+# seconds above GRACEFUL_SHUTDOWN_TIMEOUT to leave room for teardown before
+# SIGKILL.
 #
 # Each HTTP/1.x response that starts during the drain carries
-# `Connection: close`, so clients open their next connection to another pod.
-# The /health/drain wait also holds at least GRACEFUL_SHUTDOWN_MIN_SECONDS
-# (default 0) after the drain starts and after the last response sent without
-# that header ended, still bounded by GRACEFUL_SHUTDOWN_TIMEOUT. The SIGTERM
-# teardown does not hold this minimum.
+# `Connection: close`. The /health/drain wait also holds at least
+# GRACEFUL_SHUTDOWN_MIN_SECONDS (default 0) after the drain starts and after
+# the last response sent without that header ended, still bounded by
+# GRACEFUL_SHUTDOWN_TIMEOUT. The SIGTERM teardown does not hold this minimum.
 #
 # /health/drain is off by default; enable it with
 # general_settings.enable_drain_endpoint: true. The kubelet calls preStop
