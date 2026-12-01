@@ -17,14 +17,11 @@ ARG PGBOUNCER_SHA256=afd25dd61ee6775d37b40629b87ce08736b3e6955f3057bb212e410fbf2
 # that another RUN defines, so each RUN carries a copy, and a change to one
 # copy must be made to all of them.
 #
-# A later change must keep three things. The waits between the attempts sum
+# A later change must keep two things. The waits between the attempts sum
 # to 130 s, so that the 5 attempts against a failing host span at least 120 s.
 # Each attempt runs in a process group of its own, which a watchdog stops at
 # the bound, and not under timeout: busybox timeout signals only the program
-# it starts, and next build leaves child processes running. An attempt must
-# not pass on output that a stopped attempt left half written: where a step's
-# tool would take such output as complete, the RUN deletes it before each
-# attempt, and the comment above that RUN says why.
+# it starts, and next build leaves child processes running.
 #
 # Each bound comes from BuildKit's step times in five CI builds of this file in
 # November 2026: 3 times the longest healthy run of the step, rounded up to a
@@ -256,10 +253,10 @@ RUN mkdir -p /var/lib/litellm/ui /var/lib/litellm/assets && \
 # half-installed package is installed again. Cargo keeps its target directory
 # (/app/litellm-rust/target) across attempts and records a unit as built only
 # once it is, so a later attempt builds again only what the stopped one left
-# unfinished. One case fails the step instead of passing it: cargo writes a
-# downloaded .crate straight to its final path and reuses any non-empty file
-# there, so a download stopped mid-write leaves a short .crate that every later
-# attempt reuses and fails to unpack.
+# unfinished. Cargo writes some files of its home in place, a downloaded .crate
+# and the registry index cache among them, and it reuses a non-empty .crate
+# without checking its checksum again, so a download stopped mid-write leaves a
+# short .crate that every later attempt fails to unpack.
 RUN --mount=type=cache,target=/app/.cache/uv,id=litellm-uv-cache \
     fetch() { \
       b=$1; l=$2; shift 2; n=1; \
