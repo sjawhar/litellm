@@ -732,7 +732,10 @@ class TestPostCallFailureHookEstimatesDispatchedInputTokens:
     the spend log's failure row records what was sent instead of zero
     (LIT-5690). On a timeout that estimate is priced at the model's input
     rate since the provider bills the prompt it accepted (LIT-145); other
-    post-dispatch failures keep zero spend.
+    post-dispatch failures keep zero spend. A provider's own 429 (a
+    vendor-category ``RateLimitError`` that names its provider) billed no
+    input, so it is not estimated; every other post-dispatch failure, a 429
+    of LiteLLM's own limiters included, still is.
     """
 
     async def _run(self, request_data, original_exception: Exception | None = None):
@@ -1094,6 +1097,47 @@ class TestPostCallFailureHookEstimatesDispatchedInputTokens:
         with patch("litellm.token_counter", return_value=7):
             await self._run(request_data, original_exception=limited)
 
+        assert request_data["combined_usage_object"].prompt_tokens == 7
+        assert request_data["response_cost"] == 0.0
+
+    @pytest.mark.asyncio
+    async def test_model_rate_limit_check_refusal_after_dispatch_keeps_its_estimate(self):
+        """``enforce_model_rate_limits`` raises its 429 with ``llm_provider=""`` and no category, so it carries the
+        default vendor category; it is still LiteLLM's own limiter, and a dispatched request it fails is estimated."""
+        from datetime import datetime
+
+        from litellm.types.router import RouterErrors
+
+        request_data = {
+            "litellm_logging_obj": self._logging_obj(
+                {
+                    "first_api_call_start_time": datetime.now(),
+                    "model": "claude-opus-4-5",
+                    "messages": [{"role": "user", "content": "a prompt the deployment's tpm limit refused"}],
+                    "call_type": "anthropic_messages",
+                }
+            ),
+            "metadata": {},
+        }
+        limited = litellm.RateLimitError(
+            message="Model rate limit exceeded. TPM limit=100, current usage=100",
+            llm_provider="",
+            model="claude-opus-4-5",
+            response=httpx.Response(
+                status_code=429,
+                content=f"{RouterErrors.user_defined_ratelimit_error.value} tpm limit=100. current usage=100. "
+                "id=dep-1, model_group=claude-opus-4-5",
+                headers={"retry-after": str(60)},
+                request=httpx.Request(
+                    method="model_rate_limit_check",
+                    url="https://github.com/BerriAI/litellm",
+                ),
+            ),
+        )
+        with patch("litellm.token_counter", return_value=7) as counter:
+            await self._run(request_data, original_exception=limited)
+
+        assert counter.call_count > 0
         assert request_data["combined_usage_object"].prompt_tokens == 7
         assert request_data["response_cost"] == 0.0
 

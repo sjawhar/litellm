@@ -1371,10 +1371,15 @@ _PROVIDER_RATE_LIMIT_CATEGORIES: Final = frozenset(
 
 
 def _provider_refused_the_request(exception: Exception) -> bool:
-    """The provider's own 429, which bills no input. LiteLLM's own limiters raise the same class with a
-    ``litellm_*`` category."""
+    """The provider's own 429, which LiteLLM's exception mapping raises with the provider's name in
+    ``llm_provider`` and which bills no input. LiteLLM's own limiters (``enforce_model_rate_limits``,
+    ``io_token_rate_limit_check``, ``lowest_tpm_rpm_v2``) raise the same class with ``llm_provider=""`` and
+    the default vendor category, so they keep their estimate."""
     return (
-        isinstance(exception, litellm.RateLimitError) and exception.category in _PROVIDER_RATE_LIMIT_CATEGORIES
+        isinstance(exception, litellm.RateLimitError)
+        and exception.category in _PROVIDER_RATE_LIMIT_CATEGORIES
+        and isinstance(exception.llm_provider, str)
+        and exception.llm_provider != ""
     )
 
 
