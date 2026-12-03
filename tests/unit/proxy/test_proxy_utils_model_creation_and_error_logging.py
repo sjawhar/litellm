@@ -1040,6 +1040,64 @@ class TestPostCallFailureHookEstimatesDispatchedInputTokens:
         assert request_data["response_cost"] == 0.0
 
     @pytest.mark.asyncio
+    async def test_provider_rate_limit_refusal_is_not_tokenized(self):
+        """A provider's 429 bills no input, so there is nothing to estimate, and the estimate would tokenize the
+        whole prompt of every refusal."""
+        from datetime import datetime
+
+        request_data = {
+            "litellm_logging_obj": self._logging_obj(
+                {
+                    "first_api_call_start_time": datetime.now(),
+                    "model": "claude-opus-4-5",
+                    "messages": [{"role": "user", "content": "a prompt the provider refused"}],
+                    "call_type": "anthropic_messages",
+                }
+            ),
+            "metadata": {},
+        }
+        refusal = litellm.RateLimitError(
+            "AnthropicException - rate_limit_error", llm_provider="anthropic", model="claude-opus-4-5"
+        )
+        with patch("litellm.token_counter", return_value=7) as counter:
+            await self._run(request_data, original_exception=refusal)
+
+        assert counter.call_count == 0
+        assert "combined_usage_object" not in request_data
+        assert "response_cost" not in request_data
+
+    @pytest.mark.asyncio
+    async def test_litellm_own_rate_limit_after_dispatch_keeps_its_estimate(self):
+        """Only the provider's refusal skips the estimate: a 429 of LiteLLM's own limiter says nothing of what the
+        provider billed, so a dispatched request it fails is estimated as before."""
+        from datetime import datetime
+
+        from litellm.exceptions import RateLimitErrorCategory
+
+        request_data = {
+            "litellm_logging_obj": self._logging_obj(
+                {
+                    "first_api_call_start_time": datetime.now(),
+                    "model": "claude-opus-4-5",
+                    "messages": [{"role": "user", "content": "a prompt the proxy limited"}],
+                    "call_type": "anthropic_messages",
+                }
+            ),
+            "metadata": {},
+        }
+        limited = litellm.RateLimitError(
+            "over the key's tpm",
+            llm_provider="anthropic",
+            model="claude-opus-4-5",
+            category=RateLimitErrorCategory.LITELLM_RATE_LIMIT,
+        )
+        with patch("litellm.token_counter", return_value=7):
+            await self._run(request_data, original_exception=limited)
+
+        assert request_data["combined_usage_object"].prompt_tokens == 7
+        assert request_data["response_cost"] == 0.0
+
+    @pytest.mark.asyncio
     async def test_failure_before_dispatch_stays_zero(self):
         request_data = {
             "litellm_logging_obj": self._logging_obj(
