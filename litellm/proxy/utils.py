@@ -131,6 +131,7 @@ from litellm.caching.dual_cache import LimitedSizeOrderedDict
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.exceptions import (
     GuardrailRaisedException,
+    RateLimitErrorCategory,
     RejectedRequestError,
     SensitiveDataRouteException,
 )
@@ -969,6 +970,7 @@ def _failure_usage_to_lift(
     provider_billed: bool = False,
     deployment_id: str | None = None,
     base_model: str | None = None,
+    provider_refused: bool = False,
 ) -> tuple[object, object] | None:
     """A stream that broke mid-flight still billed the provider for the chunks
     already delivered; the streaming handler stashes that recovered usage and
@@ -981,12 +983,14 @@ def _failure_usage_to_lift(
     at the rate the router registered under ``deployment_id`` (``Logging.get_router_model_id``)
     when the deployment declares one, else the cost map's rate for ``base_model`` (an Azure
     deployment's ``model_info.base_model``) or the deployment model; any other post-dispatch
-    failure stays at zero cost. Returns the
-    (combined_usage_object, response_cost) pair to lift, or None."""
+    failure stays at zero cost. A failure the provider refused with its own 429 (``provider_refused``)
+    billed no input, so it is not estimated: the estimate tokenizes the whole prompt, which a storm of
+    rate-limit refusals would otherwise pay on every refusal.
+    Returns the (combined_usage_object, response_cost) pair to lift, or None."""
     recovered_usage: Final = model_call_details.get("combined_usage_object")
     if recovered_usage is not None:
         return recovered_usage, model_call_details.get("response_cost")
-    if not dispatched:
+    if not dispatched or provider_refused:
         return None
     if model_call_details.get(LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL) and not provider_billed:
         # The proxy-only error handler stamps this flag on a client disconnect too, even though the
@@ -1415,7 +1419,27 @@ def _provider_billed_the_failure(exception: Exception) -> bool:
     return _timed_out_reading_from_provider(exception) or _client_disconnected(exception)
 
 
-def _failure_fields_to_lift(request_data: Mapping[str, object], provider_billed: bool = False) -> Mapping[str, object]:
+_PROVIDER_RATE_LIMIT_CATEGORIES: Final = frozenset(
+    {RateLimitErrorCategory.VENDOR_RATE_LIMIT.value, RateLimitErrorCategory.VENDOR_BATCH_RATE_LIMIT.value}
+)
+
+
+def _provider_refused_the_request(exception: Exception) -> bool:
+    """The provider's own 429, which LiteLLM's exception mapping raises with the provider's name in
+    ``llm_provider`` and which bills no input. LiteLLM's own limiters (``enforce_model_rate_limits``,
+    ``io_token_rate_limit_check``, ``lowest_tpm_rpm_v2``) raise the same class with ``llm_provider=""`` and
+    the default vendor category, so they keep their estimate."""
+    return (
+        isinstance(exception, litellm.RateLimitError)
+        and exception.category in _PROVIDER_RATE_LIMIT_CATEGORIES
+        and isinstance(exception.llm_provider, str)
+        and exception.llm_provider != ""
+    )
+
+
+def _failure_fields_to_lift(
+    request_data: Mapping[str, object], provider_billed: bool = False, provider_refused: bool = False
+) -> Mapping[str, object]:
     """Failure-path callbacks run after ``litellm_logging_obj`` is popped from
     request_data (it is not serialisable), so the caller merges these fields
     onto request_data first: the request start and first-handoff instants for
@@ -1437,6 +1461,7 @@ def _failure_fields_to_lift(request_data: Mapping[str, object], provider_billed:
         request_body=request_data,
         dispatched=_first_handoff is not None,
         provider_billed=_billed,
+        provider_refused=provider_refused,
         deployment_id=_deployment_id,
         base_model=_base_model,
     )
@@ -3666,7 +3691,9 @@ class ProxyLogging:
 
         request_data.update(
             await offload_token_count(_failure_fields_to_lift)(
-                request_data, provider_billed=_provider_billed_the_failure(original_exception)
+                request_data,
+                provider_billed=_provider_billed_the_failure(original_exception),
+                provider_refused=_provider_refused_the_request(original_exception),
             )
         )
 
