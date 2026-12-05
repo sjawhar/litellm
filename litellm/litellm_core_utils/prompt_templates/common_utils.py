@@ -1058,11 +1058,13 @@ def unpack_defs(
                             f"resource exhaustion."
                         )
 
-                # Merge defs from the target to capture nested definitions
+                # Merge defs from the target to capture nested definitions. A boolean
+                # target (JSON Schema's `true` or `false`) holds none and is inlined as it is.
+                target_defs = target_schema if isinstance(target_schema, dict) else {}
                 child_defs = {
                     **active_defs,
-                    **target_schema.get("$defs", {}),
-                    **target_schema.get("definitions", {}),
+                    **target_defs.get("$defs", {}),
+                    **target_defs.get("definitions", {}),
                 }
 
                 # Replace the reference with resolved copy
