@@ -715,8 +715,9 @@ def _without_boolean_subschemas(schema: object, depth: int = 0) -> object:
     Schema has no boolean form. `true` admits any value: it becomes the empty schema `{}`,
     which those steps turn into an object. `false` admits no value, which Vertex AI's Schema
     cannot say, so the place that holds it changes instead:
-    - a property is dropped from `properties` and from `required`, since leaving it out is
-      the only way to meet it;
+    - a property is dropped from `properties` and from `required`. Leaving out an optional
+      property is the only way to meet it. A required one cannot be met at all, so there the
+      Vertex AI schema is looser than the original, which admits no object;
     - `items` is removed and `maxItems` set to 0, since only the empty array is valid;
     - an `anyOf` member is dropped, since it matches nothing.
     A schema whose `anyOf` keeps no member admits no value either: it is returned as `False`,

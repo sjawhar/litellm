@@ -591,11 +591,10 @@ def test_build_vertex_schema_refuses_a_schema_that_admits_no_value() -> None:
 
 
 def test_map_function_envoy_tool_with_a_true_subschema() -> None:
-    """A Gemini turn whose tools hold an Envoy tool maps them instead of failing.
+    """A Gemini turn whose tools hold an Envoy tool's shape maps them instead of failing.
 
-    `envoy_send` and `envoy_whoami` as Oh My Pi sends them on chat completions, with
-    `envoy_send`'s untyped `expects_reply` in JSON Schema's boolean form `true`. On the
-    old pipeline this tool list failed with `'bool' object has no attribute 'get'`.
+    `envoy_send` and `envoy_whoami` in the shape of Envoy's tools, with `true` written at
+    `envoy_send`'s `expects_reply`, its one untyped property.
     """
     from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
         VertexGeminiConfig,
