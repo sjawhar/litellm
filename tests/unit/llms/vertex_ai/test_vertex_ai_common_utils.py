@@ -1,4 +1,4 @@
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import Final
 from unittest.mock import AsyncMock, patch
@@ -485,6 +485,189 @@ def test_build_vertex_schema_array_branch_missing_items_in_anyof():
     assert array_branches, "expected an array branch to remain after transform"
     for branch in array_branches:
         assert branch.get("items") == {"type": "object"}, f"array branch must have items synthesized; got {branch}"
+
+
+@pytest.mark.parametrize(
+    ("properties", "expected_properties", "expected_required"),
+    [
+        pytest.param({"value": True}, {"value": {"type": "object"}}, ["value"], id="true-property"),
+        pytest.param(
+            {"value": {"type": "array", "items": True}},
+            {"value": {"type": "array", "items": {"type": "object"}}},
+            ["value"],
+            id="true-items",
+        ),
+        pytest.param(
+            {"value": {"anyOf": [{"type": "string"}, True]}},
+            {"value": {"anyOf": [{"type": "string"}, {"type": "object"}]}},
+            ["value"],
+            id="true-anyOf-member",
+        ),
+        pytest.param(
+            {"value": False, "other": {"type": "string"}},
+            {"other": {"type": "string"}},
+            ["other"],
+            id="false-property",
+        ),
+        pytest.param(
+            {"value": {"type": "array", "items": False}},
+            {"value": {"type": "array", "maxItems": 0, "items": {"type": "object"}}},
+            ["value"],
+            id="false-items",
+        ),
+        pytest.param(
+            {"value": {"anyOf": [False, {"type": "string"}]}},
+            {"value": {"anyOf": [{"type": "string"}]}},
+            ["value"],
+            id="false-anyOf-member",
+        ),
+        pytest.param(
+            {"value": {"anyOf": [False, False]}, "other": {"type": "string"}},
+            {"other": {"type": "string"}},
+            ["other"],
+            id="false-every-anyOf-member",
+        ),
+    ],
+)
+def test_build_vertex_schema_boolean_subschema(
+    properties: Mapping[str, object],
+    expected_properties: Mapping[str, object],
+    expected_required: Sequence[str],
+) -> None:
+    """JSON Schema allows `true` and `false` as subschemas; each step used to read them as dicts.
+
+    `true` admits any value and becomes the empty schema, which build_vertex_schema turns into
+    an object. `false` admits no value, which Vertex AI's Schema cannot say: a `false` property
+    is dropped from `properties` and `required`, `items: false` leaves an array that holds no
+    item (`maxItems: 0`), and a `false` `anyOf` member is dropped. A property whose `anyOf`
+    members are all `false` admits no value either, so it is dropped too. A boolean
+    `additionalProperties` passes, and goes as Vertex AI's Schema has no such field.
+    """
+    from copy import deepcopy
+
+    from litellm.llms.vertex_ai.common_utils import build_vertex_schema
+
+    parameters: Final = {
+        "type": "object",
+        "properties": deepcopy(properties),
+        "required": [*properties],
+        "additionalProperties": True,
+    }
+
+    assert build_vertex_schema(parameters) == {
+        "type": "object",
+        "properties": expected_properties,
+        "required": expected_required,
+    }
+
+
+def test_build_vertex_schema_boolean_defs() -> None:
+    """A `$ref` to a boolean in `$defs` brings in that boolean, which then goes as any other."""
+    from litellm.llms.vertex_ai.common_utils import build_vertex_schema
+
+    parameters: Final = {
+        "type": "object",
+        "$defs": {"Anything": True, "Nothing": False},
+        "properties": {
+            "anything": {"$ref": "#/$defs/Anything"},
+            "nothing": {"$ref": "#/$defs/Nothing"},
+        },
+        "required": ["anything", "nothing"],
+    }
+
+    assert build_vertex_schema(parameters) == {
+        "type": "object",
+        "properties": {"anything": {"type": "object"}},
+        "required": ["anything"],
+    }
+
+
+def test_build_vertex_schema_refuses_a_schema_that_admits_no_value() -> None:
+    """A whole schema that admits no value has no place to drop, so it is refused by name."""
+    from litellm.llms.vertex_ai.common_utils import build_vertex_schema
+
+    with pytest.raises(ValueError, match="the schema admits no value"):
+        build_vertex_schema({"anyOf": [False]})
+
+
+def test_map_function_envoy_tool_with_a_true_subschema() -> None:
+    """A Gemini turn whose tools hold an Envoy tool maps them instead of failing.
+
+    `envoy_send` and `envoy_whoami` as Oh My Pi sends them on chat completions, with
+    `envoy_send`'s untyped `expects_reply` in JSON Schema's boolean form `true`. On the
+    old pipeline this tool list failed with `'bool' object has no attribute 'get'`.
+    """
+    from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
+        VertexGeminiConfig,
+    )
+
+    tools: Final = [
+        {
+            "type": "function",
+            "function": {
+                "name": "envoy_whoami",
+                "description": "Returns this session's Envoy identity.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"i": {"type": "string"}},
+                    "additionalProperties": False,
+                    "required": ["i"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "envoy_send",
+                "description": "Send an Envoy agent-to-agent message directly to another session by session ID.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "i": {"type": "string"},
+                        "session_id": {"type": "string"},
+                        "message": {"type": "string"},
+                        "in_reply_to": {"type": "string"},
+                        "supersedes": {"type": "string"},
+                        "urgency": {"enum": ["low", "med", "high", "blocking"], "type": "string"},
+                        "expects_reply": True,
+                        "expires_at": {"type": "integer"},
+                        "idempotency_key": {"type": "string"},
+                    },
+                    "required": ["session_id", "message", "i"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+    ]
+
+    declarations: Final = VertexGeminiConfig()._map_function(tools, {})[0]["function_declarations"]
+
+    assert declarations == [
+        {
+            "name": "envoy_whoami",
+            "description": "Returns this session's Envoy identity.",
+            "parameters": {"type": "object", "properties": {"i": {"type": "string"}}, "required": ["i"]},
+        },
+        {
+            "name": "envoy_send",
+            "description": "Send an Envoy agent-to-agent message directly to another session by session ID.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "i": {"type": "string"},
+                    "session_id": {"type": "string"},
+                    "message": {"type": "string"},
+                    "in_reply_to": {"type": "string"},
+                    "supersedes": {"type": "string"},
+                    "urgency": {"enum": ["low", "med", "high", "blocking"], "type": "string"},
+                    "expects_reply": {"type": "object"},
+                    "expires_at": {"type": "integer"},
+                    "idempotency_key": {"type": "string"},
+                },
+                "required": ["session_id", "message", "i"],
+            },
+        },
+    ]
 
 
 def test_vertex_ai_complex_response_schema():
