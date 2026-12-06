@@ -9105,7 +9105,7 @@ async def _agent_access_group_visible_models(
 ) -> frozenset[str] | None:
     """Models an agent key may still list once its attached access groups cap it, ``None`` when
     nothing caps it, so ``/v1/models`` never advertises a model the same key would be denied on."""
-    from litellm.proxy.auth.model_checks import get_complete_model_list, get_team_models
+    from litellm.proxy.auth.model_checks import get_complete_model_list, get_team_models, run_provider_discovery
 
     if not user_api_key_dict.agent_id:
         return None
@@ -9125,7 +9125,8 @@ async def _agent_access_group_visible_models(
     if not granted:
         return frozenset()
     return frozenset(
-        get_complete_model_list(
+        await run_provider_discovery(
+            get_complete_model_list,
             key_models=granted,
             team_models=(),
             proxy_model_list=proxy_model_list,
@@ -9176,6 +9177,7 @@ async def get_available_models_for_user(
         get_complete_model_list,
         get_key_models,
         get_team_models,
+        run_provider_discovery,
     )
 
     # Get proxy model list and access groups
@@ -9242,7 +9244,8 @@ async def get_available_models_for_user(
     granted_team_models: Final = (*team_models, *access_group_models) if team_models else team_models
 
     # Get complete model list
-    all_models: Final = get_complete_model_list(
+    all_models: Final = await run_provider_discovery(
+        get_complete_model_list,
         key_models=granted_key_models,
         team_models=granted_team_models,
         proxy_model_list=proxy_model_list,
