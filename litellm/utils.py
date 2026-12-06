@@ -29,6 +29,7 @@ import textwrap
 import threading
 import time
 import traceback
+from _thread import LockType
 from dataclasses import dataclass, field
 from functools import lru_cache, wraps
 from importlib import resources
@@ -37,6 +38,7 @@ from io import StringIO
 from os.path import abspath, dirname, join
 from pathlib import PurePath
 from types import MappingProxyType
+from weakref import WeakValueDictionary
 
 import dotenv
 import httpx
@@ -3284,6 +3286,8 @@ def _get_builtin_model_info_for_registration(model: str, custom_llm_provider: st
 
 
 _runtime_registered_model_cost: Final[dict[str, dict[str, object]]] = {}  # mutable-ok: replayed on reload
+
+
 class _RegisteredPricingFields:
     """Explicitly registered rates per cost-map key, tied to the ``litellm.model_cost`` object they were
     registered on so a replaced catalog starts without them, as the entries they describe do."""
@@ -7944,6 +7948,8 @@ class AvailableModelsCache(InMemoryCache):
     def __init__(self, ttl_seconds: int = 300, max_size: int = 1000):
         super().__init__(ttl_seconds, max_size)
         self._env_hash: str | None = None
+        self._mutex: Final = threading.Lock()
+        self._discovery_locks: Final[WeakValueDictionary[str, LockType]] = WeakValueDictionary()
 
     def _get_env_hash(self) -> str:
         """Create a hash of relevant environment variables"""
@@ -7977,14 +7983,13 @@ class AvailableModelsCache(InMemoryCache):
         litellm_params: LiteLLM_Params | None = None,
     ) -> list[str] | None:
         """Get cached model info"""
-        # Check if environment has changed
-        if litellm_params is None and self._check_env_changed():
-            self.cache_dict.clear()
-            return None
-
         cache_key: Final = self._get_cache_key(custom_llm_provider, litellm_params)
-
-        result: Final = cast(list[str] | None, self.get_cache(cache_key))
+        with self._mutex:
+            # Check if environment has changed
+            if litellm_params is None and self._check_env_changed():
+                self.cache_dict.clear()
+                return None
+            result: Final = cast(list[str] | None, self.get_cache(cache_key))
 
         if result is not None:
             return copy.deepcopy(result)
@@ -7998,7 +8003,23 @@ class AvailableModelsCache(InMemoryCache):
     ):
         """Set cached model info"""
         cache_key: Final = self._get_cache_key(custom_llm_provider, litellm_params)
-        self.set_cache(cache_key, copy.deepcopy(available_models))
+        models: Final = copy.deepcopy(available_models)
+        with self._mutex:
+            self.set_cache(cache_key, models)
+
+    def discovery_lock(self, custom_llm_provider: str, litellm_params: LiteLLM_Params | None) -> LockType:
+        """Return the lock that serializes discovery for this provider and litellm_params entry.
+
+        Concurrent callers for the same entry share one lock object; it is dropped once no caller references it.
+        """
+        cache_key: Final = self._get_cache_key(custom_llm_provider, litellm_params)
+        with self._mutex:
+            existing: Final = self._discovery_locks.get(cache_key)
+            if existing is not None:
+                return existing
+            lock: Final = threading.Lock()
+            self._discovery_locks[cache_key] = lock
+            return lock
 
 
 # Global cache instance
@@ -8029,25 +8050,34 @@ def _infer_valid_provider_from_env_vars(
     return valid_providers
 
 
+def _discover_provider_models(
+    provider_config: BaseLLMModelInfo,
+    litellm_params: LiteLLM_Params | None,
+) -> list[str]:
+    try:
+        return provider_config.discover_models(
+            litellm_params=litellm_params.model_dump(exclude_none=True) if litellm_params is not None else None
+        )
+    except Exception as e:
+        verbose_logger.warning("Error getting valid models: %s", e)
+        return []
+
+
 def _get_valid_models_from_provider_api(
     provider_config: BaseLLMModelInfo,
     custom_llm_provider: str,
     litellm_params: LiteLLM_Params | None = None,
 ) -> list[str]:
-    try:
-        cached_result: Final = _model_cache.get_cached_model_info(custom_llm_provider, litellm_params)
-
-        if cached_result is not None:
-            return cached_result
-        models: Final = provider_config.discover_models(
-            litellm_params=litellm_params.model_dump(exclude_none=True) if litellm_params is not None else None
-        )
-
+    cached_result: Final = _model_cache.get_cached_model_info(custom_llm_provider, litellm_params)
+    if cached_result is not None:
+        return cached_result
+    with _model_cache.discovery_lock(custom_llm_provider, litellm_params):
+        cached_while_waiting: Final = _model_cache.get_cached_model_info(custom_llm_provider, litellm_params)
+        if cached_while_waiting is not None:
+            return cached_while_waiting
+        models: Final = _discover_provider_models(provider_config, litellm_params)
         _model_cache.set_cached_model_info(custom_llm_provider, litellm_params, models)
         return models
-    except Exception as e:
-        verbose_logger.warning("Error getting valid models: %s", e)
-        return []
 
 
 def get_valid_models(
@@ -8061,7 +8091,9 @@ def get_valid_models(
     Returns a list of valid LLMs based on the set environment variables
 
     Args:
-        check_provider_endpoint: If True, will check the provider's endpoint for valid models.
+        check_provider_endpoint: If True, will check the provider's endpoint for valid models. Concurrent checks
+            for the same provider and litellm_params share one fetch. Each answer, a failed check as an empty
+            list, is cached for the cache TTL.
         custom_llm_provider: If provided, will only check the provider's endpoint for valid models.
         api_key: If provided, will use the API key to get valid models.
         api_base: If provided, will use the API base to get valid models.
