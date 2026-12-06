@@ -9232,20 +9232,6 @@ def test_get_provider_audio_transcription_config_resolves_for_every_provider() -
     assert isinstance(configs[LlmProviders.OPENAI], litellm.OpenAIWhisperAudioTranscriptionConfig)
 
 
-def test_get_valid_models_from_provider_cache_invalidation(monkeypatch):
-    """
-    Test that get_valid_models returns the correct models for a given provider
-    """
-    from litellm.utils import _model_cache
-
-    monkeypatch.setenv("OPENAI_API_KEY", "123")
-
-    _model_cache.set_cached_model_info("openai", litellm_params=None, available_models=["gpt-5-mini"])
-    monkeypatch.delenv("OPENAI_API_KEY")
-
-    assert _model_cache.get_cached_model_info("openai") is None
-
-
 def test_available_models_cache_recovers_after_environment_change(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.utils import AvailableModelsCache
 
