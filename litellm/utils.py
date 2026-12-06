@@ -3284,6 +3284,8 @@ def _get_builtin_model_info_for_registration(model: str, custom_llm_provider: st
 
 
 _runtime_registered_model_cost: Final[dict[str, dict[str, object]]] = {}  # mutable-ok: replayed on reload
+
+
 class _RegisteredPricingFields:
     """Explicitly registered rates per cost-map key, tied to the ``litellm.model_cost`` object they were
     registered on so a replaced catalog starts without them, as the entries they describe do."""
@@ -7941,8 +7943,15 @@ from litellm.caching.in_memory_cache import InMemoryCache
 
 
 class AvailableModelsCache(InMemoryCache):
+    """Cache available model lists with configurable expiry and capacity.
+
+    Args:
+        ttl_seconds: Cache entry lifetime in seconds (default: 300).
+        max_size: Maximum number of cached entries (default: 1000).
+    """
+
     def __init__(self, ttl_seconds: int = 300, max_size: int = 1000):
-        super().__init__(ttl_seconds, max_size)
+        super().__init__(max_size_in_memory=max_size, default_ttl=ttl_seconds)
         self._env_hash: str | None = None
 
     def _get_env_hash(self) -> str:
