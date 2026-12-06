@@ -3287,6 +3287,8 @@ def _get_builtin_model_info_for_registration(model: str, custom_llm_provider: st
 
 
 _runtime_registered_model_cost: Final[dict[str, dict[str, object]]] = {}  # mutable-ok: replayed on reload
+
+
 class _RegisteredPricingFields:
     """Explicitly registered rates per cost-map key, tied to the ``litellm.model_cost`` object they were
     registered on so a replaced catalog starts without them, as the entries they describe do."""
@@ -7954,12 +7956,12 @@ class AvailableModelsCache(InMemoryCache):
         return str(hash(frozenset(env_vars.items())))
 
     def _check_env_changed(self) -> bool:
-        """Check if environment variables have changed"""
+        """Check for changes since the previous read; the first read counts as changed"""
         current_hash: Final = self._get_env_hash()
-        if self._env_hash is None:
+        if current_hash != self._env_hash:
             self._env_hash = current_hash
             return True
-        return current_hash != self._env_hash
+        return False
 
     def _get_cache_key(
         self,

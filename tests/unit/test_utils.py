@@ -9264,18 +9264,24 @@ def test_get_provider_audio_transcription_config_resolves_for_every_provider() -
     assert isinstance(configs[LlmProviders.OPENAI], litellm.OpenAIWhisperAudioTranscriptionConfig)
 
 
-def test_get_valid_models_from_provider_cache_invalidation(monkeypatch):
-    """
-    Test that get_valid_models returns the correct models for a given provider
-    """
-    from litellm.utils import _model_cache
+def test_available_models_cache_recovers_after_environment_change(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.utils import AvailableModelsCache
 
-    monkeypatch.setenv("OPENAI_API_KEY", "123")
+    monkeypatch.setenv("OPENAI_AVAILABLE_MODELS_CACHE_TEST", "initial")
+    cache: Final = AvailableModelsCache()
+    initial_models: Final = ["openai/initial-model"]
+    replacement_models: Final = ["openai/replacement-model"]
 
-    _model_cache.set_cached_model_info("openai", litellm_params=None, available_models=["gpt-5-mini"])
-    monkeypatch.delenv("OPENAI_API_KEY")
+    cache.set_cached_model_info("openai", None, initial_models)
+    assert cache.get_cached_model_info("openai", None) is None
+    cache.set_cached_model_info("openai", None, initial_models)
+    assert cache.get_cached_model_info("openai", None) == initial_models
 
-    assert _model_cache.get_cached_model_info("openai") is None
+    monkeypatch.setenv("OPENAI_AVAILABLE_MODELS_CACHE_TEST", "changed")
+    assert cache.get_cached_model_info("openai", None) is None
+    cache.set_cached_model_info("openai", None, replacement_models)
+    assert cache.get_cached_model_info("openai", None) == replacement_models
+    assert cache.get_cached_model_info("openai", None) == replacement_models
 
 
 def test_delta_tool_calls_sequential_indices():
@@ -9402,7 +9408,6 @@ def my_pre_call_rule(input: str):
     return True
 
 
-
 def test_get_optional_params_keeps_a_tool_config_cache_point_out_of_the_openai_extra_body():
     """LIT-9880: the hook hands a tool_config point on for the provider step, and OpenAI has no
     step that consumes it, so it must not ride along in extra_body and 400 at OpenAI."""
@@ -9431,6 +9436,7 @@ def test_get_optional_params_forwards_a_tool_config_cache_point_to_a_downstream_
     )
 
     assert optional_params["extra_body"] == {"kept": True, "cache_control_injection_points": [point]}
+
 
 @pytest.mark.parametrize(
     "key", ("openai.test-converse", "bedrock/openai.test-converse", "bedrock/converse/openai.test-converse")
