@@ -7943,12 +7943,7 @@ from litellm.caching.in_memory_cache import InMemoryCache
 
 
 class AvailableModelsCache(InMemoryCache):
-    """Cache available model lists with configurable expiry and capacity.
-
-    Args:
-        ttl_seconds: Cache entry lifetime in seconds (default: 300).
-        max_size: Maximum number of cached entries (default: 1000).
-    """
+    """Cache model lists with ``max_size`` limiting the number of lists, not their byte size."""
 
     def __init__(self, ttl_seconds: int = 300, max_size: int = 1000):
         super().__init__(max_size_in_memory=max_size, default_ttl=ttl_seconds)
