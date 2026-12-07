@@ -993,6 +993,30 @@ async def test_local_only_increments_count_in_memory_without_touching_redis():
     redis_cache.async_increment.assert_not_called()
 
 
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def test_write_back_replaces_only_live_entries_keeps_their_expiry_and_never_reaches_redis():
+    clock: Final = _Clock()
+    redis_cache: Final = MagicMock(spec=RedisCache)
+    dual_cache: Final = DualCache(in_memory_cache=InMemoryCache(clock=clock), redis_cache=redis_cache)
+    for key, ttl in (("live", 10), ("expired", 5), ("invalidated", 10)):
+        dual_cache.set_cache(key, {"spend": 1.0}, local_only=True, ttl=ttl)
+    clock.now = 5.001
+    dual_cache.in_memory_cache.delete_cache("invalidated")
+
+    dual_cache.replace_live_in_memory([(key, {"spend": 2.0}) for key in ("live", "expired", "invalidated")])
+
+    assert dual_cache.in_memory_cache.cache_dict == {"live": {"spend": 2.0}}
+    assert dual_cache.in_memory_cache.ttl_dict == {"live": 10.0}
+    assert redis_cache.mock_calls == []
+
+
 @pytest.mark.asyncio
 async def test_set_members_added_through_the_dual_cache_are_read_from_memory():
     dual_cache, redis_cache = _write_through_dual_cache()

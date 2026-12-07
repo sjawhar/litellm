@@ -614,6 +614,37 @@ class TestUserKeyObjectPartition:
         assert cache.in_memory_cache_for(HASHED_TOKEN) is cache.key_object_cache.in_memory_cache
         assert cache.in_memory_cache_for(end_user_cache_key("u1")) is cache.in_memory_cache
 
+    def test_write_back_routes_each_entry_to_its_partition_and_skips_keys_gone_since_the_read(self):
+        class Clock:
+            now = 0.0
+
+            def __call__(self) -> float:
+                return self.now
+
+        clock = Clock()
+        cache = UserApiKeyCache(
+            in_memory_cache=InMemoryCache(clock=clock), key_object_in_memory_cache=InMemoryCache(clock=clock)
+        )
+        cache.set_cache(HASHED_TOKEN, _make_key_obj(HASHED_TOKEN), model_type=UserAPIKeyAuth, ttl=10)
+        cache.set_cache(end_user_cache_key("u1"), {"user_id": "u1", "spend": 1.0}, ttl=10)
+        cache.set_cache(end_user_cache_key("u2"), {"user_id": "u2", "spend": 1.0}, ttl=5)
+        clock.now = 5.001
+        written_key_obj = UserAPIKeyAuth(token=HASHED_TOKEN, spend=2.0)
+
+        cache.replace_live_in_memory(
+            [
+                (HASHED_TOKEN, written_key_obj),
+                (end_user_cache_key("u1"), {"user_id": "u1", "spend": 2.0}),
+                (end_user_cache_key("u2"), {"user_id": "u2", "spend": 2.0}),
+            ]
+        )
+
+        key_partition = cache.key_object_cache.in_memory_cache
+        assert key_partition.cache_dict == {HASHED_TOKEN: written_key_obj.model_dump(mode="json")}
+        assert key_partition.ttl_dict == {HASHED_TOKEN: 10.0}
+        assert cache.in_memory_cache.cache_dict == {end_user_cache_key("u1"): {"user_id": "u1", "spend": 2.0}}
+        assert cache.in_memory_cache.ttl_dict == {end_user_cache_key("u1"): 10.0}
+
     def test_update_in_memory_max_size_applies_to_key_object_partition(self):
         cache = UserApiKeyCache(
             in_memory_cache=InMemoryCache(max_size_in_memory=2),
