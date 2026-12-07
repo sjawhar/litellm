@@ -274,3 +274,47 @@ def test_in_memory_cache_injected_clock_controls_expiry_and_eviction() -> None:
     assert cache.get_cache("second") is None
     assert cache.get_cache("third") == "replacement"
     assert cache.get_cache("fourth") == "new"
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _expire(cache: InMemoryCache, clock: _Clock, key: str) -> None:
+    clock.now = cache.ttl_dict[key] + 0.001
+
+
+def _invalidate(cache: InMemoryCache, clock: _Clock, key: str) -> None:
+    cache.delete_cache(key)
+
+
+@pytest.mark.parametrize("gone", [_expire, _invalidate], ids=["expired", "invalidated"])
+def test_replace_if_live_writes_nothing_to_an_entry_gone_since_its_read(gone) -> None:
+    clock = _Clock()
+    cache = InMemoryCache(clock=clock)
+    cache.set_cache("team_id:t1", {"spend": 1.0}, ttl=5)
+    assert cache.get_cache("team_id:t1") == {"spend": 1.0}
+
+    gone(cache, clock, "team_id:t1")
+
+    assert cache.replace_if_live("team_id:t1", {"spend": 2.0}) is False
+    assert "team_id:t1" not in cache.cache_dict, "the write-back brought the entry back"
+    assert "team_id:t1" not in cache.ttl_dict
+    assert cache.get_cache("team_id:t1") is None
+
+
+def test_replace_if_live_replaces_a_live_entry_and_keeps_its_expiry() -> None:
+    clock = _Clock()
+    cache = InMemoryCache(clock=clock)
+    cache.set_cache("team_id:t1", {"spend": 1.0}, ttl=5)
+    clock.now = 4.0
+
+    assert cache.replace_if_live("team_id:t1", {"spend": 2.0}) is True
+    assert cache.get_cache("team_id:t1") == {"spend": 2.0}
+    assert cache.ttl_dict["team_id:t1"] == 5.0, "the write-back moved the entry's expiry"
+    clock.now = 5.001
+    assert cache.get_cache("team_id:t1") is None
