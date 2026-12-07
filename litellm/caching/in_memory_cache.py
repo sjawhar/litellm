@@ -176,6 +176,17 @@ class InMemoryCache(BaseCache):
                 self.ttl_dict[key] = self._clock() + self.default_ttl
                 heapq.heappush(self.expiration_heap, (self.ttl_dict[key], key))
 
+    def replace_if_live(self, key: str, value: object) -> bool:
+        """
+        Replace the value of a live entry and keep its expiry; a missing or expired key gets nothing. For writing back a
+        value read from this cache, where ``set_cache`` would bring back an entry that expired or was deleted since the
+        read, with a full new TTL. True when the value was written.
+        """
+        if key not in self.cache_dict or self.evict_element_if_expired(key) or not self.check_value_size(value):
+            return False
+        self.cache_dict[key] = value
+        return True
+
     async def async_set_cache(self, key, value, **kwargs):
         self.set_cache(key=key, value=value, **kwargs)
 

@@ -4433,15 +4433,7 @@ async def update_cache(
     shared_scalar_updates: Final = tuple((k, v) for k, v in values_to_update_in_cache if k == global_proxy_spend_key)
 
     if local_object_updates:
-        with service_target(AUTH_OBJECTS_TARGET):
-            asyncio.create_task(
-                user_api_key_cache.async_set_cache_pipeline(
-                    cache_list=list(local_object_updates),
-                    ttl=get_management_object_ttl(user_api_key_cache),
-                    litellm_parent_otel_span=parent_otel_span,
-                    local_only=True,
-                )
-            )
+        user_api_key_cache.replace_live_in_memory(cache_list=local_object_updates)
     if shared_scalar_updates:
         with service_target(SPEND_COUNTERS_TARGET):
             asyncio.create_task(

@@ -290,6 +290,11 @@ class UserApiKeyCache(DualCache):
         if other_entries:
             await super().async_set_cache_pipeline(cache_list=other_entries, local_only=local_only, **kwargs)
 
+    def replace_live_in_memory(self, cache_list: Sequence[tuple[str, object]]) -> None:
+        """``DualCache.replace_live_in_memory``, with the Codec pass and partitions of ``async_set_cache_pipeline``."""
+        for key, value in cache_list:
+            self.in_memory_cache_for(key).replace_if_live(key, CacheCodec.serialize(value, model_type=None))
+
 
 #: Value cached under ``user_object_permission_id_cache_key`` when the user links no permission row,
 #: so a human without an entitlement costs no DB read per request. Lives beside the key builder
