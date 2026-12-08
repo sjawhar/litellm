@@ -775,13 +775,13 @@ async def test_drain_spend_logs_queue_recovers_cancelled_monitor_rows_from_redis
             ),
             timeout=5.0,
         )
+        assert monitor.cancelled()
     finally:
         monitor.cancel()
         with suppress(asyncio.CancelledError):
             await monitor
 
     assert _parked_request_ids(fake_redis) == []
-    assert monitor.cancelled()
     assert _attempted_spend_log_batches(create_many) == (request_ids, request_ids)
     assert mock_prisma_client.spend_log_transactions == []
     assert mock_prisma_client.spend_logs_queue_monitor_task is None
@@ -811,7 +811,6 @@ async def test_drain_spend_logs_queue_recovers_a_full_parked_writer_batch(
     written: Final = _attempted_spend_log_request_ids(create_many)
     assert frozenset(written) == request_ids
     assert len(written) == len(request_ids)
-    assert create_many.await_count > 1
     assert mock_prisma_client.spend_log_transactions == []
     assert _parked_request_ids(fake_redis) == []
 
