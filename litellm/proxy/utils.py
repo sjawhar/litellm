@@ -8260,6 +8260,7 @@ async def _drain_spend_logs_queue_to_db(
     proxy_logging_obj: ProxyLogging,
 ) -> None:
     for _ in range(MAX_SPEND_LOG_DRAIN_ITERATIONS):
+        await recover_parked_spend_logs(prisma_client, proxy_logging_obj)
         if await _total_queued_spend_transactions(prisma_client) == 0:
             return
         await _run_spend_logs_job(prisma_client, db_writer_client, proxy_logging_obj)
