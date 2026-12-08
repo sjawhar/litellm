@@ -253,68 +253,69 @@ def test_in_memory_cache_prunes_expired_heap_entries_below_capacity():
 
 
 def test_in_memory_cache_injected_clock_controls_expiry_and_eviction() -> None:
-    class Clock:
-        now = 0.0
-
-        def __call__(self) -> float:
-            return self.now
-
-    clock = Clock()
+    clock = MagicMock(return_value=0.0)
     cache = InMemoryCache(max_size_in_memory=2, default_ttl=60, clock=clock)
     cache.set_cache("first", "original", ttl=10)
-    clock.now = 9.0
+    clock.return_value = 9.0
     cache.set_cache("second", "survivor")
     assert cache.get_cache("first") == "original"
-    clock.now = 10.001
+    clock.return_value = 10.001
     assert cache.get_cache("first") is None
     cache.set_cache("third", "replacement")
     assert cache.get_cache("second") == "survivor"
-    clock.now = 69.001
+    clock.return_value = 69.001
     cache.set_cache("fourth", "new")
     assert cache.get_cache("second") is None
     assert cache.get_cache("third") == "replacement"
     assert cache.get_cache("fourth") == "new"
 
 
-class _Clock:
-    def __init__(self) -> None:
-        self.now = 0.0
-
-    def __call__(self) -> float:
-        return self.now
+def _expire(cache: InMemoryCache, clock: MagicMock, key: str) -> None:
+    clock.return_value = cache.ttl_dict[key] + 0.001
 
 
-def _expire(cache: InMemoryCache, clock: _Clock, key: str) -> None:
-    clock.now = cache.ttl_dict[key] + 0.001
-
-
-def _invalidate(cache: InMemoryCache, clock: _Clock, key: str) -> None:
+def _invalidate(cache: InMemoryCache, clock: MagicMock, key: str) -> None:
     cache.delete_cache(key)
 
 
 @pytest.mark.parametrize("gone", [_expire, _invalidate], ids=["expired", "invalidated"])
-def test_replace_if_live_writes_nothing_to_an_entry_gone_since_its_read(gone) -> None:
-    clock = _Clock()
+def test_replace_if_unchanged_writes_nothing_to_an_entry_gone_since_its_read(gone) -> None:
+    clock = MagicMock(return_value=0.0)
     cache = InMemoryCache(clock=clock)
     cache.set_cache("team_id:t1", {"spend": 1.0}, ttl=5)
-    assert cache.get_cache("team_id:t1") == {"spend": 1.0}
+    read = cache.get_cache("team_id:t1")
 
     gone(cache, clock, "team_id:t1")
 
-    assert cache.replace_if_live("team_id:t1", {"spend": 2.0}) is False
+    assert cache.replace_if_unchanged("team_id:t1", expected=read, value={"spend": 2.0}) is False
     assert "team_id:t1" not in cache.cache_dict, "the write-back brought the entry back"
     assert "team_id:t1" not in cache.ttl_dict
     assert cache.get_cache("team_id:t1") is None
 
 
-def test_replace_if_live_replaces_a_live_entry_and_keeps_its_expiry() -> None:
-    clock = _Clock()
+def test_replace_if_unchanged_leaves_an_entry_refilled_since_its_read() -> None:
+    clock = MagicMock(return_value=0.0)
+    cache = InMemoryCache(clock=clock)
+    cache.set_cache("team_id:t1", {"tpm_limit": 100, "spend": 1.0}, ttl=5)
+    read = cache.get_cache("team_id:t1")
+    cache.delete_cache("team_id:t1")
+    clock.return_value = 3.0
+    cache.set_cache("team_id:t1", {"tpm_limit": 5, "spend": 1.0}, ttl=5)
+
+    assert cache.replace_if_unchanged("team_id:t1", expected=read, value={"tpm_limit": 100, "spend": 1.5}) is False
+    assert cache.cache_dict == {"team_id:t1": {"tpm_limit": 5, "spend": 1.0}}, "the write-back overwrote the refill"
+    assert cache.ttl_dict == {"team_id:t1": 8.0}, "the write-back moved the refill's expiry"
+
+
+def test_replace_if_unchanged_replaces_the_entry_its_read_returned_and_keeps_its_expiry() -> None:
+    clock = MagicMock(return_value=0.0)
     cache = InMemoryCache(clock=clock)
     cache.set_cache("team_id:t1", {"spend": 1.0}, ttl=5)
-    clock.now = 4.0
+    read = cache.get_cache("team_id:t1")
+    clock.return_value = 4.0
 
-    assert cache.replace_if_live("team_id:t1", {"spend": 2.0}) is True
+    assert cache.replace_if_unchanged("team_id:t1", expected=read, value={"spend": 2.0}) is True
     assert cache.get_cache("team_id:t1") == {"spend": 2.0}
     assert cache.ttl_dict["team_id:t1"] == 5.0, "the write-back moved the entry's expiry"
-    clock.now = 5.001
+    clock.return_value = 5.001
     assert cache.get_cache("team_id:t1") is None

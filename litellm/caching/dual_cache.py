@@ -562,15 +562,6 @@ class DualCache(BaseCache):
                 verbose_logger, logging.ERROR, "LiteLLM Cache: exception in async add_cache", e, with_traceback=True
             )
 
-    def replace_live_in_memory(self, cache_list: Sequence[tuple[str, object]]) -> None:
-        """
-        Write values read from this cache back to its in-memory tier, never to Redis, each through
-        ``InMemoryCache.replace_if_live``: a live entry takes its value and keeps its expiry, and a key that expired or
-        was deleted since the read stays absent.
-        """
-        for key, value in cache_list:
-            self.in_memory_cache.replace_if_live(key, value)
-
     async def async_increment_cache(
         self,
         key,

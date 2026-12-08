@@ -4432,8 +4432,8 @@ async def update_cache(
     local_object_updates: Final = tuple((k, v) for k, v in values_to_update_in_cache if k != global_proxy_spend_key)
     shared_scalar_updates: Final = tuple((k, v) for k, v in values_to_update_in_cache if k == global_proxy_spend_key)
 
-    if local_object_updates:
-        user_api_key_cache.replace_live_in_memory(cache_list=local_object_updates)
+    for key, value in local_object_updates:
+        user_api_key_cache.in_memory_cache.replace_if_unchanged(key, expected=cached_values[key], value=value)
     if shared_scalar_updates:
         with service_target(SPEND_COUNTERS_TARGET):
             asyncio.create_task(
