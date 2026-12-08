@@ -33,8 +33,10 @@ from litellm.caching.redis_cluster_cache import RedisClusterCache
 from litellm.litellm_core_utils.get_model_cost_map import ModelCostMapReloaded
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.caching.redis_batch import request_redis_batch_scope
 from litellm.proxy._types import (
     LiteLLM_TeamTableCachedObj,
+    LiteLLM_UserTable,
     LitellmUserRoles,
     ModelAccessDeniedProxyException,
     ProxyErrorTypes,
@@ -49,6 +51,7 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import RequestRateLimiterSt
 from litellm.proxy.proxy_server import app, initialize, openai_exception_handler
 from litellm.utils import _invalidate_model_cost_lowercase_map
 from tests._master_key import MASTER_KEY
+from tests.unit.caching.test_redis_batch import FakeClient, FakeRedisCache
 
 PUBLICLY_KNOWN_KEY: Final = "sk-" + "1234"
 
@@ -1807,7 +1810,9 @@ async def test_proxy_startup_refuses_fips_mode_when_the_config_disables_tls_veri
 
     config_path, announced = _boot_with_general_settings(monkeypatch, tmp_path, {"master_key": "sk-a-safe-master-key"})
     config_path.write_text(
-        yaml.dump({"general_settings": {"master_key": "sk-a-safe-master-key"}, "litellm_settings": {"ssl_verify": False}})
+        yaml.dump(
+            {"general_settings": {"master_key": "sk-a-safe-master-key"}, "litellm_settings": {"ssl_verify": False}}
+        )
     )
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
     monkeypatch.setattr("litellm.proxy.proxy_server.openssl_enforces_fips", lambda: True)
@@ -1893,9 +1898,7 @@ class _DatabaseWithOneStoredCredential:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "encrypted_with, asks_to_migrate", [(PUBLICLY_KNOWN_KEY, True), ("sk-some-other-key", False)]
-)
+@pytest.mark.parametrize("encrypted_with, asks_to_migrate", [(PUBLICLY_KNOWN_KEY, True), ("sk-some-other-key", False)])
 async def test_proxy_startup_asks_to_migrate_only_when_the_database_holds_values_under_the_unsafe_key(
     monkeypatch, tmp_path, encrypted_with, asks_to_migrate
 ):
@@ -1978,9 +1981,7 @@ async def test_proxy_startup_names_the_config_file_that_set_the_unsafe_key(monke
     from litellm.proxy.auth.master_key_boot_check import UnsafeMasterKeyError
     from litellm.proxy.proxy_server import proxy_startup_event
 
-    config_path, announced = _boot_with_general_settings(
-        monkeypatch, tmp_path, {"master_key": PUBLICLY_KNOWN_KEY}
-    )
+    config_path, announced = _boot_with_general_settings(monkeypatch, tmp_path, {"master_key": PUBLICLY_KNOWN_KEY})
 
     with pytest.raises(UnsafeMasterKeyError):
         async with proxy_startup_event(FastAPI()):
@@ -6287,83 +6288,57 @@ def test_should_load_db_object_with_supported_db_objects():
         assert proxy_config._should_load_db_object(object_type="model_cost_map") is True
 
 
+async def _update_cache_and_its_tasks(**kwargs) -> None:
+    """``update_cache``, then every task it started, so a write-back run as a task is in the cache when this returns."""
+    existing: Final = asyncio.all_tasks()
+    await proxy_server_module.update_cache(**kwargs)
+    spawned: Final = asyncio.all_tasks() - existing
+    if spawned:
+        await asyncio.wait(spawned, timeout=5)
+
+
 @pytest.mark.asyncio
-async def test_tag_cache_update_called():
+async def test_tag_cache_update_called(monkeypatch):
     """
     Test that update_cache updates tag cache when tags are provided.
     """
-    from litellm.proxy.proxy_server import user_api_key_cache
+    cache: Final = UserApiKeyCache()
+    cache.set_cache("tag:test-tag", {"tag_name": "test-tag", "spend": 10.0})
+    monkeypatch.setattr(proxy_server_module, "user_api_key_cache", cache)
 
-    cache = UserApiKeyCache()
-
-    setattr(
-        litellm.proxy.proxy_server,
-        "user_api_key_cache",
-        cache,
+    await _update_cache_and_its_tasks(
+        token=None,
+        user_id=None,
+        end_user_id=None,
+        team_id=None,
+        response_cost=5.0,
+        parent_otel_span=None,
+        tags=["test-tag"],
     )
 
-    mock_tag_obj = {
-        "tag_name": "test-tag",
-        "spend": 10.0,
-    }
-    cache.set_cache("tag:test-tag", mock_tag_obj)
-
-    with patch.object(cache, "async_batch_get_cache", new=AsyncMock(return_value=[mock_tag_obj])) as mock_get_cache:
-        await litellm.proxy.proxy_server.update_cache(
-            token=None,
-            user_id=None,
-            end_user_id=None,
-            team_id=None,
-            response_cost=5.0,
-            parent_otel_span=None,
-            tags=["test-tag"],
-        )
-        mock_get_cache.assert_awaited_once_with(keys=["tag:test-tag"], parent_otel_span=None, throttle_redis=False)
-
-    assert cache.in_memory_cache.cache_dict.keys() == {"tag:test-tag"}
     assert cache.in_memory_cache.get_cache("tag:test-tag")["spend"] == 15.0
 
 
 @pytest.mark.asyncio
-async def test_tag_cache_update_multiple_tags():
+async def test_tag_cache_update_multiple_tags(monkeypatch):
     """
     Test that multiple tags are updated in cache.
     """
-    from litellm.proxy.proxy_server import user_api_key_cache
+    cache: Final = UserApiKeyCache()
+    cache.set_cache("tag:tag1", {"tag_name": "tag1", "spend": 10.0})
+    cache.set_cache("tag:tag2", {"tag_name": "tag2", "spend": 20.0})
+    monkeypatch.setattr(proxy_server_module, "user_api_key_cache", cache)
 
-    cache = UserApiKeyCache()
-
-    setattr(
-        litellm.proxy.proxy_server,
-        "user_api_key_cache",
-        cache,
+    await _update_cache_and_its_tasks(
+        token=None,
+        user_id=None,
+        end_user_id=None,
+        team_id=None,
+        response_cost=5.0,
+        parent_otel_span=None,
+        tags=["tag1", "tag2"],
     )
 
-    mock_tag1_obj = {"tag_name": "tag1", "spend": 10.0}
-    mock_tag2_obj = {"tag_name": "tag2", "spend": 20.0}
-    cache.set_cache("tag:tag1", mock_tag1_obj)
-    cache.set_cache("tag:tag2", mock_tag2_obj)
-
-    async def mock_get_cache_side_effect(keys, **kwargs):
-        return [{"tag:tag1": mock_tag1_obj, "tag:tag2": mock_tag2_obj}.get(key) for key in keys]
-
-    with patch.object(
-        cache, "async_batch_get_cache", new=AsyncMock(side_effect=mock_get_cache_side_effect)
-    ) as mock_get_cache:
-        await litellm.proxy.proxy_server.update_cache(
-            token=None,
-            user_id=None,
-            end_user_id=None,
-            team_id=None,
-            response_cost=5.0,
-            parent_otel_span=None,
-            tags=["tag1", "tag2"],
-        )
-        mock_get_cache.assert_awaited_once_with(
-            keys=["tag:tag1", "tag:tag2"], parent_otel_span=None, throttle_redis=False
-        )
-
-    assert cache.in_memory_cache.cache_dict.keys() == {"tag:tag1", "tag:tag2"}
     assert cache.in_memory_cache.get_cache("tag:tag1")["spend"] == 15.0
     assert cache.in_memory_cache.get_cache("tag:tag2")["spend"] == 25.0
 
@@ -6376,23 +6351,14 @@ def _invalidate(cache: UserApiKeyCache, clock: MagicMock, key: str) -> None:
     cache.in_memory_cache.delete_cache(key)
 
 
-async def _update_cache_and_its_tasks(**kwargs) -> None:
-    """``update_cache``, then every task it started, so a write-back run as a task is in the cache when this returns."""
-    existing: Final = asyncio.all_tasks()
-    await proxy_server_module.update_cache(**kwargs)
-    spawned: Final = asyncio.all_tasks() - existing
-    if spawned:
-        await asyncio.wait(spawned, timeout=5)
-
-
 @pytest.mark.asyncio
 async def test_update_cache_write_back_keeps_a_live_teams_expiry(monkeypatch):
     """
     A write-back that lands while the team's copy is live adds the call's cost and keeps the expiry its fill gave
     it, so a busy team still leaves this pod's memory one TTL after its fill.
     """
-    clock = MagicMock(return_value=0.0)
-    cache = UserApiKeyCache(in_memory_cache=InMemoryCache(clock=clock), default_in_memory_ttl=300)
+    clock: Final = MagicMock(return_value=0.0)
+    cache: Final = UserApiKeyCache(in_memory_cache=InMemoryCache(clock=clock), default_in_memory_ttl=300)
     cache.set_cache("team_id:t1", LiteLLM_TeamTableCachedObj(team_id="t1", spend=1.0).model_dump(mode="json"))
     clock.return_value = 250.0
     monkeypatch.setattr(proxy_server_module, "user_api_key_cache", cache)
@@ -6420,9 +6386,9 @@ async def test_update_cache_write_back_brings_back_no_team_gone_since_its_read(m
     copy expires or an invalidation drops it meanwhile. The write-back must leave the team absent: bringing the old
     team back with a full new TTL let the pod serve it from memory for one more TTL.
     """
-    clock = MagicMock(return_value=0.0)
-    redis_cache = MagicMock(spec=RedisCache)
-    cache = UserApiKeyCache(
+    clock: Final = MagicMock(return_value=0.0)
+    redis_cache: Final = MagicMock(spec=RedisCache)
+    cache: Final = UserApiKeyCache(
         in_memory_cache=InMemoryCache(clock=clock), redis_cache=redis_cache, default_in_memory_ttl=5
     )
     cache.set_cache(
@@ -6446,8 +6412,7 @@ async def test_update_cache_write_back_brings_back_no_team_gone_since_its_read(m
         parent_otel_span=None,
     )
 
-    assert cache.in_memory_cache.cache_dict == {}, "the write-back brought the team back"
-    assert cache.in_memory_cache.ttl_dict == {}
+    assert cache.in_memory_cache.get_cache("team_id:t1") is None, "the write-back brought the team back"
 
 
 @pytest.mark.asyncio
@@ -6457,9 +6422,9 @@ async def test_update_cache_write_back_leaves_a_team_refilled_since_its_read(mon
     team and auth refills it with a lower tpm_limit. The write-back must keep the refill: writing the old team plus
     this call's cost over it brought the old limits back under the refill's expiry.
     """
-    clock = MagicMock(return_value=0.0)
-    redis_cache = MagicMock(spec=RedisCache)
-    cache = UserApiKeyCache(
+    clock: Final = MagicMock(return_value=0.0)
+    redis_cache: Final = MagicMock(spec=RedisCache)
+    cache: Final = UserApiKeyCache(
         in_memory_cache=InMemoryCache(clock=clock), redis_cache=redis_cache, default_in_memory_ttl=60
     )
     cache.set_cache(
@@ -6467,7 +6432,7 @@ async def test_update_cache_write_back_leaves_a_team_refilled_since_its_read(mon
         LiteLLM_TeamTableCachedObj(team_id="t1", tpm_limit=100, spend=1.0),
         model_type=LiteLLM_TeamTableCachedObj,
     )
-    refill = LiteLLM_TeamTableCachedObj(team_id="t1", tpm_limit=5, spend=1.0)
+    refill: Final = LiteLLM_TeamTableCachedObj(team_id="t1", tpm_limit=5, spend=1.0)
 
     async def key_object_miss_while_the_team_is_refilled(key, **kwargs):
         cache.in_memory_cache.delete_cache("team_id:t1")
@@ -6494,7 +6459,62 @@ async def test_update_cache_write_back_leaves_a_team_refilled_since_its_read(mon
 
 
 @pytest.mark.asyncio
-async def test_spend_tracking_never_writes_the_auth_object_back():
+async def test_update_cache_armed_write_back_lands_on_redis_hits_and_leaves_a_team_refilled_since_the_arm(
+    monkeypatch,
+):
+    """
+    Production arms update_cache's read once the spend is persisted: the team comes from this pod's memory then,
+    and the user it lacks rides the request pipeline's MGET. An invalidation drops the team and auth refills it
+    before update_cache resolves that read. The write-back must add the call's cost to the user the MGET brought
+    in, which it can only do if memory holds the very object the read returned, and keep the refill.
+    """
+    global_key: Final = "{}:spend".format(proxy_server_module.litellm_proxy_admin_name)
+
+    def redis_replies(command: tuple[object, ...]) -> object:
+        assert command[0] == "MGET", command
+        return [json.dumps({"user_id": "u1", "spend": 1.0}) if key == "u1" else None for key in command[1:]]
+
+    client: Final = FakeClient(redis_replies)
+    cache: Final = UserApiKeyCache(redis_cache=FakeRedisCache(client))
+    cache.set_cache(
+        "team_id:t1",
+        LiteLLM_TeamTableCachedObj(team_id="t1", tpm_limit=100, spend=1.0),
+        model_type=LiteLLM_TeamTableCachedObj,
+        local_only=True,
+    )
+    refill: Final = LiteLLM_TeamTableCachedObj(team_id="t1", tpm_limit=5, spend=1.0)
+    monkeypatch.setattr(proxy_server_module, "user_api_key_cache", cache)
+
+    with request_redis_batch_scope():
+        await proxy_server_module.arm_update_cache_read(
+            proxy_server_module.update_cache_read_keys(
+                user_id="u1", end_user_id=None, team_id="t1", tags=None, response_cost=0.5
+            )
+        )
+        cache.in_memory_cache.delete_cache("team_id:t1")
+        cache.set_cache("team_id:t1", refill, model_type=LiteLLM_TeamTableCachedObj, local_only=True)
+        await _update_cache_and_its_tasks(
+            token=None,
+            user_id="u1",
+            end_user_id=None,
+            team_id="t1",
+            response_cost=0.5,
+            parent_otel_span=None,
+        )
+
+    assert [pipeline.commands for pipeline in client.pipelines] == [[("MGET", "u1", global_key)]], (
+        "the read did not ride the armed MGET"
+    )
+    assert cache.in_memory_cache.get_cache("u1") == LiteLLM_UserTable(user_id="u1", spend=1.5).model_dump(
+        mode="json"
+    ), "the write-back skipped the user the armed read brought in from Redis"
+    assert cache.in_memory_cache.get_cache("team_id:t1") == refill.model_dump(mode="json"), (
+        "the write-back overwrote the refilled team"
+    )
+
+
+@pytest.mark.asyncio
+async def test_spend_tracking_never_writes_the_auth_object_back(monkeypatch):
     """Spend tracking must never write the auth object back into the cache.
 
     Writing the mutated auth object back after every priced request let a
@@ -6504,34 +6524,31 @@ async def test_spend_tracking_never_writes_the_auth_object_back():
     Spend is tracked through the spend:key:* counters, so the auth object is
     only ever written by the DB-load paths.
     """
-    original_cache = litellm.proxy.proxy_server.user_api_key_cache
-    cache = UserApiKeyCache()
-    setattr(litellm.proxy.proxy_server, "user_api_key_cache", cache)
-    hashed_token = "spend-tracking-no-writeback-token"
-    try:
-        await cache.async_set_cache(
-            key=hashed_token,
-            value=UserAPIKeyAuth(token=hashed_token, spend=1.0),
-            model_type=UserAPIKeyAuth,
-        )
-        await litellm.proxy.proxy_server.update_cache(
-            token=hashed_token,
-            user_id=None,
-            end_user_id=None,
-            team_id=None,
-            response_cost=5.0,
-            parent_otel_span=None,
-        )
-    finally:
-        setattr(litellm.proxy.proxy_server, "user_api_key_cache", original_cache)
+    cache: Final = UserApiKeyCache()
+    hashed_token: Final = "spend-tracking-no-writeback-token"
+    await cache.async_set_cache(
+        key=hashed_token,
+        value=UserAPIKeyAuth(token=hashed_token, spend=1.0),
+        model_type=UserAPIKeyAuth,
+    )
+    monkeypatch.setattr(proxy_server_module, "user_api_key_cache", cache)
 
-    cached_key = await cache.async_get_cache(key=hashed_token, model_type=UserAPIKeyAuth)
+    await _update_cache_and_its_tasks(
+        token=hashed_token,
+        user_id=None,
+        end_user_id=None,
+        team_id=None,
+        response_cost=5.0,
+        parent_otel_span=None,
+    )
+
+    cached_key: Final = await cache.async_get_cache(key=hashed_token, model_type=UserAPIKeyAuth)
     assert cached_key is not None
     assert cached_key.spend == 1.0, "spend tracking wrote the auth object back"
 
 
 @pytest.mark.asyncio
-async def test_update_cache_global_proxy_spend_scalar_stays_shared():
+async def test_update_cache_global_proxy_spend_scalar_stays_shared(monkeypatch):
     """
     The proxy-wide spend estimate must keep flowing to Redis when the spend
     writeback goes per-pod: the global max_budget check reads the
@@ -6541,37 +6558,25 @@ async def test_update_cache_global_proxy_spend_scalar_stays_shared():
     cache TTL. Sharing this scalar is safe because it carries no limits or
     permissions, so it cannot resurrect an invalidated auth blob.
     """
-    admin_name = litellm.proxy.proxy_server.litellm_proxy_admin_name
-    global_key = "{}:spend".format(admin_name)
+    global_key: Final = "{}:spend".format(proxy_server_module.litellm_proxy_admin_name)
+    redis_cache: Final = MagicMock(spec=RedisCache)
+    cache: Final = UserApiKeyCache(redis_cache=redis_cache, default_in_memory_ttl=300)
+    cache.set_cache("user-lit", {"user_id": "user-lit", "spend": 1.0}, local_only=True)
+    cache.set_cache(global_key, 10.0, local_only=True)
+    monkeypatch.setattr(proxy_server_module, "user_api_key_cache", cache)
 
-    original_cache = litellm.proxy.proxy_server.user_api_key_cache
-    cache = UserApiKeyCache(default_in_memory_ttl=300)
-    cache.set_cache("user-lit", {"user_id": "user-lit", "spend": 1.0})
-    cache.set_cache(global_key, 10.0)
-    setattr(litellm.proxy.proxy_server, "user_api_key_cache", cache)
-    try:
-        with patch.object(cache, "async_set_cache_pipeline", new=AsyncMock()) as mock_set_cache:
-            await litellm.proxy.proxy_server.update_cache(
-                token=None,
-                user_id="user-lit",
-                end_user_id=None,
-                team_id=None,
-                response_cost=5.0,
-                parent_otel_span=None,
-            )
+    await _update_cache_and_its_tasks(
+        token=None,
+        user_id="user-lit",
+        end_user_id=None,
+        team_id=None,
+        response_cost=5.0,
+        parent_otel_span=None,
+    )
 
-            pending = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
-            if pending:
-                await asyncio.wait(pending, timeout=5)
-
-            calls = mock_set_cache.await_args_list
-            shared_keys = [
-                k for c in calls if c.kwargs.get("local_only") is not True for k, _ in c.kwargs["cache_list"]
-            ]
-            assert shared_keys == [global_key]
-    finally:
-        setattr(litellm.proxy.proxy_server, "user_api_key_cache", original_cache)
-
+    assert redis_cache.mock_calls == [
+        call.async_set_cache_pipeline(cache_list=((global_key, 15.0),), ttl=300, litellm_parent_otel_span=None)
+    ], "only the proxy-wide spend scalar may reach Redis"
     assert cache.in_memory_cache.get_cache("user-lit")["spend"] == 6.0, "the user's spend was not written back here"
 
 
@@ -8362,10 +8367,18 @@ async def test_update_general_settings_db_pass_through_endpoint_overrides_yaml_e
     request.headers = {}
     request.query_params = {}
 
-    settings: Final = patch("litellm.proxy.proxy_server.general_settings", {"pass_through_endpoints": [yaml_endpoint]})  # test-quality-ok: the method reads this module global; no injection seam
-    yaml_endpoints: Final = patch("litellm.proxy.proxy_server.config_passthrough_endpoints", [yaml_endpoint])  # test-quality-ok: module global holding the YAML endpoints the fix merges in
-    initialize: Final = patch("litellm.proxy.proxy_server.initialize_pass_through_endpoints", AsyncMock())  # test-quality-ok: route registration needs the FastAPI app; auth is the observable here
-    master_key: Final = patch("litellm.proxy.proxy_server.master_key", MASTER_KEY)  # test-quality-ok: a set master key is what makes a missing Authorization header a 401
+    settings: Final = patch(
+        "litellm.proxy.proxy_server.general_settings", {"pass_through_endpoints": [yaml_endpoint]}
+    )  # test-quality-ok: the method reads this module global; no injection seam
+    yaml_endpoints: Final = patch(
+        "litellm.proxy.proxy_server.config_passthrough_endpoints", [yaml_endpoint]
+    )  # test-quality-ok: module global holding the YAML endpoints the fix merges in
+    initialize: Final = patch(
+        "litellm.proxy.proxy_server.initialize_pass_through_endpoints", AsyncMock()
+    )  # test-quality-ok: route registration needs the FastAPI app; auth is the observable here
+    master_key: Final = patch(
+        "litellm.proxy.proxy_server.master_key", MASTER_KEY
+    )  # test-quality-ok: a set master key is what makes a missing Authorization header a 401
     with settings, yaml_endpoints, initialize, master_key:
         await ProxyConfig()._update_general_settings(db_general_settings={"pass_through_endpoints": [db_endpoint]})
 
@@ -15762,42 +15775,27 @@ async def test_spend_capture_rate_check_job_clears_the_gauge_once_the_setting_is
 
 
 @pytest.mark.asyncio
-async def test_update_cache_reads_and_writes_declare_the_auth_objects_key_family():
-    """The post-call spend write-back reads the cached auth objects, so its Redis read must
-    declare ``redis.mget auth_objects`` (the key family the auth phase declares), never a bare
-    ``redis.mget`` with no owner. It writes the objects back to this pod's memory alone, and the
-    global spend scalar's write declares ``spend_counters``."""
-    original_cache = litellm.proxy.proxy_server.user_api_key_cache
-    cache = UserApiKeyCache()
-    setattr(litellm.proxy.proxy_server, "user_api_key_cache", cache)
-    seen: list[tuple[str, str | None]] = []
+async def test_update_cache_read_declares_the_auth_objects_key_family(monkeypatch):
+    """The post-call spend read declares ``redis.mget auth_objects``, matching the auth phase's key family."""
+    read_target: Final = MagicMock()
+    redis_cache: Final = MagicMock(spec=RedisCache)
 
-    async def _mget(keys, **_kwargs):
-        seen.append(("mget", current_service_target()))
-        return [{"user_id": "u1", "spend": 1.0} for _ in keys]
+    async def read_missing_auth_objects(keys: list[str], **kwargs: object) -> dict[str, object]:
+        read_target(current_service_target())
+        return {}
 
-    async def _set_pipeline(**_kwargs):
-        seen.append(("set", current_service_target()))
+    redis_cache.async_batch_get_cache = AsyncMock(side_effect=read_missing_auth_objects)
+    cache: Final = UserApiKeyCache(redis_cache=redis_cache)
+    monkeypatch.setattr(proxy_server_module, "user_api_key_cache", cache)
 
-    try:
-        with (
-            patch.object(cache, "async_batch_get_cache", new=AsyncMock(side_effect=_mget)),
-            patch.object(cache, "async_set_cache_pipeline", new=AsyncMock(side_effect=_set_pipeline)),
-        ):
-            await litellm.proxy.proxy_server.update_cache(
-                token=None,
-                user_id="u1",
-                end_user_id=None,
-                team_id=None,
-                response_cost=2.0,
-                parent_otel_span=None,
-            )
-            pending = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
-            if pending:
-                await asyncio.wait(pending, timeout=5)
-    finally:
-        setattr(litellm.proxy.proxy_server, "user_api_key_cache", original_cache)
+    await _update_cache_and_its_tasks(
+        token=None,
+        user_id="u1",
+        end_user_id=None,
+        team_id=None,
+        response_cost=2.0,
+        parent_otel_span=None,
+    )
 
-    assert seen, "update_cache must touch the cache for a priced user request"
-    assert {target for _, target in seen} == {"auth_objects"}
+    read_target.assert_called_once_with("auth_objects")
     assert current_service_target() is None

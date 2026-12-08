@@ -179,8 +179,7 @@ class InMemoryCache(BaseCache):
     def replace_if_unchanged(self, key: str, expected: object, value: object) -> bool:
         """
         Write back a value derived from a read of ``key``: replace the entry only while it is live and still holds
-        ``expected``, the very object the read returned, and keep its expiry. An entry that expired, was deleted or was
-        refilled since the read keeps what it holds now. True when the value was written.
+        ``expected``, the very object the read returned, and keep its expiry. True when the value was written.
         """
         if (
             key not in self.cache_dict

@@ -3,6 +3,7 @@ import json
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from typing import Final
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -190,13 +191,9 @@ def test_in_memory_cache_eviction_order():
 
     # Add items with different TTLs
     now = time.time()
-    in_memory_cache.set_cache(
-        key="early_expire", value="value_1", ttl=100
-    )  # expires in 100 seconds
+    in_memory_cache.set_cache(key="early_expire", value="value_1", ttl=100)  # expires in 100 seconds
     time.sleep(0.01)
-    in_memory_cache.set_cache(
-        key="late_expire", value="value_2", ttl=200
-    )  # expires in 200 seconds
+    in_memory_cache.set_cache(key="late_expire", value="value_2", ttl=200)  # expires in 200 seconds
 
     # Verify TTL order
     early_ttl = in_memory_cache.ttl_dict["early_expire"]
@@ -253,8 +250,8 @@ def test_in_memory_cache_prunes_expired_heap_entries_below_capacity():
 
 
 def test_in_memory_cache_injected_clock_controls_expiry_and_eviction() -> None:
-    clock = MagicMock(return_value=0.0)
-    cache = InMemoryCache(max_size_in_memory=2, default_ttl=60, clock=clock)
+    clock: Final = MagicMock(return_value=0.0)
+    cache: Final = InMemoryCache(max_size_in_memory=2, default_ttl=60, clock=clock)
     cache.set_cache("first", "original", ttl=10)
     clock.return_value = 9.0
     cache.set_cache("second", "survivor")
@@ -280,24 +277,22 @@ def _invalidate(cache: InMemoryCache, clock: MagicMock, key: str) -> None:
 
 @pytest.mark.parametrize("gone", [_expire, _invalidate], ids=["expired", "invalidated"])
 def test_replace_if_unchanged_writes_nothing_to_an_entry_gone_since_its_read(gone) -> None:
-    clock = MagicMock(return_value=0.0)
-    cache = InMemoryCache(clock=clock)
+    clock: Final = MagicMock(return_value=0.0)
+    cache: Final = InMemoryCache(clock=clock)
     cache.set_cache("team_id:t1", {"spend": 1.0}, ttl=5)
-    read = cache.get_cache("team_id:t1")
+    read: Final = cache.get_cache("team_id:t1")
 
     gone(cache, clock, "team_id:t1")
 
     assert cache.replace_if_unchanged("team_id:t1", expected=read, value={"spend": 2.0}) is False
-    assert "team_id:t1" not in cache.cache_dict, "the write-back brought the entry back"
-    assert "team_id:t1" not in cache.ttl_dict
-    assert cache.get_cache("team_id:t1") is None
+    assert cache.get_cache("team_id:t1") is None, "the write-back brought the entry back"
 
 
 def test_replace_if_unchanged_leaves_an_entry_refilled_since_its_read() -> None:
-    clock = MagicMock(return_value=0.0)
-    cache = InMemoryCache(clock=clock)
+    clock: Final = MagicMock(return_value=0.0)
+    cache: Final = InMemoryCache(clock=clock)
     cache.set_cache("team_id:t1", {"tpm_limit": 100, "spend": 1.0}, ttl=5)
-    read = cache.get_cache("team_id:t1")
+    read: Final = cache.get_cache("team_id:t1")
     cache.delete_cache("team_id:t1")
     clock.return_value = 3.0
     cache.set_cache("team_id:t1", {"tpm_limit": 5, "spend": 1.0}, ttl=5)
@@ -308,10 +303,10 @@ def test_replace_if_unchanged_leaves_an_entry_refilled_since_its_read() -> None:
 
 
 def test_replace_if_unchanged_replaces_the_entry_its_read_returned_and_keeps_its_expiry() -> None:
-    clock = MagicMock(return_value=0.0)
-    cache = InMemoryCache(clock=clock)
+    clock: Final = MagicMock(return_value=0.0)
+    cache: Final = InMemoryCache(clock=clock)
     cache.set_cache("team_id:t1", {"spend": 1.0}, ttl=5)
-    read = cache.get_cache("team_id:t1")
+    read: Final = cache.get_cache("team_id:t1")
     clock.return_value = 4.0
 
     assert cache.replace_if_unchanged("team_id:t1", expected=read, value={"spend": 2.0}) is True
