@@ -2,7 +2,12 @@
 
 import asyncio
 import json
+import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
+from types import MappingProxyType
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -11,16 +16,24 @@ import respx
 
 import litellm
 import litellm.proxy.pass_through_endpoints.llm_provider_handlers.tinyfish_passthrough_logging_handler as tinyfish_handler_module
+from litellm.caching.dual_cache import DualCache
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.core_helpers import ROUTER_STREAM_FAILURE_CONTEXT, RouterStreamFailureContext
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.hooks.proxy_track_cost_callback import _ProxyDBLogger
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.tinyfish_passthrough_logging_handler import (
     mark_sse_poller_spawned,
     sse_poller_spawned,
 )
-from litellm.integrations.custom_logger import CustomLogger
-from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy.pass_through_endpoints.streaming_handler import (
     PassThroughStreamingHandler,
 )
+from litellm.proxy.pass_through_endpoints.success_handler import PassThroughEndpointLogging
+from litellm.proxy.utils import ProxyLogging
+from litellm.router import Router
 from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType
 
 
@@ -659,34 +672,40 @@ def _anthropic_sse(event: str, payload: dict) -> bytes:
     return f"event: {event}\ndata: {json.dumps(payload)}\n\n".encode()
 
 
+_MID_STREAM_FRAMES = (
+    _anthropic_sse(
+        "message_start",
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-5",
+                "content": [],
+                "stop_reason": None,
+                "usage": {"input_tokens": 52, "output_tokens": 1},
+            },
+        },
+    ),
+    _anthropic_sse(
+        "content_block_start",
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+    ),
+    _anthropic_sse(
+        "content_block_delta",
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "partial"}},
+    ),
+)
+
+
 def _anthropic_stream_that_times_out_mid_stream():
     mock = MagicMock(spec=httpx.Response)
     mock.status_code = 200
 
     async def _aiter_bytes():
-        yield _anthropic_sse(
-            "message_start",
-            {
-                "type": "message_start",
-                "message": {
-                    "id": "msg_1",
-                    "type": "message",
-                    "role": "assistant",
-                    "model": "claude-sonnet-5",
-                    "content": [],
-                    "stop_reason": None,
-                    "usage": {"input_tokens": 52, "output_tokens": 1},
-                },
-            },
-        )
-        yield _anthropic_sse(
-            "content_block_start",
-            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
-        )
-        yield _anthropic_sse(
-            "content_block_delta",
-            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "partial"}},
-        )
+        for frame in _MID_STREAM_FRAMES:
+            yield frame
         raise httpx.ReadTimeout("Timeout on reading data from socket")
 
     mock.aiter_bytes = _aiter_bytes
@@ -747,6 +766,504 @@ async def test_chunk_processor_logs_failure_not_success_on_mid_stream_exception(
     assert failure_payload["prompt_tokens"] == 52
     assert failure_payload["response_cost"] > 0
     assert isinstance(recorder.failure_kwargs[0]["exception"], httpx.ReadTimeout)
+
+
+def _recorded_logging_obj(call_id):
+    recorder = _EventRecorder()
+    logging_obj = LiteLLMLoggingObj(
+        model="claude-sonnet-5",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime.now(),
+        litellm_call_id=call_id,
+        function_id=call_id,
+        dynamic_async_success_callbacks=[recorder],
+        dynamic_async_failure_callbacks=[recorder],
+    )
+    return logging_obj, recorder
+
+
+async def _failure_rows(recorder):
+    for _ in range(300):
+        if recorder.failure_kwargs:
+            break
+        await asyncio.sleep(0.01)
+    payloads = [kwargs["standard_logging_object"] for kwargs in recorder.failure_kwargs]
+    fields = ("status", "prompt_tokens", "completion_tokens", "total_tokens", "response_cost")
+    return [(*(payload[field] for field in fields), payload["metadata"]["usage_source"]) for payload in payloads]
+
+
+@pytest.mark.asyncio
+async def test_failure_logging_called_with_v1_106_3_arguments_writes_the_relay_paths_row():
+    """A caller written for v1.106.3 hands schedule_stream_failure_logging the bytes it relayed and no word on whether
+    they reached the client. Its stream still writes one failure row, the same row the proxy's own relay path writes
+    when the same bytes reach the client and the upstream then breaks"""
+    request_body = {"model": "claude-sonnet-5", "stream": True}
+    relayed_obj, relayed_recorder = _recorded_logging_obj("relay-path")
+    with pytest.raises(httpx.ReadTimeout):
+        async for _ in PassThroughStreamingHandler.chunk_processor(
+            response=_anthropic_stream_that_times_out_mid_stream(),
+            request_body=request_body,
+            litellm_logging_obj=relayed_obj,
+            endpoint_type=EndpointType.ANTHROPIC,
+            start_time=datetime.now(),
+            passthrough_success_handler_obj=MagicMock(),
+            url_route="/v1/messages",
+        ):
+            pass
+    caller_obj, caller_recorder = _recorded_logging_obj("v1-106-3-caller")
+
+    await PassThroughStreamingHandler.schedule_stream_failure_logging(
+        litellm_logging_obj=caller_obj,
+        endpoint_type=EndpointType.ANTHROPIC,
+        request_body=request_body,
+        raw_bytes=list(_MID_STREAM_FRAMES),
+        exception=httpx.RemoteProtocolError("peer closed connection without sending complete message body"),
+    )
+
+    caller_rows = await _failure_rows(caller_recorder)
+    assert caller_rows == await _failure_rows(relayed_recorder)
+    assert [(row[0], row[1]) for row in caller_rows] == [("failure", 52)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("lifetime", "rate_field"),
+    [
+        pytest.param("ephemeral_5m_input_tokens", "cache_creation_input_token_cost", id="five-minute"),
+        pytest.param("ephemeral_1h_input_tokens", "cache_creation_input_token_cost_above_1hr", id="one-hour"),
+    ],
+)
+async def test_failure_logging_bills_the_nested_cache_writes_message_start_reported(lifetime: str, rate_field: str):
+    """
+    A Messages stream that relayed a reply and then failed, after a message_start reporting no input and only 779 cache
+    writes in its nested breakdown, writes a failure row that bills the 779 once at their own rate, its counted prompt
+    floored at them, since the provider charged them
+    """
+    start = _message_start({"input_tokens": None, "output_tokens": None, "cache_creation": {lifetime: 779}})
+
+    rows = await _cut_messages_rows((start, *_text_block("Once upon a time")))
+
+    reply = litellm.token_counter(model=_CUT_MODEL, text="Once upon a time", count_response_tokens=True)
+    rates = litellm.model_cost[_CUT_MODEL]
+    assert [row[:4] for row in rows] == [("failure", 779, reply, 779 + reply)]
+    assert rows[0][4] == pytest.approx(779 * rates[rate_field] + reply * rates["output_cost_per_token"])
+
+
+_CUT_MODEL = "claude-sonnet-5"
+
+
+def _message_start(usage: dict | None) -> bytes:
+    message = {"id": "msg_cut", "type": "message", "role": "assistant", "model": _CUT_MODEL, "content": []}
+    return _anthropic_sse("message_start", {"type": "message_start", "message": {**message, "usage": usage}})
+
+
+def _block(index: int, block: dict, *deltas: dict) -> tuple[bytes, ...]:
+    """A content block's start and the deltas it relayed, with no content_block_stop: the stream is cut inside it"""
+    start = _anthropic_sse(
+        "content_block_start", {"type": "content_block_start", "index": index, "content_block": block}
+    )
+    return (
+        start,
+        *(
+            _anthropic_sse("content_block_delta", {"type": "content_block_delta", "index": index, "delta": delta})
+            for delta in deltas
+        ),
+    )
+
+
+def _text_block(text: str, index: int = 0) -> tuple[bytes, ...]:
+    return _block(index, {"type": "text", "text": ""}, {"type": "text_delta", "text": text})
+
+
+def _message_delta(output_tokens: int) -> bytes:
+    return _anthropic_sse(
+        "message_delta",
+        {"type": "message_delta", "delta": {"stop_reason": None}, "usage": {"output_tokens": output_tokens}},
+    )
+
+
+async def _cut_messages_recorder(frames: tuple[bytes, ...]) -> _EventRecorder:
+    """The recorder of a /v1/messages stream that relayed `frames` to the client and then broke"""
+    logging_obj, recorder = _recorded_logging_obj("cut-messages")
+    await PassThroughStreamingHandler.schedule_stream_failure_logging(
+        litellm_logging_obj=logging_obj,
+        endpoint_type=EndpointType.ANTHROPIC,
+        request_body={"model": _CUT_MODEL, "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+        raw_bytes=list(frames),
+        exception=httpx.RemoteProtocolError("peer closed connection without sending complete message body"),
+    )
+    return recorder
+
+
+async def _cut_messages_rows(frames: tuple[bytes, ...]) -> list:
+    """The failure rows of a /v1/messages stream that relayed `frames` to the client and then broke"""
+    return await _failure_rows(await _cut_messages_recorder(frames))
+
+
+def _relayed_output_count(frames: tuple[bytes, ...]) -> int:
+    """
+    Every output token the frames relay, as the ruled formula counts it on the pass-through's own assembly: v1.106.3's
+    interrupted-stream count of the text and each tool call's JSON, plus the relayed thinking counted on its own
+    """
+    from litellm.litellm_core_utils.prompt_templates.common_utils import get_content_from_model_response
+    from litellm.proxy.pass_through_endpoints.llm_provider_handlers.anthropic_passthrough_logging_handler import (
+        AnthropicPassthroughLoggingHandler,
+    )
+
+    logging_obj, _ = _recorded_logging_obj("assembly")
+    assembled = AnthropicPassthroughLoggingHandler.build_complete_streaming_response(
+        all_chunks=list(frames), litellm_logging_obj=logging_obj, model=_CUT_MODEL
+    )
+    assert isinstance(assembled, litellm.ModelResponse)
+    thinking = assembled.choices[0].message.reasoning_content or ""
+    output = get_content_from_model_response(assembled)
+    assert thinking and output
+    return sum(
+        litellm.token_counter(model=_CUT_MODEL, text=text, count_response_tokens=True) for text in (output, thinking)
+    )
+
+
+_THINKING_TEXT_AND_TOOL = (
+    *_block(0, {"type": "thinking", "thinking": ""}, {"type": "thinking_delta", "thinking": "The user wants weather"}),
+    *_text_block("Let me look that up for you.", index=1),
+    *_block(
+        2,
+        {"type": "tool_use", "id": "toolu_cut", "name": "get_weather", "input": {}},
+        {"type": "input_json_delta", "partial_json": '{"city": "Par'},
+    ),
+)
+
+
+@pytest.mark.asyncio
+async def test_failure_logging_bills_every_output_token_a_cut_relayed():
+    """
+    A Messages stream cut inside a tool call, after it relayed a thinking block and text, and before any message_delta,
+    bills every output token it relayed, the thinking, the text and the tool call's input, by the ruled formula on the
+    pass-through's own assembly, not the text alone
+    """
+    frames = (_message_start({"input_tokens": 52, "output_tokens": 1}), *_THINKING_TEXT_AND_TOOL)
+
+    rows = await _cut_messages_rows(frames)
+
+    output = _relayed_output_count(frames)
+    text_only = litellm.token_counter(model=_CUT_MODEL, text="Let me look that up for you.", count_response_tokens=True)
+    rates = litellm.model_cost[_CUT_MODEL]
+    assert output > text_only
+    assert [row[:4] for row in rows] == [("failure", 52, output, 52 + output)]
+    assert rows[0][4] == pytest.approx(52 * rates["input_cost_per_token"] + output * rates["output_cost_per_token"])
+    assert rows[0][5] == "estimated"
+
+
+@pytest.mark.asyncio
+async def test_failure_logging_keeps_the_input_a_message_start_reported_beside_nested_cache_writes():
+    """
+    A cut whose message_start reported its input beside nested cache writes stores the prompt as v1.106.3 reads it,
+    input_tokens with no writes added, so the field means the same on every route, and still bills the writes once at
+    their rate
+    """
+    start = _message_start(
+        {
+            "input_tokens": 572,
+            "output_tokens": 0,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": None,
+            "cache_creation": {"ephemeral_5m_input_tokens": 1985, "ephemeral_1h_input_tokens": 0},
+        }
+    )
+    frames = (start, *_THINKING_TEXT_AND_TOOL)
+
+    rows = await _cut_messages_rows(frames)
+
+    output = _relayed_output_count(frames)
+    rates = litellm.model_cost[_CUT_MODEL]
+    assert [row[:4] for row in rows] == [("failure", 572, output, 572 + output)]
+    assert rows[0][4] == pytest.approx(
+        572 * rates["input_cost_per_token"]
+        + 1985 * rates["cache_creation_input_token_cost"]
+        + output * rates["output_cost_per_token"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_failure_logging_bills_the_highest_output_a_message_delta_reported():
+    """A cut whose message_delta events reported 1110 and then 0 bills 1110: a later lower count withdraws nothing"""
+    frames = (
+        _message_start({"input_tokens": 52, "output_tokens": 1}),
+        *_text_block("Hi"),
+        _message_delta(1110),
+        _message_delta(0),
+    )
+
+    rows = await _cut_messages_rows(frames)
+
+    rates = litellm.model_cost[_CUT_MODEL]
+    assert [row[:4] for row in rows] == [("failure", 52, 1110, 1162)]
+    assert rows[0][4] == pytest.approx(52 * rates["input_cost_per_token"] + 1110 * rates["output_cost_per_token"])
+    assert rows[0][5] == "provider"
+
+
+@pytest.mark.asyncio
+async def test_failure_logging_counts_a_text_only_cut_from_its_text():
+    """A cut that relayed only text counts its output from that text, as before"""
+    rows = await _cut_messages_rows((_message_start({"input_tokens": 52, "output_tokens": 1}), *_text_block("partial")))
+
+    reply = litellm.token_counter(model=_CUT_MODEL, text="partial", count_response_tokens=True)
+    assert [(*row[:4], row[5]) for row in rows] == [("failure", 52, reply, 52 + reply, "estimated")]
+
+
+@pytest.mark.asyncio
+async def test_failure_logging_counts_the_relayed_content_in_event_order_where_the_assembly_reads_none():
+    """
+    A served cut whose message_start carried no usage leaves the pass-through's assembly nothing to read, so its output
+    is counted over the relayed thinking, text and tool input strings in the order they arrived
+    """
+    rows = await _cut_messages_rows((_message_start(None), *_THINKING_TEXT_AND_TOOL))
+
+    relayed = "The user wants weather" + "Let me look that up for you." + '{"city": "Par'
+    output = litellm.token_counter(model=_CUT_MODEL, text=relayed, count_response_tokens=True)
+    assert [row[2] for row in rows] == [output]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("start_usage", "tail", "row"),
+    [
+        pytest.param(
+            {"input_tokens": 10, "output_tokens": 1},
+            _block(0, {"type": "text", "text": ""}),
+            (10, 1, 11),
+            id="empty-block-start",
+        ),
+        pytest.param(
+            {"input_tokens": 3291, "output_tokens": 3},
+            _block(0, {"type": "text", "text": ""}, {"type": "compaction_delta", "content": None}),
+            (3291, 3, 3294),
+            id="delta-without-content",
+        ),
+        pytest.param(
+            {"input_tokens": None, "output_tokens": None, "cache_creation": {"ephemeral_5m_input_tokens": 779}},
+            (),
+            (0, 0, 0),
+            id="nested-writes-only",
+        ),
+    ],
+)
+async def test_failure_logging_keeps_v1_106_3s_row_for_a_cut_that_served_nothing(
+    start_usage: dict, tail: tuple[bytes, ...], row: tuple[int, int, int]
+):
+    """
+    A cut whose client got no content_block_delta carrying content served no answer, so its row is the one v1.106.3
+    writes, message_start's placeholder output kept and no prompt counted or floored at the writes, whose cost the
+    reading still bills
+    """
+    frames = (_message_start(start_usage), *tail)
+
+    rows = await _cut_messages_rows(frames)
+
+    rates = litellm.model_cost[_CUT_MODEL]
+    writes = 779 if "cache_creation" in start_usage else 0
+    assert [row_[1:4] for row_ in rows] == [row]
+    assert rows[0][4] == pytest.approx(
+        row[0] * rates["input_cost_per_token"]
+        + row[1] * rates["output_cost_per_token"]
+        + writes * rates["cache_creation_input_token_cost"]
+    )
+
+
+def _usage_details(usage_object: dict) -> tuple[object, ...]:
+    """The cache counts and the cached, cache-write and reasoning details a row's usage object holds"""
+    prompt = usage_object.get("prompt_tokens_details") or {}
+    completion = usage_object.get("completion_tokens_details") or {}
+    return (
+        usage_object.get("cache_read_input_tokens"),
+        usage_object.get("cache_creation_input_tokens"),
+        prompt.get("cached_tokens"),
+        prompt.get("cache_write_tokens"),
+        completion.get("reasoning_tokens"),
+    )
+
+
+_PASS_THROUGH_MODEL = "claude-haiku-4-5"
+
+
+async def _pass_through_cut_payload(frames: tuple[bytes, ...]) -> tuple[list, dict]:
+    """
+    The failure rows of a /v1/messages pass-through stream to an Anthropic deployment that relayed `frames` to the
+    client and then broke, its logging object holding the provider and the empty optional params the pass-through
+    route gives it, and the failure payload the proxy's failure row reads from that logging object once failure
+    logging is done
+    """
+    recorder = _EventRecorder()
+    logging_obj = LiteLLMLoggingObj(
+        model=_PASS_THROUGH_MODEL,
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="pass_through_endpoint",
+        start_time=datetime.now(),
+        litellm_call_id="pass-through-cut",
+        function_id="pass-through-cut",
+        dynamic_async_success_callbacks=[recorder],
+        dynamic_async_failure_callbacks=[recorder],
+    )
+    logging_obj.model_call_details["custom_llm_provider"] = "anthropic"
+    logging_obj.optional_params = {}
+    await PassThroughStreamingHandler.schedule_stream_failure_logging(
+        litellm_logging_obj=logging_obj,
+        endpoint_type=EndpointType.ANTHROPIC,
+        request_body={"model": _PASS_THROUGH_MODEL, "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+        raw_bytes=list(frames),
+        exception=httpx.RemoteProtocolError("peer closed connection without sending complete message body"),
+    )
+    rows = await _failure_rows(recorder)
+    return rows, logging_obj.model_call_details["standard_logging_object"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("start_usage", "breakdown"),
+    [
+        pytest.param(None, False, id="usage-null"),
+        pytest.param(
+            {"input_tokens": None, "output_tokens": 0, "cache_read_input_tokens": None},
+            True,
+            id="usage-reports-no-count",
+        ),
+    ],
+)
+async def test_failure_logging_keeps_v1_106_3s_usage_object_for_a_cut_that_served_nothing(
+    start_usage: dict | None, breakdown: bool
+):
+    """
+    A cut that served no answer writes v1.106.3's row, usage object included: the cache counts and the cached,
+    cache-write and reasoning details v1.106.3 read, 0 each where no event reported one, and the cost breakdown of the
+    response it costed. A message_start whose usage is null fails v1.106.3's assembly, so v1.106.3 costs the usage-only
+    reading it falls back to, which records no breakdown; one it assembles records the zero breakdown of its cost
+    """
+    rows, payload = await _pass_through_cut_payload(
+        (_message_start(start_usage), *_block(0, {"type": "text", "text": ""}))
+    )
+
+    assert [row[1:4] for row in rows] == [(0, 0, 0)]
+    assert _usage_details(payload["metadata"]["usage_object"]) == (0, 0, 0, 0, 0)
+    assert (payload.get("cost_breakdown") is not None) == breakdown
+
+
+def _anthropic_stream_that_fails_before_relaying(received_before_failing: bytes):
+    mock = MagicMock(spec=httpx.Response)
+    mock.status_code = 200
+
+    async def _aiter_bytes():
+        if received_before_failing:
+            yield received_before_failing
+        raise httpx.ReadTimeout("Timeout on reading data from socket")
+
+    mock.aiter_bytes = _aiter_bytes
+    return mock
+
+
+_HALF_A_MESSAGE_START = _anthropic_sse(
+    "message_start",
+    {
+        "type": "message_start",
+        "message": {"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-sonnet-5", "content": []},
+    },
+)[:40]
+
+
+async def _failure_payloads_after_an_unrelayed_stream(received_before_failing: bytes):
+    """The chunks the client received and the failure payloads logged for an Anthropic stream that fails"""
+    recorder = _EventRecorder()
+    logging_obj = LiteLLMLoggingObj(
+        model="claude-sonnet-5",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime.now(),
+        litellm_call_id="test-unserved-stream",
+        function_id="test-unserved-stream",
+        dynamic_async_success_callbacks=[recorder],
+        dynamic_async_failure_callbacks=[recorder],
+    )
+    received = []
+
+    async def _consume_stream():
+        async for chunk in PassThroughStreamingHandler.chunk_processor(
+            response=_anthropic_stream_that_fails_before_relaying(received_before_failing),
+            request_body={"model": "claude-sonnet-5", "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+            litellm_logging_obj=logging_obj,
+            endpoint_type=EndpointType.ANTHROPIC,
+            start_time=datetime.now(),
+            passthrough_success_handler_obj=MagicMock(),
+            url_route="/v1/messages",
+        ):
+            received.append(chunk)
+
+    with pytest.raises(httpx.ReadTimeout):
+        await _consume_stream()
+
+    for _ in range(300):
+        if recorder.failure_kwargs:
+            break
+        await asyncio.sleep(0.01)
+    return received, [kwargs["standard_logging_object"] for kwargs in recorder.failure_kwargs]
+
+
+@pytest.mark.parametrize(
+    ("received_before_failing", "cost_injection"),
+    [(b"", False), (_HALF_A_MESSAGE_START, True)],
+    ids=["no-bytes", "message-start-received-not-relayed"],
+)
+@pytest.mark.asyncio
+async def test_chunk_processor_failing_before_it_relayed_a_byte_writes_no_counted_usage(
+    monkeypatch, received_before_failing, cost_injection
+):
+    """A stream that fails before any byte reached the client served no answer, so its failure row is the one
+    v1.106.3 writes: no prompt counted and no cost, whether nothing arrived or a message_start frame arrived but,
+    still incomplete under cost injection, was never relayed."""
+    monkeypatch.setattr(litellm, "include_cost_in_streaming_usage", cost_injection)
+
+    received, payloads = await _failure_payloads_after_an_unrelayed_stream(received_before_failing)
+
+    assert received == []
+    assert len(payloads) == 1
+    assert (payloads[0]["prompt_tokens"], payloads[0]["total_tokens"], payloads[0]["response_cost"]) == (0, 0, 0)
+
+
+@pytest.mark.asyncio
+async def test_chunk_processor_failing_on_an_unrelayed_message_start_says_no_count_was_reported(monkeypatch):
+    """A stream whose half-received message_start never reached the client served no answer: its row is v1.106.3's,
+    0/0/0 at no cost, and since no event reported a count and LiteLLM counted none, it says `none`"""
+    monkeypatch.setattr(litellm, "include_cost_in_streaming_usage", True)
+
+    received, payloads = await _failure_payloads_after_an_unrelayed_stream(_HALF_A_MESSAGE_START)
+
+    assert received == []
+    rows = [(payload["prompt_tokens"], payload["completion_tokens"], payload["response_cost"]) for payload in payloads]
+    assert rows == [(0, 0, 0)]
+    assert payloads[0]["metadata"]["usage_source"] == "none", payloads[0]["metadata"]
+
+
+@pytest.mark.asyncio
+async def test_chunk_processor_failing_after_it_relayed_no_content_counts_no_prompt():
+    """
+    A stream that relayed its message_start and an empty text block to the client and then failed served no answer.
+    With no input reported and only nested cache writes, its row is v1.106.3's: no prompt counted from the request or
+    floored at the writes, as a served cut's would be, and the writes billed at their own rate
+    """
+    start = _message_start(
+        {"input_tokens": None, "output_tokens": None, "cache_creation": {"ephemeral_5m_input_tokens": 779}}
+    )
+    frames = start + b"".join(_block(0, {"type": "text", "text": ""}))
+
+    received, payloads = await _failure_payloads_after_an_unrelayed_stream(frames)
+
+    assert b"".join(received) == frames
+    rows = [(payload["prompt_tokens"], payload["completion_tokens"], payload["total_tokens"]) for payload in payloads]
+    assert rows == [(0, 0, 0)]
+    rates = litellm.model_cost[_CUT_MODEL]
+    assert payloads[0]["response_cost"] == pytest.approx(779 * rates["cache_creation_input_token_cost"])
 
 
 def _google_sse(prompt_tokens: int, completion_tokens: int, text: str) -> bytes:
@@ -1127,3 +1644,811 @@ async def test_chunk_processor_leaves_the_budget_reservation_for_the_request_end
             pass
 
     assert reservation["callback_bound"] is False
+
+
+def _anthropic_sse(event: str, payload: dict) -> bytes:
+    return f"event: {event}\ndata: {json.dumps(payload)}\n\n".encode()
+
+
+def _frame(event: str, payload: dict, line_break: bytes) -> bytes:
+    """One SSE frame whose lines and closing blank line use ``line_break`` (CRLF, LF or CR), so the last-frame
+    decision can be exercised under each SSE line ending."""
+    body: Final = b"event: " + event.encode() + line_break + b"data: " + json.dumps(payload).encode()
+    return body + line_break + line_break
+
+
+_MESSAGE_OPENING: Final = _anthropic_sse(
+    "message_start",
+    {
+        "type": "message_start",
+        "message": {
+            "id": "msg_opening",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-4-5",
+            "content": [],
+            "stop_reason": None,
+            "stop_sequence": None,
+            "usage": {"input_tokens": 10, "output_tokens": 1},
+        },
+    },
+) + _anthropic_sse("ping", {"type": "ping"})
+_CONTENT_STARTED: Final = _anthropic_sse(
+    "content_block_start",
+    {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+) + _anthropic_sse(
+    "content_block_delta",
+    {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}},
+)
+_WHOLE_MESSAGE: Final = b"".join(
+    (
+        _CONTENT_STARTED,
+        _anthropic_sse("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        _anthropic_sse(
+            "message_delta",
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                "usage": {"output_tokens": 2},
+            },
+        ),
+        _anthropic_sse("message_stop", {"type": "message_stop"}),
+    )
+)
+_REDACTED_THINKING_BLOCK: Final = _anthropic_sse(
+    "content_block_start",
+    {"type": "content_block_start", "index": 0, "content_block": {"type": "redacted_thinking", "data": "opaque"}},
+) + _anthropic_sse("content_block_stop", {"type": "content_block_stop", "index": 0})
+
+
+def _error_frame(error_type: str) -> bytes:
+    return _anthropic_sse(
+        "error", {"type": "error", "error": {"type": error_type, "message": f"the deployment answered {error_type}"}}
+    )
+
+
+_API_ERROR_FRAME: Final = _error_frame("api_error")
+
+_Heard = tuple[str, str | None, int | None]
+_Read = bytes | Exception
+_Answer = bytes | tuple[_Read, ...] | int
+
+
+class _StreamOutcomes(CustomLogger):
+    """What the logging callbacks heard: (outcome, deployment id, status) per event."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.heard: tuple[_Heard, ...] = ()
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+        self.heard = (*self.heard, ("success", kwargs["standard_logging_object"]["model_id"], None))
+
+    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+        status: Final = getattr(kwargs.get("exception"), "status_code", None)
+        self.heard = (*self.heard, ("failure", kwargs["standard_logging_object"]["model_id"], status))
+
+
+class _RequestFailures(CustomLogger):
+    """The status of each failure the proxy's request failure hook reported."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.statuses: tuple[int | None, ...] = ()
+
+    async def async_post_call_failure_hook(
+        self, request_data, original_exception, user_api_key_dict, traceback_str=None
+    ):
+        self.statuses = (*self.statuses, getattr(original_exception, "status_code", None))
+
+
+class _FailureHookStatuses:
+    """Stands in for a logging object's detached stream failure hook: the status of each failure handed to it."""
+
+    def __init__(self) -> None:
+        self.statuses: tuple[int | None, ...] = ()
+
+    async def __call__(self, error: Exception) -> None:
+        self.statuses = (*self.statuses, getattr(error, "status_code", None))
+
+
+@dataclass(frozen=True, slots=True)
+class _SpendRow:
+    model_id: str | None
+    status: str
+    error_code: object
+    error_class: object
+    spend: float
+    total_tokens: int
+
+
+class _SpendRows:
+    """Stands in for the proxy's spend writer: each row its DB logger wrote, as the spend log serializes it."""
+
+    def __init__(self) -> None:
+        self.rows: tuple[_SpendRow, ...] = ()
+
+    async def update_database(
+        self,
+        *,
+        kwargs: dict[str, object],
+        completion_response: object,
+        start_time: datetime,
+        end_time: datetime,
+        **_: object,
+    ) -> None:
+        from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+
+        spend_log: Final = get_logging_payload(
+            kwargs=kwargs, response_obj=completion_response, start_time=start_time, end_time=end_time
+        )
+        error_information: Final = json.loads(spend_log["metadata"]).get("error_information") or {}
+        row: Final = _SpendRow(
+            model_id=spend_log["model_id"],
+            status=spend_log["status"],
+            error_code=error_information.get("error_code"),
+            error_class=error_information.get("error_class"),
+            spend=round(spend_log["spend"], 12),
+            total_tokens=spend_log["total_tokens"],
+        )
+        self.rows = (*self.rows, row)
+
+
+@dataclass(frozen=True, slots=True)
+class _ProxiedCall:
+    heard: tuple[_Heard, ...]
+    reached: tuple[str, ...]
+    failures_counted: Mapping[str, int]
+    request_failures: tuple[int | None, ...]
+    rows: tuple[_SpendRow, ...]
+    delivered: bytes
+
+
+async def _reads(reads: tuple[_Read, ...]) -> AsyncIterator[bytes]:
+    for read in reads:
+        if isinstance(read, Exception):
+            raise read
+        yield read
+
+
+def _proxy_request() -> dict[str, object]:
+    """A streamed /v1/messages request as the proxy hands it to the router, with the logging object its attempts share."""
+    logging_obj, request_data = litellm.utils.function_setup(
+        original_function="anthropic_messages",
+        rules_obj=litellm.utils.Rules(),
+        start_time=datetime.now(),
+        model="claude",
+        messages=[{"role": "user", "content": "hi"}],
+        max_tokens=16,
+        stream=True,
+        litellm_call_id=str(uuid.uuid4()),
+        litellm_metadata={"user_api_key": "sk-test-stream-outcome", "user_api_key_user_id": "stream-outcome-user"},
+    )
+    request_data["litellm_logging_obj"] = logging_obj
+    return request_data
+
+
+async def _deliver_to_client(
+    stream: object, request_data: dict[str, object], proxy_logging: ProxyLogging, user: UserAPIKeyAuth
+) -> bytes:
+    """The proxy's client-facing /v1/messages generator in front of the routed stream, wired as the proxy wires it."""
+    logging_obj: Final = request_data["litellm_logging_obj"]
+    assert isinstance(logging_obj, LiteLLMLoggingObj)
+    ProxyBaseLLMRequestProcessing(request_data)._arm_detached_stream_failure_hook(
+        logging_obj=logging_obj, user_api_key_dict=user, proxy_logging_obj=proxy_logging
+    )
+    client_stream: Final = ProxyBaseLLMRequestProcessing.async_sse_data_generator(
+        response=stream, user_api_key_dict=user, request_data=request_data, proxy_logging_obj=proxy_logging
+    )
+    delivered: Final = [chunk if isinstance(chunk, bytes) else chunk.encode() async for chunk in client_stream]
+    return b"".join(delivered)
+
+
+async def _route_and_deliver(
+    router: Router, request_data: dict[str, object], proxy_logging: ProxyLogging, user: UserAPIKeyAuth
+) -> bytes:
+    """Route the request and deliver its stream; a failure the router raises goes to the proxy's request failure hook,
+    as the proxy sends it, and delivers nothing."""
+    try:
+        stream: Final = await router.aanthropic_messages(**request_data)
+    except Exception as failure:  # noqa: BLE001  # the proxy hands any routed failure to its failure hook
+        await proxy_logging.post_call_failure_hook(
+            request_data=request_data, original_exception=failure, user_api_key_dict=user
+        )
+        return b""
+    return await _deliver_to_client(stream, request_data, proxy_logging, user)
+
+
+def _anthropic_deployment(deployment: str, model_group: str, order: int | None) -> dict[str, object]:
+    return {
+        "model_name": model_group,
+        "litellm_params": {
+            "model": "anthropic/claude-sonnet-4-5",
+            "api_key": "test-key",
+            "api_base": f"http://{deployment}.anthropic.test",
+            **({"order": order} if order is not None else {}),
+        },
+        "model_info": {"id": deployment},
+    }
+
+
+async def _stream_through_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+    answers: Mapping[str, Sequence[_Answer]],
+    num_retries: int,
+    router_settings: Mapping[str, object] = MappingProxyType({}),
+    ordered: bool = False,
+    fallback_answers: Mapping[str, Sequence[_Answer]] = MappingProxyType({}),
+    extra_callbacks: Sequence[CustomLogger] = (),
+) -> _ProxiedCall:
+    """Stream one /v1/messages call through the proxy's client-facing generator and the public Router, with Anthropic
+    stood in at the HTTP transport: the n-th request a deployment gets reads answers[deployment][n] as its SSE body
+    (raising any exception among its reads), or answers with that HTTP status when it is one. ``ordered`` gives the
+    deployments the order they have in ``answers``; ``fallback_answers`` are a second model group the first falls back
+    to. ``extra_callbacks`` join the logging callbacks. The spend rows are read where the base writes them: a failure
+    an error frame marks is billed on the success path through ``proxy_logging_obj.db_spend_update_writer``, and a
+    failure the router raised is billed through the request failure hook's own writer. Returns what the logging
+    callbacks, the request failure hook and the spend writer saw, and the deployment each request reached."""
+    from litellm.llms.custom_httpx import llm_http_handler
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+    from litellm.proxy import proxy_server
+    from litellm.router_utils.router_callbacks.track_deployment_metrics import (
+        get_deployment_failures_for_current_minute,
+    )
+
+    reached: Final[list[str]] = []  # mutable-ok: the stand-in transport records each request it answers
+    all_answers: Final = MappingProxyType({**answers, **fallback_answers})
+
+    def anthropic(request: httpx.Request) -> httpx.Response:
+        deployment: Final = request.url.host.removesuffix(".anthropic.test")
+        reached.append(deployment)
+        answer: Final = all_answers[deployment][reached.count(deployment) - 1]
+        if isinstance(answer, int):
+            return httpx.Response(
+                answer,
+                headers={"retry-after": "13"},
+                json={"type": "error", "error": {"type": "rate_limit_error", "message": f"answered {answer}"}},
+                request=request,
+            )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=answer if isinstance(answer, bytes) else _reads(answer),
+            request=request,
+        )
+
+    outcomes: Final = _StreamOutcomes()
+    request_failures: Final = _RequestFailures()
+    spend_rows: Final = _SpendRows()
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [outcomes, *extra_callbacks, request_failures, _ProxyDBLogger(spend_writer=lambda: spend_rows)],
+    )
+    ProxyLogging._callback_capabilities_cache.clear()
+    monkeypatch.setattr(proxy_server.proxy_logging_obj.db_spend_update_writer, "update_database", spend_rows.update_database)
+    deployments: Final = (
+        *((deployment, "claude") for deployment in answers),
+        *((deployment, "claude-fallback") for deployment in fallback_answers),
+    )
+    router: Final = Router(
+        model_list=[
+            _anthropic_deployment(deployment, model_group, order if ordered else None)
+            for order, (deployment, model_group) in enumerate(deployments, start=1)
+        ],
+        num_retries=num_retries,
+        **({"fallbacks": [{"claude": ["claude-fallback"]}]} if fallback_answers else {}),
+        **router_settings,
+    )
+    request_data: Final = _proxy_request()
+    user: Final = UserAPIKeyAuth(api_key="sk-test-stream-outcome")
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    with patch.object(
+        llm_http_handler,
+        "get_async_httpx_client",
+        return_value=AsyncHTTPHandler(transport=httpx.MockTransport(anthropic)),
+    ):
+        delivered: Final = await _route_and_deliver(router, request_data, proxy_logging, user)
+        await GLOBAL_LOGGING_WORKER.flush()
+    return _ProxiedCall(
+        heard=outcomes.heard,
+        reached=tuple(reached),
+        failures_counted=MappingProxyType(
+            {deployment: get_deployment_failures_for_current_minute(router, deployment) for deployment in all_answers}
+        ),
+        request_failures=request_failures.statuses,
+        rows=spend_rows.rows,
+        delivered=delivered,
+    )
+
+
+def _messages_logging_obj(
+    outcomes: _StreamOutcomes,
+    call_type: str,
+    metadata: Mapping[str, object],
+    request_failure_hook: Callable[[Exception], Awaitable[None]] | None,
+    callbacks: Sequence[CustomLogger] = (),
+) -> LiteLLMLoggingObj:
+    """The logging object of an Anthropic messages stream, reporting to `outcomes` and `callbacks`, with `metadata`
+    as its call's metadata and `request_failure_hook`, when there is one, armed as the proxy arms it."""
+    call_id: Final = str(uuid.uuid4())
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="claude-sonnet-4-5",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type=call_type,
+        start_time=datetime.now(),
+        litellm_call_id=call_id,
+        function_id=call_id,
+        dynamic_async_success_callbacks=[outcomes, *callbacks],
+        dynamic_async_failure_callbacks=[outcomes, *callbacks],
+    )
+    logging_obj.update_environment_variables(
+        model="claude-sonnet-4-5",
+        user=None,
+        optional_params={},
+        litellm_params={"metadata": dict(metadata)},
+        custom_llm_provider="anthropic",
+    )
+    logging_obj.on_detached_stream_failure = request_failure_hook
+    return logging_obj
+
+def _isolate_global_callbacks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the global success callbacks a prior routed call registered out of a hand-built logging object's dispatch,
+    so only the dynamic callback on the object writes a row. ``function_setup`` registers the proxy cost callback into
+    litellm's module-level lists, and a monkeypatch of ``litellm.callbacks`` does not undo that registration."""
+    for name in ("callbacks", "success_callback", "_async_success_callback", "failure_callback", "_async_failure_callback"):
+        monkeypatch.setattr(litellm, name, [], raising=False)
+    ProxyLogging._callback_capabilities_cache.clear()
+
+
+async def _base_success_row(monkeypatch: pytest.MonkeyPatch, body: bytes) -> _SpendRow:
+    """The spend row the base's success path writes for an Anthropic pass-through stream of ``body`` with no detached
+    failure hook armed. The member never marks an unarmed stream, so this is the base's own row for the stream, the
+    row an error-ended stream is logged as today."""
+    from litellm.proxy import proxy_server
+
+    _isolate_global_callbacks(monkeypatch)
+    spend_rows: Final = _SpendRows()
+    monkeypatch.setattr(proxy_server.proxy_logging_obj.db_spend_update_writer, "update_database", spend_rows.update_database)
+    logging_obj: Final = _messages_logging_obj(
+        _StreamOutcomes(),
+        call_type="pass_through_endpoint",
+        metadata={"model_info": {"id": "hdo"}, "user_api_key": "sk-test-stream-outcome", "user_api_key_user_id": "u"},
+        request_failure_hook=None,
+        callbacks=(_ProxyDBLogger(),),
+    )
+    async for _ in PassThroughStreamingHandler.chunk_processor(
+        response=_make_streaming_response([body]),
+        request_body={"model": "claude-sonnet-4-5"},
+        litellm_logging_obj=logging_obj,
+        endpoint_type=EndpointType.ANTHROPIC,
+        start_time=datetime.now(),
+        passthrough_success_handler_obj=PassThroughEndpointLogging(),
+        url_route="/anthropic/v1/messages",
+    ):
+        pass
+    await GLOBAL_LOGGING_WORKER.flush()
+    assert len(spend_rows.rows) == 1, "the base success path writes one row for the stream"
+    return spend_rows.rows[0]
+
+
+@dataclass(slots=True)
+class _RouterStreamContextWithAbandon(RouterStreamFailureContext):
+    abandoned: bool = False
+
+
+@pytest.mark.parametrize("line_break", [b"\n", b"\r\n", b"\r"], ids=["lf", "crlf", "cr"])
+@pytest.mark.parametrize(
+    ("error_type", "status"),
+    [("api_error", 500), ("overloaded_error", 503), ("mystery_error", 500)],
+    ids=["api_error", "overloaded_error", "undocumented"],
+)
+def test_the_decision_reads_the_last_whole_error_frame_under_any_line_break(
+    line_break: bytes, error_type: str, status: int
+):
+    from litellm.proxy.common_utils.sse_keepalive import split_complete_sse_frames
+
+    opening: Final = _frame("message_start", {"type": "message_start"}, line_break)
+    error: Final = _frame("error", {"type": "error", "error": {"type": error_type, "message": "boom"}}, line_break)
+    complete_frames, _ = split_complete_sse_frames(opening + error)
+
+    assert PassThroughStreamingHandler._anthropic_error_ending(complete_frames) == (error_type, "boom", status)
+
+
+@pytest.mark.parametrize("line_break", [b"\n", b"\r\n", b"\r"], ids=["lf", "crlf", "cr"])
+def test_a_stream_that_went_past_its_error_frame_to_message_stop_has_no_error_ending(line_break: bytes):
+    from litellm.proxy.common_utils.sse_keepalive import split_complete_sse_frames
+
+    opening: Final = _frame("message_start", {"type": "message_start"}, line_break)
+    error: Final = _frame("error", {"type": "error", "error": {"type": "api_error", "message": "boom"}}, line_break)
+    stop: Final = _frame("message_stop", {"type": "message_stop"}, line_break)
+    complete_frames, _ = split_complete_sse_frames(opening + error + stop)
+
+    assert PassThroughStreamingHandler._anthropic_error_ending(complete_frames) is None
+
+
+@pytest.mark.parametrize(
+    ("line_break", "blank_line"),
+    [(b"\n", b"\r\n"), (b"\n", b"\r"), (b"\r\n", b"\r")],
+    ids=["lf-line-crlf-blank", "lf-line-cr-blank", "crlf-line-cr-blank"],
+)
+def test_a_stream_whose_frames_mix_line_endings_still_ends_on_its_last_frame(line_break: bytes, blank_line: bytes):
+    """A frame whose own line ending differs from the blank line that closes it is still a whole frame: the blank line
+    is any SSE line break followed by any other. Otherwise an error frame the stream went past reads as its ending."""
+    from litellm.proxy.common_utils.sse_keepalive import split_complete_sse_frames
+
+    error: Final = (
+        b"event: error" + line_break + b'data: {"type": "error", "error": {"type": "api_error", "message": "boom"}}'
+        + line_break + blank_line
+    )
+    stop: Final = _frame("message_stop", {"type": "message_stop"}, b"\n")
+    complete_frames, _ = split_complete_sse_frames(error + stop)
+
+    assert error in complete_frames, "the error frame is whole inside the complete frames"
+    assert PassThroughStreamingHandler._anthropic_error_ending(complete_frames) is None
+
+
+@pytest.mark.parametrize(
+    "echoed",
+    [
+        "rejected input_value='SECRET-PROMPT-TEXT'",
+        "rejected request {'messages': [{'content': 'SECRET-PROMPT-TEXT'}]}",
+        'rejected request {"messages": [{"content": "SECRET-PROMPT-TEXT"}]}',
+    ],
+    ids=["pydantic-input-value", "single-quoted-messages-key", "double-quoted-messages-key"],
+)
+def test_the_mark_redacts_an_echoed_prompt_out_of_the_frames_message(monkeypatch: pytest.MonkeyPatch, echoed: str):
+    """A provider's error message can echo the request body. The spend log must store it the way the proxy's own
+    failure writer stores one: the provider's message, as sent, through the spend-log sanitizer, which redacts the
+    echoed input when prompts are not stored in spend logs. Wrapping the message in JSON first would escape the double
+    quotes of a ``"messages"`` key and slip it past the sanitizer."""
+    from litellm.proxy.spend_tracking import spend_tracking_utils
+
+    monkeypatch.setattr(spend_tracking_utils, "should_store_prompts_and_responses_in_spend_logs", lambda: False)
+    logging_obj: Final = _messages_logging_obj(_StreamOutcomes(), "anthropic_messages", {}, None)
+    logging_obj.model_call_details["litellm_params"] = {"metadata": {"user_api_key": "sk"}}
+
+    PassThroughStreamingHandler._mark_stream_failure(logging_obj, ("invalid_request_error", echoed, 400))
+
+    error_information: Final = logging_obj.model_call_details["litellm_params"]["metadata"]["error_information"]
+    assert "SECRET-PROMPT-TEXT" not in json.dumps(error_information), "the echoed prompt is redacted"
+    assert error_information["error_code"] == "400"
+    assert error_information["error_class"] == "invalid_request_error"
+
+
+def test_an_error_frame_missing_its_closing_blank_line_is_not_a_whole_frame():
+    from litellm.proxy.common_utils.sse_keepalive import split_complete_sse_frames
+
+    complete_frames, tail = split_complete_sse_frames(_MESSAGE_OPENING + _API_ERROR_FRAME.rstrip(b"\n"))
+
+    assert _API_ERROR_FRAME.rstrip(b"\n") in tail
+    assert PassThroughStreamingHandler._anthropic_error_ending(complete_frames) is None
+
+
+@pytest.mark.parametrize("blank_line", [b"\r\n", b"\r"], ids=["lf-line-crlf-blank", "lf-line-cr-blank"])
+def test_a_final_error_frame_closed_by_a_mixed_blank_line_is_the_ending(blank_line: bytes):
+    """The stream's own last frame, closed by a blank line that mixes endings, is whole, though the shared frame split
+    leaves it in its unfinished tail; and a partial frame after an error frame leaves the error frame the last whole
+    one."""
+    opening: Final = _frame("message_start", {"type": "message_start"}, b"\n")
+    error: Final = (
+        b'event: error\ndata: {"type": "error", "error": {"type": "overloaded_error", "message": "busy"}}\n' + blank_line
+    )
+
+    assert PassThroughStreamingHandler._anthropic_error_ending(opening + error) == ("overloaded_error", "busy", 503)
+    assert PassThroughStreamingHandler._anthropic_error_ending(opening + error + b"event: mess") == (
+        "overloaded_error",
+        "busy",
+        503,
+    )
+
+
+@pytest.mark.parametrize("extra", [b"\n\n", b"\r\n\r\n"], ids=["two-lf-blank-lines", "two-crlf-blank-lines"])
+def test_an_error_frame_followed_by_extra_blank_lines_is_still_the_ending(extra: bytes):
+    """Blank lines after the frame's own closing blank line close no frame of their own, so the error frame before
+    them stays the last whole frame."""
+    opening: Final = _frame("message_start", {"type": "message_start"}, b"\n")
+    error: Final = _frame("error", {"type": "error", "error": {"type": "api_error", "message": "boom"}}, b"\n")
+
+    assert PassThroughStreamingHandler._anthropic_error_ending(opening + error + extra) == ("api_error", "boom", 500)
+
+
+@pytest.mark.parametrize("bucket_name", ["litellm_metadata", "metadata"])
+def test_the_mark_writes_the_frames_status_and_type_into_the_spend_bucket(bucket_name: str):
+    logging_obj: Final = _messages_logging_obj(_StreamOutcomes(), "anthropic_messages", {}, None)
+    logging_obj.model_call_details["litellm_params"] = {bucket_name: {"user_api_key": "sk"}}
+
+    PassThroughStreamingHandler._mark_stream_failure(logging_obj, ("overloaded_error", "boom", 503))
+
+    bucket: Final = logging_obj.model_call_details["litellm_params"][bucket_name]
+    assert bucket["status"] == "failure"
+    assert bucket["error_information"]["error_code"] == "503"
+    assert bucket["error_information"]["error_class"] == "overloaded_error"
+
+
+def test_the_mark_lands_in_the_litellm_metadata_bucket_the_spend_log_reads_first():
+    logging_obj: Final = _messages_logging_obj(_StreamOutcomes(), "anthropic_messages", {}, None)
+    logging_obj.model_call_details["litellm_params"] = {
+        "litellm_metadata": {"user_api_key": "sk"},
+        "metadata": {"user_api_key": "sk"},
+    }
+
+    PassThroughStreamingHandler._mark_stream_failure(logging_obj, ("api_error", "boom", 500))
+
+    params: Final = logging_obj.model_call_details["litellm_params"]
+    assert params["litellm_metadata"]["status"] == "failure", "the bucket get_litellm_metadata_from_kwargs reads"
+    assert "status" not in params["metadata"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("error_type", "status"), [("api_error", 500), ("overloaded_error", 503)])
+async def test_an_error_ended_stream_is_a_failure_row_billed_as_the_base_success_row(
+    monkeypatch: pytest.MonkeyPatch, error_type: str, status: int
+):
+    body: Final = _MESSAGE_OPENING + _error_frame(error_type)
+    call: Final = await _stream_through_proxy(monkeypatch, {"hdo": [body]}, num_retries=0)
+    base: Final = await _base_success_row(monkeypatch, body)
+
+    assert _error_frame(error_type) in call.delivered, "the client got the deployment's error frame"
+    assert [(row.status, row.error_code, row.error_class) for row in call.rows] == [("failure", str(status), error_type)]
+    assert (call.rows[0].spend, call.rows[0].total_tokens) == (base.spend, base.total_tokens), (
+        "billed exactly as the base's own success row for the same stream"
+    )
+    assert (base.status, base.error_code) == ("success", None), "the defect: the base logs this very stream a success"
+
+
+@pytest.mark.asyncio
+async def test_a_redacted_thinking_stream_that_ends_on_an_error_frame_is_a_failure_row(monkeypatch: pytest.MonkeyPatch):
+    body: Final = _MESSAGE_OPENING + _REDACTED_THINKING_BLOCK + _API_ERROR_FRAME
+    call: Final = await _stream_through_proxy(monkeypatch, {"hdo": [body]}, num_retries=0)
+    base: Final = await _base_success_row(monkeypatch, body)
+
+    assert [(row.status, row.error_code) for row in call.rows] == [("failure", "500")]
+    assert (call.rows[0].spend, call.rows[0].total_tokens) == (base.spend, base.total_tokens)
+
+
+@pytest.mark.asyncio
+async def test_an_error_frame_split_across_transport_reads_is_still_the_ending(monkeypatch: pytest.MonkeyPatch):
+    call: Final = await _stream_through_proxy(
+        monkeypatch, {"hdo": [(_MESSAGE_OPENING + _API_ERROR_FRAME[:24], _API_ERROR_FRAME[24:])]}, num_retries=0
+    )
+
+    assert [(row.status, row.error_code) for row in call.rows] == [("failure", "500")]
+
+
+@pytest.mark.asyncio
+async def test_an_error_frame_the_stream_went_past_to_message_stop_stays_a_success(monkeypatch: pytest.MonkeyPatch):
+    call: Final = await _stream_through_proxy(
+        monkeypatch, {"hdo": [_MESSAGE_OPENING + _API_ERROR_FRAME + _WHOLE_MESSAGE]}, num_retries=0
+    )
+
+    assert call.heard == (("success", "hdo", None),), "the stream ended on message_stop, not the error frame"
+    assert [row.status for row in call.rows] == ["success"]
+
+
+@pytest.mark.asyncio
+async def test_a_message_stop_stream_stays_a_success_with_no_failure_row(monkeypatch: pytest.MonkeyPatch):
+    call: Final = await _stream_through_proxy(monkeypatch, {"hdo": [_MESSAGE_OPENING + _WHOLE_MESSAGE]}, num_retries=0)
+
+    assert call.heard == (("success", "hdo", None),)
+    assert [row.status for row in call.rows] == ["success"]
+    assert call.request_failures == ()
+
+
+@pytest.mark.asyncio
+async def test_an_error_frame_missing_its_closing_blank_line_leaves_the_stream_a_success(monkeypatch: pytest.MonkeyPatch):
+    call: Final = await _stream_through_proxy(
+        monkeypatch, {"hdo": [_MESSAGE_OPENING + _API_ERROR_FRAME.rstrip(b"\n")]}, num_retries=0
+    )
+
+    assert call.heard == (("success", "hdo", None),), "a partial last frame leaves the opening as the last whole event"
+    assert [row.status for row in call.rows] == ["success"]
+
+
+@pytest.mark.asyncio
+async def test_an_error_ended_stream_settles_the_reservation_once_on_the_success_path(monkeypatch: pytest.MonkeyPatch):
+    from litellm.proxy import proxy_server
+
+    outcomes: Final = _StreamOutcomes()
+    hook: Final = _FailureHookStatuses()
+    reservation: Final = {"reserved_cost": 0.5, "entries": [], "finalized": False, "callback_bound": False}
+    _isolate_global_callbacks(monkeypatch)
+    spend_rows: Final = _SpendRows()
+    monkeypatch.setattr(proxy_server.proxy_logging_obj.db_spend_update_writer, "update_database", spend_rows.update_database)
+    logging_obj: Final = _messages_logging_obj(
+        outcomes,
+        call_type="pass_through_endpoint",
+        metadata={
+            "model_info": {"id": "hdo"},
+            "user_api_key": "sk-test-stream-outcome",
+            "user_api_key_user_id": "u",
+            "user_api_key_budget_reservation": reservation,
+        },
+        request_failure_hook=hook,
+        callbacks=(_ProxyDBLogger(),),
+    )
+    async for _ in PassThroughStreamingHandler.chunk_processor(
+        response=_make_streaming_response([_MESSAGE_OPENING, _API_ERROR_FRAME]),
+        request_body={"model": "claude-sonnet-4-5"},
+        litellm_logging_obj=logging_obj,
+        endpoint_type=EndpointType.ANTHROPIC,
+        start_time=datetime.now(),
+        passthrough_success_handler_obj=PassThroughEndpointLogging(),
+        url_route="/v1/messages",
+    ):
+        pass
+    await GLOBAL_LOGGING_WORKER.flush()
+
+    assert [row.status for row in spend_rows.rows] == ["failure"], "the error frame makes the request a failure"
+    assert outcomes.heard == (("success", "hdo", None),), "the per-attempt callbacks still hear the success event"
+    assert hook.statuses == (), "the request failure hook does not run, so nothing settles the reservation twice"
+    assert reservation["finalized"] is True, "the success path settled the reservation once"
+    assert reservation["callback_bound"] is True
+
+
+@pytest.mark.asyncio
+async def test_an_anthropic_pass_through_stream_that_ends_on_an_error_frame_stays_a_success(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from litellm.proxy import proxy_server
+
+    outcomes: Final = _StreamOutcomes()
+    _isolate_global_callbacks(monkeypatch)
+    spend_rows: Final = _SpendRows()
+    monkeypatch.setattr(proxy_server.proxy_logging_obj.db_spend_update_writer, "update_database", spend_rows.update_database)
+    logging_obj: Final = _messages_logging_obj(
+        outcomes,
+        call_type="pass_through_endpoint",
+        metadata={"model_info": {"id": "hdo"}, "user_api_key": "sk-test-stream-outcome", "user_api_key_user_id": "u"},
+        request_failure_hook=None,
+        callbacks=(_ProxyDBLogger(),),
+    )
+    async for _ in PassThroughStreamingHandler.chunk_processor(
+        response=_make_streaming_response([_MESSAGE_OPENING, _API_ERROR_FRAME]),
+        request_body={"model": "claude-sonnet-4-5"},
+        litellm_logging_obj=logging_obj,
+        endpoint_type=EndpointType.ANTHROPIC,
+        start_time=datetime.now(),
+        passthrough_success_handler_obj=PassThroughEndpointLogging(),
+        url_route="/anthropic/v1/messages",
+    ):
+        pass
+    await GLOBAL_LOGGING_WORKER.flush()
+
+    assert outcomes.heard == (("success", "hdo", None),), "the pass-through route logs its stream as it always did"
+    assert [row.status for row in spend_rows.rows] == ["success"], "no detached failure hook is armed, so no mark"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("abandon", "heard"),
+    [(False, (("success", "hdo", None),)), (True, ())],
+    ids=["closed-and-forwarded", "closed-and-abandoned"],
+)
+async def test_a_framed_attempt_the_router_abandoned_leaves_its_logging_to_the_router(
+    abandon: bool, heard: tuple[_Heard, ...]
+):
+    outcomes: Final = _StreamOutcomes()
+    router_context: Final = _RouterStreamContextWithAbandon(started=datetime.now())
+    relay: Final = PassThroughStreamingHandler.chunk_processor(
+        response=_make_streaming_response([_MESSAGE_OPENING, _API_ERROR_FRAME, _WHOLE_MESSAGE]),
+        request_body={"model": "claude-sonnet-4-5"},
+        litellm_logging_obj=_messages_logging_obj(
+            outcomes, "anthropic_messages", {"model_info": {"id": "hdo"}}, None
+        ),
+        endpoint_type=EndpointType.ANTHROPIC,
+        start_time=datetime.now(),
+        passthrough_success_handler_obj=MagicMock(),
+        url_route="/v1/messages",
+    )
+    bound: Final = ROUTER_STREAM_FAILURE_CONTEXT.set(router_context)
+    try:
+        assert [await anext(relay), await anext(relay)] == [_MESSAGE_OPENING, _API_ERROR_FRAME]
+    finally:
+        ROUTER_STREAM_FAILURE_CONTEXT.reset(bound)
+    router_context.abandoned = abandon
+    await relay.aclose()
+    await GLOBAL_LOGGING_WORKER.flush()
+
+    assert outcomes.heard == heard
+
+
+@pytest.mark.asyncio
+async def test_a_superseded_framed_attempt_leaves_its_logging_to_the_serving_attempt(monkeypatch: pytest.MonkeyPatch):
+    outcomes: Final = _StreamOutcomes()
+    logging_obj: Final = _messages_logging_obj(outcomes, "anthropic_messages", {"model_info": {"id": "hdo"}}, None)
+    relay: Final = PassThroughStreamingHandler.chunk_processor(
+        response=_make_streaming_response([_MESSAGE_OPENING, _API_ERROR_FRAME]),
+        request_body={"model": "claude-sonnet-4-5"},
+        litellm_logging_obj=logging_obj,
+        endpoint_type=EndpointType.ANTHROPIC,
+        start_time=datetime.now(),
+        passthrough_success_handler_obj=MagicMock(),
+        url_route="/v1/messages",
+    )
+    bound: Final = ROUTER_STREAM_FAILURE_CONTEXT.set(RouterStreamFailureContext(started=datetime.now()))
+    try:
+        assert await anext(relay) == _MESSAGE_OPENING
+        logging_obj.update_environment_variables(
+            model="claude-sonnet-4-5",
+            user=None,
+            optional_params={},
+            litellm_params={"metadata": {"model_info": {"id": "hdo-2"}}},
+            custom_llm_provider="anthropic",
+        )
+        assert [chunk async for chunk in relay] == [_API_ERROR_FRAME]
+    finally:
+        ROUTER_STREAM_FAILURE_CONTEXT.reset(bound)
+    await GLOBAL_LOGGING_WORKER.flush()
+
+    assert outcomes.heard == (), "a later attempt superseded this one, so its end-of-stream logging is the router's"
+
+
+class _SloStatuses(CustomLogger):
+    """The status on the standard logging object each success event carried, which LiteLLM's own prometheus callback
+    reads to count the request."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.statuses: tuple[object, ...] = ()
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+        standard_logging_object: Final = kwargs.get("standard_logging_object") or {}
+        self.statuses = (*self.statuses, standard_logging_object.get("status"))
+
+
+@pytest.mark.asyncio
+async def test_an_error_ended_streams_per_attempt_callbacks_hear_the_success_event(monkeypatch: pytest.MonkeyPatch):
+    # Known limit, unchanged from the base: the spend row carries the failure; the attempt's own callbacks still hear
+    # a success event. Green on f27ba3c0 and on the member head, which proves it is the base's behaviour.
+    call: Final = await _stream_through_proxy(monkeypatch, {"hdo": [_MESSAGE_OPENING + _API_ERROR_FRAME]}, num_retries=0)
+
+    assert call.heard == (("success", "hdo", None),)
+
+
+@pytest.mark.asyncio
+async def test_an_error_ended_streams_standard_logging_object_status_stays_success(monkeypatch: pytest.MonkeyPatch):
+    # Known limit, unchanged from the base: the standard logging object LiteLLM's own prometheus callback reads keeps
+    # status "success", so that callback counts the request a success. Green on f27ba3c0 and on the member head.
+    slo: Final = _SloStatuses()
+    await _stream_through_proxy(
+        monkeypatch, {"hdo": [_MESSAGE_OPENING + _API_ERROR_FRAME]}, num_retries=0, extra_callbacks=(slo,)
+    )
+
+    assert slo.statuses == ("success",)
+
+
+@pytest.mark.asyncio
+async def test_an_error_frame_after_content_adds_no_router_failure_count(monkeypatch: pytest.MonkeyPatch):
+    # Known limit, unchanged from the base: the router stops counting a stream's failures at the first content delta,
+    # so an error frame after content counts zero, and the member adds nothing. Green on f27ba3c0 and on the head.
+    call: Final = await _stream_through_proxy(
+        monkeypatch, {"hdo": [_MESSAGE_OPENING + _CONTENT_STARTED + _API_ERROR_FRAME]}, num_retries=0
+    )
+
+    assert call.failures_counted == {"hdo": 0}
+
+
+@pytest.mark.asyncio
+async def test_an_error_ended_stream_does_not_run_the_proxy_request_failure_hook(monkeypatch: pytest.MonkeyPatch):
+    # Known limit, unchanged from the base: an error-framed stream that raised nothing never reaches the proxy's
+    # request failure hook, so the hook does not run. Green on f27ba3c0 and on the member head.
+    _isolate_global_callbacks(monkeypatch)
+    hook: Final = _FailureHookStatuses()
+    logging_obj: Final = _messages_logging_obj(
+        _StreamOutcomes(), "anthropic_messages", {"model_info": {"id": "hdo"}}, hook
+    )
+    async for _ in PassThroughStreamingHandler.chunk_processor(
+        response=_make_streaming_response([_MESSAGE_OPENING, _API_ERROR_FRAME]),
+        request_body={"model": "claude-sonnet-4-5"},
+        litellm_logging_obj=logging_obj,
+        endpoint_type=EndpointType.ANTHROPIC,
+        start_time=datetime.now(),
+        passthrough_success_handler_obj=MagicMock(),
+        url_route="/v1/messages",
+    ):
+        pass
+    await GLOBAL_LOGGING_WORKER.flush()
+
+    assert hook.statuses == ()

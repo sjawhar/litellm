@@ -407,6 +407,10 @@ class AnthropicCompaction(TypedDict, total=False):
     instructions: ReadOnly[str]
 
 
+class AnthropicFallbackModel(TypedDict, total=False):
+    model: Required[ReadOnly[str]]
+
+
 class AnthropicMessagesRequestOptionalParams(TypedDict, total=False):
     max_tokens: int | None
     metadata: AnthropicMetadata | dict | None
@@ -430,6 +434,7 @@ class AnthropicMessagesRequestOptionalParams(TypedDict, total=False):
     cache_control: dict[str, Any] | None  # Automatic prompt caching
     reasoning_effort: str | None
     safeguards: ReadOnly[list[dict[str, object]] | None]
+    fallbacks: ReadOnly[Literal["default"] | Sequence[AnthropicFallbackModel] | None]
 
 
 class AnthropicMessagesRequest(AnthropicMessagesRequestOptionalParams, total=False):
@@ -554,6 +559,7 @@ class MessageDelta(TypedDict, total=False):
 
 class ServerToolUsage(TypedDict, total=False):
     web_search_requests: ReadOnly[int]
+    web_fetch_requests: ReadOnly[int]
 
 
 class UsageDelta(TypedDict, total=False):
@@ -612,7 +618,7 @@ class MessageChunk(TypedDict, total=False):
     content: list
     stop_reason: str | None
     stop_sequence: str | None
-    usage: UsageDelta
+    usage: ReadOnly[UsageDelta | None]
     safeguard_results: ReadOnly[list[dict[str, object]]]
 
 
@@ -710,8 +716,8 @@ class AnthropicResponse(LiteLLMBaseModel):
     stop_sequence: str | None
     """Which custom stop sequence was generated, if any."""
 
-    usage: AnthropicResponseUsageBlock
-    """Billing and rate-limit usage."""
+    usage: AnthropicResponseUsageBlock | None = None
+    """Billing and rate-limit usage. An Anthropic-compatible provider can leave it out or send null."""
 
 
 from .openai import ChatCompletionUsageBlock

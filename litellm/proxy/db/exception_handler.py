@@ -30,9 +30,29 @@ _CONNECTION_CAPACITY_PHRASES: Final = (
     "too many connections for database",
     "remaining connection slots are reserved",
 )
+_NOT_ACCEPTING_CONNECTIONS_SQLSTATE: Final = "57P03"
+_NOT_ACCEPTING_CONNECTIONS_PHRASES: Final = (
+    "the database system is starting up",
+    "the database system is shutting down",
+    "the database system is not yet accepting connections",
+    "the database system is not accepting connections",
+    "the database system is in recovery mode",
+)
+_SERVER_TERMINATED_SQLSTATES: Final = frozenset({"57P01", "57P02", "57P05"})
+_SERVER_TERMINATED_PHRASES: Final = (
+    "terminating connection due to administrator command",
+    "terminating connection due to immediate shutdown command",
+    "terminating connection because of unexpected sigquit signal",
+    "terminating connection because of crash of another server process",
+    "terminating connection due to idle-session timeout",
+)
+_UNREACHABLE_PRISMA_CODE: Final = "P1001"
+_UNREACHABLE_PHRASES: Final = ("can't reach database server", "cannot reach database server")
 _PRISMA_POOL_TIMEOUT_CODE: Final = "P2024"
 _LOCK_TIMEOUT_SQLSTATE: Final = "55P03"
 _LOCK_TIMEOUT_PHRASE: Final = "canceling statement due to lock timeout"
+_STATEMENT_CANCELLED_SQLSTATES: Final = frozenset(("57014", _LOCK_TIMEOUT_SQLSTATE))
+_STATEMENT_CANCELLED_PHRASE: Final = "canceling statement due to"
 
 
 def _exception_chain(e: BaseException) -> Iterator[BaseException]:
@@ -69,6 +89,22 @@ def _exception_types(*candidates: object) -> tuple[type[BaseException], ...]:
     False. Dropping the non-types lets the call fall through to the other checks.
     """
     return tuple(c for c in candidates if isinstance(c, type) and issubclass(c, BaseException))
+
+
+def _prisma_error_code(e: Exception) -> str | None:
+    import prisma.engine.errors
+
+    if isinstance(e, _exception_types(prisma.errors.DataError)):
+        code: Final[object] = getattr(e, "code", None)
+        return code if isinstance(code, str) else None
+    if not isinstance(e, _exception_types(prisma.engine.errors.EngineRequestError)):
+        return None
+    try:
+        body: Final = _DATABASE_ERROR_META.validate_json(str(e).partition(": ")[2])
+    except ValidationError:
+        return None
+    engine_code: Final = body.get("error_code")
+    return engine_code if isinstance(engine_code, str) else None
 
 
 class PrismaDBExceptionHandler:
@@ -119,6 +155,8 @@ class PrismaDBExceptionHandler:
         if isinstance(e, _exception_types(prisma.engine.errors.EngineConnectionError)):
             return True
         if PrismaDBExceptionHandler.is_database_capacity_error(e):
+            return True
+        if PrismaDBExceptionHandler.is_database_not_accepting_connections_error(e):
             return True
         return isinstance(e, ProxyException) and e.type == ProxyErrorTypes.no_db_connection
 
@@ -269,6 +307,39 @@ class PrismaDBExceptionHandler:
         return any(phrase in error_message for phrase in _CONNECTION_CAPACITY_PHRASES)
 
     @staticmethod
+    def is_database_not_accepting_connections_error(e: Exception) -> bool:
+        """True iff Postgres refused the connection because it is starting up, shutting
+        down or in crash recovery (SQLSTATE 57P03). The refusal comes before any statement
+        runs, so nothing the write carried was applied."""
+        import prisma
+
+        if not isinstance(e, _exception_types(prisma.errors.PrismaError)):
+            return False
+        if PrismaDBExceptionHandler.postgres_sqlstate(e) == _NOT_ACCEPTING_CONNECTIONS_SQLSTATE:
+            return True
+        error_message: Final = str(e).lower()
+        return any(phrase in error_message for phrase in _NOT_ACCEPTING_CONNECTIONS_PHRASES)
+
+    @staticmethod
+    def is_database_lifecycle_error(e: Exception) -> bool:
+        """True iff Postgres failed the statement because of a server lifecycle event:
+        a refused connection during startup, shutdown or recovery (57P03), or a session
+        the server terminated (57P01, 57P02, 57P05). The server comes back on its own,
+        so the rows are not at fault. A terminated session may have committed before it
+        was cut, so only ``is_database_not_accepting_connections_error`` proves a
+        non-idempotent write never applied."""
+        import prisma
+
+        if PrismaDBExceptionHandler.is_database_not_accepting_connections_error(e):
+            return True
+        if not isinstance(e, _exception_types(prisma.errors.PrismaError)):
+            return False
+        if PrismaDBExceptionHandler.postgres_sqlstate(e) in _SERVER_TERMINATED_SQLSTATES:
+            return True
+        error_message: Final = str(e).lower()
+        return any(phrase in error_message for phrase in _SERVER_TERMINATED_PHRASES)
+
+    @staticmethod
     def is_lock_timeout_error(e: Exception) -> bool:
         """True iff Postgres cancelled a statement for exceeding ``lock_timeout``
         (SQLSTATE 55P03). The statement never acquired its lock, so it never
@@ -282,6 +353,18 @@ class PrismaDBExceptionHandler:
         if PrismaDBExceptionHandler.postgres_sqlstate(e) == _LOCK_TIMEOUT_SQLSTATE:
             return True
         return _LOCK_TIMEOUT_PHRASE in str(e).lower()
+
+    @staticmethod
+    def is_statement_cancelled_error(e: Exception) -> bool:
+        """True iff Postgres cancelled the statement: SQLSTATE 57014 (``statement_timeout`` or a cancel request) or
+        55P03 (``lock_timeout``). The database received the statement and answered, so it is up, whatever its load."""
+        import prisma
+
+        if not isinstance(e, _exception_types(prisma.errors.PrismaError)):
+            return False
+        if PrismaDBExceptionHandler.postgres_sqlstate(e) in _STATEMENT_CANCELLED_SQLSTATES:
+            return True
+        return _STATEMENT_CANCELLED_PHRASE in str(e).lower()
 
     @staticmethod
     def postgres_sqlstate(e: Exception) -> str | None:
@@ -373,6 +456,8 @@ class PrismaDBExceptionHandler:
         if PrismaDBExceptionHandler.is_database_transport_error(e):
             return True
         if PrismaDBExceptionHandler.is_database_capacity_error(e):
+            return True
+        if PrismaDBExceptionHandler.is_database_lifecycle_error(e):
             return True
         if PrismaDBExceptionHandler.is_prisma_engine_internal_error(e):
             return True
@@ -468,6 +553,25 @@ class PrismaDBExceptionHandler:
         return PrismaDBExceptionHandler.find_database_service_unavailable_error_in_chain(e) is not None
 
     @staticmethod
+    def is_database_unreachable_error(e: BaseException) -> bool:
+        """True when the database client could not reach the database at all: a connection, timeout or transport
+        failure, a connection the server turned away for lack of capacity (Postgres 53300, a pool timeout), or
+        prisma's engine crashing on the malformed reply of a torn-down connection, anywhere in the ``__cause__`` /
+        ``__context__`` chain. A query the database answered, whatever it answered, is not unreachable, and
+        neither is a query engine that will not come back by itself. A statement the database cancelled anywhere in
+        the chain means it was reached, even under a reconnect or lookup deadline that timed out on top of it."""
+        chain: Final = tuple(link for link in _exception_chain(e) if isinstance(link, Exception))
+        if any(map(PrismaDBExceptionHandler.is_statement_cancelled_error, chain)):
+            return False
+        return any(
+            PrismaDBExceptionHandler.is_database_connection_error(link)
+            or PrismaDBExceptionHandler.is_database_transport_error(link)
+            or PrismaDBExceptionHandler.is_prisma_engine_internal_error(link)
+            or isinstance(link, (ConnectionError, TimeoutError))
+            for link in chain
+        )
+
+    @staticmethod
     def handle_db_exception(e: Exception):
         """
         Primary handler for `allow_requests_on_db_unavailable` flag. Decides whether to raise a DB Exception or not based on the flag.
@@ -482,6 +586,19 @@ class PrismaDBExceptionHandler:
         ):
             return
         raise e
+
+
+class LastGoodEntryMissing(ProxyException):
+    """The database is unreachable and no last good entry is kept for an object whose limits the request is checked
+    against, so the request is refused rather than checked as if that object limited nothing. It answers 503 like an
+    unreachable database, but it is a refusal: ``allow_requests_on_db_unavailable`` never turns it into the fallback
+    identity."""
+
+    def __init__(self, error: Exception) -> None:
+        unavailable: Final = PrismaDBExceptionHandler.service_unavailable_proxy_exception(error)
+        super().__init__(
+            message=unavailable.message, type=unavailable.type, param=unavailable.param, code=unavailable.code
+        )
 
 
 # Default fallback timeouts when neither the caller nor the prisma_client
@@ -637,3 +754,18 @@ async def call_with_db_reconnect_retry(
         # propagate — repeated reconnect-loops are the watchdog's job, not
         # this helper's.
         return await coro_factory()
+
+
+def db_write_never_sent(e: Exception) -> bool:
+    """Whether the database could not take the write at all, because it was unreachable (P1001),
+    refusing connections (57P03) or full (53300, P2024), so even a non-idempotent write can be sent again."""
+    if PrismaDBExceptionHandler.is_database_not_accepting_connections_error(e):
+        return True
+    if PrismaDBExceptionHandler.is_database_capacity_error(e):
+        return True
+    if _prisma_error_code(e) == _UNREACHABLE_PRISMA_CODE:
+        return True
+    if not PrismaDBExceptionHandler.is_prisma_error(e):
+        return False
+    error_message: Final = str(e).lower()
+    return any(phrase in error_message for phrase in _UNREACHABLE_PHRASES)

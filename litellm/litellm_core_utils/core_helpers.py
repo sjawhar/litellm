@@ -1,14 +1,18 @@
 # What is this?
 ## Helper utilities
+import contextvars
 import copy
+import datetime
 import logging
 import re
-from collections.abc import Collection, Iterable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast, runtime_checkable
 
 import httpx
 from pydantic import TypeAdapter, ValidationError
+from typing_extensions import TypeIs  # noqa: TID251  # TypeIs reaches typing only on 3.13
 
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.llm_response_utils.get_headers import get_provider_request_id
@@ -333,6 +337,15 @@ def get_metadata_variable_name_from_kwargs(
     return "litellm_metadata" if "litellm_metadata" in kwargs else "metadata"
 
 
+_OBJECT_LIST_ADAPTER: Final = TypeAdapter(list[object])
+
+
+def string_tags(tags: object) -> tuple[str, ...]:
+    if not isinstance(tags, list):
+        return ()
+    return tuple(tag for tag in _OBJECT_LIST_ADAPTER.validate_python(tags) if isinstance(tag, str))
+
+
 def max_retries_per_request_hit(kwargs: Mapping[str, object], num_retries_per_request: int | None) -> bool:
     if num_retries_per_request is None:
         return False
@@ -367,6 +380,65 @@ def proxy_stamped_used_client_oauth_token(metadata: object, litellm_params: Mapp
     if isinstance(litellm_metadata, Mapping) and "used_client_oauth_token" in litellm_metadata:
         return litellm_metadata["used_client_oauth_token"]
     return metadata.get("used_client_oauth_token") if isinstance(metadata, Mapping) else None
+
+
+@dataclass(slots=True)
+class RouterStreamFailureContext:
+    """One routed stream's failure state. The Router that opened the stream builds it; a reporter inside the stream's
+    reads hands the stream's own failure to ``report`` once, unless the stream has ``committed`` past the point where
+    the Router counts its failures or is no longer ``active``."""
+
+    started: datetime.datetime
+    report: Callable[[Exception, bytes | None], Awaitable[bool]] | None = None
+    committed: Callable[[Sequence[bytes]], bool] | None = None
+    active: bool = True
+    reported: bool = False
+    ended: datetime.datetime | None = None
+
+
+# The attempt-scoped failure context of the routed stream whose read is running. The Router binds it to each read
+# of the stream it wraps -- set just before the source's next item is awaited, reset just after -- so a reporter
+# inside that read, or a task spawned from it (which copies the context), sees this stream's context and no other's.
+# A shared request Logging object can carry several streams at once; binding to the read instead of the logger keeps
+# one stream from reporting through another's context, and a stream that is not being read exposes none.
+ROUTER_STREAM_FAILURE_CONTEXT: Final[contextvars.ContextVar[RouterStreamFailureContext | None]] = (
+    contextvars.ContextVar("litellm_router_stream_failure_context", default=None)
+)
+
+
+def active_router_stream_failure_context() -> RouterStreamFailureContext | None:
+    """The failure context of the routed stream being read here, if that stream still wants its failures."""
+    context: Final = ROUTER_STREAM_FAILURE_CONTEXT.get()
+    return context if context is not None and context.active else None
+
+
+async def report_router_stream_failure(
+    exception: Exception,
+    raw_chunks: Sequence[bytes] | None = None,
+    frame: bytes | None = None,
+    context: RouterStreamFailureContext | None = None,
+) -> bool:
+    """Hand a routed stream's own failure to the Router that opened it, once.
+
+    ``context`` is the stream's failure context as captured when the failure happened, for a reporter that runs
+    later in a spawned task; by default it is the context of the stream being read here.
+    """
+    stream_context: Final = context if context is not None else active_router_stream_failure_context()
+    if stream_context is None or stream_context.report is None:
+        return False
+    if raw_chunks is not None and stream_context.committed is not None and stream_context.committed(raw_chunks):
+        return False
+    if stream_context.ended is None:
+        stream_context.ended = datetime.datetime.now()  # noqa: DTZ005  # matches logging timestamps
+    try:
+        reported: Final = await stream_context.report(exception, frame)
+    except Exception as report_error:  # noqa: BLE001  # stream logging must preserve the provider failure
+        verbose_logger.exception("Could not report routed stream failure: %s", report_error)
+        return False
+    if reported:
+        setattr(exception, "_litellm_router_stream_failure", True)  # noqa: B010  # the router already reported this failure
+        setattr(exception, "_litellm_attempt_end_time", stream_context.ended)  # noqa: B010  # freeze the provider failure time
+    return reported
 
 
 def get_litellm_metadata_from_kwargs(kwargs: dict):
@@ -840,3 +912,103 @@ def get_provider_response_headers_from_hidden_params(response: object) -> Mappin
         return _PROVIDER_HEADERS_ADAPTER.validate_python(validated.get("headers"))
     except ValidationError:
         return None
+
+
+# The proxy stamps the caller's identity into a call's metadata under this prefix, and strips it from a request's own
+IDENTITY_METADATA_KEY_PREFIX: Final = "user_api_key_"
+# The call params the proxy fills with its own keys beside the caller's: the metadata buckets, and stream_options, where
+# it sets include_usage to track the stream's spend
+_CALL_MERGED_PARAMS: Final = ("metadata", "litellm_metadata", "stream_options")
+# The timeouts a call may set for itself; the proxy marks a request with the names of those its caller set
+# (client_side_timeout), so the Router's cooldown reads a 408 under them as the caller's timeout, not the deployment's
+# health
+_CALLER_TIMEOUT_PARAMS: Final = ("timeout", "request_timeout", "stream_timeout")
+
+
+def is_object_mapping(value: object) -> TypeIs[Mapping[object, object]]:  # guard-ok: isinstance cannot type the keys
+    return isinstance(value, Mapping)
+
+
+def is_object_dict(
+    value: object,
+) -> TypeIs[dict[object, object]]:  # guard-ok: isinstance cannot type the keys  # mutable-ok: a body's own dict
+    return isinstance(value, dict)
+
+
+def is_object_tuple(value: object) -> TypeIs[tuple[object, ...]]:  # guard-ok: isinstance cannot type the items
+    return isinstance(value, tuple)
+
+
+def is_object_list(
+    value: object,
+) -> TypeIs[list[object]]:  # guard-ok: isinstance cannot type the items  # mutable-ok: the caller's own list
+    return isinstance(value, list)
+
+
+def is_object_sequence(
+    value: object,
+) -> TypeIs[Sequence[object]]:  # guard-ok: a list or a tuple, the sequences a JSON value or a call's kwargs hold
+    return isinstance(value, (list, tuple))
+
+
+def fallback_target_params_over_call(
+    call_kwargs: Mapping[str, object], target: Mapping[str, object]
+) -> Mapping[str, object]:
+    """
+    The params a fallback target lays over the call, for every reader that merges one: the Router's hop and
+    litellm.acompletion's own fallback loop. Its ``metadata``, ``litellm_metadata`` and ``stream_options`` only add keys
+    to the call's: a key the call holds keeps the call's value, and no ``user_api_key_*`` identity key comes from the
+    target, so every reader of the hop's metadata, whichever bucket it reads first, finds the identity the call was
+    stamped with, and the hop's stream reports the usage the proxy asked for. A target that sets a timeout of its own,
+    null included, decides the hop's ``client_side_timeout`` (_caller_timeouts_in_effect).
+    """
+    merged: Final = {
+        name: _merged_bucket(call_kwargs.get(name), target[name]) for name in _CALL_MERGED_PARAMS if name in target
+    }
+    touched: Final = tuple(name for name in _CALLER_TIMEOUT_PARAMS if name in target)
+    return {
+        **{name: value for name, value in target.items() if name not in merged},
+        # A bucket the call holds as something other than a mapping stays the call's
+        **{name: bucket for name, bucket in merged.items() if bucket is not None},
+        **({"client_side_timeout": _caller_timeouts_in_effect(call_kwargs, target, touched)} if touched else {}),
+    }
+
+
+def _merged_bucket(held: object, added: object) -> Mapping[object, object] | None:
+    """A target's bucket under the call's: the call's keys win, and no identity key comes from the target"""
+    if held is not None and not is_object_mapping(held):
+        return None
+    return {
+        **{
+            key: value
+            for key, value in (added.items() if is_object_mapping(added) else ())
+            if not (isinstance(key, str) and key.startswith(IDENTITY_METADATA_KEY_PREFIX))
+        },
+        **(held or {}),
+    }
+
+
+def _caller_timeouts_in_effect(
+    call_kwargs: Mapping[str, object], target: Mapping[str, object], touched: tuple[str, ...]
+) -> tuple[str, ...]:
+    """
+    The names of the hop's timeouts the caller set, as the proxy records them for a request: the target's own
+    non-null ones, and those the call's mark names that the target leaves and the call still holds. A null sets none,
+    and a timeout the administrator set is in no mark, so a hop whose only timeout left is the deployment's or the
+    administrator's is unmarked and its 408 counts for the Router's cooldown.
+    """
+    marked: Final = call_kwargs.get("client_side_timeout")
+    kept: Final = tuple(
+        name
+        for name in (marked if is_object_tuple(marked) else ())
+        if isinstance(name, str) and name not in touched and call_kwargs.get(name) is not None
+    )
+    return (*kept, *(name for name in touched if target[name] is not None))
+
+
+def caller_timeouts_left(marked: object, replaced: str) -> tuple[object, ...]:
+    """
+    The caller's timeouts a request's mark names, once a timeout the administrator set replaced ``replaced``: every
+    member of the mark but that name, as the setup recorded it
+    """
+    return tuple(name for name in (marked if is_object_tuple(marked) else ()) if name != replaced)

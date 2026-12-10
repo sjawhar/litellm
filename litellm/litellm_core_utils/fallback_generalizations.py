@@ -53,7 +53,7 @@ O(number of rules); callers must only invoke them on a cache miss.
 
 import logging
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Final
 
@@ -181,22 +181,19 @@ def _compile_rule(rule: object) -> tuple[_CompiledRule, ...]:
     )
 
 
-class _FallbackGeneralizations:
-    """Holds the raw rule list and its install-time-compiled routing and capability rules."""
+class FallbackGeneralizations:
+    """One rule list, with its routing and capability rules compiled when it is built. A reloaded catalog carries the
+    one it was fetched with, so the registrations replayed into it read its rules and no other catalog's."""
 
-    def __init__(self) -> None:
-        self.rules: list = []
-        self.routing_rules: tuple = ()
-        self.capability_rules: tuple = ()
-        self.fill_missing_rules: tuple[_CapabilityRule, ...] = ()
-
-    def set_rules(self, rules: list | None) -> None:
+    def __init__(self, rules: list | None = None) -> None:
         installed: Final = rules if isinstance(rules, list) else []
         compiled: Final = tuple(kind for rule in _resolve_legacy_extends(installed) for kind in _compile_rule(rule))
-        self.rules = installed
-        self.routing_rules = tuple(rule for rule in compiled if isinstance(rule, _RoutingRule))
-        self.capability_rules = tuple(rule for rule in compiled if isinstance(rule, _CapabilityRule))
-        self.fill_missing_rules = tuple(rule for rule in self.capability_rules if rule.fill_missing_for_providers)
+        self.rules: Final = installed
+        self.routing_rules: Final = tuple(rule for rule in compiled if isinstance(rule, _RoutingRule))
+        self.capability_rules: Final = tuple(rule for rule in compiled if isinstance(rule, _CapabilityRule))
+        self.fill_missing_rules: Final = tuple(
+            rule for rule in self.capability_rules if rule.fill_missing_for_providers
+        )
 
     def match_routing(self, model: str) -> str | None:
         if not model:
@@ -230,23 +227,48 @@ class _FallbackGeneralizations:
         return fill_missing or None
 
 
-_registry: Final = _FallbackGeneralizations()
+@dataclass(slots=True)
+class _ActiveFallbackGeneralizations:
+    """The rule list installed last, and the source ``litellm.utils`` sets so a lookup reads the rules of the pricing
+    state it is bound to, falling back to the installed list when that state carries none."""
+
+    installed: FallbackGeneralizations
+    bound: Callable[[], FallbackGeneralizations | None] | None = None
+
+
+_active_rules: Final = _ActiveFallbackGeneralizations(installed=FallbackGeneralizations())
+
+
+def install_fallback_generalizations(rules: FallbackGeneralizations) -> None:
+    """Make ``rules`` the installed rule list."""
+    _active_rules.installed = rules
+
+
+def set_bound_fallback_generalizations_source(source: Callable[[], FallbackGeneralizations | None]) -> None:
+    _active_rules.bound = source
+
+
+def _active() -> FallbackGeneralizations:
+    source: Final = _active_rules.bound
+    bound: Final = source() if source is not None else None
+    return bound if bound is not None else _active_rules.installed
 
 
 def set_fallback_generalizations(rules: list | None) -> None:
-    """Install the active rule list, compiling and classifying each rule.
+    """Install the rule list every lookup reads, compiling and classifying each rule.
 
     Legacy ``extends`` inheritance is resolved here, once, before classification;
     a legacy rule mixing ``litellm_provider`` with capability keys installs as both
-    kinds. Malformed and invalid-regex rules are warned about and skipped. Called
-    once when the model cost map is loaded (and again on any reload).
+    kinds. Malformed and invalid-regex rules are warned about and skipped. A catalog
+    that carries rules of its own uses those while it serves; this list is read for
+    every catalog that carries none.
     """
-    _registry.set_rules(rules)
+    install_fallback_generalizations(FallbackGeneralizations(rules))
 
 
 def get_fallback_generalization_rules() -> list:
     """Return the raw rule list (read-only view for callers/tests)."""
-    return _registry.rules
+    return _active().rules
 
 
 def match_routing_generalization(model: str) -> str | None:
@@ -254,7 +276,7 @@ def match_routing_generalization(model: str) -> str | None:
 
     O(number of rules). Only call this once exact lookups have missed.
     """
-    return _registry.match_routing(model)
+    return _active().match_routing(model)
 
 
 def match_capability_generalizations(model: str) -> dict | None:
@@ -263,7 +285,7 @@ def match_capability_generalizations(model: str) -> dict | None:
     Later rules override earlier ones on key conflicts. Returns ``None`` when no
     capability rule matches. O(number of rules); only call once exact lookups have missed.
     """
-    return _registry.match_capabilities(model)
+    return _active().match_capabilities(model)
 
 
 def match_fill_missing_generalizations(model: str, provider: str) -> Mapping[str, object] | None:
@@ -274,4 +296,4 @@ def match_fill_missing_generalizations(model: str, provider: str) -> Mapping[str
     when no flagged rule matches. O(number of rules); only call once exact
     lookups have matched.
     """
-    return _registry.match_fill_missing(model, provider)
+    return _active().match_fill_missing(model, provider)

@@ -7,7 +7,10 @@ from typing import Any, Final, cast
 import httpx
 
 import litellm
-from litellm.litellm_core_utils.core_helpers import map_finish_reason
+from litellm.litellm_core_utils.exception_mapping_utils import (
+    google_not_found_error,
+    private_endpoint_not_found_error,
+)
 from litellm.llms.bedrock.common_utils import ModelResponseIterator
 from litellm.llms.custom_httpx.http_handler import _DEFAULT_TTL_FOR_HTTPX_CLIENTS
 from litellm.types.llms.vertex_ai import *
@@ -55,6 +58,20 @@ class TextStreamer:
             raise StopAsyncIteration  # once we run out of data to stream, we raise this error
 
 
+def _no_prediction(model_name: str, mode: str) -> "litellm.InternalServerError":
+    return litellm.InternalServerError(
+        message=f"{model_name}: Vertex AI returned no prediction for mode '{mode}'",
+        model=model_name,
+        llm_provider="vertex_ai",
+    )
+
+
+def _raise_if_vertex_not_found(error: Exception, model: str) -> None:
+    not_found: Final = google_not_found_error(error, model, "vertex_ai")
+    if not_found is not None:
+        raise not_found from error
+
+
 def _get_client_cache_key(model: str, vertex_project: str | None, vertex_location: str | None):
     _cache_key: Final = f"{model}-{vertex_project}-{vertex_location}"
     return _cache_key
@@ -95,6 +112,14 @@ def completion(
     For Vertex AI Anthropic: `vertex_anthropic.py`
     For Gemini: `vertex_httpx.py`
     """
+    if model in litellm.vertex_language_models or model in litellm.vertex_vision_models:
+        raise litellm.NotFoundError(
+            message=f"vertex_ai/{model}: the legacy Vertex AI handler has no code for this model's mode 'vision', "
+            "so it does not call Vertex AI",
+            model=model,
+            llm_provider="vertex_ai",
+        )
+
     try:
         import vertexai
     except Exception:
@@ -117,7 +142,6 @@ def completion(
         from google.protobuf import json_format
         from google.protobuf.struct_pb2 import Value
         from vertexai.language_models import CodeGenerationModel, TextGenerationModel
-        from vertexai.preview.generative_models import GenerativeModel
         from vertexai.preview.language_models import ChatModel, CodeChatModel
 
         ## Load credentials with the correct quota project ref: https://github.com/googleapis/python-aiplatform/issues/2557#issuecomment-1709284744
@@ -176,16 +200,11 @@ def completion(
         mode = ""
 
         request_str = ""
-        response_obj: Final = None
         instances = None
         client_options: Final = {"api_endpoint": f"{vertex_location}-aiplatform.googleapis.com"}
         fake_stream = False
-        if model in litellm.vertex_language_models or model in litellm.vertex_vision_models:
-            llm_model: Any = _vertex_llm_model_object or GenerativeModel(model)
-            mode = "vision"
-            request_str += f"llm_model = GenerativeModel({model})\n"
-        elif model in litellm.vertex_chat_models:
-            llm_model = _vertex_llm_model_object or ChatModel.from_pretrained(model)
+        if model in litellm.vertex_chat_models:
+            llm_model: Any = _vertex_llm_model_object or ChatModel.from_pretrained(model)
             mode = "chat"
             request_str += f"llm_model = ChatModel.from_pretrained({model})\n"
         elif model in litellm.vertex_text_models:
@@ -225,6 +244,7 @@ def completion(
         # NOTE: async prediction and streaming under "private" mode isn't supported by aiplatform right now
         if acompletion is True:
             data: Final = {
+                **optional_params,
                 "llm_model": llm_model,
                 "mode": mode,
                 "prompt": prompt,
@@ -241,7 +261,6 @@ def completion(
                 "vertex_project": vertex_project,
                 "vertex_credentials": creds,
                 "safety_settings": safety_settings,
-                **optional_params,
             }
             if optional_params.get("stream", False) is True:
                 # async streaming
@@ -341,6 +360,9 @@ def completion(
             request_str += f"llm_model.predict(endpoint={endpoint_path}, instances={instances})\n"
             response = llm_model.predict(endpoint=endpoint_path, instances=instances).predictions
 
+            if not response or response[0] is None:
+                raise _no_prediction(f"vertex_ai/{model}", mode)
+
             completion_response = response[0]
             if isinstance(completion_response, str) and "\nOutput:\n" in completion_response:
                 completion_response = completion_response.split("\nOutput:\n", 1)[1]
@@ -365,7 +387,16 @@ def completion(
                 },
             )
             request_str += f"llm_model.predict(instances={instances})\n"
-            response = llm_model.predict(instances=instances).predictions
+            try:
+                response = llm_model.predict(instances=instances).predictions
+            except RuntimeError as e:
+                private_not_found: Final = private_endpoint_not_found_error(e, f"{model}")
+                if private_not_found is None:
+                    raise
+                raise private_not_found from e
+
+            if not response or response[0] is None:
+                raise _no_prediction(f"vertex_ai/{model}", mode)
 
             completion_response = response[0]
             if isinstance(completion_response, str) and "\nOutput:\n" in completion_response:
@@ -377,48 +408,37 @@ def completion(
         ## LOGGING
         logging_obj.post_call(input=prompt, api_key=None, original_response=completion_response)
 
+        if completion_response is None:
+            raise litellm.InternalServerError(
+                message=f"vertex_ai/{model}: the legacy Vertex AI handler produced no content for mode '{mode}'",
+                model=model,
+                llm_provider="vertex_ai",
+            )
+
         ## RESPONSE OBJECT
         if isinstance(completion_response, litellm.Message):
             model_response.choices[0].message = completion_response
-        elif len(str(completion_response)) > 0:
+        else:
             model_response.choices[0].message.content = str(completion_response)
         model_response.created = int(time.time())
         model_response.model = model
         ## CALCULATING USAGE
-        if model in litellm.vertex_language_models and response_obj is not None:
-            model_response.choices[0].finish_reason = map_finish_reason(response_obj.candidates[0].finish_reason.name)
-            usage = Usage(
-                prompt_tokens=response_obj.usage_metadata.prompt_token_count,
-                completion_tokens=response_obj.usage_metadata.candidates_token_count,
-                total_tokens=response_obj.usage_metadata.total_token_count,
-            )
-        else:
-            # init prompt tokens
-            # this block attempts to get usage from response_obj if it exists, if not it uses the litellm token counter
-            prompt_tokens, completion_tokens, _ = 0, 0, 0
-            if response_obj is not None:
-                if hasattr(response_obj, "usage_metadata") and hasattr(
-                    response_obj.usage_metadata, "prompt_token_count"
-                ):
-                    prompt_tokens = response_obj.usage_metadata.prompt_token_count
-                    completion_tokens = response_obj.usage_metadata.candidates_token_count
-            else:
-                prompt_tokens = len(encoding.encode(prompt))
-                completion_tokens = len(encoding.encode(model_response["choices"][0]["message"].get("content", "")))
-
-            usage = Usage(
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-                total_tokens=prompt_tokens + completion_tokens,
-            )
+        prompt_tokens: Final = len(encoding.encode(prompt))
+        completion_tokens: Final = len(encoding.encode(model_response["choices"][0]["message"].get("content", "")))
+        usage = Usage(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=prompt_tokens + completion_tokens,
+        )
         setattr(model_response, "usage", usage)
 
         if fake_stream is True and stream is True:
             return ModelResponseIterator(model_response)
         return model_response
     except Exception as e:
-        if isinstance(e, VertexAIError):
+        if isinstance(e, (VertexAIError, litellm.InternalServerError, litellm.NotFoundError)):
             raise e
+        _raise_if_vertex_not_found(e, f"{model}")
         raise litellm.APIConnectionError(message=str(e), llm_provider="vertex_ai", model=model)
 
 
@@ -506,6 +526,8 @@ async def async_completion(
                 instances=instances,
             )
             response = response_obj.predictions
+            if not response or response[0] is None:
+                raise _no_prediction(f"vertex_ai/{model}", mode)
             completion_response = response[0]
             if isinstance(completion_response, str) and "\nOutput:\n" in completion_response:
                 completion_response = completion_response.split("\nOutput:\n", 1)[1]
@@ -517,6 +539,8 @@ async def async_completion(
             )
 
             response = response_obj.predictions
+            if not response or response[0] is None:
+                raise _no_prediction(f"vertex_ai/{model}", mode)
             completion_response = response[0]
             if isinstance(completion_response, str) and "\nOutput:\n" in completion_response:
                 completion_response = completion_response.split("\nOutput:\n", 1)[1]
@@ -524,43 +548,45 @@ async def async_completion(
         ## LOGGING
         logging_obj.post_call(input=prompt, api_key=None, original_response=completion_response)
 
+        if completion_response is None:
+            raise litellm.InternalServerError(
+                message=f"vertex_ai/{model}: the legacy Vertex AI handler produced no content for mode '{mode}'",
+                model=model,
+                llm_provider="vertex_ai",
+            )
+
         ## RESPONSE OBJECT
         if isinstance(completion_response, litellm.Message):
             model_response.choices[0].message = completion_response
-        elif len(str(completion_response)) > 0:
+        else:
             model_response.choices[0].message.content = str(completion_response)
         model_response.created = int(time.time())
         model_response.model = model
         ## CALCULATING USAGE
-        if model in litellm.vertex_language_models and response_obj is not None:
-            model_response.choices[0].finish_reason = map_finish_reason(response_obj.candidates[0].finish_reason.name)
-            usage = Usage(
-                prompt_tokens=response_obj.usage_metadata.prompt_token_count,
-                completion_tokens=response_obj.usage_metadata.candidates_token_count,
-                total_tokens=response_obj.usage_metadata.total_token_count,
-            )
+        # init prompt tokens
+        # this block attempts to get usage from response_obj if it exists, if not it uses the litellm token counter
+        prompt_tokens, completion_tokens, _ = 0, 0, 0
+        if response_obj is not None and (
+            hasattr(response_obj, "usage_metadata") and hasattr(response_obj.usage_metadata, "prompt_token_count")
+        ):
+            prompt_tokens = response_obj.usage_metadata.prompt_token_count
+            completion_tokens = response_obj.usage_metadata.candidates_token_count
         else:
-            # init prompt tokens
-            # this block attempts to get usage from response_obj if it exists, if not it uses the litellm token counter
-            prompt_tokens, completion_tokens, _ = 0, 0, 0
-            if response_obj is not None and (
-                hasattr(response_obj, "usage_metadata") and hasattr(response_obj.usage_metadata, "prompt_token_count")
-            ):
-                prompt_tokens = response_obj.usage_metadata.prompt_token_count
-                completion_tokens = response_obj.usage_metadata.candidates_token_count
-            else:
-                prompt_tokens = len(encoding.encode(prompt))
-                completion_tokens = len(encoding.encode(model_response["choices"][0]["message"].get("content", "")))
+            prompt_tokens = len(encoding.encode(prompt))
+            completion_tokens = len(encoding.encode(model_response["choices"][0]["message"].get("content", "")))
 
-            # set usage
-            usage = Usage(
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-                total_tokens=prompt_tokens + completion_tokens,
-            )
+        # set usage
+        usage = Usage(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=prompt_tokens + completion_tokens,
+        )
         setattr(model_response, "usage", usage)
         return model_response
+    except litellm.InternalServerError:
+        raise
     except Exception as e:
+        _raise_if_vertex_not_found(e, model)
         raise VertexAIError(status_code=500, message=str(e))
 
 
@@ -639,12 +665,15 @@ async def async_streaming(
         request_str += f"llm_model = aiplatform.gapic.PredictionServiceAsyncClient(client_options={client_options}, credentials=...)\n"
         endpoint_path: Final = llm_model.endpoint_path(project=vertex_project, location=vertex_location, endpoint=model)
         request_str += f"client.predict(endpoint={endpoint_path}, instances={instances})\n"
-        response_obj = await llm_model.predict(
-            endpoint=endpoint_path,
-            instances=instances,
-        )
+        try:
+            response_obj = await llm_model.predict(endpoint=endpoint_path, instances=instances)
+        except Exception as e:
+            _raise_if_vertex_not_found(e, model)
+            raise
 
         response = response_obj.predictions
+        if not response or response[0] is None:
+            raise _no_prediction(f"vertex_ai/{model}", mode)
         completion_response = response[0]
         if isinstance(completion_response, str) and "\nOutput:\n" in completion_response:
             completion_response = completion_response.split("\nOutput:\n", 1)[1]
@@ -657,10 +686,14 @@ async def async_streaming(
         stream = optional_params.pop("stream", None)
         _ = instances[0].pop("stream", None)
         request_str += f"llm_model.predict_async(instances={instances})\n"
-        response_obj = await llm_model.predict_async(
-            instances=instances,
-        )
+        try:
+            response_obj = await llm_model.predict_async(instances=instances)
+        except Exception as e:
+            _raise_if_vertex_not_found(e, model)
+            raise
         response = response_obj.predictions
+        if not response or response[0] is None:
+            raise _no_prediction(f"vertex_ai/{model}", mode)
         completion_response = response[0]
         if isinstance(completion_response, str) and "\nOutput:\n" in completion_response:
             completion_response = completion_response.split("\nOutput:\n", 1)[1]

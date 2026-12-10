@@ -1,0 +1,631 @@
+# syntax=docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
+
+# Base images
+ARG LITELLM_BUILD_IMAGE=cgr.dev/chainguard/wolfi-base@sha256:81211e15a86ea1d5357f284482af45730c51de45eaf10ad9ce205d6bfc2df323
+ARG LITELLM_RUNTIME_IMAGE=cgr.dev/chainguard/wolfi-base@sha256:81211e15a86ea1d5357f284482af45730c51de45eaf10ad9ce205d6bfc2df323
+ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.11.7@sha256:240fb85ab0f263ef12f492d8476aa3a2e4e1e333f7d67fbdd923d00a506a516a
+# Pinned by digest like the other base images; bump explicitly on Node upgrades.
+ARG UI_BUILD_IMAGE=node:24.19-alpine3.24@sha256:d32cdf619f63fe0471182d08996dd516c6275bb5fd31ae06e55a570bd9e1ad43
+# Checksum from https://www.pgbouncer.org/downloads/ (the Wolfi repo only carries 1.24.x)
+ARG PGBOUNCER_VERSION=1.26.0
+ARG PGBOUNCER_SHA256=afd25dd61ee6775d37b40629b87ce08736b3e6955f3057bb212e410fbf21c71d
+
+# Retries of network fetches. Each RUN that fetches from the network defines
+# the same shell function, fetch, at its start, and runs each fetching command
+# as "fetch <bound> <label> <command> [args...]". The function text is the
+# same, byte for byte, in every RUN on purpose: a RUN cannot call a function
+# that another RUN defines, so each RUN carries a copy, and a change to one
+# copy must be made to all of them.
+#
+# A later change must keep two things. The waits between the attempts sum
+# to 130 s, so that the 5 attempts against a failing host span at least 120 s.
+# Each attempt runs in a process group of its own, which a watchdog stops at
+# the bound, and not under timeout: busybox timeout signals only the program
+# it starts, and next build leaves child processes running.
+#
+# Each bound comes from BuildKit's step times in five CI builds of this file in
+# November 2026: 3 times the longest healthy run of the step, rounded up to a
+# whole minute, and never under 300 s (the floor). The comment above each RUN
+# gives its measurement. The native and wheel builds have shorter bounds,
+# and their comments say why.
+
+# Every apk package is pinned, its dependency closure included, so two builds of
+# one commit install the same packages. Update a stage's pins together, so that
+# its apk add installs only packages it names.
+
+FROM $UV_IMAGE AS uvbin
+
+FROM $LITELLM_BUILD_IMAGE AS pgbouncer-builder
+ARG PGBOUNCER_VERSION
+ARG PGBOUNCER_SHA256
+USER root
+# fetch bound 300 s: the longest healthy run of this step measured 54.0 s;
+# 3 times that is under the 300 s floor.
+RUN fetch() { \
+      b=$1; l=$2; shift 2; n=1; \
+      for w in 10 20 40 60 -; do \
+        t=$(date +%s); \
+        setsid "$@" & p=$!; \
+        (sleep "$b"; kill -TERM "-$p"; sleep 5; kill -KILL "-$p") 2>/dev/null & d=$!; \
+        wait "$p"; s=$?; \
+        kill "$d" 2>/dev/null; kill -KILL "-$p" 2>/dev/null; \
+        [ "$s" -eq 0 ] && return 0; \
+        why=""; [ $(( $(date +%s) - t )) -ge "$b" ] && why=", stopped at its bound of $b s"; \
+        if [ "$w" = - ]; then echo "fetch: $l: all 5 attempts failed, the last with status $s$why" >&2; return "$s"; fi; \
+        echo "fetch: $l: attempt $n of 5 failed with status $s$why; attempt $((n + 1)) in $w s" >&2; \
+        sleep "$w"; n=$((n + 1)); \
+      done; \
+    }; \
+    fetch 300 pgbouncer-build-tools \
+      apk add --no-cache \
+        binutils=2.47-r4 \
+        build-base=1-r11 \
+        curl=8.24.0-r0 \
+        cyrus-sasl-heimdal-libs=2.1.28-r59 \
+        gcc=16.2.0-r1 \
+        gdbm=1.26-r10 \
+        glibc-2.44-dev=2.44-r8 \
+        gmp=6.3.0-r14 \
+        heimdal-libs=7.8.0-r56 \
+        isl=0.28-r7 \
+        keyutils-libs=1.6.3-r42 \
+        krb5-conf=1.0-r11 \
+        krb5-libs=1.22.4-r0 \
+        libatomic=16.2.0-r5 \
+        libbz2-1=1.0.8-r31 \
+        libcom_err=1.47.4-r6 \
+        libcurl-openssl4=8.24.0-r0 \
+        libevent=2.1.13-r4 \
+        libevent-dev=2.1.13-r4 \
+        libexpat1=2.11.0-r0 \
+        libffi=3.8.3-r0 \
+        libgomp=16.2.0-r5 \
+        libidn2=2.3.8-r13 \
+        libldap-2.7=2.7.2-r2 \
+        libnghttp2-14=1.71.0-r2 \
+        libpkgconf8=3.0.11-r1 \
+        libpsl=0.23.3-r5 \
+        libquadmath=16.2.0-r5 \
+        libstdc++=16.2.0-r5 \
+        libstdc++-dev=16.2.0-r5 \
+        libunistring=1.5-r1 \
+        libuuid=2.42.4-r4 \
+        libverto=0.3.2-r12 \
+        libxcrypt-dev=4.5.2-r6 \
+        libzstd1=1.6.0-r0 \
+        linux-headers=7.3.9-r0 \
+        lmdb=0.9.35-r4 \
+        make=4.4.1-r16 \
+        mpc=1.4.1-r4 \
+        mpdecimal=4.0.1-r7 \
+        mpfr=4.2.2-r6 \
+        ncurses=6.6.20261212-r0 \
+        ncurses-terminfo-base=6.6.20261212-r0 \
+        nghttp3=1.19.0-r1 \
+        ngtcp2=1.26.0-r1 \
+        openssf-compiler-options=20250904-r12 \
+        openssl-4.0-dev=4.0.4-r5 \
+        pkgconf=3.0.11-r1 \
+        posix-cc-wrappers=2-r11 \
+        py3-pip-wheel=26.3.1-r0 \
+        python-3.14-base=3.14.11_git20261216-r0 \
+        readline=8.3-r4 \
+        sqlite-libs=3.55.0-r0 \
+        xz=5.8.5-r0
+WORKDIR /build
+# fetch bound 300 s for the download: the longest healthy run of the whole step
+# (download, check, configure and build) measured 62.7 s; 3 times that is under
+# the 300 s floor. Only the download retries.
+RUN fetch() { \
+      b=$1; l=$2; shift 2; n=1; \
+      for w in 10 20 40 60 -; do \
+        t=$(date +%s); \
+        setsid "$@" & p=$!; \
+        (sleep "$b"; kill -TERM "-$p"; sleep 5; kill -KILL "-$p") 2>/dev/null & d=$!; \
+        wait "$p"; s=$?; \
+        kill "$d" 2>/dev/null; kill -KILL "-$p" 2>/dev/null; \
+        [ "$s" -eq 0 ] && return 0; \
+        why=""; [ $(( $(date +%s) - t )) -ge "$b" ] && why=", stopped at its bound of $b s"; \
+        if [ "$w" = - ]; then echo "fetch: $l: all 5 attempts failed, the last with status $s$why" >&2; return "$s"; fi; \
+        echo "fetch: $l: attempt $n of 5 failed with status $s$why; attempt $((n + 1)) in $w s" >&2; \
+        sleep "$w"; n=$((n + 1)); \
+      done; \
+    }; \
+    fetch 300 pgbouncer-tarball curl -fsSL -o pgbouncer.tar.gz "https://www.pgbouncer.org/downloads/files/${PGBOUNCER_VERSION}/pgbouncer-${PGBOUNCER_VERSION}.tar.gz" && \
+    echo "${PGBOUNCER_SHA256}  pgbouncer.tar.gz" | sha256sum -c - && \
+    tar xzf pgbouncer.tar.gz --strip-components=1 && \
+    ./configure --prefix=/usr/local --with-openssl=/usr && \
+    make -j"$(nproc)" pgbouncer && \
+    install -m 0755 pgbouncer /usr/local/bin/pgbouncer
+
+# Admin UI builder. Pinned to the build platform so the architecture-independent
+# Next.js static export compiles once natively even in a multi-arch build,
+# instead of once per target arch under QEMU.
+FROM --platform=$BUILDPLATFORM $UI_BUILD_IMAGE AS ui-builder
+
+ENV NEXT_TELEMETRY_DISABLED=1 \
+    npm_config_fund=false \
+    npm_config_audit=false
+
+WORKDIR /ui
+
+COPY ui/litellm-dashboard/package.json ui/litellm-dashboard/package-lock.json ./
+# fetch bound 300 s: the longest healthy run of this step measured 45.3 s;
+# 3 times that is under the 300 s floor.
+RUN --mount=type=cache,target=/root/.npm \
+    fetch() { \
+      b=$1; l=$2; shift 2; n=1; \
+      for w in 10 20 40 60 -; do \
+        t=$(date +%s); \
+        setsid "$@" & p=$!; \
+        (sleep "$b"; kill -TERM "-$p"; sleep 5; kill -KILL "-$p") 2>/dev/null & d=$!; \
+        wait "$p"; s=$?; \
+        kill "$d" 2>/dev/null; kill -KILL "-$p" 2>/dev/null; \
+        [ "$s" -eq 0 ] && return 0; \
+        why=""; [ $(( $(date +%s) - t )) -ge "$b" ] && why=", stopped at its bound of $b s"; \
+        if [ "$w" = - ]; then echo "fetch: $l: all 5 attempts failed, the last with status $s$why" >&2; return "$s"; fi; \
+        echo "fetch: $l: attempt $n of 5 failed with status $s$why; attempt $((n + 1)) in $w s" >&2; \
+        sleep "$w"; n=$((n + 1)); \
+      done; \
+    }; \
+    fetch 300 ui-npm-ci npm ci --prefer-offline
+
+COPY ui/litellm-dashboard/ ./
+# fetch bound 540 s: the longest healthy run of this step measured 175.9 s;
+# 3 times that (527.7 s), rounded up to a whole minute. Each attempt deletes
+# .next and out first, so it starts without a partial build. This step is a
+# fetch because ui/litellm-dashboard/src/app/layout.tsx imports Inter from
+# next/font/google, and Next.js downloads that font from Google Fonts at build
+# time; the wrapper can go when that import goes. Under a stalled fonts host,
+# Next.js gives up on the font fetch by itself about 50 s after it asks
+# (measured), well before the bound.
+RUN fetch() { \
+      b=$1; l=$2; shift 2; n=1; \
+      for w in 10 20 40 60 -; do \
+        t=$(date +%s); \
+        setsid "$@" & p=$!; \
+        (sleep "$b"; kill -TERM "-$p"; sleep 5; kill -KILL "-$p") 2>/dev/null & d=$!; \
+        wait "$p"; s=$?; \
+        kill "$d" 2>/dev/null; kill -KILL "-$p" 2>/dev/null; \
+        [ "$s" -eq 0 ] && return 0; \
+        why=""; [ $(( $(date +%s) - t )) -ge "$b" ] && why=", stopped at its bound of $b s"; \
+        if [ "$w" = - ]; then echo "fetch: $l: all 5 attempts failed, the last with status $s$why" >&2; return "$s"; fi; \
+        echo "fetch: $l: attempt $n of 5 failed with status $s$why; attempt $((n + 1)) in $w s" >&2; \
+        sleep "$w"; n=$((n + 1)); \
+      done; \
+    }; \
+    fetch 540 ui-build sh -c 'rm -rf .next out && npm run build'
+
+FROM $LITELLM_BUILD_IMAGE AS builder-base
+WORKDIR /app
+USER root
+
+COPY --from=uvbin /uv /usr/local/bin/uv
+COPY --from=uvbin /uvx /usr/local/bin/uvx
+
+# fetch bound 300 s: the longest healthy run of this step measured 44.3 s;
+# 3 times that is under the 300 s floor.
+RUN fetch() { \
+      b=$1; l=$2; shift 2; n=1; \
+      for w in 10 20 40 60 -; do \
+        t=$(date +%s); \
+        setsid "$@" & p=$!; \
+        (sleep "$b"; kill -TERM "-$p"; sleep 5; kill -KILL "-$p") 2>/dev/null & d=$!; \
+        wait "$p"; s=$?; \
+        kill "$d" 2>/dev/null; kill -KILL "-$p" 2>/dev/null; \
+        [ "$s" -eq 0 ] && return 0; \
+        why=""; [ $(( $(date +%s) - t )) -ge "$b" ] && why=", stopped at its bound of $b s"; \
+        if [ "$w" = - ]; then echo "fetch: $l: all 5 attempts failed, the last with status $s$why" >&2; return "$s"; fi; \
+        echo "fetch: $l: attempt $n of 5 failed with status $s$why; attempt $((n + 1)) in $w s" >&2; \
+        sleep "$w"; n=$((n + 1)); \
+      done; \
+    }; \
+    fetch 300 builder-packages \
+      apk add --no-cache \
+        alsa-lib=1.2.16.1-r6 \
+        bash=5.3-r15 \
+        binutils=2.47-r4 \
+        c-ares=1.34.9-r1 \
+        coreutils=9.12-r8 \
+        curl=8.23.0-r5 \
+        cyrus-sasl-heimdal-libs=2.1.28-r59 \
+        gcc=16.2.0-r1 \
+        gdbm=1.26-r10 \
+        glibc-2.44-dev=2.44-r8 \
+        gmp=6.3.0-r14 \
+        heimdal-libs=7.8.0-r56 \
+        icu79-data-full=79.1-r3 \
+        isl=0.28-r7 \
+        keyutils-libs=1.6.3-r42 \
+        krb5-conf=1.0-r11 \
+        krb5-libs=1.22.3-r0 \
+        libLLVM-22=22.1.8-r9 \
+        libacl1=2.4.0-r6 \
+        libatomic=16.2.0-r5 \
+        libattr1=2.6.0-r6 \
+        libbz2-1=1.0.8-r31 \
+        libcom_err=1.47.4-r6 \
+        libcurl-openssl4=8.23.0-r4 \
+        libexpat1=2.11.0-r0 \
+        libffi=3.8.2-r0 \
+        libflac=1.5.0-r3 \
+        libgomp=16.2.0-r5 \
+        libicu79=79.1-r3 \
+        libidn2=2.3.8-r13 \
+        libldap-2.6=2.6.14-r0 \
+        libnghttp2-14=1.71.0-r2 \
+        libogg=1.3.6-r5 \
+        libpcre2-8-0=10.50-r0 \
+        libpsl=0.23.3-r5 \
+        libquadmath=16.2.0-r5 \
+        libselinux=3.12.1-r0 \
+        libsepol=3.12.1-r0 \
+        libsndfile=1.2.2-r7 \
+        libstdc++=16.2.0-r5 \
+        libstdc++-dev=16.2.0-r5 \
+        libunistring=1.5-r1 \
+        libuuid=2.42.4-r4 \
+        libuv=1.53.0-r1 \
+        libverto=0.3.2-r12 \
+        libvorbis=1.3.7-r15 \
+        libxcrypt-dev=4.5.2-r6 \
+        libxml2=2.15.0-r0 \
+        libzstd1=1.6.0-r0 \
+        linux-headers=7.3.6-r0 \
+        lmdb=0.9.35-r4 \
+        mpc=1.4.1-r4 \
+        mpdecimal=4.0.1-r7 \
+        mpfr=4.2.2-r6 \
+        ncurses=6.6.20261121-r0 \
+        ncurses-terminfo-base=6.6.20261121-r0 \
+        nghttp3=1.19.0-r1 \
+        ngtcp2=1.26.0-r1 \
+        node-gyp=13.2.0-r1 \
+        nodejs-26=26.15.0-r1 \
+        npm-12=12.2.3-r5 \
+        openssf-compiler-options=20250904-r12 \
+        openssl-3.6-libcrypto=3.6.5-r7 \
+        openssl-3.6-libssl=3.6.5-r7 \
+        openssl-4.0=4.0.4-r5 \
+        opus=1.6.1-r6 \
+        posix-cc-wrappers=2-r11 \
+        py3-pip-wheel=26.3.1-r0 \
+        python-3.13=3.13.18_git20261215-r0 \
+        python-3.13-base=3.13.18_git20261215-r0 \
+        python-3.13-base-dev=3.13.18_git20261215-r0 \
+        python-3.13-dev=3.13.18_git20261215-r0 \
+        readline=8.3-r4 \
+        rust-1.100=1.100.0-r0 \
+        sqlite-libs=3.54.1-r1 \
+        xz=5.8.5-r0
+
+ENV UV_PROJECT_ENVIRONMENT=/app/.venv \
+    UV_LINK_MODE=copy \
+    UV_PYTHON_DOWNLOADS=0 \
+    PATH="/app/.venv/bin:${PATH}" \
+    LITELLM_NON_ROOT=true \
+    XDG_CACHE_HOME=/app/.cache
+
+FROM builder-base AS rust-config
+COPY pyproject.toml /tmp/pyproject.toml
+RUN python3.13 - <<'PY'
+import json
+import tomllib
+from pathlib import Path
+
+project = tomllib.loads(Path("/tmp/pyproject.toml").read_text())
+maturin = project["tool"]["maturin"].copy()
+for key in ("include", "exclude", "editable-profile"):
+    maturin.pop(key, None)
+native_project = (
+    '[project]\nname = "litellm"\nversion = "0.0.0"\n[build-system]\n'
+    + "".join(f"{key} = {json.dumps(value)}\n" for key, value in sorted(project["build-system"].items()))
+    + "[tool.maturin]\n"
+    + "".join(f"{key} = {json.dumps(value)}\n" for key, value in sorted(maturin.items()))
+)
+Path("/tmp/native-pyproject.toml").write_text(native_project)
+uv = project["tool"]["uv"]
+native_uv = (
+    "exclude-newer = " + json.dumps(uv["exclude-newer"]) + "\n[exclude-newer-package]\n"
+    + "".join(f"{json.dumps(key)} = {json.dumps(value)}\n" for key, value in sorted(uv.get("exclude-newer-package", {}).items()))
+)
+Path("/tmp/native-uv.toml").write_text(native_uv)
+PY
+
+FROM builder-base AS rust-native
+COPY --from=rust-config /tmp/native-pyproject.toml /app/pyproject.toml
+COPY --from=rust-config /tmp/native-uv.toml /app/native-uv.toml
+COPY rust-toolchain.toml /app/rust-toolchain.toml
+COPY .cargo/ /app/.cargo/
+COPY litellm-rust/ /app/litellm-rust/
+# Cargo fingerprints a package by its newest source path and mtime. Making
+# each manifest uniquely newer keeps that fingerprint stable across copies.
+RUN rm -rf /app/litellm-rust/target && \
+    find /app/litellm-rust -path /app/litellm-rust/target -prune -o -type f -exec touch -d @946684800 {} + && \
+    find /app/litellm-rust -path /app/litellm-rust/target -prune -o -type f -name Cargo.toml -exec touch -d @946684801 {} +
+# The 3000 s bound is less than three times the 1570.9 s longest healthy
+# build, so one bounded attempt fits within the 90-minute image job.
+# Cargo keeps completed target units across attempts. A stopped download can
+# leave a short .crate that every later attempt cannot unpack.
+RUN fetch() { \
+      b=$1; l=$2; shift 2; n=1; \
+      for w in 10 20 40 60 -; do \
+        t=$(date +%s); \
+        setsid "$@" & p=$!; \
+        (sleep "$b"; kill -TERM "-$p"; sleep 5; kill -KILL "-$p") 2>/dev/null & d=$!; \
+        wait "$p"; s=$?; \
+        kill "$d" 2>/dev/null; kill -KILL "-$p" 2>/dev/null; \
+        [ "$s" -eq 0 ] && return 0; \
+        why=""; [ $(( $(date +%s) - t )) -ge "$b" ] && why=", stopped at its bound of $b s"; \
+        if [ "$w" = - ]; then echo "fetch: $l: all 5 attempts failed, the last with status $s$why" >&2; return "$s"; fi; \
+        echo "fetch: $l: attempt $n of 5 failed with status $s$why; attempt $((n + 1)) in $w s" >&2; \
+        sleep "$w"; n=$((n + 1)); \
+      done; \
+    }; \
+    mkdir -p /app/litellm/rust_bridge /tmp/native-wheel && \
+    touch /app/litellm/__init__.py /app/litellm/rust_bridge/__init__.py && \
+    fetch 3000 rust-native uvx --config-file /app/native-uv.toml \
+      --exclude-newer "$(python3.13 -c 'import tomllib; print(tomllib.load(open("/app/native-uv.toml", "rb"))["exclude-newer"])')" \
+      --from "$(python3.13 -c 'import tomllib; print(tomllib.load(open("/app/pyproject.toml", "rb"))["build-system"]["requires"][0])')" \
+      maturin pep517 build-wheel -i /usr/bin/python3.13 --out /tmp/native-wheel
+
+FROM builder-base AS wheel
+
+# Copy dependency metadata first for layer caching
+COPY pyproject.toml uv.lock ./
+COPY enterprise/pyproject.toml enterprise/
+COPY litellm-proxy-extras/pyproject.toml litellm-proxy-extras/
+
+# Install third-party dependencies (cached unless pyproject.toml/uv.lock change)
+# fetch bound 360 s: the longest healthy run of this step measured 100.8 s;
+# 3 times that (302.4 s), rounded up to a whole minute. Each attempt deletes
+# /app/.venv first: an attempt stopped while uv copies wheels can leave a
+# package with its .dist-info directory but not all its files, and uv takes a
+# registry package as installed from that directory's name and version alone,
+# so the next attempt would keep it. The delete takes all of /app/.venv, so no
+# step before this one may write there; the uv cache mount at /app/.cache/uv is
+# outside it.
+RUN --mount=type=cache,target=/app/.cache/uv,id=litellm-uv-cache \
+    fetch() { \
+      b=$1; l=$2; shift 2; n=1; \
+      for w in 10 20 40 60 -; do \
+        t=$(date +%s); \
+        setsid "$@" & p=$!; \
+        (sleep "$b"; kill -TERM "-$p"; sleep 5; kill -KILL "-$p") 2>/dev/null & d=$!; \
+        wait "$p"; s=$?; \
+        kill "$d" 2>/dev/null; kill -KILL "-$p" 2>/dev/null; \
+        [ "$s" -eq 0 ] && return 0; \
+        why=""; [ $(( $(date +%s) - t )) -ge "$b" ] && why=", stopped at its bound of $b s"; \
+        if [ "$w" = - ]; then echo "fetch: $l: all 5 attempts failed, the last with status $s$why" >&2; return "$s"; fi; \
+        echo "fetch: $l: attempt $n of 5 failed with status $s$why; attempt $((n + 1)) in $w s" >&2; \
+        sleep "$w"; n=$((n + 1)); \
+      done; \
+    }; \
+    fetch 360 python-dependencies sh -c 'rm -rf /app/.venv && uv sync --frozen --no-install-project --no-install-workspace --no-default-groups --no-editable \
+    --extra proxy \
+    --extra proxy-runtime \
+    --group admin-mcp \
+    --extra extra_proxy \
+    --extra semantic-router \
+    --extra saml \
+    --extra bedrock-realtime \
+    --python python3.13'
+
+# Copy full source tree
+COPY . .
+# Replace the tree rather than overlaying it, so removed sources cannot remain
+# in the wheel build beside the native stage's cached target.
+RUN rm -rf /app/litellm-rust
+COPY --from=rust-native /app/litellm-rust/ /app/litellm-rust/
+COPY --from=rust-native /root/.cargo/ /root/.cargo/
+RUN find /app/litellm-rust -path /app/litellm-rust/target -prune -o -type f -exec touch -d @946684800 {} + && \
+    find /app/litellm-rust -path /app/litellm-rust/target -prune -o -type f -name Cargo.toml -exec touch -d @946684801 {} +
+
+# Replace the committed UI bundle with the one built from this exact source.
+# Clearing first drops the committed bundle's content-hashed chunks that COPY
+# would otherwise leave behind alongside the fresh ones.
+RUN rm -rf litellm/proxy/_experimental/out
+COPY --from=ui-builder /ui/out/. litellm/proxy/_experimental/out/
+
+# Set non-root flag for build time consistency
+ENV LITELLM_NON_ROOT=true
+
+RUN mkdir -p /var/lib/litellm/ui /var/lib/litellm/assets && \
+    cp -r /app/litellm/proxy/_experimental/out/. /var/lib/litellm/ui/ && \
+    cp /app/litellm/proxy/logo.png /var/lib/litellm/assets/logo.png && \
+    touch /var/lib/litellm/ui/.litellm_ui_ready
+
+# Cargo can rebuild when its inputs change, so the wheel build keeps the same
+# bound as the native build. uv records a local package only after its files
+# are installed, allowing an interrupted attempt to retry the installation.
+# Maturin can replace an unchanged target while staging it, so the stamp
+# excludes file identity and ctime.
+RUN --mount=type=cache,target=/app/.cache/uv,id=litellm-uv-cache \
+    fetch() { \
+      b=$1; l=$2; shift 2; n=1; \
+      for w in 10 20 40 60 -; do \
+        t=$(date +%s); \
+        setsid "$@" & p=$!; \
+        (sleep "$b"; kill -TERM "-$p"; sleep 5; kill -KILL "-$p") 2>/dev/null & d=$!; \
+        wait "$p"; s=$?; \
+        kill "$d" 2>/dev/null; kill -KILL "-$p" 2>/dev/null; \
+        [ "$s" -eq 0 ] && return 0; \
+        why=""; [ $(( $(date +%s) - t )) -ge "$b" ] && why=", stopped at its bound of $b s"; \
+        if [ "$w" = - ]; then echo "fetch: $l: all 5 attempts failed, the last with status $s$why" >&2; return "$s"; fi; \
+        echo "fetch: $l: attempt $n of 5 failed with status $s$why; attempt $((n + 1)) in $w s" >&2; \
+        sleep "$w"; n=$((n + 1)); \
+      done; \
+    }; \
+    native_stamp="$(stat -c '%s:%y' /app/litellm-rust/target/release/lib_native.so)" || exit $?; \
+    fetch 3000 litellm-build uv sync --frozen --no-default-groups --no-editable \
+      --no-install-package litellm-enterprise \
+      --extra proxy \
+      --extra proxy-runtime \
+      --group admin-mcp \
+      --extra extra_proxy \
+      --extra semantic-router \
+      --extra saml \
+      --extra bedrock-realtime \
+      --python python3.13 || exit $?; \
+    native_after="$(stat -c '%s:%y' /app/litellm-rust/target/release/lib_native.so)" || exit $?; \
+    if [ "$native_stamp" != "$native_after" ]; then echo "Rust bridge output size or mtime changed during wheel build" >&2; exit 1; fi
+
+FROM wheel AS builder
+
+# Keep Prisma's update-check cache out of the image.
+ENV CHECKPOINT_DISABLE=1
+# fetch bound 300 s: the longest healthy run of this step measured 11.7 s;
+# 3 times that is under the 300 s floor. Each attempt deletes /opt/prisma
+# first, so it starts without a partial download.
+RUN fetch() { \
+      b=$1; l=$2; shift 2; n=1; \
+      for w in 10 20 40 60 -; do \
+        t=$(date +%s); \
+        setsid "$@" & p=$!; \
+        (sleep "$b"; kill -TERM "-$p"; sleep 5; kill -KILL "-$p") 2>/dev/null & d=$!; \
+        wait "$p"; s=$?; \
+        kill "$d" 2>/dev/null; kill -KILL "-$p" 2>/dev/null; \
+        [ "$s" -eq 0 ] && return 0; \
+        why=""; [ $(( $(date +%s) - t )) -ge "$b" ] && why=", stopped at its bound of $b s"; \
+        if [ "$w" = - ]; then echo "fetch: $l: all 5 attempts failed, the last with status $s$why" >&2; return "$s"; fi; \
+        echo "fetch: $l: attempt $n of 5 failed with status $s$why; attempt $((n + 1)) in $w s" >&2; \
+        sleep "$w"; n=$((n + 1)); \
+      done; \
+    }; \
+    fetch 300 prisma-generate sh -c 'rm -rf /opt/prisma && \
+      HOME=/opt/prisma XDG_CACHE_HOME=/opt/prisma/.cache PRISMA_BINARY_CACHE_DIR=/opt/prisma/binaries \
+      npm_config_cache=/root/.npm \
+      prisma generate --schema=./schema.prisma'
+
+RUN sed -i 's/\r$//' docker/entrypoint.sh && chmod +x docker/entrypoint.sh && \
+    sed -i 's/\r$//' docker/prod_entrypoint.sh && chmod +x docker/prod_entrypoint.sh
+
+FROM $LITELLM_RUNTIME_IMAGE AS runtime
+ARG LITELLM_RELEASE_TAG=""
+ENV LITELLM_RELEASE_TAG=${LITELLM_RELEASE_TAG}
+WORKDIR /app
+USER root
+
+# fetch bound 300 s: the longest healthy run of this step, measured when it
+# also ran apk upgrade, was 45.3 s; 3 times that is under the 300 s floor.
+RUN fetch() { \
+      b=$1; l=$2; shift 2; n=1; \
+      for w in 10 20 40 60 -; do \
+        t=$(date +%s); \
+        setsid "$@" & p=$!; \
+        (sleep "$b"; kill -TERM "-$p"; sleep 5; kill -KILL "-$p") 2>/dev/null & d=$!; \
+        wait "$p"; s=$?; \
+        kill "$d" 2>/dev/null; kill -KILL "-$p" 2>/dev/null; \
+        [ "$s" -eq 0 ] && return 0; \
+        why=""; [ $(( $(date +%s) - t )) -ge "$b" ] && why=", stopped at its bound of $b s"; \
+        if [ "$w" = - ]; then echo "fetch: $l: all 5 attempts failed, the last with status $s$why" >&2; return "$s"; fi; \
+        echo "fetch: $l: attempt $n of 5 failed with status $s$why; attempt $((n + 1)) in $w s" >&2; \
+        sleep "$w"; n=$((n + 1)); \
+      done; \
+    }; \
+    fetch 300 runtime-packages \
+      apk add --no-cache \
+        PQC-MLDSA=1-r0 \
+        PQC-MLKEM=1-r0 \
+        PQC-RFC-10024=1-r0 \
+        PQC-SLHDSA=1-r0 \
+        alsa-lib=1.2.16.1-r6 \
+        bash=5.3-r15 \
+        c-ares=1.34.9-r1 \
+        gdbm=1.26-r10 \
+        icu79-data-full=79.1-r3 \
+        libbz2-1=1.0.8-r31 \
+        libevent=2.1.13-r4 \
+        libexpat1=2.11.0-r0 \
+        libffi=3.8.3-r0 \
+        libflac=1.5.0-r3 \
+        libicu79=79.1-r3 \
+        libnghttp2-14=1.71.0-r2 \
+        libogg=1.3.6-r5 \
+        libsndfile=1.2.2-r7 \
+        libstdc++=16.2.0-r5 \
+        libuuid=2.42.4-r4 \
+        libuv=1.53.0-r1 \
+        libvorbis=1.3.7-r15 \
+        mpdecimal=4.0.1-r7 \
+        ncurses=6.6.20261212-r0 \
+        ncurses-terminfo-base=6.6.20261212-r0 \
+        nodejs-26=26.15.0-r1 \
+        openssl-3.6-libcrypto=3.6.5-r9 \
+        openssl-3.6-libssl=3.6.5-r9 \
+        openssl-4.0=4.0.4-r5 \
+        opus=1.6.1-r6 \
+        py3-pip-wheel=26.3.1-r0 \
+        python-3.13=3.13.18_git20261215-r0 \
+        python-3.13-base=3.13.18_git20261215-r0 \
+        readline=8.3-r4 \
+        sqlite-libs=3.55.0-r0 \
+        tzdata=2026f-r1 \
+        xz=5.8.5-r0
+COPY --from=pgbouncer-builder /usr/local/bin/pgbouncer /usr/local/bin/pgbouncer
+
+# Copy only what runtime needs. The application is installed inside the venv;
+# the rest of the builder's /app is source and build metadata that must not
+# ship (manifest-scanning tools attribute everything in it to this image).
+# entrypoint.sh invokes litellm/proxy/prisma_migration.py by source path.
+COPY --from=builder --chown=nobody:nogroup /app/.venv /app/.venv
+COPY --from=builder --chown=nobody:nogroup /app/docker /app/docker
+COPY --from=builder --chown=nobody:nogroup /app/schema.prisma /app/schema.prisma
+COPY --from=builder --chown=nobody:nogroup /app/litellm/proxy/prisma_migration.py /app/litellm/proxy/prisma_migration.py
+COPY --from=builder --chown=nobody:nogroup /app/litellm-proxy-extras /app/litellm-proxy-extras
+# Prisma CLI + engines are baked under /opt/prisma, a fixed path every runtime
+# uid can read and that no cache volume mount shadows (unlike /app/.cache or
+# $HOME/.cache under readOnlyRootFilesystem + emptyDir or arbitrary-uid setups).
+# PRISMA_CLI_QUERY_ENGINE_TYPE=binary makes the CLI use the baked binary query
+# engine directly, so `prisma migrate deploy` on a fresh database needs no npm
+# and no network access; without it the CLI looks for the library engine, which
+# prisma stopped baking, and falls back to a download that fails offline or as a
+# non-writable uid (#33650, #24554).
+COPY --from=builder /opt/prisma /opt/prisma
+COPY --from=builder /var/lib/litellm/ui /var/lib/litellm/ui
+COPY --from=builder /var/lib/litellm/assets /var/lib/litellm/assets
+
+# XDG_CACHE_HOME is intentionally left unset so it falls back to $HOME/.cache
+# (/app/.cache, writable by the runtime uid). The prisma bake at the read-only
+# /opt/prisma is anchored by PRISMA_BINARY_CACHE_DIR / PRISMA_CLI_PATH, so
+# nothing needs XDG to point there; pointing it at the read-only bake would
+# deny any XDG-aware library that writes a cache at runtime.
+ENV PATH="/app/.venv/bin:${PATH}" \
+    PRISMA_BINARY_CACHE_DIR=/opt/prisma/binaries \
+    PRISMA_CLI_PATH=/opt/prisma/binaries/node_modules/.bin/prisma \
+    PRISMA_CLI_QUERY_ENGINE_TYPE=binary \
+    HOME=/app \
+    LITELLM_NON_ROOT=true \
+    PRISMA_SKIP_POSTINSTALL_GENERATE=1 \
+    PRISMA_HIDE_UPDATE_MESSAGE=1 \
+    CHECKPOINT_DISABLE=1 \
+    PRISMA_ENGINES_CHECKSUM_IGNORE_MISSING=1 \
+    PRISMA_OFFLINE_MODE=true
+
+RUN mkdir -p /nonexistent /app/.cache /var/lib/litellm/assets /var/lib/litellm/ui && \
+    chown nobody:nogroup /app /app/.cache /app/litellm /app/litellm/proxy && \
+    chown -R nobody:nogroup /var/lib/litellm/ui /var/lib/litellm/assets /nonexistent && \
+    PRISMA_PATH=$(python -c "import os, prisma; print(os.path.dirname(prisma.__file__))") && \
+    chown -R nobody:nogroup "$PRISMA_PATH" && \
+    LITELLM_PKG_MIGRATIONS_PATH="$(python -c 'import os, litellm_proxy_extras; print(os.path.dirname(litellm_proxy_extras.__file__))' 2>/dev/null || echo '')/migrations" && \
+    [ -n "$LITELLM_PKG_MIGRATIONS_PATH" ] && chown -R nobody:nogroup "$LITELLM_PKG_MIGRATIONS_PATH" || true && \
+    LITELLM_PROXY_EXTRAS_PATH=$(python -c "import os, litellm_proxy_extras; print(os.path.dirname(litellm_proxy_extras.__file__))" 2>/dev/null || echo "") && \
+    chgrp -R 0 "$PRISMA_PATH" /var/lib/litellm/ui /var/lib/litellm/assets && \
+    [ -n "$LITELLM_PROXY_EXTRAS_PATH" ] && chgrp -R 0 "$LITELLM_PROXY_EXTRAS_PATH" || true && \
+    chmod -R g=u "$PRISMA_PATH" /var/lib/litellm/ui /var/lib/litellm/assets && \
+    [ -n "$LITELLM_PROXY_EXTRAS_PATH" ] && chmod -R g=u "$LITELLM_PROXY_EXTRAS_PATH" || true && \
+    chmod -R g+w "$PRISMA_PATH" /var/lib/litellm/ui /var/lib/litellm/assets && \
+    [ -n "$LITELLM_PROXY_EXTRAS_PATH" ] && chmod -R g+w "$LITELLM_PROXY_EXTRAS_PATH" || true && \
+    chmod -R g+rX "$PRISMA_PATH" /var/lib/litellm/ui /var/lib/litellm/assets && \
+    chmod -R a+rX /opt/prisma && \
+    test -x /opt/prisma/binaries/node_modules/.bin/prisma && \
+    test -f /opt/prisma/binaries/node_modules/prisma/build/index.js && \
+    ls /opt/prisma/binaries/node_modules/@prisma/engines/query-engine-* >/dev/null 2>&1 && \
+    python -c "from prisma.client import BINARY_PATHS; paths = list(BINARY_PATHS.query_engine.values()); assert paths and all(p.startswith('/opt/prisma/') for p in paths), paths"
+
+USER 65534
+
+EXPOSE 4000/tcp
+
+ENTRYPOINT ["/app/docker/prod_entrypoint.sh"]
+CMD ["--port", "4000"]

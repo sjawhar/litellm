@@ -67,3 +67,24 @@ def test_azure_ai_embedding_calls_foundry_models_route():
     assert route.called
     assert response.data is not None
     assert len(response.data) == 1
+
+
+def test_cohere_embed_usage_counted_by_the_provider_header_is_the_providers() -> None:
+    """The prompt count Azure AI sends in its token header is the provider's report, on the usage the response holds"""
+    from typing import Final
+
+    from litellm.llms.azure_ai.embed.cohere_transformation import AzureAICohereConfig
+    from litellm.types.utils import EmbeddingResponse, Usage
+
+    response: Final = EmbeddingResponse(
+        model="cohere-embed",
+        usage=Usage(),
+        hidden_params={"additional_headers": {"llm_provider-num_tokens": "7"}},
+    )
+
+    usage: Final = AzureAICohereConfig()._transform_response(response).usage
+
+    assert usage is not None
+    assert usage.prompt_tokens == 7
+    assert not usage.is_unreported("prompt_tokens")
+    assert usage.usage_source == "provider"

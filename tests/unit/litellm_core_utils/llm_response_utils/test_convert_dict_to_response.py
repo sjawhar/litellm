@@ -1,6 +1,7 @@
 import asyncio
 import importlib
 import json
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Final
 
@@ -2814,3 +2815,49 @@ class TestConvertToModelResponseObjectCompletion:
                 },
                 model_response_object=None,
             )
+
+
+def _streamed_usage() -> object:
+    chunks: Final = list(
+        convert_to_streaming_response(
+            response_object={
+                "id": "chatcmpl-usage",
+                "object": "chat.completion",
+                "created": 1767225600,
+                "model": "gpt-4o-mini",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+            }
+        )
+    )
+    return getattr(chunks[-1], "usage", None)
+
+
+def _embedding_usage() -> object:
+    from litellm.types.utils import EmbeddingResponse
+
+    response: Final = convert_to_model_response_object(
+        response_object={
+            "object": "list",
+            "data": [{"object": "embedding", "index": 0, "embedding": [0.25, 0.5]}],
+            "model": "text-embedding-3-small",
+            "usage": {"prompt_tokens": 5, "total_tokens": 5},
+        },
+        model_response_object=EmbeddingResponse(),
+        response_type="embedding",
+    )
+    return response.usage
+
+
+@pytest.mark.parametrize("converted", [_streamed_usage, _embedding_usage], ids=["stream", "embedding"])
+def test_a_usage_the_converters_build_from_a_response_holds_the_providers_counts(
+    converted: Callable[[], object],
+) -> None:
+    """A usage a converter builds from the counts a response carries holds each of them as the provider's report"""
+    from litellm.types.utils import USAGE_COUNTS
+
+    usage: Final = converted()
+
+    assert isinstance(usage, Usage)
+    assert [count for count in USAGE_COUNTS if usage.is_unreported(count)] == []
+    assert usage.usage_source == "provider"

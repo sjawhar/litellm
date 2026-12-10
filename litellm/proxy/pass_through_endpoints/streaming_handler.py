@@ -1,5 +1,5 @@
 import traceback
-from collections.abc import Coroutine, Sequence
+from collections.abc import Coroutine, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Final, Protocol
@@ -9,9 +9,15 @@ import httpx
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.asyncify import asyncify
-from litellm.litellm_core_utils.core_helpers import bind_budget_reservation_to_callbacks
+from litellm.litellm_core_utils.core_helpers import (
+    ROUTER_STREAM_FAILURE_CONTEXT,
+    bind_budget_reservation_to_callbacks,
+    report_router_stream_failure,
+)
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.llms.anthropic.common_utils import AnthropicError
 from litellm.proxy._types import PassThroughEndpointLoggingResultValues
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.common_utils.sse_keepalive import split_complete_sse_frames
@@ -36,6 +42,10 @@ from .llm_provider_handlers.vertex_passthrough_logging_handler import (
     VertexPassthroughLoggingHandler,
 )
 from .success_handler import PassThroughEndpointLogging
+
+_SSE_LINE_BREAKS: Final = frozenset(b"\r\n")
+# Every SSE blank line, whatever line endings its two breaks use (LF, CR, CRLF, mixed included), contains one of these.
+_SSE_BLANK_LINES: Final = (b"\n\n", b"\n\r", b"\r\r")
 
 
 class RouteStreamingLogging(Protocol):
@@ -74,16 +84,21 @@ class PassThroughStreamingHandler:
         raw_bytes: Sequence[bytes],
         exception: Exception,
         stream_context: PassThroughStreamContext | None = None,
+        relayed_to_client: bool | None = None,
     ) -> None:
+        """`relayed_to_client` left out means the bytes handed over are the bytes the client received"""
         # the tinyfish poller writes the one authoritative row; a failure row here would collide on its request_id
         if endpoint_type == EndpointType.TINYFISH and sse_poller_spawned(litellm_logging_obj):
             return
+        if endpoint_type == EndpointType.ANTHROPIC:
+            await report_router_stream_failure(exception, raw_bytes)
         await asyncify(PassThroughStreamingHandler._record_partial_usage_for_failure)(
             litellm_logging_obj=litellm_logging_obj,
             endpoint_type=endpoint_type,
             request_body=request_body,
             raw_bytes=raw_bytes,
             stream_context=stream_context,
+            relayed_to_client=bool(raw_bytes) if relayed_to_client is None else relayed_to_client,
         )
         try:
             GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
@@ -101,10 +116,14 @@ class PassThroughStreamingHandler:
         request_body: dict[str, object],
         raw_bytes: Sequence[bytes],
         stream_context: PassThroughStreamContext | None,
+        relayed_to_client: bool,
     ) -> None:
         if endpoint_type == EndpointType.ANTHROPIC:
             AnthropicPassthroughLoggingHandler.record_partial_usage_for_failure(
-                litellm_logging_obj=litellm_logging_obj, request_body=request_body, all_chunks=raw_bytes
+                litellm_logging_obj=litellm_logging_obj,
+                request_body=request_body,
+                all_chunks=PassThroughStreamingHandler._convert_raw_bytes_to_str_lines(raw_bytes),
+                relayed_to_client=relayed_to_client,
             )
             return
         if stream_context is None or not raw_bytes:
@@ -151,6 +170,8 @@ class PassThroughStreamingHandler:
         )
         raw_bytes: Final[list[bytes]] = []
         resolved_request_body: Final[dict[str, object]] = request_body or {}
+        attempt_call_params: Final[object] = litellm_logging_obj.litellm_params  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # Logging.litellm_params is untyped
+        router_stream_context: Final = ROUTER_STREAM_FAILURE_CONTEXT.get()
 
         def _build_logging_coroutine() -> Coroutine[None, None, None]:
             return resolved_route_streaming_logging(
@@ -165,6 +186,7 @@ class PassThroughStreamingHandler:
             )
 
         logging_scheduled = False
+        relayed_to_client = False  # rebind-ok: a failure bills by whether any byte reached the client
         model_name: Final = PassThroughStreamingHandler._extract_model_for_cost_injection(
             request_body=request_body,
             url_route=url_route,
@@ -206,6 +228,7 @@ class PassThroughStreamingHandler:
                                 start_time=start_time,
                             )
                             tinyfish_scan_active = False
+                    relayed_to_client = True
                     yield chunk
             else:
                 # ``cost_injection_active`` already requires ``model_name`` to
@@ -219,10 +242,12 @@ class PassThroughStreamingHandler:
                     PassThroughStreamingHandler._stamp_first_chunk_if_needed(litellm_logging_obj)
                     complete_frames, pending = split_complete_sse_frames(pending + chunk)
                     if complete_frames:
+                        relayed_to_client = True
                         yield ProxyBaseLLMRequestProcessing.process_chunk_with_cost_injection(
                             complete_frames, resolved_model_name, litellm_logging_obj
                         )
                 if pending:
+                    relayed_to_client = True
                     yield pending
             # Stream completed cleanly.  When the proxy armed deferred
             # dispatch (post-call guardrails active), park the logging
@@ -250,6 +275,7 @@ class PassThroughStreamingHandler:
                     request_body=resolved_request_body,
                     raw_bytes=raw_bytes,
                     exception=e,
+                    relayed_to_client=relayed_to_client,
                     stream_context=PassThroughStreamContext(
                         passthrough_success_handler_obj=passthrough_success_handler_obj,
                         url_route=url_route,
@@ -265,7 +291,11 @@ class PassThroughStreamingHandler:
             # the caller before this generator starts (see
             # _log_passthrough_upstream_failure); logging them again here as
             # a success would double-log the same request.
-            if not logging_scheduled and raw_bytes and response.status_code < 400:
+            left_to_router: Final = router_stream_context is not None and (
+                getattr(router_stream_context, "abandoned", False) is True
+                or litellm_logging_obj.litellm_params is not attempt_call_params  # pyright: ignore[reportUnknownMemberType]  # Logging.litellm_params is untyped
+            )
+            if not logging_scheduled and raw_bytes and response.status_code < 400 and not left_to_router:
                 logging_scheduled = True
                 try:
                     GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(async_coroutine=_build_logging_coroutine())
@@ -301,9 +331,8 @@ class PassThroughStreamingHandler:
 
         # Transport reads can split event names and JSON payloads. Recognize terminal
         # events only after the shared SSE framer has reassembled the collected bytes.
-        complete_frames, incomplete_tail = split_complete_sse_frames(
-            b"".join(raw_bytes) if endpoint_type == EndpointType.ANTHROPIC else b""
-        )
+        stream_bytes: Final = b"".join(raw_bytes) if endpoint_type == EndpointType.ANTHROPIC else b""
+        complete_frames, incomplete_tail = split_complete_sse_frames(stream_bytes)
         litellm_logging_obj.model_call_details[  # rebind-ok: stamp evidence on the per-request state read by callbacks
             "prompt_cache_response_complete"
         ] = (
@@ -312,6 +341,13 @@ class PassThroughStreamingHandler:
             and is_message_stop_chunk(complete_frames)
             and not is_provider_error_chunk(complete_frames)
         )
+        if (
+            endpoint_type == EndpointType.ANTHROPIC
+            and getattr(litellm_logging_obj, "on_detached_stream_failure", None) is not None
+        ):
+            error_ending: Final = PassThroughStreamingHandler._anthropic_error_ending(stream_bytes)
+            if error_ending is not None:
+                PassThroughStreamingHandler._mark_stream_failure(litellm_logging_obj, error_ending)
         try:
             # TinyFish billing is owned by the detached poller; the $0 fallback below is only for streams with no run_id
             if endpoint_type == EndpointType.TINYFISH:
@@ -374,6 +410,65 @@ class PassThroughStreamingHandler:
             verbose_proxy_logger.error("Error in _route_streaming_logging_to_handler: %s", e)
 
     _route_streaming_logging_to_handler = route_streaming_logging_to_handler
+
+    @staticmethod
+    def _anthropic_error_ending(stream: bytes) -> tuple[str, str, int] | None:
+        """The ``(error_type, message, status_code)`` of an Anthropic stream whose last whole frame is an
+        ``event: error`` frame, or None. The last whole frame is the one the stream's last blank line closes; a partial
+        frame after it is not whole. A blank line is any pair of SSE line breaks, mixed endings included, so the
+        stream is read here and not through ``split_complete_sse_frames``, which knows only unmixed blank lines. The
+        frame is found by offset, so the stream is read in place."""
+        from litellm.llms.anthropic.pass_through.messages.streaming_iterator import parse_anthropic_error_event
+
+        closing_blank_line: Final = max((stream.rfind(blank_line) for blank_line in _SSE_BLANK_LINES), default=-1)
+        if closing_blank_line < 0:
+            return None
+        frame_end: Final = next(
+            (end for end in range(closing_blank_line, 0, -1) if stream[end - 1] not in _SSE_LINE_BREAKS), 0
+        )
+        frame_start: Final = max(
+            (
+                found + len(blank_line)
+                for blank_line in _SSE_BLANK_LINES
+                if (found := stream.rfind(blank_line, 0, frame_end)) >= 0
+            ),
+            default=0,
+        )
+        return parse_anthropic_error_event(stream[frame_start:frame_end])
+
+    @staticmethod
+    def _mark_stream_failure(litellm_logging_obj: LiteLLMLoggingObj, error_ending: tuple[str, str, int]) -> None:
+        """Before the base route's own end-of-stream logging runs, mark the request's spend row a failure under the
+        frame's status, in the one metadata bucket the spend log reads (``litellm_metadata`` when it carries fields,
+        else ``metadata``). The base success path then bills and settles the stream unchanged, under this status; the
+        row's ``error_code`` is the frame's HTTP status and its ``error_class`` is the frame's own error type. A mark
+        the spend log would not read is no mark at all, so an empty metadata leaves the stream unmarked. The frame's
+        message is a provider string, so it goes, as the provider sent it, through the same spend-log sanitizing and
+        traceback suppression the proxy's own failure writer applies before storing one."""
+        from litellm.proxy.spend_tracking.spend_log_error_logger import should_suppress_spend_log_tracebacks
+        from litellm.proxy.spend_tracking.spend_tracking_utils import sanitize_error_information_for_spend_logs
+
+        error_type, message, status_code = error_ending
+        frame_error: Final = AnthropicError(status_code=status_code, message=message)
+        raw_information: Final = {
+            **StandardLoggingPayloadSetup.get_error_information(original_exception=frame_error),
+            "error_class": error_type,
+        }
+        if should_suppress_spend_log_tracebacks():
+            raw_information.pop("traceback", None)
+        error_information: Final = sanitize_error_information_for_spend_logs(
+            raw_information,  # pyright: ignore[reportArgumentType]  # the error information dict with the frame's own error class
+            original_exception=frame_error,
+        )
+        litellm_params: Final = litellm_logging_obj.model_call_details.get("litellm_params")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # Logging.model_call_details is an untyped request dict
+        if not isinstance(litellm_params, Mapping):
+            return
+        for name in ("litellm_metadata", "metadata"):
+            bucket = litellm_params.get(name)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the untyped request buckets, scanned in the spend log's own order
+            if isinstance(bucket, dict) and bucket:
+                bucket["status"] = "failure"
+                bucket["error_information"] = error_information
+                return
 
     @staticmethod
     def _build_passthrough_logging_result(

@@ -1,8 +1,8 @@
 # syntax=docker/dockerfile:1.7
 
 # Base images
-ARG LITELLM_BUILD_IMAGE=cgr.dev/chainguard/wolfi-base@sha256:81211e15a86ea1d5357f284482af45730c51de45eaf10ad9ce205d6bfc2df323
-ARG LITELLM_RUNTIME_IMAGE=cgr.dev/chainguard/wolfi-base@sha256:81211e15a86ea1d5357f284482af45730c51de45eaf10ad9ce205d6bfc2df323
+ARG LITELLM_BUILD_IMAGE=cgr.dev/chainguard/wolfi-base@sha256:360896efb0753a5701c48f860e17130c205eae5a264797aa3e7ea126ee2923a7
+ARG LITELLM_RUNTIME_IMAGE=cgr.dev/chainguard/wolfi-base@sha256:360896efb0753a5701c48f860e17130c205eae5a264797aa3e7ea126ee2923a7
 ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.11.7@sha256:240fb85ab0f263ef12f492d8476aa3a2e4e1e333f7d67fbdd923d00a506a516a
 # Pinned by digest like the other base images; bump explicitly on Node upgrades.
 ARG UI_BUILD_IMAGE=node:24.19-alpine3.24@sha256:d32cdf619f63fe0471182d08996dd516c6275bb5fd31ae06e55a570bd9e1ad43
@@ -49,12 +49,59 @@ USER root
 COPY --from=uvbin /uv /usr/local/bin/uv
 COPY --from=uvbin /uvx /usr/local/bin/uvx
 
+# The toolchain that compiles and links litellm/rust_bridge/_native.abi3.so is pinned to one Wolfi version of each
+# package: rust-1.100, libLLVM-22, gcc and binutils, and each package of their run-time dependency closure that
+# this apk add installs (the rest of the closure is in $LITELLM_BUILD_IMAGE, pinned by its digest). An unpinned
+# package takes whatever revision Wolfi serves on the build day, so two builds of one commit can run different
+# native code. Move the toolchain by changing these pins together.
 RUN for i in 1 2 3; do \
       apk add --no-cache \
         python-3.13 \
         python-3.13-dev \
-        gcc \
-        rust \
+        ncurses-terminfo-base=6.6.20261121-r0 \
+        ncurses=6.6.20261121-r0 \
+        krb5-conf=1.0-r11 \
+        libcom_err=1.47.4-r6 \
+        keyutils-libs=1.6.3-r42 \
+        libverto=0.3.2-r12 \
+        krb5-libs=1.22.3-r0 \
+        libunistring=1.5-r1 \
+        libidn2=2.3.8-r13 \
+        openssl-3.6-libcrypto=3.6.5-r7 \
+        gdbm=1.26-r10 \
+        lmdb=0.9.35-r4 \
+        readline=8.3-r4 \
+        sqlite-libs=3.54.1-r1 \
+        heimdal-libs=7.8.0-r56 \
+        cyrus-sasl-heimdal-libs=2.1.28-r59 \
+        openssl-3.6-libssl=3.6.5-r7 \
+        libldap-2.6=2.6.14-r0 \
+        libnghttp2-14=1.71.0-r2 \
+        nghttp3=1.19.0-r1 \
+        ngtcp2=1.26.0-r1 \
+        libpsl=0.23.3-r5 \
+        libcurl-openssl4=8.23.0-r4 \
+        libstdc++=16.2.0-r5 \
+        libzstd1=1.6.0-r0 \
+        binutils=2.47-r4 \
+        libxcrypt-dev=4.5.2-r6 \
+        linux-headers=7.3.6-r0 \
+        glibc-2.44-dev=2.44-r8 \
+        libquadmath=16.2.0-r5 \
+        libstdc++-dev=16.2.0-r5 \
+        openssf-compiler-options=20250904-r12 \
+        posix-cc-wrappers=2-r11 \
+        libatomic=16.2.0-r5 \
+        gmp=6.3.0-r14 \
+        libgomp=16.2.0-r5 \
+        isl=0.28-r7 \
+        mpfr=4.2.2-r6 \
+        mpc=1.4.1-r4 \
+        gcc=16.2.0-r1 \
+        libffi=3.8.2-r0 \
+        libxml2=2.15.0-r0 \
+        libLLVM-22=22.1.8-r9 \
+        rust-1.100=1.100.0-r0 \
         bash \
         coreutils \
         curl \
@@ -106,8 +153,23 @@ RUN mkdir -p /var/lib/litellm/ui /var/lib/litellm/assets && \
     cp /app/litellm/proxy/logo.png /var/lib/litellm/assets/logo.png && \
     touch /var/lib/litellm/ui/.litellm_ui_ready
 
-RUN --mount=type=cache,target=/app/.cache/uv,id=litellm-uv-cache \
-    uv sync --frozen --no-default-groups --no-editable \
+# Keep cached project wheels separate: uv does not key them by Cargo profile.
+ARG LITELLM_RUST_PROFILE=release
+RUN --mount=type=cache,target=/app/.cache/uv,id=litellm-uv-project-${LITELLM_RUST_PROFILE} <<'BUILD'
+set -e
+case "$LITELLM_RUST_PROFILE" in
+  release) ;;
+  validation)
+    export CARGO_PROFILE_RELEASE_OPT_LEVEL=3
+    export CARGO_PROFILE_RELEASE_LTO=off
+    export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+    ;;
+  *)
+    printf 'Unsupported LiteLLM Rust profile: %s\n' "$LITELLM_RUST_PROFILE" >&2
+    exit 2
+    ;;
+esac
+uv sync --frozen --no-default-groups --no-editable \
       --extra proxy \
       --extra proxy-runtime \
       --group admin-mcp \
@@ -116,6 +178,7 @@ RUN --mount=type=cache,target=/app/.cache/uv,id=litellm-uv-cache \
       --extra saml \
       --extra bedrock-realtime \
       --python python3.13
+BUILD
 
 RUN HOME=/opt/prisma XDG_CACHE_HOME=/opt/prisma/.cache PRISMA_BINARY_CACHE_DIR=/opt/prisma/binaries \
     npm_config_cache=/root/.npm \

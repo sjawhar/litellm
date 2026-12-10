@@ -1260,7 +1260,10 @@ def test_billed_terminal_response_keeps_a_response_that_already_has_usage():
 
     response: Final = _responses_api_response_with_usage()
 
-    assert _billed_terminal_response(response, None) is response
+    billed, estimated = _billed_terminal_response(response, None)
+
+    assert billed is response
+    assert estimated is False
 
 
 def test_billed_terminal_response_copies_when_estimating_and_leaves_the_original_untouched():
@@ -1269,10 +1272,11 @@ def test_billed_terminal_response_copies_when_estimating_and_leaves_the_original
     response: Final = _responses_api_response_without_usage()
     estimated: Final = ResponseAPIUsage(input_tokens=3, output_tokens=4, total_tokens=7)
 
-    billed: Final = _billed_terminal_response(response, lambda: estimated)
+    billed, counted = _billed_terminal_response(response, lambda: estimated)
 
     assert billed is not response
     assert billed.usage is estimated
+    assert counted is True
     assert response.usage is None
 
 
