@@ -1,11 +1,16 @@
 # What is this?
 ## Common checks for /v1/models and `/model/info`
+import asyncio
+import contextvars
 import copy
-from collections.abc import Sequence
-from typing import Any, Final
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from typing import Any, Final, ParamSpec, TypeVar
 
 import litellm
 from litellm._logging import verbose_proxy_logger
+from litellm.constants import PROVIDER_DISCOVERY_MAX_THREADS
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.proxy._types import SpecialModelNames, UserAPIKeyAuth
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
@@ -249,6 +254,33 @@ def get_complete_model_list(
     complete_model_list: Final = unique_models + all_wildcard_models
 
     return complete_model_list
+
+
+_DiscoveryWorkParams = ParamSpec("_DiscoveryWorkParams")
+_DiscoveryWorkResult = TypeVar("_DiscoveryWorkResult")
+
+_PROVIDER_DISCOVERY_EXECUTOR: Final = ThreadPoolExecutor(
+    max_workers=PROVIDER_DISCOVERY_MAX_THREADS, thread_name_prefix="provider-discovery"
+)
+
+
+async def run_provider_discovery(
+    work: Callable[_DiscoveryWorkParams, _DiscoveryWorkResult],
+    /,
+    *args: _DiscoveryWorkParams.args,
+    **kwargs: _DiscoveryWorkParams.kwargs,  # kwargs-ok: ParamSpec forwarding keeps the wrapped work's signature
+) -> _DiscoveryWorkResult:
+    """Run work that may discover provider models: model listings and credential resolution that expand wildcards.
+
+    With ``litellm.check_provider_endpoint`` on, this work can block on provider calls, so it runs on its own
+    executor and leaves the event loop and its default executor free. Otherwise it runs inline.
+    """
+    if not litellm.check_provider_endpoint:
+        return work(*args, **kwargs)
+    context: Final = contextvars.copy_context()
+    return await asyncio.get_running_loop().run_in_executor(
+        _PROVIDER_DISCOVERY_EXECUTOR, partial(context.run, work, *args, **kwargs)
+    )
 
 
 def _hydrate_litellm_credential_name(
