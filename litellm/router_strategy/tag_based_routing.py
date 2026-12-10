@@ -459,10 +459,7 @@ def _request_tags_after_router_consumption(metadata: object, model: str) -> Sequ
     if not isinstance(metadata, Mapping):
         return None
     typed_metadata: Final[Mapping[str, object]] = metadata
-    request_tags: Final = _tags_in_metadata(
-        typed_metadata,
-        key=ROUTING_REQUEST_TAGS_METADATA_KEY if ROUTING_REQUEST_TAGS_METADATA_KEY in typed_metadata else "tags",
-    )
+    request_tags: Final = _routing_tags_in_metadata(typed_metadata)
     stamp: Final = typed_metadata.get(CONSUMED_REQUEST_TAGS_METADATA_KEY)
     if not isinstance(stamp, ConsumedRequestTagsStamp) or stamp.model_group != model:
         return request_tags
@@ -683,7 +680,7 @@ def get_tags_from_request_kwargs(
     """
     if request_kwargs is None:
         return []
-    resolved_variable_name: Final = metadata_variable_name or get_metadata_variable_name_from_kwargs(request_kwargs)
+    resolved_variable_name: Final = metadata_variable_name or get_tag_metadata_variable_name_from_kwargs(request_kwargs)
     if resolved_variable_name in request_kwargs:
         return _tags_in_metadata(request_kwargs[resolved_variable_name])
     if "litellm_params" in request_kwargs:
@@ -696,3 +693,92 @@ def get_tags_from_request_kwargs(
 
 
 _get_tags_from_request_kwargs = get_tags_from_request_kwargs
+
+
+def get_tag_metadata_variable_name_from_kwargs(
+    request_kwargs: Mapping[str, object],
+) -> Literal["metadata", "litellm_metadata"]:
+    metadata_variable_name: Final = get_metadata_variable_name_from_kwargs(request_kwargs)
+    metadata: Final = request_kwargs.get("litellm_metadata")
+    legacy_metadata: Final = request_kwargs.get("metadata")
+    if (
+        metadata_variable_name == "litellm_metadata"
+        and isinstance(metadata, Mapping)
+        and "tags" not in metadata
+        and "inherited_tags" not in metadata
+        and isinstance(legacy_metadata, Mapping)
+        and "inherited_tags" in legacy_metadata
+    ):
+        return "metadata"
+    return metadata_variable_name
+
+
+ROUTING_ONLY_INPUT_KEYS: Final = ("inherited_tags", "user_agent", ROUTING_REQUEST_TAGS_METADATA_KEY)
+TAG_ROUTING_INPUT_KEYS: Final = ("tags", *ROUTING_ONLY_INPUT_KEYS)
+
+
+def _routing_tags_in_metadata(metadata: Mapping[str, object]) -> list[str]:
+    return _tags_in_metadata(
+        metadata, key=ROUTING_REQUEST_TAGS_METADATA_KEY if ROUTING_REQUEST_TAGS_METADATA_KEY in metadata else "tags"
+    )
+
+
+def routing_request_tags(request_kwargs: Mapping[str, object]) -> list[str]:
+    """
+    The tags the tag filter routes a request by: the routing snapshot the router recorded before it added the served
+    deployment's own tags, when there is one, else the request's tags
+    """
+    metadata: Final = request_kwargs.get(get_tag_metadata_variable_name_from_kwargs(request_kwargs))
+    if isinstance(metadata, Mapping) and ROUTING_REQUEST_TAGS_METADATA_KEY in metadata:
+        typed_metadata: Final[Mapping[str, object]] = metadata
+        return _routing_tags_in_metadata(typed_metadata)
+    return get_tags_from_request_kwargs(request_kwargs)
+
+
+def carried_tag_routing_inputs(request_kwargs: Mapping[str, object], target_bucket: str) -> Mapping[str, object] | None:
+    """
+    The tag filter's request inputs exactly as `metadata` holds them, when the filter reads `metadata` and the router's
+    bucket is `litellm_metadata`, as on the generic path; else None. Once the router writes the served deployment's tags
+    into `litellm_metadata`, every later routing attempt reads it, so the caller replaces every TAG_ROUTING_INPUT_KEYS
+    entry there with these: a retry or fallback then routes by the same tags, inherited tags, user agent and snapshot.
+    In the other direction the filter keeps reading `litellm_metadata`, so nothing needs carrying.
+    """
+    source: Final = request_kwargs.get("metadata")
+    if (
+        target_bucket != "litellm_metadata"
+        or get_tag_metadata_variable_name_from_kwargs(request_kwargs) != "metadata"
+        or not isinstance(source, Mapping)
+    ):
+        return None
+    typed_source: Final[Mapping[str, object]] = source
+    carried_tags: Final = {"tags": _tags_in_metadata(typed_source)} if "tags" in typed_source else {}
+    return MappingProxyType(
+        {
+            **carried_tags,
+            **{key: typed_source[key] for key in ("inherited_tags", "user_agent") if key in typed_source},
+            ROUTING_REQUEST_TAGS_METADATA_KEY: tuple(_routing_tags_in_metadata(typed_source)),
+        }
+    )
+
+
+def metadata_defaults_under_routing_inputs(
+    defaults: Mapping[str, object], bucket: Mapping[str, object]
+) -> Mapping[str, object]:
+    """
+    The router's metadata defaults to merge into a request's bucket without replacing a tag filter input the request
+    holds: the bucket's own inherited tags, user agent and routing snapshot stay, and its tags keep the request's tags
+    ahead of the default ones. A default still supplies a routing key the bucket does not hold, which a retry then
+    reads. Upstream applies the same precedence to every metadata key (BerriAI/litellm#50700); this applies it to the
+    tag filter's inputs.
+    """
+
+    def merged(key: str, default: object) -> object:
+        requested: Final = bucket.get(key)
+        if key in ROUTING_ONLY_INPUT_KEYS and key in bucket:
+            return requested
+        if key == "tags" and isinstance(requested, list) and isinstance(default, (list, tuple)):
+            typed_requested: Final[list[object]] = requested
+            return [*typed_requested, *(tag for tag in default if tag not in typed_requested)]
+        return default
+
+    return MappingProxyType({key: merged(key, default) for key, default in defaults.items()})

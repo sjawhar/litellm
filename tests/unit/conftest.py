@@ -289,7 +289,7 @@ def isolate_litellm_globals() -> Iterator[None]:
 def isolate_router_model_cost_state() -> Iterator[None]:
     original_live_routers: Final = frozenset(litellm_router_module._live_routers)
     original_runtime_registered_model_cost: Final = {
-        model_key: dict(model_value)
+        model_key: model_value.copy()
         for model_key, model_value in litellm_utils_module._runtime_registered_model_cost.items()
     }
     litellm_utils_module._invalidate_model_cost_lowercase_map()

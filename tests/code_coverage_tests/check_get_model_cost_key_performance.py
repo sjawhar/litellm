@@ -1,7 +1,8 @@
 """
-Code quality check: Ensure _get_model_cost_key only uses O(1) operations.
+Code quality check: Ensure get_model_cost_key only uses O(1) operations.
 
-Simple pattern-based check for O(n) operations in _get_model_cost_key.
+Simple pattern-based check for O(n) operations in get_model_cost_key. It fails when it cannot find the function,
+so a rename cannot turn it into a check of nothing.
 """
 
 import re
@@ -79,23 +80,21 @@ def _function_has_on_operations(all_lines, func_name, visited=None):
 
 def check_get_model_cost_key_performance():
     """
-    Check that _get_model_cost_key doesn't contain O(n) operations.
+    Check that get_model_cost_key doesn't contain O(n) operations.
     """
     utils_file = "./litellm/utils.py"
 
     if not os.path.exists(utils_file):
-        print(f"Warning: File {utils_file} does not exist.")
-        return []
+        raise Exception(f"{utils_file} does not exist, so get_model_cost_key cannot be checked")
 
     with open(utils_file, "r", encoding="utf-8") as f:
         lines = f.readlines()
 
-    # Find the _get_model_cost_key function
     func_start = None
     func_end = None
 
     for i, line in enumerate(lines):
-        if func_start is None and "def _get_model_cost_key(" in line:
+        if func_start is None and line.startswith("def get_model_cost_key("):
             func_start = i
         elif func_start is not None:
             # Function ends when we hit next def at module level (no indentation)
@@ -109,8 +108,7 @@ def check_get_model_cost_key_performance():
                 break
 
     if func_start is None:
-        print("Warning: Could not find _get_model_cost_key function")
-        return []
+        raise Exception(f"get_model_cost_key is not defined in {utils_file}, so nothing was checked")
 
     if func_end is None:
         func_end = len(lines)
@@ -152,10 +150,7 @@ def check_get_model_cost_key_performance():
         # Check for for loops
         if re.search(r"\bfor\s+\w+\s+in\s+", line):
             # Allow helper function calls (they're conditional)
-            if not re.search(
-                r"(_rebuild_model_cost_lowercase_map|_handle_stale_map_entry_rebuild|_handle_new_key_with_scan)",
-                line,
-            ):
+            if not re.search(r"_rebuild_model_cost_lowercase_map", line):
                 problematic_lines.append((i, "for loop", line_stripped))
 
         # Check for while loops
@@ -187,11 +182,7 @@ def check_get_model_cost_key_performance():
 
         # Check for calls to functions that might have O(n) operations
         # Allow known helper functions that are conditional
-        allowed_helpers = [
-            "_rebuild_model_cost_lowercase_map",
-            "_handle_stale_map_entry_rebuild",
-            "_handle_new_key_with_scan",
-        ]
+        allowed_helpers = ["_rebuild_model_cost_lowercase_map"]
 
         # Check for function calls (pattern: function_name(...), but not function definitions)
         # Skip function definitions (def function_name(...))
@@ -215,26 +206,26 @@ def check_get_model_cost_key_performance():
 
 
 def main():
-    """Main function to check _get_model_cost_key performance requirements."""
+    """Main function to check get_model_cost_key performance requirements."""
     problematic_lines = check_get_model_cost_key_performance()
 
     if problematic_lines:
-        print("\nERROR: Found O(n) operations in _get_model_cost_key:")
+        print("\nERROR: Found O(n) operations in get_model_cost_key:")
         for line_num, operation, context in problematic_lines:
             print(f"  Line {line_num}: {operation} - {context}")
 
         print(
-            "\nWARNING: Only O(1) lookup operations are acceptable in _get_model_cost_key."
+            "\nWARNING: Only O(1) lookup operations are acceptable in get_model_cost_key."
         )
         print("Any O(n) operations will cause severe CPU overhead.")
 
         raise Exception(
-            f"Found {len(problematic_lines)} O(n) operation(s) in _get_model_cost_key. "
+            f"Found {len(problematic_lines)} O(n) operation(s) in get_model_cost_key. "
             f"This violates the performance requirement."
         )
     else:
         print(
-            "OK: No O(n) operations found in _get_model_cost_key. Performance requirement satisfied."
+            "OK: No O(n) operations found in get_model_cost_key. Performance requirement satisfied."
         )
 
 

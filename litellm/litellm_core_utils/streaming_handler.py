@@ -1,5 +1,6 @@
 import asyncio
 import collections.abc
+import contextvars
 import datetime
 import json
 import logging
@@ -43,7 +44,7 @@ from litellm.types.utils import (
 from litellm.types.utils import GenericStreamingChunk as GChunk
 
 from ..exceptions import OpenAIError
-from .core_helpers import map_finish_reason, process_response_headers
+from .core_helpers import map_finish_reason, process_response_headers, report_router_stream_failure
 from .exception_mapping_utils import exception_type
 from .llm_response_utils.get_api_base import get_api_base
 from .rules import Rules
@@ -1984,8 +1985,14 @@ class CustomStreamWrapper:
                 return processed_chunk
         except Exception as e:
             traceback_exception: Final = traceback.format_exc()
-            # LOG FAILURE - handle streaming failure logging in the _next_ object, remove `handle_failure` once it's deprecated
-            threading.Thread(target=self.logging_obj.failure_handler, args=(e, traceback_exception)).start()
+            # LOG FAILURE - handle streaming failure logging in the _next_ object, remove `handle_failure` once it's deprecated.
+            # Run the handler in the current context so the owning Router's token (set around the provider call,
+            # e.g. while a complete_response=True drain runs inside litellm.completion) reaches the cooldown
+            # callback; a bare thread would start with an empty context and count the failure against every Router.
+            failure_context: Final = contextvars.copy_context()
+            threading.Thread(
+                target=failure_context.run, args=(self.logging_obj.failure_handler, e, traceback_exception)
+            ).start()
             self._handle_stream_fallback_error(e)
 
     def fetch_sync_stream(self):
@@ -2119,19 +2126,13 @@ class CustomStreamWrapper:
             traceback_exception = traceback.format_exc()
             ## ADD DEBUG INFORMATION - E.G. LITELLM REQUEST TIMEOUT
             traceback_exception += f"\nLiteLLM Default Request Timeout - {litellm.request_timeout}"
-            if self.logging_obj is not None:
-                self._record_partial_usage_for_failure()
-                ## LOGGING
-                asyncio.create_task(
-                    self.logging_obj.dispatch_failure_handlers(e, traceback_exception, prefer_async_handlers=True)
-                )
-            self._handle_stream_fallback_error(e)
+            await self._log_stream_failure_and_raise(e, traceback_exception)
         except (httpx.ReadError, httpx.RemoteProtocolError) as e:
             if self.received_finish_reason is None:
-                self._log_stream_failure_and_raise(e)
+                await self._log_stream_failure_and_raise(e)
             return await self._finalize_completed_stream(cache_hit=cache_hit)
         except Exception as e:
-            self._log_stream_failure_and_raise(e)
+            await self._log_stream_failure_and_raise(e)
 
     async def _finalize_completed_stream(self, cache_hit: bool) -> "ModelResponseStream":
         if self.sent_last_chunk is True:
@@ -2247,15 +2248,29 @@ class CustomStreamWrapper:
             # relies on aclose() or the best-effort __del__ guard.
             return processed_chunk
 
-    def _log_stream_failure_and_raise(self, e: Exception) -> NoReturn:
-        traceback_exception: Final = traceback.format_exc()
+    async def _log_stream_failure_and_raise(self, e: Exception, traceback_exception: str | None = None) -> NoReturn:
+        from litellm.exceptions import MidStreamFallbackError
+
+        traceback_text: Final = traceback_exception or traceback.format_exc()
+        stream_context: Final = contextvars.copy_context()
         if self.logging_obj is not None:
             self._record_partial_usage_for_failure()
-            ## LOGGING
-            asyncio.create_task(
-                self.logging_obj.dispatch_failure_handlers(e, traceback_exception, prefer_async_handlers=True)
+        try:
+            self._handle_stream_fallback_error(e)
+        except Exception as mapped:
+            provider_error: Final = (
+                mapped.original_exception
+                if isinstance(mapped, MidStreamFallbackError) and mapped.original_exception is not None
+                else mapped
             )
-        self._handle_stream_fallback_error(e)
+            if self.logging_obj is not None:
+                if await report_router_stream_failure(provider_error):
+                    setattr(e, "_litellm_router_stream_failure", True)  # noqa: B010  # the router reported this failure
+                stream_context.run(
+                    asyncio.create_task,
+                    self.logging_obj.dispatch_failure_handlers(e, traceback_text, prefer_async_handlers=True),
+                )
+            raise
 
     def _record_partial_usage_for_failure(self) -> None:
         """

@@ -497,3 +497,41 @@ def test_azure_gpt61_sol_rows_turn_none_off(key: str):
     row: Final = litellm.model_cost[key]
     assert row["supports_none_reasoning_effort"] is False
     assert row["supports_minimal_reasoning_effort"] is False
+
+
+def test_a_replay_reads_the_azure_routes_capabilities_from_the_catalog_being_built():
+    """A Foundry gpt-5 name served on the azure provider reads ``azure_ai/<model>`` when the catalog carries it. While a
+    reload replays registrations into a new catalog, a parameter lookup on that route must answer from the new
+    catalog, as the same lookup does once it is published"""
+    from collections.abc import Callable
+
+    from litellm import utils as litellm_utils
+
+    model: Final = "azure_ai/gpt-5.1"
+
+    def row(provider: str, allows_none: bool) -> dict[str, object]:
+        return {"litellm_provider": provider, "mode": "chat", "supports_none_reasoning_effort": allows_none}
+
+    without_foundry_row: Final = {"azure/gpt-5.1": row("azure", False)}
+
+    def top_p_allowed() -> bool:
+        params: Final = litellm.get_supported_openai_params(model, custom_llm_provider="azure")
+        assert params is not None
+        return "top_p" in params
+
+    litellm_utils.publish_model_cost_map(dict(without_foundry_row))
+    during_replay: Final[list[bool]] = []
+
+    def replay() -> Callable[[], None]:
+        during_replay.append(top_p_allowed())
+        return lambda: None
+
+    replay_routers: Final = litellm_utils._LiveDeploymentReplay.callback
+    litellm_utils.set_live_deployment_replay(replay)
+    try:
+        litellm_utils.publish_model_cost_map({**without_foundry_row, model: row("azure_ai", True)})
+    finally:
+        assert replay_routers is not None
+        litellm_utils.set_live_deployment_replay(replay_routers)
+    assert during_replay == [top_p_allowed()]
+    assert during_replay == [True]

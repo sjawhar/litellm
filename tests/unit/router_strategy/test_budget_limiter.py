@@ -113,6 +113,61 @@ async def test_budget_of_other_provider_is_untouched(disable_budget_sync):
     assert await limiter.dual_cache.async_get_cache("provider_spend:openai:1d") in (None, 0.0)
 
 
+def _tag_metadata(shadowed: bool) -> dict[str, object]:
+    return {
+        "metadata": {"tags": ["release"], "inherited_tags": []},
+        **({"litellm_metadata": {"user_api_key_user_id": "auth-user"}} if shadowed else {}),
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shadowed", [False, True])
+async def test_tag_spend_is_incremented_for_request_metadata(
+    disable_budget_sync: None,
+    monkeypatch: pytest.MonkeyPatch,
+    shadowed: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "tag_budget_config", {"release": {"budget_limit": 5.0, "time_period": "1h"}})
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    limiter: Final = RouterBudgetLimiting(dual_cache=DualCache(), provider_budget_config=None)
+
+    await _log_success(
+        limiter,
+        {
+            **_success_kwargs(provider_in_litellm_params=None, provider_in_payload=None, response_cost=0.73),
+            **_tag_metadata(shadowed),
+        },
+    )
+
+    assert await limiter.dual_cache.async_get_cache("tag_spend:release:1h") == 0.73
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shadowed", [False, True])
+async def test_a_request_whose_tag_budget_is_spent_is_refused(
+    disable_budget_sync: None,
+    monkeypatch: pytest.MonkeyPatch,
+    shadowed: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "tag_budget_config", {"release": {"budget_limit": 5.0, "time_period": "1h"}})
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    limiter: Final = RouterBudgetLimiting(dual_cache=DualCache(), provider_budget_config=None)
+    await limiter.dual_cache.async_set_cache("tag_spend:release:1h", 5.0)
+    deployment: Final = {
+        "model_name": "chat",
+        "litellm_params": {"model": "openai/gpt-4o"},
+        "model_info": {"id": "deployment-1"},
+    }
+
+    with pytest.raises(ValueError, match="Exceeded budget for tag='release'"):
+        await limiter.async_filter_deployments(
+            model="chat", healthy_deployments=[deployment], messages=None, request_kwargs=_tag_metadata(shadowed)
+        )
+    assert await limiter.async_filter_deployments(
+        model="chat", healthy_deployments=[deployment], messages=None, request_kwargs={"metadata": {}}
+    ) == [deployment]
+
+
 @pytest.mark.asyncio
 async def test_deployment_budget_tracked_when_provider_is_unresolvable(disable_budget_sync):
     """An unresolvable provider must not abort the deployment and tag budgets that follow it."""
