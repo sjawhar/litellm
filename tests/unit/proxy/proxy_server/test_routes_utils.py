@@ -256,10 +256,10 @@ def lookup_fixture_model(monkeypatch):
     monkeypatch.setattr(proxy_server, "llm_router", None)
     monkeypatch.setitem(litellm.model_cost, "lookup-fixture-model", entry)
     litellm.get_model_info.cache_clear()
-    litellm.utils.cached_get_model_info_helper.cache_clear()
+    litellm.utils._invalidate_model_cost_lowercase_map()
     yield entry
     litellm.get_model_info.cache_clear()
-    litellm.utils.cached_get_model_info_helper.cache_clear()
+    litellm.utils._invalidate_model_cost_lowercase_map()
 
 
 def test_model_info_lookup_returns_full_cost_map_entry_for_unregistered_model(client, auth_as, lookup_fixture_model):

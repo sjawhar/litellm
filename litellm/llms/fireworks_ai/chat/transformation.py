@@ -29,7 +29,8 @@ from litellm.types.utils import (
     ProviderSpecificModelInfo,
 )
 from litellm.utils import (
-    get_model_cost_mutation_generation,
+    current_model_cost,
+    current_pricing_state,
     supports_function_calling,
     supports_reasoning,
     supports_tool_choice,
@@ -525,18 +526,19 @@ class FireworksAIConfig(FireworksAIMixin, OpenAIGPTConfig):
 
         return messages
 
-    # Cached index of fireworks_ai/* entries from litellm.model_cost. Building
+    # Cached index of fireworks_ai/* entries from the catalog lookups read. Building
     # this index requires a full scan of model_cost (tens of thousands of
-    # entries), so we memoize it. The cache key is (id(model_cost),
-    # mutation_generation): the generation counter is bumped on every
-    # register_model / reload path, so add+remove or in-place value
-    # replacement (which can leave id and len unchanged) still invalidates.
+    # entries), so we memoize it. The cache key is (id(catalog), pricing
+    # revision): the revision changes on every register_model / reload path,
+    # so add+remove or in-place value replacement (which can leave id and len
+    # unchanged) still invalidates.
     _fireworks_index_cache: tuple[int, int, list[tuple[str, dict]]] | None = None
 
     @classmethod
     def _get_fireworks_index(cls) -> list[tuple[str, dict]]:
-        model_cost: Final = litellm.model_cost
-        signature: Final = (id(model_cost), get_model_cost_mutation_generation())
+        pricing: Final = current_pricing_state()
+        model_cost: Final = pricing.cost_map
+        signature: Final = (id(model_cost), pricing.revision)
         cached: Final = cls._fireworks_index_cache
         if cached is not None and cached[0] == signature[0] and cached[1] == signature[1]:
             return cached[2]
@@ -544,8 +546,6 @@ class FireworksAIConfig(FireworksAIMixin, OpenAIGPTConfig):
         index: Final[list[tuple[str, dict]]] = []
         for key, model_info in model_cost.items():
             if not key.startswith("fireworks_ai/"):
-                continue
-            if not isinstance(model_info, dict):
                 continue
             key_short = key[len("fireworks_ai/") :]
             key_short = key_short.removeprefix("accounts/fireworks/models/")
@@ -593,7 +593,7 @@ class FireworksAIConfig(FireworksAIMixin, OpenAIGPTConfig):
             *self._firerouter_family_cost_keys(model),
         )
         for candidate_key in candidate_keys:
-            model_info = litellm.model_cost.get(candidate_key)
+            model_info = current_model_cost().get(candidate_key)
             if model_info is not None and model_info.get(capability) is not None:
                 return cast(bool | None, model_info.get(capability))
         return None

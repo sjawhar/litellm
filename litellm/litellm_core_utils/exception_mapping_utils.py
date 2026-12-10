@@ -525,6 +525,14 @@ def _map_openai_exception(
         )
 
 
+def _client_error_status(original_exception: object) -> int | None:
+    """The 4xx status an upstream answer carried, else None. Such an answer keeps the class its status maps to,
+    whatever its message says: a provider's 4xx message can repeat what the request carried (an unknown header
+    value, a model id), so its text must not turn the caller's own mistake into a retryable error."""
+    status_code: Final = getattr(original_exception, "status_code", None)
+    return status_code if isinstance(status_code, int) and 400 <= status_code < 500 else None
+
+
 def _map_anthropic_exception(
     *,
     model: str,
@@ -535,7 +543,10 @@ def _map_anthropic_exception(
     exception_provider: str,
     extra_information: str,
 ) -> None:
-    if (
+    client_error_status: Final = _client_error_status(original_exception)
+    # Text may narrow a 400 to a more specific 400 class, but never moves a 4xx answer to another class.
+    may_narrow_to_400: Final = client_error_status in (None, 400, 413)
+    if may_narrow_to_400 and (
         "prompt is too long" in error_str
         or "prompt: length" in error_str
         or ExceptionCheckers.is_error_str_context_window_exceeded(error_str)
@@ -545,25 +556,25 @@ def _map_anthropic_exception(
             model=model,
             llm_provider="anthropic",
         )
-    elif "overloaded_error" in error_str or "Overloaded" in error_str:
+    elif client_error_status is None and ("overloaded_error" in error_str or "Overloaded" in error_str):
         raise InternalServerError(
             message=f"AnthropicError - {error_str}",
             model=model,
             llm_provider="anthropic",
         )
-    if "Invalid API Key" in error_str:
+    if client_error_status is None and "Invalid API Key" in error_str:
         raise AuthenticationError(
             message=f"AnthropicError - {error_str}",
             model=model,
             llm_provider="anthropic",
         )
-    if "content filtering policy" in error_str:
+    if may_narrow_to_400 and "content filtering policy" in error_str:
         raise ContentPolicyViolationError(
             message=f"AnthropicError - {error_str}",
             model=model,
             llm_provider="anthropic",
         )
-    if "Client error '400 Bad Request'" in error_str:
+    if may_narrow_to_400 and "Client error '400 Bad Request'" in error_str:
         raise BadRequestError(
             message=f"AnthropicError - {error_str}",
             model=model,
@@ -1139,6 +1150,35 @@ def _map_sagemaker_exception(
                 litellm_debug_info=extra_information,
                 exception_status_code=original_exception.status_code,
             )
+
+
+# google.cloud.aiplatform.PrivateEndpoint.predict reports a network endpoint's HTTP error only in this RuntimeError text.
+_PRIVATE_ENDPOINT_NOT_FOUND: Final = re.compile(r"^404 - Failed to make request, see response: ")
+
+
+def private_endpoint_not_found_error(error: RuntimeError, model: str) -> NotFoundError | None:
+    if _PRIVATE_ENDPOINT_NOT_FOUND.match(str(error)) is None:
+        return None
+    rendered: Final = redact_secret_string(str(error)) if _ENABLE_SECRET_REDACTION else str(error)
+    return NotFoundError(message=f"Vertex_aiException - {rendered}", model=model, llm_provider="vertex_ai")
+
+
+def google_not_found_error(
+    error: object, model: str, llm_provider: str, litellm_debug_info: str | None = None
+) -> NotFoundError | None:
+    try:
+        from google.api_core.exceptions import NotFound
+    except ImportError:
+        return None
+    if not isinstance(error, NotFound):
+        return None
+    rendered: Final = redact_secret_string(str(error)) if _ENABLE_SECRET_REDACTION else str(error)
+    return NotFoundError(
+        message=f"{llm_provider.capitalize()}Exception - {rendered}",
+        model=model,
+        llm_provider=llm_provider,
+        litellm_debug_info=litellm_debug_info,
+    )
 
 
 def _map_vertex_exception(
@@ -2456,7 +2496,18 @@ def exception_type(
             #################### Start of Provider Exception mapping ####################
             ################################################################################
 
-            if (
+            if isinstance(original_exception, Exception) and custom_llm_provider in (
+                LlmProviders.VERTEX_AI,
+                LlmProviders.VERTEX_AI_BETA,
+                LlmProviders.GEMINI,
+            ):
+                google_not_found: Final = google_not_found_error(
+                    original_exception, f"{model}", f"{custom_llm_provider}", extra_information
+                )
+                if google_not_found is not None:
+                    raise google_not_found
+
+            if _client_error_status(mappable_exception) in (None, 408) and (
                 "Request Timeout Error" in error_str
                 or "Request timed out" in error_str
                 or "Timed out generating response" in error_str

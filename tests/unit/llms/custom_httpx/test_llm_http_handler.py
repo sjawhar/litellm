@@ -5,19 +5,24 @@ import json
 import logging
 import threading
 import time
-from typing import Final
+from collections.abc import Iterator
+from typing import Final, NoReturn
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
+import respx
 from botocore.credentials import RefreshableCredentials
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.code_interpreter_interception.handler import (
     CodeInterpreterInterceptionLogger,
     LITELLM_CODE_EXECUTION_TOOL_NAME,
 )
+from litellm.integrations.prometheus import PrometheusLogger
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.base_llm.audio_transcription.transformation import (
     AudioTranscriptionRequestData,
     BaseAudioTranscriptionConfig,
@@ -47,6 +52,7 @@ from litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude3_tran
 )
 from litellm.llms.bedrock.files.transformation import BedrockFilesConfig
 from litellm.llms.anthropic.skills.transformation import AnthropicSkillsConfig
+from litellm.llms.anthropic.pass_through.messages.transformation import AnthropicMessagesConfig
 from litellm.llms.openai.evals.transformation import OpenAIEvalsConfig
 from litellm.llms.mistral.files.transformation import MistralFilesConfig
 from litellm.llms.openai.vector_store_files.transformation import OpenAIVectorStoreFilesConfig
@@ -59,7 +65,14 @@ from litellm.responses.streaming_iterator import (
 )
 from litellm.types.llms.openai import HttpxBinaryResponseContent, ResponsesAPIResponse
 from litellm.types.router import GenericLiteLLMParams
-from litellm.types.utils import ImageObject, ImageResponse, ModelResponse, TranscriptionResponse
+from litellm.types.utils import (
+    ImageObject,
+    ImageResponse,
+    ModelResponse,
+    StandardLoggingPayload,
+    StandardLoggingRecoveredProviderError,
+    TranscriptionResponse,
+)
 from tests.unit.llms.bedrock.event_loop_probe import EventLoopProbe
 
 _ACTIVE_KEY = "_code_interpreter_interception_active"
@@ -1268,6 +1281,67 @@ async def test_async_anthropic_messages_handler_forwards_router_model_info():
 
 
 @pytest.mark.asyncio
+async def test_async_anthropic_messages_handler_logs_the_serving_organization_and_no_federation_secret():
+    from datetime import datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.llms.anthropic.pass_through.messages.transformation import AnthropicMessagesConfig
+    from litellm.types.workload_identity import WIF_SECRET_BEARING_KEYS
+
+    handler: Final = BaseLLMHTTPHandler()
+    logging_obj: Final = Logging(
+        model="anthropic/claude-opus-4-7",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="anthropic_messages",
+        start_time=datetime.now(),
+        litellm_call_id="messages-organization-logging",
+        function_id="f",
+    )
+    client: Final = AsyncMock(spec=AsyncHTTPHandler)
+    client.post = AsyncMock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-opus-4-7",
+                "content": [{"type": "text", "text": "hi"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            },
+            request=httpx.Request("POST", "https://api.anthropic.com/v1/messages"),
+        )
+    )
+
+    async def logged_after_call(deployment_kwargs: dict[str, object]) -> dict[str, object]:
+        await handler.async_anthropic_messages_handler(
+            model="claude-opus-4-7",
+            messages=[{"role": "user", "content": "hi"}],
+            anthropic_messages_provider_config=AnthropicMessagesConfig(),
+            anthropic_messages_optional_request_params={"max_tokens": 16},
+            custom_llm_provider="anthropic",
+            litellm_params=GenericLiteLLMParams(),
+            logging_obj=logging_obj,
+            client=client,
+            api_key="sk-test",
+            kwargs=deployment_kwargs,
+        )
+        return dict(logging_obj.model_call_details["litellm_params"])
+
+    federated: Final = await logged_after_call(
+        {"anthropic_organization_id": "org-a", **{key: f"secret-{key}" for key in WIF_SECRET_BEARING_KEYS}}
+    )
+    assert federated["anthropic_organization_id"] == "org-a"
+    assert WIF_SECRET_BEARING_KEYS.isdisjoint(federated)
+
+    fallback_without_organization: Final = await logged_after_call({})
+    assert fallback_without_organization["anthropic_organization_id"] is None
+
+
+@pytest.mark.asyncio
 async def test_async_anthropic_messages_handler_header_priority():
     """
     Test that async_anthropic_messages_handler respects header priority:
@@ -1869,6 +1943,79 @@ async def test_anthropic_post_skips_the_thinking_strip_retry_when_block_binding_
     assert http_client.post.await_count == expected_posts
 
 
+_INVALID_THINKING_MESSAGES: Final = (
+    "messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation.",
+    "messages.1.content.0: Invalid `signature` in `thinking` block",
+    "messages.1.content.0.thinking.signature.str: Input should be a valid string",
+    "messages.1.content.0.thinking: each thinking block must contain thinking",
+)
+
+
+class _ConfigWithoutBlockBinding(AnthropicMessagesConfig):
+    """A provider config subclass, which does not forward ``thinking.block_binding`` (the Vertex AI case)"""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "config_class", (AnthropicMessagesConfig, _ConfigWithoutBlockBinding), ids=("forwards-binding", "drops-binding")
+)
+@pytest.mark.parametrize(
+    "error_message", _INVALID_THINKING_MESSAGES, ids=("bound", "invalid-signature", "null-signature", "empty-thinking")
+)
+@pytest.mark.parametrize(
+    ("prefix_mismatch_behavior", "expected_posts"), (("error", 1), ("drop_block", 2)), ids=("pinned", "drop")
+)
+async def test_anthropic_messages_handler_never_strip_retries_a_request_the_caller_pinned(
+    config_class: type[AnthropicMessagesConfig], error_message: str, prefix_mismatch_behavior: str, expected_posts: int
+) -> None:
+    """A pinned request gets Anthropic's first invalid-thinking 400, whatever it says, also where the transform rebuilds
+    legacy ``thinking`` without ``block_binding`` and only the caller's params still say the blocks are pinned."""
+    error_body: Final = json.dumps({"type": "error", "error": {"type": "invalid_request_error", "message": error_message}})
+    handler: Final = BaseLLMHTTPHandler()
+    thinking_block: Final = {"type": "thinking", "thinking": "plan", "signature": None}
+    request: Final = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+    mock_client: Final = AsyncMock(spec=AsyncHTTPHandler)
+    mock_client.post = AsyncMock(
+        side_effect=[
+            httpx.Response(400, request=request, text=error_body),
+            httpx.Response(400, request=request, text=error_body),
+        ]
+    )
+    mock_logging_obj: Final = Mock(baseline_cache_context=None)
+    mock_logging_obj.model_call_details = {}
+
+    async def _call() -> object:
+        return await handler.async_anthropic_messages_handler(
+            model="claude-opus-4-8",
+            messages=[
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": [thinking_block, {"type": "text", "text": "hello"}]},
+                {"role": "user", "content": "again"},
+            ],
+            anthropic_messages_provider_config=config_class(),
+            anthropic_messages_optional_request_params={
+                "max_tokens": 32,
+                "thinking": {
+                    "type": "enabled",
+                    "budget_tokens": 1024,
+                    "block_binding": {"prefix_mismatch_behavior": prefix_mismatch_behavior},
+                },
+            },
+            custom_llm_provider="anthropic",
+            litellm_params=GenericLiteLLMParams(),
+            logging_obj=mock_logging_obj,
+            client=mock_client,
+            api_key="sk-test",
+            stream=False,
+            kwargs={},
+        )
+
+    with pytest.raises(BaseLLMException) as raised:
+        await _call()
+    assert raised.value.status_code == 400
+    assert mock_client.post.await_count == expected_posts
+
+
 def test_base_responses_config_sign_request_is_noop_by_default():
     """Default responses sign_request must be a no-op: unchanged headers, no signed body.
 
@@ -1897,6 +2044,7 @@ def _make_responses_handler_call(signed_body):
     signing provider (e.g. Bedrock Mantle).
     """
     from unittest.mock import MagicMock
+
     from litellm.llms.custom_httpx.http_handler import HTTPHandler
     from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
     from litellm.types.router import GenericLiteLLMParams
@@ -1952,6 +2100,7 @@ def test_responses_handler_signs_after_fake_stream_prep_strips_stream():
     We snapshot request_data at sign time and assert "stream" is already gone.
     """
     from unittest.mock import MagicMock
+
     from litellm.llms.custom_httpx.http_handler import HTTPHandler
     from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
     from litellm.types.llms.openai import ResponsesAPIResponse
@@ -2015,6 +2164,7 @@ def _make_compact_handler_call(signed_body, is_async):
     signing provider (e.g. Bedrock Mantle SigV4 / bearer).
     """
     from unittest.mock import MagicMock
+
     from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
     from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
     from litellm.types.router import GenericLiteLLMParams
@@ -4320,10 +4470,9 @@ class _ScriptedClientWebSocket(_FakeClientWebSocket):
 
 @pytest.mark.asyncio
 async def test_async_realtime_bridges_a_transcription_session_through_the_provider_backend():
-    import websockets.exceptions  # noqa: F401  # binds the submodule so async_realtime's except clause resolves, as in the proxy process
-
     from datetime import timedelta
 
+    import websockets.exceptions  # noqa: F401  # binds the submodule so async_realtime's except clause resolves, as in the proxy process
     from google.cloud.speech_v2.types import (
         RecognitionResponseMetadata,
         SpeechRecognitionAlternative,
@@ -5163,3 +5312,789 @@ async def test_anthropic_messages_dropped_safeguards_send_neither_the_field_nor_
     sent: Final = received[0]
     assert "safeguards" not in json.loads(sent.content)
     assert "dangerous-tool-use-2026-09-03" not in sent.headers.get("anthropic-beta", ""), dict(sent.headers)
+
+
+@pytest.mark.asyncio
+async def test_anthropic_post_retry_logs_warning_records_error_and_preserves_caller_request(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import copy as _copy
+    from datetime import datetime as _datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging, get_standard_logging_object_payload
+    from litellm.llms.anthropic.pass_through.messages.transformation import AnthropicMessagesConfig
+
+    request_body: Final[dict[str, object]] = {
+        "model": "claude-fable-5-2",
+        "max_tokens": 1024,
+        "thinking": {"type": "adaptive"},
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "...", "signature": "sig-from-another-prefix"},
+                    {"type": "text", "text": "hello"},
+                ],
+            },
+            {"role": "user", "content": "continue"},
+        ],
+    }
+    original_body: Final = _copy.deepcopy(request_body)
+    working_body: Final = _copy.deepcopy(request_body)
+    logging_obj: Final = Logging(
+        model="claude-fable-5-2",
+        messages=working_body["messages"],
+        stream=False,
+        call_type="anthropic_messages",
+        start_time=_datetime(2026, 1, 1),
+        litellm_call_id="retry-visibility-test",
+        function_id="retry-visibility-test",
+    )
+    logging_obj.model_call_details.update(working_body)
+    logging_obj.model_call_details["additional_args"] = {"complete_input_dict": working_body}
+
+    url: Final = "https://api.anthropic.com/v1/messages"
+    req: Final = httpx.Request("POST", url)
+    http_client: Final = Mock()
+    http_client.post = AsyncMock(
+        side_effect=[
+            httpx.Response(400, request=req, text=_BOUND_THINKING_ERROR),
+            httpx.Response(200, request=req, json={"id": "msg_1", "type": "message", "content": []}),
+        ]
+    )
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        resp: Final = await BaseLLMHTTPHandler()._async_post_anthropic_messages_with_http_error_retry(
+            async_httpx_client=http_client,
+            request_url=url,
+            headers={"x-api-key": "test-key"},
+            signed_json_body=None,
+            request_body=working_body,
+            stream=False,
+            logging_obj=logging_obj,
+            provider_config=AnthropicMessagesConfig(),
+            litellm_params=GenericLiteLLMParams(),
+            api_key="test-key",
+            model="claude-fable-5-2",
+        )
+
+    assert resp.status_code == 200
+    assert http_client.post.await_count == 2
+
+    warning_messages: Final = [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == logging.WARNING and "retrying after a recoverable HTTP error" in r.getMessage()
+    ]
+    assert len(warning_messages) == 1
+    assert "status=400" in warning_messages[0]
+    assert "trigger=thinking_strip" in warning_messages[0]
+    assert "model=claude-fable-5-2" in warning_messages[0]
+
+    recorded: Final = logging_obj.model_call_details["recovered_provider_errors"]
+    assert recorded == [
+        {
+            "attempt": 1,
+            "status_code": 400,
+            "trigger": "thinking_strip",
+            "error_type": "invalid_request_error",
+            "error_message": (
+                "messages.1.content.0: Invalid `signature` in `thinking` block. "
+                "The block is bound to a different conversation."
+            ),
+        }
+    ]
+
+    assert logging_obj.model_call_details["messages"] == original_body["messages"]
+    assert logging_obj.model_call_details["additional_args"]["complete_input_dict"] == original_body
+    assert logging_obj.model_call_details["retried_request_body"] == working_body
+    assert logging_obj.model_call_details["retried_request_body"] != original_body
+
+    payload: Final = get_standard_logging_object_payload(
+        kwargs=logging_obj.model_call_details,
+        init_response_obj={"id": "msg_1", "type": "message", "content": []},
+        start_time=_datetime(2026, 1, 1),
+        end_time=_datetime(2026, 1, 1),
+        logging_obj=logging_obj,
+        status="success",
+    )
+    assert payload is not None
+    assert payload["recovered_provider_errors"] == recorded
+    assert payload["messages"] == original_body["messages"]
+
+
+_INVALID_THINKING_SIGNATURE: Final = "messages.1.content.0: Invalid `signature` in `thinking` block"
+_STUB_ANTHROPIC_MESSAGES: Final = "https://api.anthropic.com/v1/messages"
+
+
+class _StandardLoggingPayloadRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.payloads: asyncio.Queue[StandardLoggingPayload] = asyncio.Queue()
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        await self.payloads.put(kwargs["standard_logging_object"])
+
+    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        await self.payloads.put(kwargs["standard_logging_object"])
+
+    async def next_payload(self) -> StandardLoggingPayload:
+        return await asyncio.wait_for(self.payloads.get(), timeout=20)
+
+
+def _stub_anthropic_error(message: str) -> httpx.Response:
+    return httpx.Response(400, json={"type": "error", "error": {"type": "invalid_request_error", "message": message}})
+
+
+def _stub_anthropic_answer() -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "msg_accepted",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-opus-5-5",
+            "content": [{"type": "text", "text": "ok"}],
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 3, "output_tokens": 1},
+        },
+    )
+
+
+async def _send_conversation_with_thinking_history() -> object:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "thinking-group",
+                "litellm_params": {"model": "anthropic/claude-opus-5-5", "api_key": "<API_KEY>"},
+            }
+        ],
+        num_retries=0,
+    )
+    client: Final = AsyncHTTPHandler()
+    await client.close()
+    async with httpx.AsyncClient() as upstream:
+        client.client = upstream
+        litellm.in_memory_llm_clients_cache.set_cache(
+            key="async_httpx_client" + litellm.LlmProviders.ANTHROPIC,
+            value=client,
+        )
+        return await router.aanthropic_messages(
+            model="thinking-group",
+            max_tokens=2048,
+            thinking={"type": "enabled", "budget_tokens": 1024},
+            messages=[
+                {"role": "user", "content": "first question"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "earlier reasoning", "signature": "from-another-account"},
+                        {"type": "text", "text": "first answer"},
+                    ],
+                },
+                {"role": "user", "content": "second question"},
+            ],
+        )
+
+
+def _sent_content_blocks(request: httpx.Request) -> Iterator[object]:
+    for message in json.loads(request.content)["messages"]:
+        yield from message["content"] if isinstance(message["content"], list) else ()
+
+
+def _sent_thinking_blocks(request: httpx.Request) -> int:
+    return sum(
+        1 for block in _sent_content_blocks(request) if isinstance(block, dict) and block.get("type") == "thinking"
+    )
+
+
+@pytest.fixture
+def payload_recorder(monkeypatch: pytest.MonkeyPatch) -> _StandardLoggingPayloadRecorder:
+    from litellm.caching.llm_caching_handler import LLMClientCache
+
+    recorder: Final = _StandardLoggingPayloadRecorder()
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    return recorder
+
+
+@pytest.mark.asyncio
+async def test_a_refused_thinking_signature_is_recorded_once_in_the_logging_payload(
+    payload_recorder: _StandardLoggingPayloadRecorder,
+) -> None:
+    with respx.mock(assert_all_called=True) as upstream:
+        route: Final = upstream.post(_STUB_ANTHROPIC_MESSAGES).mock(
+            side_effect=(_stub_anthropic_error(_INVALID_THINKING_SIGNATURE), _stub_anthropic_answer())
+        )
+        await _send_conversation_with_thinking_history()
+        payload: Final = await payload_recorder.next_payload()
+
+    assert [_sent_thinking_blocks(call.request) for call in route.calls] == [1, 0]
+    assert payload["status"] == "success"
+    assert payload["recovered_provider_errors"] == [
+        {
+            "attempt": 1,
+            "status_code": 400,
+            "trigger": "thinking_strip",
+            "error_type": "invalid_request_error",
+            "error_message": _INVALID_THINKING_SIGNATURE,
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_accepted_messages_request_records_no_recovered_provider_error(
+    payload_recorder: _StandardLoggingPayloadRecorder,
+) -> None:
+    with respx.mock(assert_all_called=True) as upstream:
+        route: Final = upstream.post(_STUB_ANTHROPIC_MESSAGES).mock(return_value=_stub_anthropic_answer())
+        await _send_conversation_with_thinking_history()
+        payload: Final = await payload_recorder.next_payload()
+
+    assert route.call_count == 1
+    assert payload["status"] == "success"
+    assert "recovered_provider_errors" not in payload
+
+
+@pytest.mark.asyncio
+async def test_another_bad_request_records_no_recovered_provider_error(
+    payload_recorder: _StandardLoggingPayloadRecorder,
+) -> None:
+    with respx.mock(assert_all_called=True) as upstream:
+        route: Final = upstream.post(_STUB_ANTHROPIC_MESSAGES).mock(
+            return_value=_stub_anthropic_error("max_tokens: Input should be a valid integer")
+        )
+        with pytest.raises(litellm.BadRequestError):
+            await _send_conversation_with_thinking_history()
+        payload: Final = await payload_recorder.next_payload()
+
+    assert route.call_count == 1
+    assert payload["status"] == "failure"
+    assert "recovered_provider_errors" not in payload
+
+
+_STRIP_RETRIES_FAMILY: Final = "litellm_thinking_strip_retries"
+
+
+class _YieldingLogger(CustomLogger):
+    async def _yield(self) -> None:
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        await self._yield()
+
+    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        await self._yield()
+
+
+def _install_prometheus_strip_counter(
+    monkeypatch: pytest.MonkeyPatch, counter: object | None = None, first: CustomLogger | None = None
+) -> Iterator[_StandardLoggingPayloadRecorder]:
+    from prometheus_client import REGISTRY
+
+    from litellm.caching.llm_caching_handler import LLMClientCache
+
+    earlier: Final = tuple(REGISTRY._collector_to_names)  # pyright: ignore[reportPrivateUsage]  # no public listing
+    for collector in earlier:
+        REGISTRY.unregister(collector)
+    try:
+        prometheus_logger: Final = PrometheusLogger()
+        if counter is not None:
+            prometheus_logger.litellm_thinking_strip_retries = counter  # pyright: ignore[reportAttributeAccessIssue]  # injected fault
+        recorder: Final = _StandardLoggingPayloadRecorder()
+        loggers: Final = [*([first] if first is not None else []), prometheus_logger, recorder]
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+        monkeypatch.setattr(litellm, "callbacks", list(loggers))
+        monkeypatch.setattr(litellm, "_async_success_callback", list(loggers))
+        monkeypatch.setattr(litellm, "_async_failure_callback", list(loggers))
+        yield recorder
+    finally:
+        for collector in tuple(REGISTRY._collector_to_names):  # pyright: ignore[reportPrivateUsage]  # no public listing
+            REGISTRY.unregister(collector)
+        for collector in earlier:
+            REGISTRY.register(collector)
+
+
+@pytest.fixture
+def prometheus_strip_counter(monkeypatch: pytest.MonkeyPatch) -> Iterator[_StandardLoggingPayloadRecorder]:
+    yield from _install_prometheus_strip_counter(monkeypatch)
+
+
+@pytest.fixture
+def prometheus_strip_counter_with_request_metadata_labels(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[_StandardLoggingPayloadRecorder]:
+    monkeypatch.setattr(litellm, "custom_prometheus_metadata_labels", ["legion_tree", "legion_issue", "legion_role"])
+    yield from _install_prometheus_strip_counter(monkeypatch)
+
+
+@pytest.fixture
+def prometheus_strip_counter_keeping_only_route(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[_StandardLoggingPayloadRecorder]:
+    monkeypatch.setattr(
+        litellm,
+        "prometheus_metrics_config",
+        [{"group": "strip", "metrics": ["litellm_thinking_strip_retries_total"], "include_labels": ["route"]}],
+    )
+    yield from _install_prometheus_strip_counter(monkeypatch)
+
+
+@pytest.fixture
+def prometheus_strip_counter_without_labels(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[_StandardLoggingPayloadRecorder]:
+    monkeypatch.setattr(litellm, "prometheus_exclude_labels", ["model", "route"])
+    yield from _install_prometheus_strip_counter(monkeypatch)
+
+
+@pytest.fixture
+def prometheus_strip_counter_with_series_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[_StandardLoggingPayloadRecorder]:
+    monkeypatch.setattr(litellm, "prometheus_metrics_max_series_per_metric", 10)
+    yield from _install_prometheus_strip_counter(monkeypatch)
+
+
+@pytest.fixture
+def prometheus_strip_counter_behind_a_yielding_logger(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[_StandardLoggingPayloadRecorder]:
+    yield from _install_prometheus_strip_counter(monkeypatch, first=_YieldingLogger())
+
+
+def _prometheus_logger() -> PrometheusLogger:
+    return next(callback for callback in litellm.callbacks if isinstance(callback, PrometheusLogger))
+
+
+class _FailingCounter:
+    def labels(self, *labelvalues: object, **labelkwargs: object) -> NoReturn:
+        raise RuntimeError("metric backend unavailable")
+
+    def inc(self, amount: float = 1) -> NoReturn:
+        raise RuntimeError("metric backend unavailable")
+
+
+class _HandlerRaisingOnMetricErrors(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.getMessage().lower().startswith(("prometheus error", "prometheus layer error")):
+            raise OSError("log sink unavailable")
+
+
+@pytest.fixture
+def prometheus_strip_counter_and_log_sink_both_failing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[_StandardLoggingPayloadRecorder]:
+    handler: Final = _HandlerRaisingOnMetricErrors()
+    monkeypatch.setattr(verbose_logger, "level", logging.DEBUG)
+    verbose_logger.addHandler(handler)
+    try:
+        yield from _install_prometheus_strip_counter(monkeypatch, _FailingCounter())
+    finally:
+        verbose_logger.removeHandler(handler)
+
+
+def _thinking_strip_entry() -> StandardLoggingRecoveredProviderError:
+    return {
+        "attempt": 1,
+        "status_code": 400,
+        "trigger": "thinking_strip",
+        "error_type": "invalid_request_error",
+        "error_message": _INVALID_THINKING_SIGNATURE,
+    }
+
+
+def _messages_logging_object() -> Logging:
+    from datetime import datetime as _datetime
+
+    logging_obj: Final = Logging(
+        model="claude-opus-5-5",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="anthropic_messages",
+        start_time=_datetime.now(),
+        litellm_call_id="strip-count-" + _datetime.now().isoformat(),
+        function_id="strip-count",
+    )
+    logging_obj.update_environment_variables(
+        model="claude-opus-5-5",
+        optional_params={},
+        litellm_params={"metadata": {"model_group": "thinking-group"}},
+    )
+    return logging_obj
+
+
+async def _log_success(logging_obj: Logging) -> None:
+    from datetime import datetime as _datetime
+
+    await logging_obj.async_success_handler(
+        result=_stub_anthropic_answer().json(), start_time=_datetime.now(), end_time=_datetime.now()
+    )
+
+
+async def _log_attempt_failure(logging_obj: Logging) -> None:
+    await logging_obj.async_failure_handler(
+        exception=litellm.InternalServerError(message="overloaded", model="claude-opus-5-5", llm_provider="anthropic"),
+        traceback_exception="",
+    )
+
+
+def _counter_samples(family_name: str) -> dict[tuple[tuple[str, str], ...], float]:
+    from prometheus_client import REGISTRY
+
+    family: Final = next((metric for metric in REGISTRY.collect() if metric.name == family_name), None)
+    samples: Final = family.samples if family is not None else ()
+    return {
+        tuple(sorted(sample.labels.items())): sample.value
+        for sample in samples
+        if sample.name == f"{family_name}_total"
+    }
+
+
+def _strip_retry_counts() -> dict[tuple[tuple[str, str], ...], float]:
+    return _counter_samples(_STRIP_RETRIES_FAMILY)
+
+
+_ONE_STRIP_IN_THE_THINKING_GROUP: Final = {(("model", "thinking-group"), ("route", "messages")): 1.0}
+
+
+@pytest.mark.asyncio
+async def test_a_strip_whose_retry_succeeds_is_counted_once(
+    prometheus_strip_counter: _StandardLoggingPayloadRecorder,
+) -> None:
+    with respx.mock(assert_all_called=True) as upstream:
+        route: Final = upstream.post(_STUB_ANTHROPIC_MESSAGES).mock(
+            side_effect=(_stub_anthropic_error(_INVALID_THINKING_SIGNATURE), _stub_anthropic_answer())
+        )
+        await _send_conversation_with_thinking_history()
+        payload: Final = await prometheus_strip_counter.next_payload()
+
+    assert [_sent_thinking_blocks(call.request) for call in route.calls] == [1, 0]
+    assert payload["status"] == "success"
+    assert _strip_retry_counts() == _ONE_STRIP_IN_THE_THINKING_GROUP
+
+
+@pytest.mark.asyncio
+async def test_a_strip_whose_retry_fails_is_counted_once(
+    prometheus_strip_counter: _StandardLoggingPayloadRecorder,
+) -> None:
+    with respx.mock(assert_all_called=True) as upstream:
+        route: Final = upstream.post(_STUB_ANTHROPIC_MESSAGES).mock(
+            side_effect=(
+                _stub_anthropic_error(_INVALID_THINKING_SIGNATURE),
+                _stub_anthropic_error("max_tokens: Input should be a valid integer"),
+            )
+        )
+        with pytest.raises(litellm.BadRequestError):
+            await _send_conversation_with_thinking_history()
+        payload: Final = await prometheus_strip_counter.next_payload()
+
+    assert [_sent_thinking_blocks(call.request) for call in route.calls] == [1, 0]
+    assert payload["status"] == "failure"
+    assert _strip_retry_counts() == _ONE_STRIP_IN_THE_THINKING_GROUP
+
+
+@pytest.mark.asyncio
+async def test_a_strip_logged_as_a_success_then_failed_at_the_proxy_is_counted_once(
+    prometheus_strip_counter: _StandardLoggingPayloadRecorder,
+) -> None:
+    from litellm.proxy.utils import ProxyLogging
+
+    logging_obj: Final = _messages_logging_object()
+    logging_obj.record_recovered_provider_errors([_thinking_strip_entry()])
+
+    await _log_success(logging_obj)
+    await ProxyLogging._dispatch_proxy_only_failure_handlers(
+        litellm_logging_obj=logging_obj,
+        original_exception=litellm.BadRequestError(
+            message="guardrail", model="claude-opus-5-5", llm_provider="anthropic"
+        ),
+    )
+    statuses: Final = [(await prometheus_strip_counter.next_payload())["status"] for _ in range(2)]
+
+    assert statuses == ["success", "failure"]
+    assert _strip_retry_counts() == _ONE_STRIP_IN_THE_THINKING_GROUP
+
+
+@pytest.mark.asyncio
+async def test_two_strips_in_one_request_are_counted_twice(
+    prometheus_strip_counter: _StandardLoggingPayloadRecorder,
+) -> None:
+    logging_obj: Final = _messages_logging_object()
+    logging_obj.record_recovered_provider_errors([_thinking_strip_entry()])
+    await _log_attempt_failure(logging_obj)
+    logging_obj.record_recovered_provider_errors([_thinking_strip_entry()])
+    await _log_success(logging_obj)
+    statuses: Final = [(await prometheus_strip_counter.next_payload())["status"] for _ in range(2)]
+
+    assert statuses == ["failure", "success"]
+    assert _strip_retry_counts() == {(("model", "thinking-group"), ("route", "messages")): 2.0}
+
+
+@pytest.mark.asyncio
+async def test_a_strip_whose_record_rides_into_a_later_attempt_is_counted_once(
+    prometheus_strip_counter: _StandardLoggingPayloadRecorder,
+) -> None:
+    logging_obj: Final = _messages_logging_object()
+    logging_obj.record_recovered_provider_errors([_thinking_strip_entry()])
+    await _log_attempt_failure(logging_obj)
+    await _log_success(logging_obj)
+    payloads: Final = [await prometheus_strip_counter.next_payload() for _ in range(2)]
+
+    assert [payload.get("recovered_provider_errors") for payload in payloads] == [[_thinking_strip_entry()]] * 2
+    assert _strip_retry_counts() == _ONE_STRIP_IN_THE_THINKING_GROUP
+
+
+@pytest.mark.asyncio
+async def test_a_handler_run_that_records_its_strips_cumulatively_counts_each_once(
+    prometheus_strip_counter: _StandardLoggingPayloadRecorder,
+) -> None:
+    first: Final = _thinking_strip_entry()
+    second: Final = _thinking_strip_entry()
+    logging_obj: Final = _messages_logging_object()
+    logging_obj.record_recovered_provider_errors([first])
+    logging_obj.record_recovered_provider_errors([first, second])
+    await _log_success(logging_obj)
+    await prometheus_strip_counter.next_payload()
+
+    assert _strip_retry_counts() == {(("model", "thinking-group"), ("route", "messages")): 2.0}
+
+
+@pytest.mark.asyncio
+async def test_one_record_holding_two_strips_counts_two(
+    prometheus_strip_counter: _StandardLoggingPayloadRecorder,
+) -> None:
+    logging_obj: Final = _messages_logging_object()
+    logging_obj.record_recovered_provider_errors([_thinking_strip_entry(), _thinking_strip_entry()])
+    await _log_success(logging_obj)
+    await prometheus_strip_counter.next_payload()
+
+    assert _strip_retry_counts() == {(("model", "thinking-group"), ("route", "messages")): 2.0}
+
+
+@pytest.mark.asyncio
+async def test_a_fallback_that_strips_and_fails_after_a_logged_failure_is_a_known_undercount(
+    prometheus_strip_counter: _StandardLoggingPayloadRecorder,
+) -> None:
+    logging_obj: Final = _messages_logging_object()
+    await _log_attempt_failure(logging_obj)
+    await prometheus_strip_counter.next_payload()
+    logging_obj.record_recovered_provider_errors([_thinking_strip_entry()])
+    await _log_attempt_failure(logging_obj)
+
+    assert prometheus_strip_counter.payloads.empty()
+    assert _strip_retry_counts() == {}
+
+
+@pytest.mark.asyncio
+async def test_a_success_and_a_proxy_failure_that_interleave_count_a_strip_once(
+    prometheus_strip_counter_behind_a_yielding_logger: _StandardLoggingPayloadRecorder,
+) -> None:
+    from litellm.proxy.utils import ProxyLogging
+
+    logging_obj: Final = _messages_logging_object()
+    logging_obj.record_recovered_provider_errors([_thinking_strip_entry()])
+    await asyncio.gather(
+        _log_success(logging_obj),
+        ProxyLogging._dispatch_proxy_only_failure_handlers(
+            litellm_logging_obj=logging_obj,
+            original_exception=litellm.BadRequestError(
+                message="guardrail", model="claude-opus-5-5", llm_provider="anthropic"
+            ),
+        ),
+    )
+    for _ in range(2):
+        await prometheus_strip_counter_behind_a_yielding_logger.next_payload()
+
+    assert prometheus_strip_counter_behind_a_yielding_logger.payloads.empty()
+    assert _strip_retry_counts() == _ONE_STRIP_IN_THE_THINKING_GROUP
+
+
+@pytest.mark.asyncio
+async def test_a_strip_on_a_failure_the_failure_metrics_skip_is_still_counted(
+    prometheus_strip_counter: _StandardLoggingPayloadRecorder,
+) -> None:
+    from litellm.router_utils.admission_refusal import mark_admission_refusal
+
+    refusal: Final = litellm.BadRequestError(message="refused", model="claude-opus-5-5", llm_provider="anthropic")
+    mark_admission_refusal(refusal)
+    logging_obj: Final = _messages_logging_object()
+    logging_obj.record_recovered_provider_errors([_thinking_strip_entry()])
+    await logging_obj.async_failure_handler(exception=refusal, traceback_exception="")
+    await prometheus_strip_counter.next_payload()
+
+    assert _strip_retry_counts() == _ONE_STRIP_IN_THE_THINKING_GROUP
+
+
+@pytest.mark.asyncio
+async def test_an_evicted_ledger_entry_is_never_counted_again(
+    prometheus_strip_counter: _StandardLoggingPayloadRecorder,
+) -> None:
+    _prometheus_logger()._thinking_strip_ledger_cap = 1  # pyright: ignore[reportAttributeAccessIssue]  # injected limit
+    earlier: Final = _messages_logging_object()
+    later: Final = _messages_logging_object()
+    for logging_obj in (earlier, later):
+        logging_obj.record_recovered_provider_errors([_thinking_strip_entry()])
+        await _log_success(logging_obj)
+        await prometheus_strip_counter.next_payload()
+    earlier.record_recovered_provider_errors([_thinking_strip_entry()])
+    await _log_attempt_failure(earlier)
+    await prometheus_strip_counter.next_payload()
+
+    assert _strip_retry_counts() == {(("model", "thinking-group"), ("route", "messages")): 2.0}
+
+
+def _logging_object_whose_request_body_claims_strips() -> Logging:
+    logging_obj: Final = _messages_logging_object()
+    logging_obj.update_environment_variables(
+        model="claude-opus-5-5",
+        optional_params={"thinking_strip_ledger": 7, "thinking_strips_recorded": 3},
+        litellm_params={"metadata": {"model_group": "thinking-group"}},
+    )
+    return logging_obj
+
+
+@pytest.mark.asyncio
+async def test_a_request_body_cannot_make_a_success_count_strips(
+    prometheus_strip_counter: _StandardLoggingPayloadRecorder,
+) -> None:
+    await _log_success(_logging_object_whose_request_body_claims_strips())
+    await prometheus_strip_counter.next_payload()
+
+    assert _strip_retry_counts() == {}
+
+
+@pytest.mark.asyncio
+async def test_a_request_body_cannot_make_a_proxy_only_failure_count_strips(
+    prometheus_strip_counter: _StandardLoggingPayloadRecorder,
+) -> None:
+    from litellm.proxy.utils import ProxyLogging
+
+    await ProxyLogging._dispatch_proxy_only_failure_handlers(
+        litellm_logging_obj=_logging_object_whose_request_body_claims_strips(),
+        original_exception=litellm.AuthenticationError(message="bad key", model="claude-opus-5-5", llm_provider=""),
+    )
+    await prometheus_strip_counter.next_payload()
+
+    assert _strip_retry_counts() == {}
+
+
+@pytest.mark.asyncio
+async def test_a_recovery_that_stripped_nothing_is_not_counted(
+    prometheus_strip_counter: _StandardLoggingPayloadRecorder,
+) -> None:
+    logging_obj: Final = _messages_logging_object()
+    logging_obj.record_recovered_provider_errors([{**_thinking_strip_entry(), "trigger": "http_error_retry"}])
+    await _log_success(logging_obj)
+    payload: Final = await prometheus_strip_counter.next_payload()
+
+    assert payload.get("recovered_provider_errors") == [{**_thinking_strip_entry(), "trigger": "http_error_retry"}]
+    assert _strip_retry_counts() == {}
+
+
+@pytest.mark.asyncio
+async def test_an_accepted_messages_request_counts_no_strip(
+    prometheus_strip_counter: _StandardLoggingPayloadRecorder,
+) -> None:
+    with respx.mock(assert_all_called=True) as upstream:
+        route: Final = upstream.post(_STUB_ANTHROPIC_MESSAGES).mock(return_value=_stub_anthropic_answer())
+        await _send_conversation_with_thinking_history()
+        payload: Final = await prometheus_strip_counter.next_payload()
+
+    assert route.call_count == 1
+    assert payload["status"] == "success"
+    assert _strip_retry_counts() == {}
+
+
+@pytest.mark.asyncio
+async def test_another_bad_request_counts_no_strip(
+    prometheus_strip_counter: _StandardLoggingPayloadRecorder,
+) -> None:
+    with respx.mock(assert_all_called=True) as upstream:
+        route: Final = upstream.post(_STUB_ANTHROPIC_MESSAGES).mock(
+            return_value=_stub_anthropic_error("max_tokens: Input should be a valid integer")
+        )
+        with pytest.raises(litellm.BadRequestError):
+            await _send_conversation_with_thinking_history()
+        payload: Final = await prometheus_strip_counter.next_payload()
+
+    assert route.call_count == 1
+    assert payload["status"] == "failure"
+    assert _strip_retry_counts() == {}
+
+
+@pytest.mark.asyncio
+async def test_a_strip_is_counted_by_model_and_route_alone_when_metadata_labels_are_configured(
+    prometheus_strip_counter_with_request_metadata_labels: _StandardLoggingPayloadRecorder,
+) -> None:
+    with respx.mock(assert_all_called=True) as upstream:
+        upstream.post(_STUB_ANTHROPIC_MESSAGES).mock(
+            side_effect=(_stub_anthropic_error(_INVALID_THINKING_SIGNATURE), _stub_anthropic_answer())
+        )
+        await _send_conversation_with_thinking_history()
+        await prometheus_strip_counter_with_request_metadata_labels.next_payload()
+
+    assert _strip_retry_counts() == _ONE_STRIP_IN_THE_THINKING_GROUP
+
+
+@pytest.mark.asyncio
+async def test_a_strip_is_counted_with_the_labels_the_metric_config_keeps(
+    prometheus_strip_counter_keeping_only_route: _StandardLoggingPayloadRecorder,
+) -> None:
+    with respx.mock(assert_all_called=True) as upstream:
+        upstream.post(_STUB_ANTHROPIC_MESSAGES).mock(
+            side_effect=(_stub_anthropic_error(_INVALID_THINKING_SIGNATURE), _stub_anthropic_answer())
+        )
+        await _send_conversation_with_thinking_history()
+        await prometheus_strip_counter_keeping_only_route.next_payload()
+
+    assert _strip_retry_counts() == {(("route", "messages"),): 1.0}
+
+
+@pytest.mark.asyncio
+async def test_a_strip_is_counted_when_every_label_is_excluded(
+    prometheus_strip_counter_without_labels: _StandardLoggingPayloadRecorder,
+) -> None:
+    with respx.mock(assert_all_called=True) as upstream:
+        upstream.post(_STUB_ANTHROPIC_MESSAGES).mock(
+            side_effect=(_stub_anthropic_error(_INVALID_THINKING_SIGNATURE), _stub_anthropic_answer())
+        )
+        await _send_conversation_with_thinking_history()
+        await prometheus_strip_counter_without_labels.next_payload()
+
+    assert _strip_retry_counts() == {(): 1.0}
+
+
+@pytest.mark.asyncio
+async def test_a_strip_is_counted_under_a_series_cap(
+    prometheus_strip_counter_with_series_cap: _StandardLoggingPayloadRecorder,
+) -> None:
+    with respx.mock(assert_all_called=True) as upstream:
+        upstream.post(_STUB_ANTHROPIC_MESSAGES).mock(
+            side_effect=(_stub_anthropic_error(_INVALID_THINKING_SIGNATURE), _stub_anthropic_answer())
+        )
+        await _send_conversation_with_thinking_history()
+        await prometheus_strip_counter_with_series_cap.next_payload()
+
+    assert _strip_retry_counts() == _ONE_STRIP_IN_THE_THINKING_GROUP
+
+
+@pytest.mark.asyncio
+async def test_a_failing_metric_and_log_sink_leave_the_stripped_retry_unchanged(
+    prometheus_strip_counter_and_log_sink_both_failing: _StandardLoggingPayloadRecorder,
+) -> None:
+    with respx.mock(assert_all_called=True) as upstream:
+        route: Final = upstream.post(_STUB_ANTHROPIC_MESSAGES).mock(
+            side_effect=(_stub_anthropic_error(_INVALID_THINKING_SIGNATURE), _stub_anthropic_answer())
+        )
+        await _send_conversation_with_thinking_history()
+        payload: Final = await prometheus_strip_counter_and_log_sink_both_failing.next_payload()
+
+    assert [_sent_thinking_blocks(call.request) for call in route.calls] == [1, 0]
+    assert payload["status"] == "success"
+    assert _counter_samples("litellm_callback_logging_failures_metric") == {}
