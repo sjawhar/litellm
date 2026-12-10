@@ -40,6 +40,7 @@ import {
 interface ReloadStatus {
   scheduled: boolean;
   interval_hours: number | null;
+  interval_minutes?: number | null;
   last_run: string | null;
   next_run: string | null;
 }
@@ -62,9 +63,13 @@ const shortRevision = (revision: string) => revision.slice(0, SHORT_REVISION_LEN
 const EMPTY_RELOAD_STATUS: ReloadStatus = {
   scheduled: false,
   interval_hours: null,
+  interval_minutes: null,
   last_run: null,
   next_run: null,
 };
+
+const intervalLabel = ({ interval_minutes, interval_hours }: ReloadStatus) =>
+  interval_minutes != null ? `${interval_minutes} minutes` : `${interval_hours} hours`;
 
 interface PriceDataReloadProps {
   accessToken: string;
@@ -408,7 +413,7 @@ const PriceDataReload: React.FC<PriceDataReloadProps> = ({
               {reloadStatus.scheduled ? (
                 <Badge variant="secondary">
                   <Clock3 />
-                  Scheduled every {reloadStatus.interval_hours} hours
+                  Scheduled every {intervalLabel(reloadStatus)}
                 </Badge>
               ) : (
                 <p className="text-sm text-muted-foreground">No periodic reload scheduled</p>

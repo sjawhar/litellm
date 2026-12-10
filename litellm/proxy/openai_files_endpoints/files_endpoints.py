@@ -36,6 +36,7 @@ from litellm.llms.base_llm.files.litellm_db_storage_backend import LITELLM_DB_ST
 from litellm.llms.base_llm.files.transformation import BaseFileEndpoints
 from litellm.llms.base_llm.managed_resources.isolation import build_list_page
 from litellm.proxy._types import *
+from litellm.proxy.auth.model_checks import run_provider_discovery
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.batches_endpoints.litellm_executed_batches import (
     litellm_executed_provider_of,
@@ -516,7 +517,8 @@ async def route_create_file(
             _create_file_request=_create_file_request,
         )
     else:
-        apply_team_provider_credentials(
+        await run_provider_discovery(
+            apply_team_provider_credentials,
             data=cast(dict, _create_file_request),  # cast-ok: TypedDict is a plain dict at runtime; merged in place
             llm_router=llm_router,
             user_api_key_dict=user_api_key_dict,
@@ -1127,7 +1129,8 @@ async def get_file_content(
             )
 
             if not should_route:
-                apply_team_provider_credentials(
+                await run_provider_discovery(
+                    apply_team_provider_credentials,
                     data=data,
                     llm_router=llm_router,
                     user_api_key_dict=user_api_key_dict,
@@ -1393,7 +1396,8 @@ async def get_file(
             # Remove file_id from data to avoid "multiple values for keyword argument" error
             # data was initialized with {"file_id": file_id}
             data.pop("file_id", None)
-            apply_team_provider_credentials(
+            await run_provider_discovery(
+                apply_team_provider_credentials,
                 data=data,
                 llm_router=llm_router,
                 user_api_key_dict=user_api_key_dict,
@@ -1612,7 +1616,8 @@ async def delete_file(
             )
         else:
             data.pop("file_id", None)
-            apply_team_provider_credentials(
+            await run_provider_discovery(
+                apply_team_provider_credentials,
                 data=data,
                 llm_router=llm_router,
                 user_api_key_dict=user_api_key_dict,
@@ -1806,7 +1811,8 @@ async def list_files(
                 )
             else:
                 resolved_custom_llm_provider: Final = custom_llm_provider or "openai"
-                apply_team_provider_credentials(
+                await run_provider_discovery(
+                    apply_team_provider_credentials,
                     data=data,
                     llm_router=llm_router,
                     user_api_key_dict=user_api_key_dict,

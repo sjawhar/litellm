@@ -22,6 +22,7 @@ import litellm
 from litellm import Router
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
+from litellm.litellm_core_utils.get_model_cost_map import ModelCostMapReloaded, adopt_model_cost_map
 from litellm.litellm_core_utils.ptu_pricing import ptu_config_error
 from litellm.litellm_core_utils.llm_cost_calc.utils import SERVICE_TIER_COST_KEY_SUFFIXES
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
@@ -35,8 +36,9 @@ from litellm.types.router import (
 )
 from litellm.utils import (
     _invalidate_model_cost_lowercase_map,
-    reapply_runtime_model_cost_registrations,
+    publish_model_cost_map,
 )
+from tests._paused_thread import StopAt, interleaved, stopped_at
 
 
 def _simulate_price_data_reload(fetched_catalog):
@@ -45,13 +47,9 @@ def _simulate_price_data_reload(fetched_catalog):
     Mirrors `litellm.proxy.proxy_server._swap_in_model_cost_map`, which is the
     one place both reload paths adopt a freshly fetched catalog; that wiring is
     covered in the proxy's own tests, so these exercise the replay itself
-    without dragging the proxy in. The provider model sets that helper also
-    repopulates are left alone, since nothing here reads them and rebuilding
-    them from a two-entry catalog would outlive the test.
+    without dragging the proxy in.
     """
-    litellm.model_cost = fetched_catalog
-    _invalidate_model_cost_lowercase_map()
-    reapply_runtime_model_cost_registrations()
+    publish_model_cost_map(fetched_catalog)
 
 
 def _nested_container_ids(value: object) -> frozenset[int]:
@@ -855,7 +853,7 @@ def test_bedrock_deployment_inherits_invoked_profile_around_custom_prices(
     else:
         router: Final = Router(model_list=[deployment.to_json(exclude_none=True)])
         if registration_path == "reload":
-            router.replay_model_cost_registrations()
+            router.replay_model_cost_registrations()()
     response: Final = ModelResponse(
         model=model,
         usage=Usage(
@@ -939,7 +937,7 @@ def test_bedrock_deployment_keeps_custom_prices_when_profile_lookup_fails(
     )
     router: Final = Router(model_list=[deployment.to_json(exclude_none=True)])
     if reload:
-        router.replay_model_cost_registrations()
+        router.replay_model_cost_registrations()()
     inherit_configured: Final = known_model and not explicit_base
     tier_rates: Final = inherit_configured and service_tier != "default"
     input_rate: Final = configured_prices[f"input_cost_per_token_{service_tier}"] if tier_rates else 0.01
@@ -2425,7 +2423,7 @@ def test_replay_model_cost_registrations_survives_a_malformed_deployment():
 
         litellm.model_cost = {"gpt-4o": {"litellm_provider": "openai", "mode": "chat"}}
         _invalidate_model_cost_lowercase_map()
-        router.replay_model_cost_registrations()
+        router.replay_model_cost_registrations()()
 
         assert litellm.model_cost["healthy-id"]["max_input_tokens"] == 777
     finally:
@@ -3326,16 +3324,7 @@ def test_every_declaring_deployment_is_named(caplog):
     assert "plain-gpt-4o" not in warnings[0]
 
 
-def _simulate_price_data_reload_with_provider_sets(monkeypatch, fetched_catalog):
-    """Like `_simulate_price_data_reload`, plus the provider model-set refresh the proxy's
-    `_swap_in_model_cost_map` does before replaying, so bare names in the new catalog resolve."""
-    monkeypatch.setattr(litellm, "model_cost", fetched_catalog)
-    _invalidate_model_cost_lowercase_map()
-    litellm.add_known_models(model_cost_map=fetched_catalog)
-    reapply_runtime_model_cost_registrations()
-
-
-def test_a_config_deployment_dropped_by_a_stale_cost_map_comes_back_on_reload(monkeypatch):
+def test_a_config_deployment_dropped_by_a_stale_cost_map_comes_back_on_reload():
     """
     Booting on the bundled backup, a bare model that only the remote catalog knows
     cannot be provider-resolved, so the proxy router (ignore_invalid_deployments) drops
@@ -3363,8 +3352,8 @@ def test_a_config_deployment_dropped_by_a_stale_cost_map_comes_back_on_reload(mo
         assert router.get_model_access_groups(model_name="new-model") == {}
 
         fresh_catalog = {**litellm.model_cost, backend: {"litellm_provider": "openai", "mode": "chat"}}
-        _simulate_price_data_reload_with_provider_sets(monkeypatch, fresh_catalog)
-        _simulate_price_data_reload_with_provider_sets(monkeypatch, fresh_catalog)
+        adopt_model_cost_map(ModelCostMapReloaded(model_cost_map=fresh_catalog))
+        adopt_model_cost_map(ModelCostMapReloaded(model_cost_map=fresh_catalog))
 
         assert sorted(router.get_model_names()) == ["control-model", "new-model"]
         assert router.get_model_access_groups(model_name="new-model") == {"team-models": ["new-model"]}
@@ -3375,7 +3364,7 @@ def test_a_config_deployment_dropped_by_a_stale_cost_map_comes_back_on_reload(mo
         litellm.models_by_provider["openai"].discard(backend)
 
 
-def test_a_config_deployment_dropped_for_a_permanent_reason_is_not_retried_on_reload(monkeypatch):
+def test_a_config_deployment_dropped_for_a_permanent_reason_is_not_retried_on_reload():
     """
     Only provider-resolution drops can be healed by a fresh catalog. A deployment that
     fails after its provider resolved (here a pass-through vertex entry with no project)
@@ -3400,13 +3389,13 @@ def test_a_config_deployment_dropped_for_a_permanent_reason_is_not_retried_on_re
     assert router.get_model_names() == ["control-model"]
     names_after_boot = list(router.deployment_names)
 
-    _simulate_price_data_reload_with_provider_sets(monkeypatch, dict(litellm.model_cost))
+    adopt_model_cost_map(ModelCostMapReloaded(model_cost_map=dict(litellm.model_cost)))
 
     assert router.get_model_names() == ["control-model"]
     assert router.deployment_names == names_after_boot
 
 
-def test_price_data_reload_refreshes_the_cached_model_group_and_deployment_info(monkeypatch):
+def test_price_data_reload_refreshes_the_cached_model_group_and_deployment_info():
     """
     Budget reservation reads pricing through the router's lru-cached group and
     deployment lookups. A reload swaps the catalog without touching model_list, so
@@ -3428,10 +3417,44 @@ def test_price_data_reload_refreshes_the_cached_model_group_and_deployment_info(
     new_price = old_price * 10
     fresh_catalog = copy.deepcopy(litellm.model_cost)
     fresh_catalog["gpt-4o"]["input_cost_per_token"] = new_price
-    _simulate_price_data_reload_with_provider_sets(monkeypatch, fresh_catalog)
+    adopt_model_cost_map(ModelCostMapReloaded(model_cost_map=fresh_catalog))
 
     assert router.cached_model_group_info("grp").input_cost_per_token == new_price
     assert router.cached_deployment_model_info("dep-a", "openai/gpt-4o")["input_cost_per_token"] == new_price
+
+
+def _gpt_4o_catalog(input_rate: float) -> dict[str, dict[str, object]]:
+    return {
+        "gpt-4o": {
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "input_cost_per_token": input_rate,
+            "output_cost_per_token": 1e-05,
+        }
+    }
+
+
+def test_a_deployment_added_to_a_router_built_with_no_model_list_keeps_its_price_across_a_reload():
+    """
+    A router built with no model_list takes its deployments later. They are priced
+    into the catalog like any other, so a reload has to replay them too.
+    """
+    publish_model_cost_map(_gpt_4o_catalog(2.5e-06))
+    router = Router()
+    router.add_deployment(
+        Deployment(
+            model_name="added",
+            litellm_params=LiteLLM_Params(model="openai/gpt-4o", api_key="k", input_cost_per_token=9e-05),
+            model_info=ModelInfo(id="added-later"),
+        )
+    )
+    priced_before: Final = litellm.model_cost["added-later"]["input_cost_per_token"]
+
+    publish_model_cost_map(_gpt_4o_catalog(2.5e-06))
+
+    assert priced_before == 9e-05
+    assert litellm.model_cost["added-later"]["input_cost_per_token"] == priced_before
+
 
 
 _COLLIDING_BUILTIN_KEY: Final = "baseten/zai-org/GLM-5.2"
