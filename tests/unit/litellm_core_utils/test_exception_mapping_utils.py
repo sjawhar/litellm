@@ -1170,6 +1170,138 @@ def test_a_timed_out_request_is_a_timeout_for_every_provider(provider, quiet_exc
     assert raised.value.status_code == 408
 
 
+def _anthropic_error_body(error_type: str, message: str) -> str:
+    return '{"type": "error", "error": {"type": "%s", "message": "%s"}}' % (error_type, message)
+
+
+@pytest.mark.parametrize(
+    ("status_code", "body", "expected_class"),
+    [
+        (
+            400,
+            _anthropic_error_body(
+                "invalid_request_error", "Unexpected value(s) `Overloaded` for the `anthropic-beta` header."
+            ),
+            litellm.BadRequestError,
+        ),
+        (
+            400,
+            _anthropic_error_body(
+                "invalid_request_error", "Unexpected value(s) `overloaded_error` for the `anthropic-beta` header."
+            ),
+            litellm.BadRequestError,
+        ),
+        (
+            400,
+            _anthropic_error_body(
+                "invalid_request_error", "Unexpected value(s) `Invalid API Key` for the `anthropic-beta` header."
+            ),
+            litellm.BadRequestError,
+        ),
+        (
+            400,
+            _anthropic_error_body(
+                "invalid_request_error", "Unexpected value(s) `Request timed out` for the `anthropic-beta` header."
+            ),
+            litellm.BadRequestError,
+        ),
+        (404, _anthropic_error_body("not_found_error", "model: claude-Overloaded"), litellm.NotFoundError),
+        (404, _anthropic_error_body("not_found_error", "model: claude-Invalid API Key"), litellm.NotFoundError),
+        (429, _anthropic_error_body("rate_limit_error", "prompt is too long"), litellm.RateLimitError),
+        (401, _anthropic_error_body("authentication_error", "content filtering policy"), litellm.AuthenticationError),
+        (404, _anthropic_error_body("not_found_error", "Client error '400 Bad Request'"), litellm.NotFoundError),
+    ],
+    ids=[
+        "400-overloaded",
+        "400-overloaded-error",
+        "400-invalid-api-key",
+        "400-timed-out",
+        "404-overloaded",
+        "404-key",
+        "429-context-window-text",
+        "401-content-policy-text",
+        "404-httpx-400-text",
+    ],
+)
+def test_an_anthropic_4xx_keeps_its_status_whatever_text_it_repeats(
+    status_code, body, expected_class, quiet_exception_mapping
+):
+    """Anthropic's 4xx messages repeat what the request carried: an unknown `anthropic-beta` value, a model id.
+    That text must not turn the caller's own 400 or 404 into a retryable 500, a 401 or a timeout."""
+    from litellm.llms.anthropic.common_utils import AnthropicError
+
+    with pytest.raises(openai.APIError) as raised:
+        exception_type(
+            model="claude-test",
+            original_exception=AnthropicError(status_code=status_code, message=body),
+            custom_llm_provider="anthropic",
+        )
+
+    assert type(raised.value) is expected_class
+    assert raised.value.status_code == status_code
+
+
+@pytest.mark.parametrize(
+    ("status_code", "body", "expected_class", "expected_status"),
+    [
+        (529, _anthropic_error_body("overloaded_error", "Overloaded"), litellm.InternalServerError, 500),
+        (503, _anthropic_error_body("overloaded_error", "Overloaded"), litellm.InternalServerError, 500),
+        (401, _anthropic_error_body("authentication_error", "Invalid API Key"), litellm.AuthenticationError, 401),
+        (
+            400,
+            _anthropic_error_body("invalid_request_error", "prompt is too long: 250000 tokens > 200000 maximum"),
+            litellm.ContextWindowExceededError,
+            400,
+        ),
+    ],
+    ids=["529-overloaded", "503-overloaded-frame-status", "401-invalid-api-key", "400-prompt-too-long"],
+)
+def test_an_anthropic_answer_without_a_conflicting_4xx_keeps_its_text_rules(
+    status_code, body, expected_class, expected_status, quiet_exception_mapping
+):
+    from litellm.llms.anthropic.common_utils import AnthropicError
+
+    with pytest.raises(openai.APIError) as raised:
+        exception_type(
+            model="claude-test",
+            original_exception=AnthropicError(status_code=status_code, message=body),
+            custom_llm_provider="anthropic",
+        )
+
+    assert type(raised.value) is expected_class
+    assert raised.value.status_code == expected_status
+
+
+def test_an_anthropic_overloaded_stream_frame_is_still_an_internal_server_error(quiet_exception_mapping):
+    from litellm.llms.anthropic.common_utils import (
+        ANTHROPIC_ERROR_STATUS_CODE_MAP,
+        anthropic_error_frame_exception,
+    )
+
+    raised = anthropic_error_frame_exception(
+        "overloaded_error", "Overloaded", ANTHROPIC_ERROR_STATUS_CODE_MAP["overloaded_error"], "claude-test"
+    )
+
+    assert type(raised) is litellm.InternalServerError
+
+
+@pytest.mark.parametrize(
+    ("message", "expected_class"),
+    [
+        ("Overloaded", litellm.InternalServerError),
+        ("Invalid API Key", litellm.AuthenticationError),
+        ("Request timed out.", litellm.Timeout),
+    ],
+)
+def test_an_anthropic_failure_without_a_status_is_still_classed_by_its_text(
+    message, expected_class, quiet_exception_mapping
+):
+    with pytest.raises(openai.APIError) as raised:
+        exception_type(model="claude-test", original_exception=Exception(message), custom_llm_provider="anthropic")
+
+    assert type(raised.value) is expected_class
+
+
 def test_bedrock_mantle_400_maps_to_bad_request():
     from litellm.llms.base_llm.chat.transformation import BaseLLMException
 

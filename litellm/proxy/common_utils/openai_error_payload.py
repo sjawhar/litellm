@@ -9,7 +9,7 @@ from typing import Final
 from fastapi import status
 
 from litellm.constants import STRINGIFIED_NONE
-from litellm.proxy._types import ProxyException
+from litellm.proxy._types import ProxyErrorTypes, ProxyException, proxy_exception_status_code
 
 LITELLM_CALL_ID_HEADER: Final = "x-litellm-call-id"
 
@@ -20,6 +20,7 @@ _OPENAI_ERROR_TYPE_BY_STATUS: Final[Mapping[int, str]] = MappingProxyType(
         status.HTTP_429_TOO_MANY_REQUESTS: "rate_limit_error",
     }
 )
+_AUTH_FAILURE_STATUS_CODES: Final = frozenset({status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN})
 
 
 def attribute_of(value: object, name: str, default: object = None) -> object:
@@ -55,6 +56,35 @@ def openai_error_param(exc: object) -> str | None:
     serializes as JSON ``null``."""
     carried: Final = attribute_of(exc, "param")
     return carried if isinstance(carried, str) and carried != STRINGIFIED_NONE else None
+
+
+def answered_status_code(message: str, status_code: int) -> int:
+    return int(proxy_exception_status_code(message, str(status_code)))
+
+
+def route_failure_proxy_exception(
+    exc: Exception,
+    message: str,
+    default_status_code: int,
+    headers: dict[str, str] | None = None,  # mutable-ok: ProxyException.headers
+    openai_code: str | None = None,
+) -> ProxyException:
+    raised_status: Final = error_status_code(exc, default_status_code)
+    answered_status: Final = answered_status_code(message, raised_status)
+    return ProxyException(
+        message=message,
+        type=_route_failure_error_type(exc, raised_status, answered_status),
+        param=openai_error_param(exc),
+        headers=headers,
+        openai_code=openai_code,
+        code=answered_status,
+    )
+
+
+def _route_failure_error_type(exc: Exception, raised_status: int, answered_status: int) -> str:
+    if answered_status != raised_status and answered_status in _AUTH_FAILURE_STATUS_CODES:
+        return ProxyErrorTypes.auth_error.value
+    return openai_error_type(exc, answered_status)
 
 
 def litellm_call_id_headers(litellm_call_id: str | None) -> dict[str, str] | None:  # mutable-ok: ProxyException.headers

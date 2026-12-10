@@ -28,6 +28,7 @@ from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.redact_messages import (
     _redact_responses_api_output,
     perform_redaction,
+    redact_message_input_output_from_custom_logger,
     redact_streaming_responses_for_custom_logger,
     redacted_standard_logging_payload,
     should_redact_message_logging,
@@ -1678,3 +1679,43 @@ async def test_redaction_with_metadata_completion_api():
     response = standard_logging_payload["response"]
     assert response["choices"][0]["message"]["content"] == "redacted-by-litellm"
     assert standard_logging_payload["messages"][0]["content"] == "redacted-by-litellm"
+
+
+@pytest.mark.parametrize("mode", ["perform_redaction", "custom_logger"])
+def test_retried_request_body_is_redacted_when_message_logging_is_off(mode: str) -> None:
+    secret: Final = "-".join(("prompt", "only", "the", "caller", "sent"))
+    recovered: Final[list[dict[str, object]]] = [
+        {
+            "attempt": 1,
+            "status_code": 400,
+            "trigger": "thinking_strip",
+            "error_type": "invalid_request_error",
+            "error_message": f"provider echoed {secret}",
+        }
+    ]
+    details: Final[dict[str, object]] = {
+        "messages": [{"role": "user", "content": secret}],
+        "retried_request_body": {"model": "claude-sonnet-5-5", "messages": [{"role": "user", "content": secret}]},
+        "recovered_provider_errors": recovered,
+        "standard_logging_object": {
+            "messages": [{"role": "user", "content": secret}],
+            "recovered_provider_errors": recovered,
+        },
+    }
+    expected_recovered: Final = [{**recovered[0], "error_message": "redacted-by-litellm"}]
+
+    if mode == "custom_logger":
+        redact_message_input_output_from_custom_logger(
+            litellm_logging_obj=SimpleNamespace(model_call_details=details),
+            result=None,
+            custom_logger=CustomLogger(message_logging=False),
+        )
+    else:
+        perform_redaction(details, None, redact_streaming_responses=True)
+
+    assert details["retried_request_body"] == "redacted-by-litellm"
+    assert details["recovered_provider_errors"] == expected_recovered
+    slo: Final = details["standard_logging_object"]
+    assert isinstance(slo, Mapping)
+    assert slo["recovered_provider_errors"] == expected_recovered
+    assert secret not in json.dumps(details)

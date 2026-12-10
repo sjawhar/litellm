@@ -986,3 +986,27 @@ def test_shipped_tool_search_rule_fills_mapped_claude_entries_without_flag(shipp
     assert match_fill_missing_generalizations("claude-opus-5", "bedrock")["supports_tool_search"] is True
     assert "supports_tool_search" not in match_fill_missing_generalizations("claude-opus-5", "azure_ai")
     assert match_fill_missing_generalizations("claude-opus-5", "perplexity") is None
+
+
+def test_rules_a_caller_installed_still_match_after_a_catalog_that_states_none_is_adopted(
+    restore_generalizations, monkeypatch
+):
+    """A catalog that states no rules of its own leaves the installed list in use, so a rule list a caller set
+    still matches after a reload"""
+    from litellm.litellm_core_utils.get_model_cost_map import (
+        ModelCostMapReloaded,
+        _prepare_loaded_model_cost_map,
+        adopt_model_cost_map,
+    )
+
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    restore_generalizations([{"pattern": "^zz-probe-", "model_info": {"supports_tool_choice": True}}])
+    assert match_capability_generalizations("zz-probe-1") == {"supports_tool_choice": True}
+
+    adopt_model_cost_map(
+        _prepare_loaded_model_cost_map(
+            ModelCostMapReloaded(model_cost_map={"zz-probe-1": {"litellm_provider": "openai", "mode": "chat"}})
+        )
+    )
+
+    assert match_capability_generalizations("zz-probe-1") == {"supports_tool_choice": True}

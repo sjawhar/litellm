@@ -3717,9 +3717,9 @@ class TestPromptCacheBreakpointCapability:
         bundled = os.path.join(os.path.dirname(litellm.__file__), "model_prices_and_context_window_backup.json")
         with open(bundled) as handle:
             monkeypatch.setattr(litellm, "model_cost", json.load(handle))
-        litellm.utils.cached_get_model_info_helper.cache_clear()
+        litellm.utils._invalidate_model_cost_lowercase_map()
         yield
-        litellm.utils.cached_get_model_info_helper.cache_clear()
+        litellm.utils._invalidate_model_cost_lowercase_map()
 
 
     def test_listed_model_uses_the_model_map_flag(self, monkeypatch):
@@ -3937,9 +3937,9 @@ class TestBedrockMantleGptShipsTheOpenAIDialect:
         bundled = os.path.join(os.path.dirname(litellm.__file__), "model_prices_and_context_window_backup.json")
         with open(bundled) as handle:
             monkeypatch.setattr(litellm, "model_cost", json.load(handle))
-        litellm.utils.cached_get_model_info_helper.cache_clear()
+        litellm.utils._invalidate_model_cost_lowercase_map()
         yield
-        litellm.utils.cached_get_model_info_helper.cache_clear()
+        litellm.utils._invalidate_model_cost_lowercase_map()
 
     def test_shipped_entry_makes_the_deployment_eligible(self):
         assert supports_openai_prompt_cache_breakpoint(self.MANTLE_MODEL) is True

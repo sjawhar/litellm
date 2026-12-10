@@ -11,6 +11,7 @@ from collections import Counter
 from typing import Optional
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
 
 import litellm
@@ -698,6 +699,85 @@ async def test_failover_skipped_for_context_window_error():
             messages=[{"role": "user", "content": "hi"}],
             mock_testing_context_fallbacks=True,
         )
+
+
+async def _deployments_called_after(first_failure: Exception) -> tuple[list[str], object]:
+    """Deployment A (always picked first) fails with `first_failure`; deployment B serves. Returns the api keys the
+    provider saw, in order, and the response or the exception the caller got."""
+    called: list[str] = []
+
+    async def provider(**kwargs):
+        called.append(kwargs["api_key"])
+        if kwargs["api_key"] == "A":
+            raise first_failure
+        return litellm.ModelResponse()
+
+    router = Router(
+        model_list=[
+            {
+                "model_name": "test-model",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": deployment_id, "weight": weight},
+                "model_info": {"id": deployment_id},
+            }
+            for deployment_id, weight in (("A", 1), ("B", 0))
+        ],
+        routing_strategy="simple-shuffle",
+        num_retries=0,
+        enable_weighted_failover=True,
+    )
+    with patch("litellm.acompletion", AsyncMock(side_effect=provider)):
+        try:
+            outcome: object = await router.acompletion(model="test-model", messages=[{"role": "user", "content": "hi"}])
+        except Exception as raised:
+            outcome = raised
+    return called, outcome
+
+
+def _response(status_code: int) -> httpx.Response:
+    return httpx.Response(status_code=status_code, request=httpx.Request("POST", "https://api.openai.com/v1"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [
+        litellm.BadRequestError(message="bad request", model="gpt-4o", llm_provider="openai"),
+        litellm.NotFoundError(message="no such model", model="gpt-4o", llm_provider="openai"),
+        litellm.UnprocessableEntityError(
+            message="unprocessable", model="gpt-4o", llm_provider="openai", response=_response(422)
+        ),
+    ],
+    ids=["400", "404", "422"],
+)
+async def test_failover_skipped_for_a_failure_the_router_does_not_retry(failure):
+    """A request the provider rejected as sent fails on every deployment: weighted failover moves only a
+    retryable failure, so the caller gets the first deployment's own error and no second call is made."""
+    called, outcome = await _deployments_called_after(failure)
+
+    assert called == ["A"]
+    assert outcome is failure
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [
+        litellm.RateLimitError(message="rate limited", llm_provider="openai", model="gpt-4o"),
+        litellm.InternalServerError(message="overloaded", llm_provider="openai", model="gpt-4o"),
+        litellm.ServiceUnavailableError(message="unavailable", llm_provider="openai", model="gpt-4o"),
+        litellm.AuthenticationError(message="bad key", llm_provider="openai", model="gpt-4o"),
+        litellm.PermissionDeniedError(
+            message="no access", llm_provider="openai", model="gpt-4o", response=_response(403)
+        ),
+        litellm.Timeout(message="timed out", model="gpt-4o", llm_provider="openai"),
+    ],
+    ids=["429", "500", "503", "401", "403", "timeout"],
+)
+async def test_failover_moves_a_retryable_failure_to_the_other_deployment(failure):
+    called, outcome = await _deployments_called_after(failure)
+
+    assert called == ["A", "B"]
+    assert isinstance(outcome, litellm.ModelResponse)
 
 
 @pytest.mark.asyncio

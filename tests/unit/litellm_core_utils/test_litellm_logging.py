@@ -9,6 +9,7 @@ import os
 import sys
 import time
 import traceback
+import uuid
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from datetime import datetime as datetime_standard_logging, datetime as datetime_unit_test, datetime as dt_object
 from importlib.machinery import ModuleSpec
@@ -53,6 +54,7 @@ from litellm.proxy.hooks.cache_control_check import PROXY_CacheControlCheck
 from litellm.proxy.hooks.max_iterations_limiter import PROXY_MaxIterationsHandler
 from litellm.proxy.hooks.parallel_request_limiter_v3 import PROXY_MaxParallelRequestsHandler_v3
 from litellm.proxy.utils import InternalUsageCache
+from litellm.types.proxy.auth.client_context import VERIFIED_CLIENT_CONTEXT_KEY, VerifiedClientContext
 from litellm.types.llms.openai import ResponseAPIUsage, ResponseCompletedEvent, ResponsesAPIResponse
 from litellm.types.utils import (
     CallTypes,
@@ -3140,6 +3142,21 @@ def test_get_request_tags_from_metadata_and_litellm_metadata():
     assert "User-Agent: litellm/1.0.0" in tags
 
 
+@pytest.mark.parametrize("unusable_metadata_tags", [123, "tag", {"tag": True}, []])
+def test_get_request_tags_falls_back_to_litellm_metadata_when_metadata_tags_are_unusable(unusable_metadata_tags):
+    from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+
+    tags = StandardLoggingPayloadSetup._get_request_tags(
+        litellm_params={
+            "metadata": {"tags": unusable_metadata_tags},
+            "litellm_metadata": {"tags": ["litellm-metadata-tag"]},
+        },
+        proxy_server_request={},
+    )
+
+    assert tags == ["litellm-metadata-tag"]
+
+
 def test_get_request_tags_does_not_mutate_original_tags():
     """
     Test that _get_request_tags does not mutate the original tags list in metadata.
@@ -3846,6 +3863,66 @@ def test_logging_preserves_missing_usage_without_accepting_request_metadata(
     assert payload is not None
     assert payload["metadata"]["usage_object"] == (response.usage.model_dump() if usage is not None else {})
     assert (payload["prompt_tokens"], payload["completion_tokens"], payload["total_tokens"]) == (0, 0, 0)
+
+
+@pytest.mark.parametrize("turn_off_message_logging", [True, False])
+def test_standard_logging_payload_redacts_recovered_provider_errors_when_message_logging_is_off(
+    logging_obj: Logging, monkeypatch: pytest.MonkeyPatch, turn_off_message_logging: bool
+) -> None:
+    from litellm.litellm_core_utils.litellm_logging import get_standard_logging_object_payload
+
+    monkeypatch.setattr(litellm, "turn_off_message_logging", turn_off_message_logging)
+    echoed: Final = "-".join(("echoed", "prompt", str(uuid.uuid4())))
+    logging_obj.record_recovered_provider_errors(
+        [
+            {
+                "attempt": 1,
+                "status_code": 400,
+                "trigger": "thinking_strip",
+                "error_type": "invalid_request_error",
+                "error_message": f"messages.0.content: {echoed}",
+            }
+        ]
+    )
+    now: Final = datetime_unit_test(2026, 1, 1, 12, 0, 0)
+
+    payload: Final = get_standard_logging_object_payload(
+        kwargs=logging_obj.model_call_details,
+        init_response_obj={"id": "msg_1", "type": "message", "content": []},
+        start_time=now,
+        end_time=now,
+        logging_obj=logging_obj,
+        status="success",
+    )
+
+    assert payload is not None
+    expected_message: Final = REDACTED_BY_LITELLM if turn_off_message_logging else f"messages.0.content: {echoed}"
+    assert payload["recovered_provider_errors"] == [
+        {
+            "attempt": 1,
+            "status_code": 400,
+            "trigger": "thinking_strip",
+            "error_type": "invalid_request_error",
+            "error_message": expected_message,
+        }
+    ], payload["recovered_provider_errors"]
+
+
+def test_standard_logging_payload_omits_recovered_provider_errors_without_a_recovery(logging_obj: Logging) -> None:
+    from litellm.litellm_core_utils.litellm_logging import get_standard_logging_object_payload
+
+    now: Final = datetime_unit_test(2026, 1, 1, 12, 0, 0)
+    payload: Final = get_standard_logging_object_payload(
+        kwargs=logging_obj.model_call_details,
+        init_response_obj={"id": "msg_1", "type": "message", "content": []},
+        start_time=now,
+        end_time=now,
+        logging_obj=logging_obj,
+        status="success",
+    )
+
+    assert payload is not None
+    assert "recovered_provider_errors" not in payload
 
 
 def test_append_system_prompt_messages():
@@ -11075,6 +11152,7 @@ def test_merge_litellm_metadata_skip_non_serializable():
         "metadata": {
             "user_api_key": "test-key-123",
             "user_api_key_auth": user_api_key_auth,  # This should be skipped
+            VERIFIED_CLIENT_CONTEXT_KEY: VerifiedClientContext(requester_ip_address="10.0.0.1", user_agent="ua"),
             "safe_field": "safe_value",
         },
         "litellm_metadata": {
@@ -11086,6 +11164,8 @@ def test_merge_litellm_metadata_skip_non_serializable():
 
     # user_api_key_auth should be skipped
     assert "user_api_key_auth" not in result
+    assert VERIFIED_CLIENT_CONTEXT_KEY not in result
+    json.dumps(result)
 
     # Other fields should be present
     assert result["user_api_key"] == "test-key-123"

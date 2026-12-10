@@ -1,3 +1,4 @@
+from typing import Final
 from unittest.mock import patch
 
 import pytest
@@ -1054,4 +1055,46 @@ def test_transcribe_is_a_known_provider_for_wildcard_expansion():
     assert get_provider_models("transcribe") == ["transcribe/StartTranscriptionJob"]
     assert get_known_models_from_wildcard("transcribe/*") == [
         "transcribe/StartTranscriptionJob"
+    ]
+
+
+def test_get_complete_model_list_lists_each_id_once_when_wildcards_overlap_names_and_each_other(monkeypatch):
+    import litellm
+    from litellm import Router
+    from litellm.proxy.auth.model_checks import get_complete_model_list
+
+    monkeypatch.setattr(litellm, "check_provider_endpoint", False)
+    monkeypatch.setitem(litellm.models_by_provider, "anthropic", ["claude-one", "claude-two", "claude-three"])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "anthropic/*",
+                "litellm_params": {"model": "anthropic/*", "api_base": "https://one.example"},
+            },
+            {
+                "model_name": "anthropic/*",
+                "litellm_params": {"model": "anthropic/*", "api_base": "https://two.example"},
+            },
+            {"model_name": "anthropic/claude-two", "litellm_params": {"model": "anthropic/claude-two"}},
+            {"model_name": "claude-three", "litellm_params": {"model": "anthropic/claude-three"}},
+            {"model_name": "anthropic/claude-named-only", "litellm_params": {"model": "anthropic/claude-named-only"}},
+        ],
+        model_group_alias={"anthropic/claude-three": "claude-three"},
+    )
+
+    listed: Final = get_complete_model_list(
+        key_models=[],
+        team_models=[],
+        proxy_model_list=router.get_model_names(),
+        user_model=None,
+        infer_model_from_keys=False,
+        llm_router=router,
+    )
+
+    assert listed == [
+        "anthropic/claude-three",
+        "anthropic/claude-two",
+        "claude-three",
+        "anthropic/claude-named-only",
+        "anthropic/claude-one",
     ]
