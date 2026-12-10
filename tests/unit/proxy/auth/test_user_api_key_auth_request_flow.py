@@ -756,6 +756,58 @@ async def test_enterprise_custom_auth_runs_post_custom_auth_checks_when_opt_in()
         litellm.enable_post_custom_auth_checks = original_flag
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("presented_key", "custom_auth_answer"),
+    [
+        pytest.param("sk-master-key", None, id="none_defers_to_litellm_auth"),
+        pytest.param("not-a-litellm-key", "sk-master-key", id="string_replaces_the_key"),
+    ],
+)
+async def test_user_custom_auth_without_enterprise_hands_none_and_strings_to_litellm_auth(
+    presented_key, custom_auth_answer
+):
+    """
+    Without litellm_enterprise, user_custom_auth answers as it does through enterprise_custom_auth with no
+    custom_auth_settings: None goes on to LiteLLM's own authentication, and a string is the key that authentication
+    reads. Both requests here end at the master key.
+    """
+    from fastapi import Request
+    from starlette.datastructures import URL
+
+    import litellm.proxy.proxy_server as _proxy_server_mod
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth_builder
+
+    mock_user_custom_auth = AsyncMock(return_value=custom_auth_answer)
+    attrs = _proxy_server_attrs_for_custom_auth(user_custom_auth=mock_user_custom_auth)
+    originals = {attr: getattr(_proxy_server_mod, attr, None) for attr in attrs}
+
+    try:
+        for attr, val in attrs.items():
+            setattr(_proxy_server_mod, attr, val)
+
+        with patch("litellm.proxy.auth.user_api_key_auth.enterprise_custom_auth", new=None):
+            request = Request(scope={"type": "http"})
+            request._url = URL(url="/chat/completions")
+
+            result = await user_api_key_auth_builder(
+                request=request,
+                api_key=f"Bearer {presented_key}",
+                azure_api_key_header="",
+                anthropic_api_key_header=None,
+                google_ai_studio_api_key_header=None,
+                azure_apim_header=None,
+                request_data={},
+            )
+
+        mock_user_custom_auth.assert_awaited_once()
+        assert result.user_role == LitellmUserRoles.PROXY_ADMIN
+        assert result.authenticated_by_custom_auth is False
+    finally:
+        for attr, val in originals.items():
+            setattr(_proxy_server_mod, attr, val)
+
+
 def _assert_get_api_key_with_custom_litellm_key_header(custom_litellm_key_header, api_key, passed_in_key):
     assert get_api_key(
         custom_litellm_key_header=custom_litellm_key_header,

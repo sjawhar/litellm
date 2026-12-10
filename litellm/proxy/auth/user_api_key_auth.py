@@ -1635,18 +1635,24 @@ async def user_api_key_auth_builder(
                 api_key = response
                 custom_auth_api_key = True
         elif user_custom_auth is not None:
+            # The same contract as enterprise_custom_auth with no custom_auth_settings: None hands the request to
+            # LiteLLM's own authentication below, and a string is the key that authentication reads instead.
             response = await user_custom_auth(request=request, api_key=api_key)
-            validated = UserAPIKeyAuth.model_validate(response)
-            if getattr(litellm, "enable_post_custom_auth_checks", False):
-                validated = await _run_post_custom_auth_checks(
-                    valid_token=validated,
-                    request=request,
-                    request_data=request_data,
-                    route=route,
-                    parent_otel_span=parent_otel_span,
-                )
-            validated.authenticated_by_custom_auth = True
-            return validated
+            if isinstance(response, str):
+                api_key = response
+                custom_auth_api_key = True
+            elif response is not None:
+                validated = UserAPIKeyAuth.model_validate(response)
+                if getattr(litellm, "enable_post_custom_auth_checks", False):
+                    validated = await _run_post_custom_auth_checks(
+                        valid_token=validated,
+                        request=request,
+                        request_data=request_data,
+                        route=route,
+                        parent_otel_span=parent_otel_span,
+                    )
+                validated.authenticated_by_custom_auth = True
+                return validated
 
         ### LITELLM-DEFINED AUTH FUNCTION ###
         #### IF JWT ####
