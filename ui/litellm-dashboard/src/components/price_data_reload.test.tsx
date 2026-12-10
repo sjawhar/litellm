@@ -20,10 +20,17 @@ vi.mock("./networking", () => ({
   scheduleModelCostMapReload: vi.fn(),
 }));
 
-const unscheduledStatus = { scheduled: false, interval_hours: null, last_run: null, next_run: null };
+const unscheduledStatus = {
+  scheduled: false,
+  interval_hours: null,
+  interval_minutes: null,
+  last_run: null,
+  next_run: null,
+};
 const scheduledStatus = {
   scheduled: true,
   interval_hours: 6,
+  interval_minutes: null,
   last_run: null,
   next_run: "2026-01-21T00:00:00Z",
 };
@@ -161,5 +168,23 @@ describe("PriceDataReload", () => {
 
     await waitFor(() => expect(cancelModelCostMapReload).toHaveBeenCalledWith("sk-test"));
     expect(toast.success).toHaveBeenCalledWith("Periodic reload cancelled successfully");
+  });
+
+  it.each([
+    { schedule: "an hours schedule", status: scheduledStatus, badge: "Scheduled every 6 hours" },
+    {
+      schedule: "a minutes schedule",
+      status: { ...scheduledStatus, interval_hours: 1, interval_minutes: 15 },
+      badge: "Scheduled every 15 minutes",
+    },
+    {
+      schedule: "an hours schedule from a server without interval_minutes",
+      status: { scheduled: true, interval_hours: 6, last_run: null, next_run: "2026-01-21T00:00:00Z" },
+      badge: "Scheduled every 6 hours",
+    },
+  ])("names the unit of $schedule", async ({ status, badge }) => {
+    vi.mocked(getModelCostMapReloadStatus).mockResolvedValue(status);
+    render(<PriceDataReload accessToken="sk-test" />);
+    expect(await screen.findByText(badge)).toBeInTheDocument();
   });
 });

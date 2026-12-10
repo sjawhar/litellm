@@ -176,6 +176,21 @@ class InMemoryCache(BaseCache):
                 self.ttl_dict[key] = self._clock() + self.default_ttl
                 heapq.heappush(self.expiration_heap, (self.ttl_dict[key], key))
 
+    def replace_if_unchanged(self, key: str, expected: object, value: object) -> bool:
+        """
+        Write back a value derived from a read of ``key``: replace the entry only while it is live and still holds
+        ``expected``, the very object the read returned, and keep its expiry. True when the value was written.
+        """
+        if (
+            key not in self.cache_dict
+            or self.cache_dict[key] is not expected
+            or self.evict_element_if_expired(key)
+            or not self.check_value_size(value)
+        ):
+            return False
+        self.cache_dict[key] = value
+        return True
+
     async def async_set_cache(self, key, value, **kwargs):
         self.set_cache(key=key, value=value, **kwargs)
 

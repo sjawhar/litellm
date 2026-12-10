@@ -587,6 +587,104 @@ class TestAllDeploymentsInCooldownSafetyNet:
             assert len(filtered) == 2, "Safety net should return all deployments when all are in cooldown"
 
 
+def _pool_with_a_paused_deployment(*, b_paused: bool = False, **router_kwargs) -> Router:
+    """Deployment A is paused (model_info.blocked); deployment B is paused only when `b_paused`. A carries nearly
+    all the weight, so a pick that let a paused deployment through would land on A. Both serve pass-through."""
+    return Router(
+        model_list=[
+            {
+                "model_name": "pool",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_key": "fake-key",
+                    "weight": weight,
+                    "use_in_pass_through": True,
+                },
+                "model_info": {"id": deployment_id, "blocked": blocked},
+            }
+            for deployment_id, blocked, weight in (("A", True, 1_000_000), ("B", b_paused, 1))
+        ],
+        num_retries=0,
+        **router_kwargs,
+    )
+
+
+async def _pick(router: Router, sync: bool, pass_through: bool = False) -> str:
+    if pass_through and sync:
+        deployment = router.get_available_deployment_for_pass_through("pool", request_kwargs={})
+    elif pass_through:
+        deployment = await router.async_get_available_deployment_for_pass_through("pool", request_kwargs={})
+    elif sync:
+        deployment = router.get_available_deployment("pool", request_kwargs={})
+    else:
+        deployment = await router.async_get_available_deployment("pool", request_kwargs={})
+    return deployment["model_info"]["id"]
+
+
+class TestAPausedDeploymentDoesNotHideTheSafetyNets:
+    """
+    A paused deployment is left out before the health-check and cooldown filters, so it cannot keep the group's
+    other deployment from the safety net that offers it again when every unpaused deployment is filtered out.
+    """
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+    async def test_the_cooling_deployment_beside_a_paused_one_is_offered(self, sync):
+        router = _pool_with_a_paused_deployment(enable_health_check_routing=True, allowed_fails_policy={})
+        router.cooldown_cache.add_deployment_to_cooldown("B", Exception("429"), 429, 60)
+
+        assert await _pick(router, sync) == "B"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("sync", "pass_through"),
+        [(False, False), (True, False), (False, True), (True, True)],
+        ids=["async", "sync", "async-pass-through", "sync-pass-through"],
+    )
+    async def test_the_unhealthy_deployment_beside_an_unprobed_paused_one_is_offered(self, sync, pass_through):
+        from unittest.mock import AsyncMock
+
+        router = _pool_with_a_paused_deployment(enable_health_check_routing=True)
+        with (
+            patch.object(router.health_state_cache, "get_unhealthy_deployment_ids", return_value={"B"}),
+            patch.object(
+                router.health_state_cache, "async_get_unhealthy_deployment_ids", AsyncMock(return_value={"B"})
+            ),
+        ):
+            assert await _pick(router, sync, pass_through) == "B"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+    async def test_the_deployment_beside_a_paused_one_serves_when_nothing_cools(self, sync):
+        router = _pool_with_a_paused_deployment(enable_health_check_routing=True, allowed_fails_policy={})
+
+        assert await _pick(router, sync) == "B"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+    async def test_a_group_whose_deployments_are_all_paused_is_still_refused(self, sync):
+        from litellm.types.router import RouterRateLimitError
+
+        router = _pool_with_a_paused_deployment(
+            b_paused=True, enable_health_check_routing=True, allowed_fails_policy={}
+        )
+        router.cooldown_cache.add_deployment_to_cooldown("B", Exception("429"), 429, 60)
+
+        with pytest.raises(RouterRateLimitError):
+            await _pick(router, sync)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+    async def test_without_health_check_routing_a_cooling_deployment_is_not_offered(self, sync):
+        from litellm.types.router import RouterRateLimitError
+
+        router = _pool_with_a_paused_deployment()
+        router.cooldown_cache.add_deployment_to_cooldown("B", Exception("429"), 429, 60)
+
+        with pytest.raises(RouterRateLimitError):
+            await _pick(router, sync)
+
+
 class TestHealthCheckIgnoreTransientErrors:
     """
     When health_check_ignore_transient_errors=True, health check failures with

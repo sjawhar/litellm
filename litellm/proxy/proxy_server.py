@@ -69,6 +69,7 @@ from litellm.constants import (
     DEFAULT_SHARED_HEALTH_CHECK_LOCK_TTL,
     DEFAULT_SHARED_HEALTH_CHECK_TTL,
     DEFAULT_SLACK_ALERTING_THRESHOLD,
+    GRACEFUL_SHUTDOWN_TEARDOWN_HEADROOM_SECONDS,
     LANGFUSE_SHUTDOWN_FLUSH_TIMEOUT_MILLIS,
     LITELLM_EMBEDDING_PROVIDERS_SUPPORTING_INPUT_ARRAY_OF_TOKENS,
     LITELLM_SETTINGS_SAFE_DB_OVERRIDES,
@@ -85,6 +86,7 @@ from litellm.litellm_core_utils.bug_report import (
 from litellm.litellm_core_utils.litellm_logging import (
     _init_custom_logger_compatible_class,
 )
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER, LoggingWorker
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.litellm_core_utils.token_counter import offload_token_count
@@ -310,6 +312,8 @@ from litellm.constants import (
     DEFAULT_MAX_LRU_CACHE_SIZE,
     DEFAULT_MODEL_CREATED_AT_TIME,
     GLOBAL_PROXY_SPEND_CACHE_KEY,
+    LAST_GOOD_ENTRY_TTL_SECONDS,
+    LAST_GOOD_TOMBSTONE_TTL_SECONDS,
     LITELLM_PROXY_ADMIN_NAME,
     LITELLM_PROXY_BUDGET_NAME,
     MONTHLY_SPEND_REPORT_JOB_ID,
@@ -380,7 +384,10 @@ from litellm.proxy.auth.auth_utils import (
     warn_once_if_custom_auth_skips_common_checks,
 )
 from litellm.proxy.auth.fallback_budget import router_fallback_budget_check
-from litellm.proxy.auth.fallback_model_access import router_fallback_access_check
+from litellm.proxy.auth.fallback_model_access import (
+    fallback_target_credentials_allowed,
+    router_fallback_access_check,
+)
 from litellm.proxy.auth.handle_jwt import JWTHandler
 from litellm.proxy.auth.litellm_license import AUTO_ROUTER_LICENSE_REMEDY, LicenseCheck
 from litellm.proxy.auth.login_throttle import (
@@ -405,6 +412,7 @@ from litellm.proxy.auth.model_checks import (
     get_key_models,
     get_mcp_server_ids,
     get_team_models,
+    run_provider_discovery,
 )
 from litellm.proxy.auth.password_policy import validate_password_not_breached, validate_password_policy
 from litellm.proxy.auth.user_api_key_auth import (  # noqa: F401, RUF100  # legacy module exports
@@ -489,8 +497,11 @@ from litellm.proxy.common_utils.openai_endpoint_utils import (
 )
 from litellm.proxy.common_utils.openai_error_payload import (
     LITELLM_CALL_ID_HEADER,
+    attribute_of,
     headers_with_litellm_call_id,
     litellm_call_id_headers,
+    openai_error_param,
+    route_failure_proxy_exception,
     with_litellm_call_id,
 )
 from litellm.proxy.common_utils.periodic_reload_schedule import (
@@ -519,6 +530,7 @@ from litellm.proxy.common_utils.timezone_utils import (
     get_budget_reset_time,
 )
 from litellm.proxy.common_utils.user_api_key_cache import (
+    LAST_GOOD_LATE_STORE_MARGIN_SECONDS,
     UserApiKeyCache,
     end_user_cache_key,
     get_management_object_ttl,
@@ -526,6 +538,7 @@ from litellm.proxy.common_utils.user_api_key_cache import (
     model_access_group_spend_counter_key,
     project_cache_key,
     project_spend_counter_key,
+    serves_last_good_entries,
     tag_cache_key,
 )
 from litellm.proxy.common_utils.validation_error_body import public_validation_errors
@@ -837,7 +850,7 @@ from litellm.proxy.response_api_endpoints.endpoints import router as response_ro
 from litellm.proxy.route_llm_request import route_request
 from litellm.proxy.route_priority import hot_routes_first
 from litellm.proxy.search_endpoints.endpoints import router as search_router
-from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
+from litellm.proxy.shutdown.graceful_shutdown_manager import DrainingFastAPI, GracefulShutdownManager
 from litellm.proxy.shutdown.scheduled_jobs import (
     AwaitableAsyncIOExecutor,
     pause_scheduled_jobs,
@@ -919,6 +932,7 @@ from litellm.proxy.video_endpoints.endpoints import router as video_router
 from litellm.repositories.base_repository import SupportsModelDump
 from litellm.repositories.credentials_repository import CredentialsRepository
 from litellm.repositories.prisma_protocols import TableActions
+from litellm.responses.streaming_iterator import drain_logging_tasks
 from litellm.router import (
     AssistantsTypedDict,
     Deployment,
@@ -1204,6 +1218,48 @@ async def _flush_spend_logs_queue_on_shutdown() -> None:
         )
     except Exception as e:  # noqa: BLE001  # shutdown must continue even if the drain fails
         verbose_proxy_logger.exception("Error flushing spend logs queue on shutdown: %s", e)
+
+
+async def _flush_spend_on_shutdown() -> None:
+    from litellm.proxy.utils import update_daily_tag_spend
+
+    await flush_spend_counters_on_shutdown()
+    if prisma_client is not None:
+        await update_daily_tag_spend(prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj)
+    await _flush_spend_logs_queue_on_shutdown()
+
+
+async def _flush_spend_around_logging_drain_on_shutdown(
+    flush_spend: Callable[[], Awaitable[None]] = _flush_spend_on_shutdown,
+    *,
+    worker: LoggingWorker = GLOBAL_LOGGING_WORKER,
+    clock: Callable[[], float] = time.monotonic,
+    drain_tasks: Callable[[float], Awaitable[None]] = drain_logging_tasks,
+) -> None:
+    await flush_spend()
+    remaining: Final = GracefulShutdownManager.remaining(clock=clock)
+    callback_timeout: Final = max(0.0, remaining - GRACEFUL_SHUTDOWN_TEARDOWN_HEADROOM_SECONDS)
+    verbose_proxy_logger.info(
+        "Draining success callbacks before the final spend flush remaining_s=%.3f callback_timeout_s=%.3f",
+        remaining,
+        callback_timeout,
+    )
+
+    async def drain_callbacks() -> None:
+        await drain_tasks(callback_timeout)
+        await worker.flush()
+
+    try:
+        await asyncio.wait_for(drain_callbacks(), timeout=callback_timeout)
+    except asyncio.TimeoutError:
+        verbose_proxy_logger.warning(
+            "Success callback shutdown budget exhausted with %d unfinished callbacks; accounting may be incomplete",
+            worker.pending_count,
+        )
+    finally:
+        await worker.stop(discard_pending=True, timeout=GracefulShutdownManager.remaining(2.0, clock=clock))
+    await drain_tasks(GracefulShutdownManager.remaining(5.0, clock=clock))
+    await flush_spend()
 
 
 async def proxy_shutdown_event(worker_heartbeat: ProxyWorkerHeartbeat | None = None) -> None:
@@ -1823,9 +1879,7 @@ async def proxy_startup_event(app: FastAPI) -> AsyncGenerator[ProxyLifespanState
                 except Exception as e:
                     verbose_proxy_logger.error("Error stopping in-flight scheduled jobs: %s", e)
 
-            await flush_spend_counters_on_shutdown()
-
-            await _flush_spend_logs_queue_on_shutdown()
+            await _flush_spend_around_logging_drain_on_shutdown()
 
             await proxy_config.stop_config_sync_subscriber()
 
@@ -1920,7 +1974,7 @@ def ensure_unique_openapi_operation_ids(
     return openapi_schema
 
 
-app = FastAPI(
+app = DrainingFastAPI(
     docs_url=get_docs_url(),
     redoc_url=get_redoc_url(),
     openapi_url=get_openapi_url(),
@@ -2643,11 +2697,6 @@ app.add_middleware(
 )
 
 app.add_middleware(PrometheusAuthMiddleware)
-# Added before InFlightRequestsMiddleware so it nests *inside* it: Starlette
-# makes the last-added middleware outermost. The billable count is recorded
-# after the inner app returns, so if this sat outside the in-flight tracker a
-# request could be counted as drained while its record() had not yet run, and
-# proxy_shutdown_event could flush and stop the exporter underneath it.
 app.add_middleware(
     BillableRequestMetricsMiddleware,
     # Factory, not an instance: the recorder is resolved on the first request so
@@ -4432,16 +4481,8 @@ async def update_cache(
     local_object_updates: Final = tuple((k, v) for k, v in values_to_update_in_cache if k != global_proxy_spend_key)
     shared_scalar_updates: Final = tuple((k, v) for k, v in values_to_update_in_cache if k == global_proxy_spend_key)
 
-    if local_object_updates:
-        with service_target(AUTH_OBJECTS_TARGET):
-            asyncio.create_task(
-                user_api_key_cache.async_set_cache_pipeline(
-                    cache_list=list(local_object_updates),
-                    ttl=get_management_object_ttl(user_api_key_cache),
-                    litellm_parent_otel_span=parent_otel_span,
-                    local_only=True,
-                )
-            )
+    for key, value in local_object_updates:
+        user_api_key_cache.in_memory_cache.replace_if_unchanged(key, expected=cached_values[key], value=value)
     if shared_scalar_updates:
         with service_target(SPEND_COUNTERS_TARGET):
             asyncio.create_task(
@@ -5196,6 +5237,55 @@ def _attach_redis_usage_cache(redis_cache: RedisCache, enable_redis_auth_cache: 
             "the auth cache across workers and reduce DB load."
         )
     litellm_config_cache.redis_cache = redis_cache
+
+
+# SET EXAT, by which a last good auth entry's Redis copy ends at its deadline, came in Redis 6.2
+_LAST_GOOD_MIN_REDIS_VERSION: Final = (6, 2)
+_REDIS_VERSION_MAJOR_MINOR: Final = re.compile(r"(\d+)\.(\d+)")
+
+
+def _redis_major_minor(version: str) -> tuple[int, int]:
+    """``(7, 2)`` for ``7.2.4``, ``7.2`` or ``7.2.4-rc1``; raises ``ValueError`` when ``version`` does not start with
+    major.minor."""
+    parsed: Final = _REDIS_VERSION_MAJOR_MINOR.match(version)
+    if parsed is None:
+        raise ValueError(f"redis_version {version!r} does not start with major.minor")
+    return int(parsed.group(1)), int(parsed.group(2))
+
+
+async def _last_good_redis_version_ok(cache: UserApiKeyCache) -> bool:
+    """
+    False, with an error naming both versions, when the auth cache's Redis is older than 6.2: a last good entry's Redis
+    copy ends at its deadline by SET EXAT, which an older server rejects, so the caller turns
+    ``serve_last_good_entries`` off. Reads nothing, and is True, when the setting is off or the auth cache has no Redis.
+
+    A version that cannot be read is True, with a warning, since keeping the setting on is safe: a store against a
+    server that rejects EXAT fails, keeps nothing in Redis or in memory, and logs a warning.
+    """
+    redis: Final = cache.redis_cache
+    if not serves_last_good_entries(cache) or redis is None:
+        return True
+    try:
+        version: Final = await redis.async_server_version()
+        found: Final = _redis_major_minor(version)
+    except Exception as e:  # noqa: BLE001  # an unread version must not stop start-up; a failed EXAT SET keeps nothing
+        verbose_proxy_logger.warning(
+            "general_settings.serve_last_good_auth_entries stays on, but the Redis version could not be read from "
+            "INFO (%s): last good auth entries need Redis %s.%s or later for SET EXAT, and on an older Redis each "
+            "store fails with a warning and keeps nothing",
+            e,
+            *_LAST_GOOD_MIN_REDIS_VERSION,
+        )
+        return True
+    if found >= _LAST_GOOD_MIN_REDIS_VERSION:
+        return True
+    verbose_proxy_logger.error(
+        "general_settings.serve_last_good_auth_entries is turned off: Redis %s does not support SET EXAT, which "
+        "last good auth entries need to end at their deadline; it needs Redis %s.%s or later",
+        version,
+        *_LAST_GOOD_MIN_REDIS_VERSION,
+    )
+    return False
 
 
 def resolve_routing_plugins(
@@ -6969,6 +7059,60 @@ class ProxyConfig:
                     default_redis_ttl=ttl,
                 )
 
+            ### LAST GOOD AUTH ENTRIES (served while the database is unreachable) ###
+            user_api_key_cache.serve_last_good_entries = ConfigGeneralSettings.model_validate(
+                MappingProxyType(
+                    {"serve_last_good_auth_entries": typed_general_settings.get("serve_last_good_auth_entries", False)}
+                )
+            ).serve_last_good_auth_entries
+            # An entry that expires as it is written keeps nothing; one shorter than the auth cache lapses between reads
+            if user_api_key_cache.serve_last_good_entries and LAST_GOOD_ENTRY_TTL_SECONDS <= 0:
+                verbose_proxy_logger.error(
+                    "general_settings.serve_last_good_auth_entries is turned off: LAST_GOOD_ENTRY_TTL_SECONDS=%s, the "
+                    "seconds a last good auth entry may be served after the database read that produced it, must be "
+                    "above 0",
+                    LAST_GOOD_ENTRY_TTL_SECONDS,
+                )
+                user_api_key_cache.serve_last_good_entries = False
+            # A store must complete within the tombstone time less the margin of its read, or it keeps nothing at all
+            if (
+                user_api_key_cache.serve_last_good_entries
+                and LAST_GOOD_TOMBSTONE_TTL_SECONDS <= LAST_GOOD_LATE_STORE_MARGIN_SECONDS
+            ):
+                verbose_proxy_logger.error(
+                    "general_settings.serve_last_good_auth_entries is turned off: LAST_GOOD_TOMBSTONE_TTL_SECONDS=%s "
+                    "must be above LAST_GOOD_LATE_STORE_MARGIN_SECONDS=%s, or every last good auth entry is refused",
+                    LAST_GOOD_TOMBSTONE_TTL_SECONDS,
+                    LAST_GOOD_LATE_STORE_MARGIN_SECONDS,
+                )
+                user_api_key_cache.serve_last_good_entries = False
+            # A last good entry's Redis copy ends at its deadline by SET EXAT, which Redis before 6.2 rejects
+            if not await _last_good_redis_version_ok(user_api_key_cache):
+                user_api_key_cache.serve_last_good_entries = False
+            cached_object_ttl: Final = get_management_object_ttl(user_api_key_cache)
+            if user_api_key_cache.serve_last_good_entries and LAST_GOOD_ENTRY_TTL_SECONDS < cached_object_ttl:
+                verbose_proxy_logger.warning(
+                    "general_settings.serve_last_good_auth_entries: LAST_GOOD_ENTRY_TTL_SECONDS=%s is below "
+                    "user_api_key_cache_ttl=%s, so callers in steady use lose their last good entry between database "
+                    "reads and a database outage then refuses them; set it above user_api_key_cache_ttl plus the "
+                    "longest outage to ride out",
+                    LAST_GOOD_ENTRY_TTL_SECONDS,
+                    cached_object_ttl,
+                )
+            verbose_proxy_logger.info(
+                "general_settings.serve_last_good_auth_entries=%s: the last good team and key entries are %s",
+                user_api_key_cache.serve_last_good_entries,
+                "served while the database is unreachable"
+                if user_api_key_cache.serve_last_good_entries
+                else "not kept, so a database outage refuses every caller whose cached entry has expired",
+            )
+            if user_api_key_cache.serve_last_good_entries and user_api_key_cache.redis_cache is None:
+                verbose_proxy_logger.warning(
+                    "general_settings.serve_last_good_auth_entries is on but the auth cache has no Redis "
+                    "(litellm_settings.enable_redis_auth_cache): each worker keeps its own last good entries, and a "
+                    "delete or block on one worker does not drop the copies another worker holds"
+                )
+
             ### USER API KEY CACHE MAX SIZE (in-memory tier shared by keys, teams, users, end users, ...) ###
             if "user_api_key_cache_max_size" in general_settings:
                 user_api_key_cache.update_in_memory_max_size(
@@ -7259,6 +7403,9 @@ class ProxyConfig:
             fallback_access_check=router_fallback_access_check,
             fallback_budget_check=router_fallback_budget_check,
             auto_router_capability_limit=_license_check.auto_router_capability_limit,
+        )
+        router.fallback_target_credentials_allowed = (  # rebind-ok: config router_settings must not set this predicate
+            fallback_target_credentials_allowed
         )
 
         if redis_usage_cache is not None and router.cache.redis_cache is None:
@@ -7755,6 +7902,7 @@ class ProxyConfig:
                         fallback_budget_check=router_fallback_budget_check,
                         auto_router_capability_limit=_license_check.auto_router_capability_limit,
                     )
+                    llm_router.fallback_target_credentials_allowed = fallback_target_credentials_allowed
                     verbose_proxy_logger.debug("updated llm_router: %s", llm_router)
             else:
                 verbose_proxy_logger.debug("len new_models: %s", len(models_list))
@@ -9618,11 +9766,8 @@ async def async_assistants_data_generator(response, user_api_key_dict: UserAPIKe
             # Including it in the SSE response leaks internal details to clients.
             error_msg: Final = str(e)
 
-        proxy_exception: Final = ProxyException(
-            message=getattr(e, "message", error_msg),
-            type=getattr(e, "type", "None"),
-            param=getattr(e, "param", "None"),
-            code=getattr(e, "status_code", 500),
+        proxy_exception: Final = route_failure_proxy_exception(
+            e, str(attribute_of(e, "message", error_msg)), status.HTTP_500_INTERNAL_SERVER_ERROR
         )
         error_returned: Final = json.dumps({"error": proxy_exception.to_dict()})
         yield f"data: {error_returned}\n\n"
@@ -10354,11 +10499,8 @@ async def async_data_generator(
             # Including it in the SSE response leaks internal details to clients.
             error_msg = str(e)
 
-        proxy_exception: Final = ProxyException(
-            message=getattr(e, "message", error_msg),
-            type=getattr(e, "type", "None"),
-            param=getattr(e, "param", "None"),
-            code=getattr(e, "status_code", 500),
+        proxy_exception: Final = route_failure_proxy_exception(
+            e, str(attribute_of(e, "message", error_msg)), status.HTTP_500_INTERNAL_SERVER_ERROR
         )
         error_returned: Final = json.dumps({"error": proxy_exception.to_dict()})
         stream_completed = True
@@ -10595,6 +10737,11 @@ class ProxyStartupEvent:
             coordination_redis_cache,
             enable_redis_auth_cache=litellm_settings.get("enable_redis_auth_cache", False) is True,
         )
+        # load_config checked the Redis the auth cache had then; a Redis attached to it only now needs the same check
+        if user_api_key_cache.redis_cache is coordination_redis_cache and not await _last_good_redis_version_ok(
+            user_api_key_cache
+        ):
+            user_api_key_cache.serve_last_good_entries = False
         if llm_router is not None and llm_router.cache.redis_cache is None:
             llm_router.update_redis_cache(cache=coordination_redis_cache)
         verbose_proxy_logger.info(
@@ -12005,7 +12152,8 @@ async def model_list(
         # Get complete model list including wildcard routes if requested
         from litellm.proxy.auth.model_checks import get_complete_model_list
 
-        all_models = get_complete_model_list(
+        all_models = await run_provider_discovery(
+            get_complete_model_list,
             key_models=[],
             team_models=[],
             proxy_model_list=proxy_model_list,
@@ -12613,14 +12761,12 @@ async def completion(
         log_llm_api_exception(e, litellm_call_id)
         if isinstance(e, ProxyException):
             raise with_litellm_call_id(e, litellm_call_id)
-        error_msg: Final = f"{e}"
-        raise ProxyException(
-            message=getattr(e, "message", error_msg),
-            type=getattr(e, "type", "None"),
-            param=getattr(e, "param", "None"),
+        raise route_failure_proxy_exception(
+            e,
+            str(attribute_of(e, "message", e)),
+            status.HTTP_500_INTERNAL_SERVER_ERROR,
             headers=litellm_call_id_headers(litellm_call_id),
             openai_code=getattr(e, "code", None),
-            code=getattr(e, "status_code", 500),
         )
 
 
@@ -12841,22 +12987,18 @@ async def moderations(
         if isinstance(e, ProxyException):
             raise with_litellm_call_id(e, litellm_call_id)
         if isinstance(e, HTTPException):
-            raise ProxyException(
-                message=getattr(e, "message", str(e)),
-                type=getattr(e, "type", "None"),
-                param=getattr(e, "param", "None"),
+            raise route_failure_proxy_exception(
+                e,
+                str(attribute_of(e, "message", e)),
+                status.HTTP_400_BAD_REQUEST,
                 headers=litellm_call_id_headers(litellm_call_id),
-                code=getattr(e, "status_code", status.HTTP_400_BAD_REQUEST),
             )
-        else:
-            error_msg: Final = f"{e}"
-            raise ProxyException(
-                message=getattr(e, "message", error_msg),
-                type=getattr(e, "type", "None"),
-                param=getattr(e, "param", "None"),
-                headers=litellm_call_id_headers(litellm_call_id),
-                code=getattr(e, "status_code", 500),
-            )
+        raise route_failure_proxy_exception(
+            e,
+            str(attribute_of(e, "message", e)),
+            status.HTTP_500_INTERNAL_SERVER_ERROR,
+            headers=litellm_call_id_headers(litellm_call_id),
+        )
 
 
 async def _audio_speech_chunk_generator(
@@ -12994,13 +13136,12 @@ async def audio_speech(
                 detail=e.detail,
                 headers=headers_with_litellm_call_id(e.headers, litellm_call_id),
             )
-        raise ProxyException(
-            message=getattr(e, "message", f"{e}"),
-            type=getattr(e, "type", "None"),
-            param=getattr(e, "param", "None"),
+        raise route_failure_proxy_exception(
+            e,
+            str(attribute_of(e, "message", e)),
+            status.HTTP_500_INTERNAL_SERVER_ERROR,
             headers=litellm_call_id_headers(litellm_call_id),
             openai_code=getattr(e, "code", None),
-            code=getattr(e, "status_code", 500),
         )
 
 
@@ -13136,23 +13277,19 @@ async def audio_transcriptions(
         )
         log_llm_api_exception(e, litellm_call_id)
         if isinstance(e, HTTPException):
-            raise ProxyException(
-                message=getattr(e, "message", str(e.detail)),
-                type=getattr(e, "type", "None"),
-                param=getattr(e, "param", "None"),
+            raise route_failure_proxy_exception(
+                e,
+                str(attribute_of(e, "message", e.detail)),
+                status.HTTP_400_BAD_REQUEST,
                 headers=litellm_call_id_headers(litellm_call_id),
-                code=getattr(e, "status_code", status.HTTP_400_BAD_REQUEST),
             )
-        else:
-            error_msg: Final = f"{e}"
-            raise ProxyException(
-                message=getattr(e, "message", error_msg),
-                type=getattr(e, "type", "None"),
-                param=getattr(e, "param", "None"),
-                headers=litellm_call_id_headers(litellm_call_id),
-                openai_code=getattr(e, "code", None),
-                code=getattr(e, "status_code", 500),
-            )
+        raise route_failure_proxy_exception(
+            e,
+            str(attribute_of(e, "message", e)),
+            status.HTTP_500_INTERNAL_SERVER_ERROR,
+            headers=litellm_call_id_headers(litellm_call_id),
+            openai_code=getattr(e, "code", None),
+        )
 
 
 ######################################################################
@@ -16254,7 +16391,7 @@ async def model_streaming_metrics(
         raise ProxyException(
             message=CommonProxyErrors.db_not_connected_error.value,
             type="internal_error",
-            param="None",
+            param=None,
             code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         )
 
@@ -16388,7 +16525,7 @@ async def model_metrics(
         raise ProxyException(
             message="Prisma Client is not initialized",
             type="internal_error",
-            param="None",
+            param=None,
             code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         )
     startTime = startTime or datetime.now() - timedelta(days=DAYS_IN_A_MONTH)
@@ -16503,7 +16640,7 @@ async def model_metrics_slow_responses(
         raise ProxyException(
             message="Prisma Client is not initialized",
             type="internal_error",
-            param="None",
+            param=None,
             code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         )
     if api_key is None or api_key == "undefined":
@@ -16592,7 +16729,7 @@ async def model_metrics_exceptions(
         raise ProxyException(
             message="Prisma Client is not initialized",
             type="internal_error",
-            param="None",
+            param=None,
             code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         )
 
@@ -16911,9 +17048,10 @@ async def model_info_v1(
     alias_models: Final = copy.deepcopy(llm_router.get_model_list_from_model_alias())
     all_models.extend(alias_models)
 
-    all_models = expand_wildcard_deployments_for_model_info(all_models)
+    all_models = await run_provider_discovery(expand_wildcard_deployments_for_model_info, all_models)
 
-    allowed_model_names: Final = _get_v1_model_info_allowed_model_names(
+    allowed_model_names: Final = await run_provider_discovery(
+        _get_v1_model_info_allowed_model_names,
         user_api_key_dict=user_api_key_dict,
         llm_router=llm_router,
     )
@@ -17234,7 +17372,8 @@ async def model_group_info(
         LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
     )
     all_models_str: Final = (
-        get_complete_model_list(
+        await run_provider_discovery(
+            get_complete_model_list,
             key_models=(),
             team_models=(),
             proxy_model_list=llm_router.get_model_names(),
@@ -17763,7 +17902,7 @@ async def login_v2(request: Request):
             raise ProxyException(
                 message=getattr(e, "detail", str(e)),
                 type=ProxyErrorTypes.auth_error,
-                param=getattr(e, "param", "None"),
+                param=openai_error_param(e),
                 code=getattr(e, "status_code", status.HTTP_500_INTERNAL_SERVER_ERROR),
             )
         else:
@@ -17771,7 +17910,7 @@ async def login_v2(request: Request):
             raise ProxyException(
                 message=error_msg,
                 type=ProxyErrorTypes.auth_error,
-                param="None",
+                param=None,
                 code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
 
@@ -17839,7 +17978,7 @@ async def login_v3(request: Request):
             raise ProxyException(
                 message=getattr(e, "detail", str(e)),
                 type=ProxyErrorTypes.auth_error,
-                param=getattr(e, "param", "None"),
+                param=openai_error_param(e),
                 code=getattr(e, "status_code", status.HTTP_500_INTERNAL_SERVER_ERROR),
             )
         else:
@@ -17847,7 +17986,7 @@ async def login_v3(request: Request):
             raise ProxyException(
                 message=error_msg,
                 type=ProxyErrorTypes.auth_error,
-                param="None",
+                param=None,
                 code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
 
@@ -17911,7 +18050,7 @@ async def login_v3_exchange(request: Request):
         raise ProxyException(
             message=str(e),
             type=ProxyErrorTypes.auth_error,
-            param="None",
+            param=None,
             code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         )
 
@@ -18132,6 +18271,10 @@ async def claim_onboarding_link(data: InvitationClaim, request: Request):
     This route can only update user password.
     """
     global prisma_client, master_key, general_settings
+    from litellm.proxy.db.routing_prisma_wrapper import pin_reads_to_writer
+
+    # A public route, outside user_api_key_auth, whose password write revokes the user's UI session keys strictly
+    pin_reads_to_writer(serves_last_good_entries(user_api_key_cache))
     ### VALIDATE INVITE LINK ###
     if prisma_client is None:
         raise HTTPException(
@@ -20124,14 +20267,16 @@ async def reload_model_cost_map(
     include_in_schema=False,
 )
 async def schedule_model_cost_map_reload(
-    hours: int,
+    hours: int | None = None,
+    minutes: int | None = None,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ):
     """
     ADMIN ONLY / MASTER KEY Only Endpoint
 
     Schedule periodic reload of the model cost map.
-    This will create a background job that reloads the model cost map every specified hours.
+    This will create a background job that reloads the model cost map every specified hours or minutes.
+    Give exactly one of `hours` and `minutes`.
     """
     # Check if user is admin
     if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
@@ -20140,22 +20285,34 @@ async def schedule_model_cost_map_reload(
             detail=f"Access denied. Admin role required. Current role: {user_api_key_dict.user_role}",
         )
 
-    if hours <= 0:
+    if (hours is None) == (minutes is None):
+        raise HTTPException(status_code=400, detail="Give exactly one of hours and minutes")
+    if hours is not None and hours <= 0:
         raise HTTPException(status_code=400, detail="Hours must be greater than 0")
+    if minutes is not None and minutes <= 0:
+        raise HTTPException(status_code=400, detail="Minutes must be greater than 0")
+    longest_minutes: Final = timedelta.max // timedelta(minutes=1)
+    if hours is not None and hours > longest_minutes // 60:
+        raise HTTPException(status_code=400, detail=f"Hours must be at most {longest_minutes // 60}")
+    if minutes is not None and minutes > longest_minutes:
+        raise HTTPException(status_code=400, detail=f"Minutes must be at most {longest_minutes}")
+    every: Final = f"{hours} hours" if hours is not None else f"{minutes} minutes"
 
     try:
         global prisma_client
         if prisma_client is None:
             raise HTTPException(status_code=500, detail="Database connection not available")
 
-        await write_reload_interval(prisma_client, MODEL_COST_MAP_RELOAD_PARAM_NAME, hours)
+        stored: Final = await write_reload_interval(
+            prisma_client, MODEL_COST_MAP_RELOAD_PARAM_NAME, interval_hours=hours, interval_minutes=minutes
+        )
 
-        verbose_proxy_logger.info("Model cost map reload scheduled for every %s hours", hours)
+        verbose_proxy_logger.info("Model cost map reload scheduled for every %s", every)
 
         return {
-            "message": f"Model cost map reload scheduled for every {hours} hours",
+            "message": f"Model cost map reload scheduled for every {every}",
             "status": "success",
-            "interval_hours": hours,
+            **stored,
             "timestamp": utc_now().isoformat(),
         }
     except Exception as e:
