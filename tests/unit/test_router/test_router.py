@@ -15007,12 +15007,18 @@ def _anthropic_messages_two_order_primary_model_list() -> list:
             True,
             id="content-policy-fallback",
         ),
-        pytest.param({"fallbacks": None, "enable_weighted_failover": True}, {"model": "primary"}, True, id="weighted-failover"),
+        pytest.param(
+            {"fallbacks": None, "enable_weighted_failover": True},
+            {"model": "primary"},
+            False,
+            id="weighted-failover-without-routed-deployment",
+        ),
     ],
 )
-def test_anthropic_messages_stream_can_fall_back_direct_call(router_kwargs, request_kwargs, expected):
+@pytest.mark.asyncio
+async def test_anthropic_messages_stream_can_fall_back_direct_call(router_kwargs, request_kwargs, expected):
     router = _anthropic_messages_make_router(**router_kwargs)
-    assert router._anthropic_messages_stream_can_fall_back("primary", request_kwargs) is expected
+    assert await router._anthropic_messages_stream_can_fall_back("primary", request_kwargs) is expected
 
 
 @pytest.mark.parametrize(
@@ -15022,7 +15028,8 @@ def test_anthropic_messages_stream_can_fall_back_direct_call(router_kwargs, requ
         pytest.param([1, 1], False, id="same-order-cannot-fall-back"),
     ],
 )
-def test_anthropic_messages_stream_can_fall_back_order_levels(orders, expected):
+@pytest.mark.asyncio
+async def test_anthropic_messages_stream_can_fall_back_order_levels(orders, expected):
     router = Router(
         model_list=[
             {
@@ -15033,7 +15040,7 @@ def test_anthropic_messages_stream_can_fall_back_order_levels(orders, expected):
         ],
         fallbacks=None,
     )
-    assert router._anthropic_messages_stream_can_fall_back("primary", {"model": "primary"}) is expected
+    assert await router._anthropic_messages_stream_can_fall_back("primary", {"model": "primary"}) is expected
 
 
 @pytest.mark.parametrize(
@@ -15049,9 +15056,186 @@ def test_anthropic_messages_stream_can_fall_back_order_levels(orders, expected):
         ),
     ],
 )
-def test_anthropic_messages_stream_can_fall_back_order_target(request_kwargs, expected):
+@pytest.mark.asyncio
+async def test_anthropic_messages_stream_can_fall_back_order_target(request_kwargs, expected):
     router = Router(model_list=_anthropic_messages_two_order_primary_model_list(), fallbacks=None)
-    assert router._anthropic_messages_stream_can_fall_back("primary", request_kwargs) is expected
+    assert await router._anthropic_messages_stream_can_fall_back("primary", request_kwargs) is expected
+
+
+_ANTHROPIC_MESSAGES_WEIGHTED_POOL: Final = ("dep-a", "dep-b")
+
+
+def _anthropic_messages_weighted_pool_router(
+    deployment_ids: tuple[str, ...] = _ANTHROPIC_MESSAGES_WEIGHTED_POOL,
+    routing_strategy: Literal["simple-shuffle", "latency-based-routing"] = "simple-shuffle",
+    orders: tuple[int | None, ...] | None = None,
+    fallbacks: list[dict[str, list[str]]] | None = None,
+    enable_weighted_failover: bool = True,
+) -> Router:
+    """One /v1/messages group "glm" with a deployment per id, weighted failover on, no retries, no fallbacks unless asked."""
+    deployment_orders: Final = orders if orders is not None else (None,) * len(deployment_ids)
+    return Router(
+        model_list=[
+            *(
+                {
+                    "model_name": "glm",
+                    "litellm_params": {
+                        "model": f"anthropic/glm-{deployment_id}",
+                        "api_key": "sk-test",
+                        **({"order": order} if order is not None else {}),
+                    },
+                    "model_info": {"id": deployment_id},
+                }
+                for deployment_id, order in zip(deployment_ids, deployment_orders, strict=True)
+            ),
+            {"model_name": "fb", "litellm_params": {"model": "anthropic/fb-model", "api_key": "sk-test"}},
+        ],
+        routing_strategy=routing_strategy,
+        enable_weighted_failover=enable_weighted_failover,
+        num_retries=0,
+        fallbacks=fallbacks,
+    )
+
+
+def _anthropic_messages_attempt_on(deployment_id: str, **metadata: object) -> dict[str, object]:
+    """An attempt's kwargs once carry_over_routed_deployment has recorded the deployment it routed to."""
+    return {"model": "glm", "litellm_metadata": {"model_info": {"id": deployment_id}, **metadata}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment_ids", "cooling", "request_kwargs", "expected"),
+    [
+        pytest.param(("dep-a",), (), _anthropic_messages_attempt_on("dep-a"), False, id="one-deployment"),
+        pytest.param(
+            _ANTHROPIC_MESSAGES_WEIGHTED_POOL,
+            (),
+            _anthropic_messages_attempt_on("dep-a"),
+            True,
+            id="other-deployment-free",
+        ),
+        pytest.param(
+            _ANTHROPIC_MESSAGES_WEIGHTED_POOL,
+            ("dep-b",),
+            _anthropic_messages_attempt_on("dep-a"),
+            False,
+            id="other-deployment-cooling",
+        ),
+        pytest.param(
+            _ANTHROPIC_MESSAGES_WEIGHTED_POOL,
+            (),
+            _anthropic_messages_attempt_on("dep-a", _failover_excluded_ids=["dep-b"]),
+            False,
+            id="other-deployment-already-tried",
+        ),
+        pytest.param(
+            _ANTHROPIC_MESSAGES_WEIGHTED_POOL,
+            (),
+            {"model": "glm", "litellm_metadata": {}},
+            False,
+            id="no-routed-deployment",
+        ),
+    ],
+)
+async def test_anthropic_messages_stream_can_fall_back_weighted_failover_needs_a_deployment_left(
+    deployment_ids, cooling, request_kwargs, expected
+):
+    """Weighted failover can take over a stream only when the group keeps a deployment that is neither
+    cooling down nor already tried, the attempt's own deployment counting as tried: the set
+    _maybe_run_weighted_failover re-picks from."""
+    router = _anthropic_messages_weighted_pool_router(deployment_ids)
+    _cool_down(router, *cooling)
+
+    assert await router._anthropic_messages_stream_can_fall_back("glm", request_kwargs) is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("orders", "fallbacks", "expected"),
+    [
+        pytest.param(None, None, False, id="no-order-levels-no-fallbacks"),
+        pytest.param((1, 2), None, True, id="order-levels"),
+        pytest.param(None, [{"glm": ["fb"]}], True, id="group-fallback"),
+    ],
+)
+async def test_anthropic_messages_stream_can_fall_back_weighted_failover_other_strategy(orders, fallbacks, expected):
+    """Weighted failover re-picks only under simple-shuffle, so under another strategy the order levels and
+    the fallbacks decide alone, exactly as they do with weighted failover off."""
+    router = _anthropic_messages_weighted_pool_router(
+        routing_strategy="latency-based-routing", orders=orders, fallbacks=fallbacks
+    )
+    without_failover = _anthropic_messages_weighted_pool_router(
+        routing_strategy="latency-based-routing", orders=orders, fallbacks=fallbacks, enable_weighted_failover=False
+    )
+    attempt = _anthropic_messages_attempt_on("dep-a")
+
+    assert await router._anthropic_messages_stream_can_fall_back("glm", attempt) is expected
+    assert await without_failover._anthropic_messages_stream_can_fall_back("glm", attempt) is expected
+
+
+def _anthropic_messages_rate_limited_stream():
+    return _AnthropicMessagesFakeByteStream(
+        [_anthropic_messages_message_start_chunk(), _anthropic_messages_rate_limit_error_chunk()]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment_ids", "cooling"),
+    [
+        pytest.param(("dep-a",), (), id="one-deployment"),
+        pytest.param(_ANTHROPIC_MESSAGES_WEIGHTED_POOL, ("dep-b",), id="other-deployment-cooling"),
+    ],
+)
+async def test_anthropic_messages_weighted_failover_with_no_deployment_left_passes_the_frame_through(
+    deployment_ids, cooling
+):
+    """With nothing left for weighted failover to re-pick, a rate_limit_error frame before content reaches the
+    client as the provider sent it, after the message_start it followed, instead of a LiteLLM exception."""
+    router = _anthropic_messages_weighted_pool_router(deployment_ids)
+    _cool_down(router, *cooling)
+    provider = _AnthropicMessagesScriptedProvider(_anthropic_messages_rate_limited_stream)
+
+    stream = await _anthropic_messages_stream_through_router(router, provider)
+    body = [chunk async for chunk in stream]
+
+    assert body == [_anthropic_messages_message_start_chunk(), _anthropic_messages_rate_limit_error_chunk()]
+    assert [model for model, _, _ in provider.calls] == ["anthropic/glm-dep-a"]
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_weighted_failover_moves_a_rate_limited_stream_to_the_other_deployment():
+    """A rate_limit_error frame before content names the attempt's deployment as the failed one, so weighted
+    failover re-picks the other deployment of the group and the client sees only that one's message."""
+    router = _anthropic_messages_weighted_pool_router()
+    provider = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_rate_limited_stream,
+        lambda: _AnthropicMessagesFakeByteStream(
+            [_anthropic_messages_message_start_chunk(), _anthropic_messages_content_chunk("from the other")]
+        ),
+    )
+
+    stream = await _anthropic_messages_stream_through_router(router, provider)
+    body = [chunk async for chunk in stream]
+
+    assert body == [_anthropic_messages_message_start_chunk(), _anthropic_messages_content_chunk("from the other")]
+    assert sorted(model for model, _, _ in provider.calls) == ["anthropic/glm-dep-a", "anthropic/glm-dep-b"]
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_weighted_failover_passes_the_last_deployments_frame_through():
+    """Once every deployment of the group has sent a rate_limit_error frame before content, the last one's frame
+    reaches the client as the provider sent it, after its message_start, and no deployment is called twice."""
+    router = _anthropic_messages_weighted_pool_router()
+    provider = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_rate_limited_stream, _anthropic_messages_rate_limited_stream
+    )
+
+    stream = await _anthropic_messages_stream_through_router(router, provider)
+    body = [chunk async for chunk in stream]
+
+    assert body == [_anthropic_messages_message_start_chunk(), _anthropic_messages_rate_limit_error_chunk()]
+    assert sorted(model for model, _, _ in provider.calls) == ["anthropic/glm-dep-a", "anthropic/glm-dep-b"]
 
 
 def test_anthropic_messages_order_levels_direct_call():
@@ -16337,7 +16521,8 @@ async def test_anthropic_messages_error_frame_of_a_class_granted_no_retry_still_
     assert provider.calls[-1][0] == "anthropic/fb-model"
 
 
-def test_anthropic_messages_recoverable_frame_error_direct_call():
+@pytest.mark.asyncio
+async def test_anthropic_messages_recoverable_frame_error_direct_call():
     """Which `event: error` frames are intercepted for a retry or a fallback, and which reach the client as sent."""
     policy_router = _anthropic_messages_retry_router(
         num_retries=0, retry_policy=RetryPolicy(InternalServerErrorRetries=1)
@@ -16347,21 +16532,23 @@ def test_anthropic_messages_recoverable_frame_error_direct_call():
     rate_limit = ("rate_limit_error", "slow down", 429)
     kwargs = {"model": "glm"}
 
-    recovered = policy_router._anthropic_messages_recoverable_frame_error(api_error, b"", False, "glm", kwargs)
+    recovered = await policy_router._anthropic_messages_recoverable_frame_error(api_error, b"", False, "glm", kwargs)
     assert isinstance(recovered, litellm.InternalServerError)
-    assert policy_router._anthropic_messages_recoverable_frame_error(rate_limit, b"", False, "glm", kwargs) is None
-    assert policy_router._anthropic_messages_recoverable_frame_error(api_error, b"", True, "glm", kwargs) is None
-    assert policy_router._anthropic_messages_recoverable_frame_error(None, b"", False, "glm", kwargs) is None
     assert (
-        policy_router._anthropic_messages_recoverable_frame_error(
+        await policy_router._anthropic_messages_recoverable_frame_error(rate_limit, b"", False, "glm", kwargs) is None
+    )
+    assert await policy_router._anthropic_messages_recoverable_frame_error(api_error, b"", True, "glm", kwargs) is None
+    assert await policy_router._anthropic_messages_recoverable_frame_error(None, b"", False, "glm", kwargs) is None
+    assert (
+        await policy_router._anthropic_messages_recoverable_frame_error(
             ("invalid_request_error", "bad", 400), b"", False, "glm", kwargs
         )
         is None
     )
     spent = {"model": "glm", "litellm_metadata": {"attempted_retries": 1, "max_retries": 1}}
-    assert policy_router._anthropic_messages_recoverable_frame_error(api_error, b"", False, "glm", spent) is None
+    assert await policy_router._anthropic_messages_recoverable_frame_error(api_error, b"", False, "glm", spent) is None
     assert isinstance(
-        fallback_router._anthropic_messages_recoverable_frame_error(rate_limit, b"", False, "glm", kwargs),
+        await fallback_router._anthropic_messages_recoverable_frame_error(rate_limit, b"", False, "glm", kwargs),
         litellm.RateLimitError,
     )
 
