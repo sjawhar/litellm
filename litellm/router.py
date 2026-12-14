@@ -13524,6 +13524,10 @@ class Router:
                 )
             return healthy_deployments
 
+        # Paused deployments go first, so they cannot keep the health-check and cooldown safety nets below from
+        # offering the group's other deployments.
+        healthy_deployments = self._filter_blocked_deployments(healthy_deployments)
+
         # Health-check-based filtering (before cooldown)
         healthy_deployments = await self._async_filter_health_check_unhealthy_deployments(
             healthy_deployments=healthy_deployments,
@@ -13556,8 +13560,6 @@ class Router:
                 "All deployments in cooldown via health-check routing, bypassing cooldown filter"
             )
             healthy_deployments = _pre_cooldown_deployments
-
-        healthy_deployments = self._filter_blocked_deployments(healthy_deployments)
 
         healthy_deployments = await self.async_callback_filter_deployments(
             model=model,
@@ -14750,6 +14752,9 @@ class Router:
 
         parent_otel_span: Final[Span | None] = get_parent_otel_span_from_kwargs(request_kwargs)
 
+        # Paused deployments go first: see async_get_healthy_deployments.
+        healthy_deployments = self._filter_blocked_deployments(healthy_deployments)
+
         # Health-check-based filtering (before cooldown)
         healthy_deployments = self._filter_health_check_unhealthy_deployments(
             healthy_deployments=healthy_deployments,
@@ -14769,8 +14774,6 @@ class Router:
                 "All deployments in cooldown via health-check routing, bypassing cooldown filter"
             )
             healthy_deployments = _pre_cooldown_deployments
-
-        healthy_deployments = self._filter_blocked_deployments(healthy_deployments)
 
         # filter pre-call checks
         if self.enable_pre_call_checks and (messages is not None or input is not None):
@@ -14941,8 +14944,10 @@ class Router:
             if "id" in deployment.get("model_info", {})
         )
 
-        # 4. Apply health-check and cooldown filtering
+        # 4. Apply pause, health-check and cooldown filtering. Paused deployments go first: see
+        # async_get_healthy_deployments.
         parent_otel_span: Final[Span | None] = get_parent_otel_span_from_kwargs(request_kwargs)
+        pass_through_deployments = self._filter_blocked_deployments(pass_through_deployments)
         pass_through_deployments = self._filter_health_check_unhealthy_deployments(
             healthy_deployments=pass_through_deployments,
             parent_otel_span=parent_otel_span,
@@ -14954,7 +14959,6 @@ class Router:
             healthy_deployments=pass_through_deployments,
             cooldown_deployments=cooldown_deployments,
         )
-        pass_through_deployments = self._filter_blocked_deployments(pass_through_deployments)
 
         # 5. Apply pre-call checks (if enabled)
         if self.enable_pre_call_checks and (messages is not None or input is not None):
