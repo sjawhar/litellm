@@ -7567,6 +7567,12 @@ class Router:
         if strategy != "simple-shuffle":
             return None
 
+        # Only a failure the router would retry moves to another deployment (the status rule of
+        # `should_retry_this_error`): a request rejected as sent (400, 404, 422) fails on every deployment.
+        status_code: Final = getattr(exception, "status_code", None)
+        if status_code is not None and not litellm.should_retry(status_code) and status_code not in (401, 403):
+            return None
+
         failed_id: Final[str | None] = getattr(exception, "failed_deployment_id", None)
         if not failed_id:
             return None
