@@ -24200,10 +24200,13 @@ def test_router_dynamic_cooldown_correct_retry_after_time():
         except litellm.RateLimitError:
             pass
 
-        new_retry_after_mock_client.assert_called()
-
-        response_headers: httpx.Headers = new_retry_after_mock_client.call_args[0][0]
-        assert int(response_headers["retry-after"]) == cooldown_time
+        cooldown_parses = [
+            call.kwargs["response_headers"]
+            for call in new_retry_after_mock_client.call_args_list
+            if "response_headers" in call.kwargs
+        ]
+        assert cooldown_parses
+        assert all(int(response_headers["retry-after"]) == cooldown_time for response_headers in cooldown_parses)
 
 
 @pytest.mark.parametrize("sync_mode", [True, False])

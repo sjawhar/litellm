@@ -944,3 +944,78 @@ async def test_failover_falls_through_to_external_fallback_when_remaining_in_coo
         )
 
     assert response._hidden_params["model_id"] == "fallback"
+
+
+# ---------------------------------------------------------------------------
+# Weighted failover after the retry loop spent its retries
+# ---------------------------------------------------------------------------
+
+
+def _draw_in_order(*deployment_ids: str):
+    """Stands in for simple-shuffle's weighted draw: each draw takes the next listed deployment when it is a candidate,
+    else the first candidate."""
+    picks = iter(deployment_ids)
+
+    def choices(population, weights=None, cum_weights=None, k=1):
+        wanted = next(picks, None)
+        return [next((d for d in population if d["model_info"]["id"] == wanted), population[0])]
+
+    return choices
+
+
+async def _provider_calls_after_retries(
+    failing: frozenset[str], draws: tuple[str, ...], num_retries: int
+) -> tuple[list[str], object]:
+    """Deployments A and B share the group at equal weight; the ones in `failing` answer 500, the rest serve, and the
+    router draws them in the order `draws` gives. Returns the deployments the provider saw, in order, and the response
+    or the exception the caller got."""
+    called: list[str] = []
+
+    async def provider(**kwargs):
+        called.append(kwargs["api_key"])
+        if kwargs["api_key"] in failing:
+            raise litellm.InternalServerError(message="overloaded", llm_provider="openai", model="gpt-4o")
+        return litellm.ModelResponse()
+
+    router = Router(
+        model_list=[
+            {
+                "model_name": "test-model",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": deployment_id, "weight": 1},
+                "model_info": {"id": deployment_id},
+            }
+            for deployment_id in ("A", "B")
+        ],
+        routing_strategy="simple-shuffle",
+        num_retries=num_retries,
+        disable_cooldowns=True,
+        enable_weighted_failover=True,
+    )
+    with (
+        patch("litellm.acompletion", AsyncMock(side_effect=provider)),
+        patch("litellm.router_strategy.simple_shuffle.random.choices", side_effect=_draw_in_order(*draws)),
+    ):
+        try:
+            outcome: object = await router.acompletion(model="test-model", messages=[{"role": "user", "content": "hi"}])
+        except Exception as raised:
+            outcome = raised
+    return called, outcome
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("draws", [("A", "B", "A"), ("A", "B", "B")], ids=["ABA", "ABB"])
+async def test_failover_leaves_out_every_deployment_the_retries_tried(draws):
+    """Once the retries have tried both deployments of the group, weighted failover has nothing left to move to: the
+    request makes num_retries + 1 provider calls and the caller gets the last 500."""
+    called, outcome = await _provider_calls_after_retries(frozenset({"A", "B"}), draws, num_retries=2)
+
+    assert called == list(draws)
+    assert isinstance(outcome, litellm.InternalServerError)
+
+
+@pytest.mark.asyncio
+async def test_failover_after_retries_still_moves_to_the_deployment_they_did_not_try():
+    called, outcome = await _provider_calls_after_retries(frozenset({"A"}), ("A", "A"), num_retries=1)
+
+    assert called == ["A", "A", "B"]
+    assert isinstance(outcome, litellm.ModelResponse)

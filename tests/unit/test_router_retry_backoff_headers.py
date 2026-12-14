@@ -2,7 +2,8 @@
 Tests for router retry backoff behavior.
 """
 
-from unittest.mock import patch
+import asyncio
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
@@ -80,9 +81,48 @@ async def test_retry_backoff_uses_current_exception_headers():
                         messages=[{"role": "user", "content": "Hello"}],
                     )
 
-    # Router computes backoff once after the initial failure, then once per failed retry.
-    # With num_retries=2 and all attempts failing, that's 1 + 2 = 3 invocations.
-    assert len(captured_backoff_errors) == router.num_retries + 1
-    assert captured_backoff_errors[0] is first_error
-    assert captured_backoff_errors[1] is second_error
-    assert captured_backoff_errors[2] is third_error
+    # Router computes backoff before each retry: once after the initial failure, then once per failed retry that
+    # another retry follows. With num_retries=2 and all attempts failing, that's 2 invocations.
+    assert captured_backoff_errors == [first_error, second_error]
+
+
+@pytest.mark.asyncio
+async def test_retry_loop_waits_only_before_a_retry():
+    """The provider's retry-after is waited out before the retry, not after the last attempt: no retry follows it,
+    so that wait would only hold back the error, or a fallback to another deployment, by the same time."""
+    events: list[tuple[str, object]] = []
+
+    async def provider(**kwargs):
+        events.append(("call", kwargs["api_key"]))
+        raise litellm.InternalServerError(
+            message="overloaded",
+            llm_provider="openai",
+            model="gpt-4o",
+            response=httpx.Response(
+                500, headers={"retry-after": "30"}, request=httpx.Request("POST", "https://api.openai.com/v1")
+            ),
+        )
+
+    class RouterAsyncio:
+        """asyncio as litellm.router sees it, with each sleep recorded in place of being awaited."""
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(asyncio, name)
+
+        @staticmethod
+        async def sleep(seconds: float) -> None:
+            events.append(("wait", int(seconds)))
+
+    router = Router(
+        model_list=[{"model_name": "test-model", "litellm_params": {"model": "openai/gpt-4o", "api_key": "A"}}],
+        num_retries=1,
+        disable_cooldowns=True,
+    )
+    with (
+        patch("litellm.acompletion", AsyncMock(side_effect=provider)),
+        patch("litellm.router.asyncio", RouterAsyncio()),
+    ):
+        with pytest.raises(litellm.InternalServerError):
+            await router.acompletion(model="test-model", messages=[{"role": "user", "content": "hi"}])
+
+    assert events == [("call", "A"), ("wait", 30), ("call", "A")]
