@@ -1,11 +1,13 @@
 import time
 
 import httpx
+import openai
 import pytest
 
 import litellm
 from litellm.exceptions import MidStreamFallbackError
 from litellm.litellm_core_utils.error_normalization import normalize_error
+from litellm.litellm_core_utils.exception_mapping_utils import exception_type
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
 from litellm.proxy._types import ProxyErrorTypes, ProxyException
 from litellm.types.router import RouterErrors
@@ -276,3 +278,82 @@ def test_real_budget_wordings_still_cluster_as_budget_exceeded(message: str) -> 
 @pytest.mark.parametrize("message", ["budget then exceeded", "exceeded the limit\nbudget unaffected", "exceededbudge"])
 def test_exceeded_without_a_following_budget_on_the_same_line_is_not_budget(message: str) -> None:
     assert normalize_error(Exception(message), "400", message) == "400_INVALID_REQUEST"
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected"),
+    [
+        (
+            litellm.BadRequestError(
+                "AnthropicException - tools.0.name: 'Overloaded' is not a valid tool name",
+                llm_provider="anthropic",
+                model="claude",
+            ),
+            "400_INVALID_REQUEST",
+        ),
+        (
+            litellm.NotFoundError("AnthropicException - model: claude-Overloaded", llm_provider="anthropic", model="c"),
+            "404_RESOURCE_NOT_FOUND",
+        ),
+        (
+            litellm.BadRequestError(
+                "tools.0.name: 'connection reset' is not a valid tool name", llm_provider="anthropic", model="c"
+            ),
+            "400_INVALID_REQUEST",
+        ),
+        (
+            litellm.BadRequestError(
+                "Unexpected value `Request timed out` for the `anthropic-beta` header",
+                llm_provider="anthropic",
+                model="c",
+            ),
+            "400_INVALID_REQUEST",
+        ),
+    ],
+    ids=["400-overloaded", "404-overloaded", "400-connection-reset", "400-timed-out"],
+)
+def test_a_4xx_whose_text_names_a_provider_failure_keeps_the_code_of_its_class(exc: Exception, expected: str) -> None:
+    assert StandardLoggingPayloadSetup.get_error_information(exc)["normalized_error"] == expected
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        litellm.APIError(408, "Overloaded", llm_provider="anthropic", model="c"),
+        litellm.RateLimitError("Overloaded", llm_provider="anthropic", model="c"),
+        litellm.InternalServerError("Overloaded", llm_provider="anthropic", model="c"),
+    ],
+    ids=["408", "429", "500"],
+)
+def test_a_408_429_or_5xx_whose_text_says_overloaded_is_still_an_overload(exc: Exception) -> None:
+    assert StandardLoggingPayloadSetup.get_error_information(exc)["normalized_error"] == "503_PROVIDER_OVERLOADED"
+
+
+def _openai_400(message: str, body_code: str) -> Exception:
+    """Map a 400 as the OpenAI SDK raises it: the provider body, with its text ``code``, stays on the exception."""
+    body = {"message": message, "type": "invalid_request_error", "param": None, "code": body_code}
+    response = httpx.Response(400, request=httpx.Request("POST", "https://api.openai.com/v1/chat/completions"))
+    sdk_error = openai.BadRequestError(f"Error code: 400 - {{'error': {body}}}", response=response, body=body)
+    with pytest.raises(litellm.BadRequestError) as mapped:
+        exception_type(model="gpt", original_exception=sdk_error, custom_llm_provider="openai")
+    return mapped.value
+
+
+@pytest.mark.parametrize(
+    ("message", "body_code"),
+    [
+        ("Invalid value for 'tools[0].function.name': 'Overloaded' is reserved.", "invalid_value"),
+        ("Unsupported parameter: 'request_timeout' is not supported with this model.", "unsupported_parameter"),
+    ],
+    ids=["invalid_value-overloaded", "unsupported_parameter-timeout"],
+)
+def test_an_openai_400_with_a_text_body_code_keeps_the_code_of_its_class(message: str, body_code: str) -> None:
+    info = StandardLoggingPayloadSetup.get_error_information(_openai_400(message, body_code))
+    assert (info["error_code"], info["normalized_error"]) == (body_code, "400_INVALID_REQUEST")
+
+
+def test_a_499_whose_text_says_overloaded_is_not_an_overload() -> None:
+    request = httpx.Request("POST", "https://example.invalid")
+    exc = httpx.HTTPStatusError("Overloaded", request=request, response=httpx.Response(499, request=request))
+    info = StandardLoggingPayloadSetup.get_error_information(exc)
+    assert (info["error_code"], info["normalized_error"]) == ("499", "UNCLASSIFIED")
