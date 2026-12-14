@@ -15071,8 +15071,10 @@ def _anthropic_messages_weighted_pool_router(
     orders: tuple[int | None, ...] | None = None,
     fallbacks: list[dict[str, list[str]]] | None = None,
     enable_weighted_failover: bool = True,
+    num_retries: int = 0,
 ) -> Router:
-    """One /v1/messages group "glm" with a deployment per id, weighted failover on, no retries, no fallbacks unless asked."""
+    """One /v1/messages group "glm" with a deployment per id, weighted failover on, no retries and no fallbacks unless
+    asked."""
     deployment_orders: Final = orders if orders is not None else (None,) * len(deployment_ids)
     return Router(
         model_list=[
@@ -15092,7 +15094,7 @@ def _anthropic_messages_weighted_pool_router(
         ],
         routing_strategy=routing_strategy,
         enable_weighted_failover=enable_weighted_failover,
-        num_retries=0,
+        num_retries=num_retries,
         fallbacks=fallbacks,
     )
 
@@ -15236,6 +15238,89 @@ async def test_anthropic_messages_weighted_failover_passes_the_last_deployments_
 
     assert body == [_anthropic_messages_message_start_chunk(), _anthropic_messages_rate_limit_error_chunk()]
     assert sorted(model for model, _, _ in provider.calls) == ["anthropic/glm-dep-a", "anthropic/glm-dep-b"]
+
+
+def _draw_in_order(*deployment_ids: str):
+    """Stands in for simple-shuffle's draw among unweighted deployments: each draw takes the next listed deployment
+    when it is a candidate, else the first candidate."""
+    picks: Final = iter(deployment_ids)
+
+    def choice(population):
+        wanted: Final = next(picks, None)
+        return next(
+            (deployment for deployment in population if deployment["model_info"]["id"] == wanted), population[0]
+        )
+
+    return choice
+
+
+def _anthropic_messages_rate_limit_frame_from(deployment_id: str) -> bytes:
+    return (
+        b"event: error\n"
+        b'data: {"type": "error", "error": {"type": "rate_limit_error", "message": "slow down, '
+        + deployment_id.encode()
+        + b'"}}\n\n'
+    )
+
+
+def _anthropic_messages_rate_limited_by(deployment_id: str):
+    return lambda: _AnthropicMessagesFakeByteStream(
+        [_anthropic_messages_message_start_chunk(), _anthropic_messages_rate_limit_frame_from(deployment_id)]
+    )
+
+
+def _anthropic_messages_refused_with_429():
+    raise litellm.RateLimitError(message="slow down", llm_provider="anthropic", model="glm")
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_weighted_failover_leaves_out_the_deployment_whose_frame_started_the_retries():
+    """The deployment whose rate_limit_error frame sent the stream into its retries counts as tried, so once the
+    retry on the other deployment sends its own frame no deployment is left for weighted failover and that frame
+    reaches the client."""
+    router = _anthropic_messages_weighted_pool_router(num_retries=1)
+    provider = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_rate_limited_by("dep-a"),
+        _anthropic_messages_rate_limited_by("dep-b"),
+        _anthropic_messages_rate_limited_by("dep-a"),
+        _anthropic_messages_rate_limited_by("dep-a"),
+    )
+
+    with patch(
+        "litellm.router_strategy.simple_shuffle.random.choice", side_effect=_draw_in_order("dep-a", "dep-b", "dep-a")
+    ):
+        stream = await _anthropic_messages_stream_through_router(router, provider)
+        body = [chunk async for chunk in stream]
+
+    assert [model for model, _, _ in provider.calls] == ["anthropic/glm-dep-a", "anthropic/glm-dep-b"]
+    assert body == [_anthropic_messages_message_start_chunk(), _anthropic_messages_rate_limit_frame_from("dep-b")]
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_weighted_failover_leaves_out_the_deployment_a_stream_retry_could_not_open():
+    """A stream retry whose deployment refused with a 429 before the stream opened counts that deployment as tried,
+    so once the next retry's frame arrives no deployment is left for weighted failover and that frame reaches the
+    client."""
+    router = _anthropic_messages_weighted_pool_router(deployment_ids=("dep-a", "dep-b", "dep-c"), num_retries=2)
+    provider = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_rate_limited_by("dep-a"),
+        _anthropic_messages_refused_with_429,
+        _anthropic_messages_rate_limited_by("dep-c"),
+        *(_anthropic_messages_rate_limited_by("dep-b"),) * 3,
+    )
+
+    with patch(
+        "litellm.router_strategy.simple_shuffle.random.choice", side_effect=_draw_in_order("dep-a", "dep-b", "dep-c")
+    ):
+        stream = await _anthropic_messages_stream_through_router(router, provider)
+        body = [chunk async for chunk in stream]
+
+    assert [model for model, _, _ in provider.calls] == [
+        "anthropic/glm-dep-a",
+        "anthropic/glm-dep-b",
+        "anthropic/glm-dep-c",
+    ]
+    assert body == [_anthropic_messages_message_start_chunk(), _anthropic_messages_rate_limit_frame_from("dep-c")]
 
 
 def test_anthropic_messages_order_levels_direct_call():
