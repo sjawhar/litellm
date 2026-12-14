@@ -31,6 +31,7 @@ from collections.abc import (
     Mapping,
     MutableMapping,
     Sequence,
+    Set,
 )
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -509,6 +510,7 @@ _SILENT_MODEL_ADAPTER: Final = TypeAdapter(str | list[str])
 _RESOLVED_RETRY_POLICY_ADAPTER: Final = TypeAdapter(RetryPolicy | None)
 _ROUTING_KWARGS_ADAPTER: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(Mapping[str, object] | None)
 _FALLBACK_HOP_ADAPTER: Final = TypeAdapter(Mapping[str, object])
+_REQUEST_METADATA_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 _DEPLOYMENT_SELECTED_EVENT: Final = "litellm.request.deployment_selected"
 
 
@@ -550,6 +552,18 @@ def _configured_model_info(deployment: Mapping[str, object]) -> Mapping[str, obj
 
 def _as_retry_skipped_deployment_ids(value: object) -> tuple[str, ...]:
     return tuple(item for item in value if isinstance(item, str)) if isinstance(value, tuple) else ()
+
+
+def _weighted_failover_tried_ids(kwargs: Mapping[str, object]) -> frozenset[str] | None:
+    """
+    The deployments Router._maybe_run_weighted_failover already excluded for this request, or None when the
+    request's metadata is no dict, where it does not fail over.
+    """
+    metadata: Final = kwargs.get(get_metadata_variable_name_from_kwargs(kwargs))
+    if not isinstance(metadata, dict):
+        return None
+    tried: Final = _REQUEST_METADATA_ADAPTER.validate_python(metadata).get("_failover_excluded_ids")
+    return frozenset(item for item in tried if isinstance(item, str)) if isinstance(tried, list) else frozenset()
 
 
 def _silent_experiment_targets(silent_model: object) -> tuple[str, ...]:
@@ -5691,7 +5705,7 @@ class Router:
             model: Final = cast(str, initial_kwargs.get("model"))  # cast-ok: kwargs always carries the model group
             has_generated_content = not (  # rebind-ok: set once real content is seen, the buffer cap is hit, or neither a retry nor a fallback can take over
                 self._anthropic_messages_stream_can_retry(initial_kwargs)
-                or self._anthropic_messages_stream_can_fall_back(model, initial_kwargs)
+                or await self._anthropic_messages_stream_can_fall_back(model, initial_kwargs)
             )
             buffered_lifecycle_chunks: tuple[bytes, ...] = ()  # rebind-ok: flushed once committed or on decline
             try:
@@ -5710,7 +5724,7 @@ class Router:
                         else chunk
                     )
                     error_event = parse_anthropic_error_event(parse_window)
-                    recoverable_frame_error = self._anthropic_messages_recoverable_frame_error(
+                    recoverable_frame_error = await self._anthropic_messages_recoverable_frame_error(
                         error_event, chunk, has_generated_content, model, initial_kwargs
                     )
                     refusal_stop_details = (
@@ -5732,13 +5746,17 @@ class Router:
                         continue
                     if recoverable_frame_error is not None:
                         assert error_event is not None
-                        raise MidStreamFallbackError(
-                            message=error_event[1],
-                            model=model,
-                            llm_provider="anthropic",
-                            original_exception=recoverable_frame_error,
-                            is_pre_first_chunk=True,
+                        self._set_failed_deployment_id_on_exception(
+                            frame_fallback_error := MidStreamFallbackError(
+                                message=error_event[1],
+                                model=model,
+                                llm_provider="anthropic",
+                                original_exception=recoverable_frame_error,
+                                is_pre_first_chunk=True,
+                            ),
+                            {"model_info": {"id": routed_deployment_id(initial_kwargs)}},
                         )
+                        raise frame_fallback_error
                     for buffered_chunk in buffered_lifecycle_chunks:
                         yield buffered_chunk
                     buffered_lifecycle_chunks = ()
@@ -5881,7 +5899,7 @@ class Router:
         ceiling: Final = plain_budget if policy is None else max(plain_budget, _retry_policy_ceiling(policy))
         return ceiling > attempted
 
-    def _anthropic_messages_recoverable_frame_error(
+    async def _anthropic_messages_recoverable_frame_error(
         self,
         error_event: tuple[str, str, int] | None,
         chunk: object,
@@ -5904,7 +5922,7 @@ class Router:
         budget, _ = self._anthropic_messages_retry_budget(frame_error, kwargs)
         if budget > attempted_retries_for_request(kwargs):
             return frame_error
-        if self._anthropic_messages_stream_can_fall_back(model_group, kwargs):
+        if await self._anthropic_messages_stream_can_fall_back(model_group, kwargs):
             return frame_error
         return None
 
@@ -7555,6 +7573,23 @@ class Router:
 
     #### [END] ASSISTANTS API ####
 
+    async def _weighted_failover_remaining_ids(
+        self, all_deployments: Sequence[DeploymentTypedDict], excluded: Set[str]
+    ) -> frozenset[str]:
+        """The ids of the group's deployments a weighted failover can re-pick: neither cooling down nor in `excluded`."""
+        all_ids: Final = frozenset(
+            deployment_id
+            for deployment_id in (_configured_model_info(d).get("id") for d in all_deployments)
+            if isinstance(deployment_id, str)
+        )
+        # Only consider deployments that are currently healthy (not in cooldown).
+        # Using all_ids here would cause a wasteful run_async_fallback invocation
+        # that fails with RouterRateLimitError whenever the "remaining" entries
+        # are all in cooldown — the inner async_get_healthy_deployments call
+        # would find an empty list and raise immediately.
+        cooldown_ids = set(await async_get_cooldown_deployments(litellm_router_instance=self, parent_otel_span=None))
+        return (all_ids - cooldown_ids) - excluded
+
     async def _maybe_run_weighted_failover(
         self,
         exception: Exception,
@@ -7583,18 +7618,7 @@ class Router:
         prev_excluded: Final = set(meta.get("_failover_excluded_ids") or [])
         excluded: Final = prev_excluded | {failed_id}
 
-        all_ids: Final = {
-            (d.get("model_info") or {}).get("id")
-            for d in all_deployments
-            if (d.get("model_info") or {}).get("id") is not None
-        }
-        # Only consider deployments that are currently healthy (not in cooldown).
-        # Using all_ids here would cause a wasteful run_async_fallback invocation
-        # that fails with RouterRateLimitError whenever the "remaining" entries
-        # are all in cooldown — the inner async_get_healthy_deployments call
-        # would find an empty list and raise immediately.
-        cooldown_ids = set(await async_get_cooldown_deployments(litellm_router_instance=self, parent_otel_span=None))
-        remaining: Final = (all_ids - cooldown_ids) - excluded
+        remaining: Final = await self._weighted_failover_remaining_ids(all_deployments, excluded)
         if not remaining:
             return None
 
@@ -8909,14 +8933,23 @@ class Router:
         )
         return has_unattempted_fallback_target(resolved, kwargs)
 
+    def _anthropic_messages_group_deployments(
+        self, model_group: str, kwargs: Mapping[str, Any]
+    ) -> Sequence[DeploymentTypedDict]:
+        """
+        The deployments async_function_with_fallbacks_common_utils reads for this request: the tier a
+        pre-routing hook selected wins over the requested group.
+        """
+        request_team_id: Final[str | None] = (kwargs.get("metadata", {}) or {}).get("user_api_key_team_id")
+        order_model_group: Final = get_pre_routing_selection(kwargs) or model_group
+        return self.get_model_list(model_name=order_model_group, team_id=request_team_id) or ()
+
     def _anthropic_messages_order_levels(self, model_group: str, kwargs: Mapping[str, Any]) -> tuple[int, ...]:
         """
         The distinct deployment order levels the fallback dispatcher would see for this request,
         computed the same way: the tier a pre-routing hook selected wins over the requested group.
         """
-        request_team_id: Final[str | None] = (kwargs.get("metadata", {}) or {}).get("user_api_key_team_id")
-        order_model_group: Final = get_pre_routing_selection(kwargs) or model_group
-        all_deployments: Final = self.get_model_list(model_name=order_model_group, team_id=request_team_id) or ()
+        all_deployments: Final = self._anthropic_messages_group_deployments(model_group, kwargs)
         return tuple(
             sorted(
                 {
@@ -8927,7 +8960,28 @@ class Router:
             )
         )
 
-    def _anthropic_messages_stream_can_fall_back(self, model_group: str, kwargs: Mapping[str, Any]) -> bool:
+    async def _anthropic_messages_weighted_failover_can_take_over(
+        self, model_group: str, kwargs: Mapping[str, object]
+    ) -> bool:
+        """
+        Whether _maybe_run_weighted_failover would re-pick a deployment once this attempt's deployment fails:
+        the group routes simple-shuffle and keeps a deployment that is neither cooling down nor already tried.
+        """
+        strategy, _ = self._get_routing_context(model_group, dict(kwargs))
+        if strategy != "simple-shuffle":
+            return False
+        failed_id: Final = routed_deployment_id(kwargs)
+        if failed_id is None:
+            return False
+        tried: Final = _weighted_failover_tried_ids(kwargs)
+        if tried is None:
+            return False
+        remaining: Final = await self._weighted_failover_remaining_ids(
+            self._anthropic_messages_group_deployments(model_group, kwargs), tried | {failed_id}
+        )
+        return bool(remaining)
+
+    async def _anthropic_messages_stream_can_fall_back(self, model_group: str, kwargs: Mapping[str, Any]) -> bool:
         """
         Whether async_function_with_fallbacks_common_utils could still route a
         MidStreamFallbackError somewhere for this request (order levels, weighted
@@ -8937,7 +8991,9 @@ class Router:
         """
         if fallbacks_disabled_for_request(kwargs):
             return False
-        if self.enable_weighted_failover:
+        if self.enable_weighted_failover and await self._anthropic_messages_weighted_failover_can_take_over(
+            model_group, kwargs
+        ):
             return True
         order_levels: Final = self._anthropic_messages_order_levels(model_group, kwargs)
         if len(order_levels) > 1:
