@@ -413,15 +413,33 @@ _ROUTER_RESERVED_METADATA_FIELDS: Final = frozenset(
         "deployment",
         "previous_models",
         "request_retry_count",
+        "_failover_excluded_ids",
         CLIENT_OUTPUT_CEILING_METADATA_KEY,
         ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY,
+        "_routed_deployment",
+        "_disable_fallbacks",
+        "_routing_plugin_candidate_models",
     }
 )
 # The router writes a dispatched call's ``model_info`` and takes ``cooldown_time`` from the deployment it picked;
 # its failure and usage callbacks count against the deployment ``model_info.id`` names and cool it for that time.
 # A client value only points them at a deployment the request never reached, or lengthens a real one's cooldown,
-# so the strip is never gated.
-ROUTER_OWNED_REQUEST_FIELDS: Final = frozenset({"model_info", "cooldown_time"})
+# so the strip is never gated. The router also reads its routing state off a call's kwargs (deployment exclusions,
+# order and weights, a failover walk's carriers) and only the router writes it, so a client value only steers the pick.
+ROUTER_OWNED_REQUEST_FIELDS: Final = frozenset(
+    {
+        "model_info",
+        "cooldown_time",
+        "_router_weights",
+        "fallback_depth",
+        "_target_order",
+        "attempted_targets",
+        "_excluded_deployment_ids",
+        "_retry_skipped_deployment_ids",
+        "_encrypted_content_affinity_pinned",
+        "_mid_stream_fallback_controls",
+    }
+)
 # The SDK spreads the request parameters it does not know over the ``litellm_params`` its failure and usage
 # callbacks read, so a body's root ``litellm_params`` replaces them: a provider error then counts against, and
 # cools, the deployment its ``model_info`` names. Nothing on the proxy reads a caller's copy, so the strip is never

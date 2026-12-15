@@ -56,6 +56,8 @@ from litellm.constants import (
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.fireworks_ai.common_utils import get_fireworks_session_id
 from litellm.types.utils import CredentialItem
+from litellm.router import Router
+from litellm.types.router import RoutingContext
 
 
 def test_check_if_token_is_service_account():
@@ -1169,6 +1171,252 @@ async def test_add_litellm_data_to_request_keeps_the_request_max_fallbacks_cap()
     )
 
     assert updated["max_fallbacks"] == 0
+
+
+_CHAT_ROUTE: Final = "/v1/chat/completions"
+_LITELLM_METADATA_ROUTE: Final = "/v1/responses"
+
+
+def _proxy_request(route: str) -> MagicMock:
+    request_mock = MagicMock(spec=Request)
+    request_mock.url = MagicMock()
+    request_mock.url.path = route
+    request_mock.url.__str__.return_value = f"http://localhost{route}"
+    request_mock.method = "POST"
+    request_mock.query_params = {}
+    request_mock.headers = {"Content-Type": "application/json"}
+    request_mock.client = MagicMock()
+    request_mock.client.host = "127.0.0.1"
+    return request_mock
+
+
+async def _set_up_request(body: dict[str, object], route: str = _CHAT_ROUTE) -> dict[str, object]:
+    return await add_litellm_data_to_request(
+        data={"messages": [{"role": "user", "content": "hi"}], **body},
+        request=_proxy_request(route),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+
+_ROUTER_OWNED_KWARG_FORGERIES: Final = (
+    pytest.param("_excluded_deployment_ids", ["first"], id="_excluded_deployment_ids"),
+    pytest.param("_retry_skipped_deployment_ids", ["first"], id="_retry_skipped_deployment_ids"),
+    pytest.param("_encrypted_content_affinity_pinned", True, id="_encrypted_content_affinity_pinned"),
+    pytest.param("_mid_stream_fallback_controls", {"overrides": {"fallbacks": []}}, id="_mid_stream_fallback_controls"),
+    pytest.param("_target_order", 2, id="_target_order"),
+    pytest.param("_router_weights", {"group": {"second": 1.0}}, id="_router_weights"),
+    pytest.param("fallback_depth", 1, id="fallback_depth"),
+    pytest.param("attempted_targets", ["group"], id="attempted_targets"),
+    pytest.param("cooldown_time", 3600, id="cooldown_time"),
+)
+
+_ROUTER_OWNED_METADATA_FORGERIES: Final = (
+    pytest.param("_failover_excluded_ids", ["first"], id="_failover_excluded_ids"),
+    pytest.param("_routed_deployment", ["first", "first"], id="_routed_deployment"),
+    pytest.param("_disable_fallbacks", True, id="_disable_fallbacks"),
+    pytest.param("_routing_plugin_candidate_models", ["openai/second"], id="_routing_plugin_candidate_models"),
+    pytest.param("_routing_request_tags", ["premium"], id="_routing_request_tags"),
+    pytest.param("_consumed_request_tags", {"model_group": "group", "tags": ["premium"]}, id="_consumed_request_tags"),
+    pytest.param("_session_deployment_affinity_ttl", 86400, id="_session_deployment_affinity_ttl"),
+    pytest.param("original_model_group", "forged-group", id="original_model_group"),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field,value", _ROUTER_OWNED_KWARG_FORGERIES)
+async def test_a_router_owned_routing_field_never_reaches_the_router_from_the_body_root(
+    field: str, value: object
+) -> None:
+    updated = await _set_up_request({"model": "group", field: value})
+
+    assert field not in updated
+    assert field not in updated["proxy_server_request"]["body"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field,value", _ROUTER_OWNED_KWARG_FORGERIES)
+async def test_a_router_owned_routing_field_never_reaches_the_router_from_a_fallback_target(
+    field: str, value: object
+) -> None:
+    updated = await _set_up_request({"model": "broken", "fallbacks": [{"model": "group", field: value}]})
+
+    assert updated["fallbacks"] == [{"model": "group"}]
+    assert updated["proxy_server_request"]["body"]["fallbacks"] == [{"model": "group"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", [_CHAT_ROUTE, _LITELLM_METADATA_ROUTE])
+@pytest.mark.parametrize("bucket", ["metadata", "litellm_metadata"])
+@pytest.mark.parametrize("field,value", _ROUTER_OWNED_METADATA_FORGERIES)
+async def test_a_router_owned_metadata_field_never_reaches_the_router_from_the_request_metadata(
+    field: str, value: object, bucket: str, route: str
+) -> None:
+    updated = await _set_up_request({"model": "group", bucket: {field: value, "caller_tag": "kept"}}, route=route)
+
+    buckets_the_router_reads: Final = tuple(
+        updated[name] for name in ("metadata", "litellm_metadata") if name in updated
+    )
+    assert all(field not in read_bucket for read_bucket in buckets_the_router_reads)
+    assert any(read_bucket.get("caller_tag") == "kept" for read_bucket in buckets_the_router_reads)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bucket", ["metadata", "litellm_metadata"])
+@pytest.mark.parametrize("field,value", _ROUTER_OWNED_METADATA_FORGERIES)
+async def test_a_router_owned_metadata_field_never_reaches_the_router_from_a_fallback_target_metadata(
+    field: str, value: object, bucket: str
+) -> None:
+    updated = await _set_up_request(
+        {"model": "broken", "fallbacks": [{"model": "group", bucket: {field: value, "caller_tag": "kept"}}]}
+    )
+
+    assert updated["fallbacks"] == [{"model": "group"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fallback_fields,stripped",
+    [
+        pytest.param(
+            {"fallbacks": [{"broken": [{"model": "group", "_excluded_deployment_ids": ["first"]}]}]},
+            {"fallbacks": [{"broken": [{"model": "group"}]}]},
+            id="group map",
+        ),
+        pytest.param(
+            {"fallbacks": [{"model": "group", "fallbacks": [{"model": "ordered", "_excluded_deployment_ids": ["x"]}]}]},
+            {"fallbacks": [{"model": "group", "fallbacks": [{"model": "ordered"}]}]},
+            id="a target's own fallbacks",
+        ),
+        pytest.param(
+            {"context_window_fallbacks": [{"model": "group", "_excluded_deployment_ids": ["first"]}]},
+            {"context_window_fallbacks": [{"model": "group"}]},
+            id="context window fallbacks",
+        ),
+        pytest.param(
+            {"content_policy_fallbacks": [{"model": "group", "_excluded_deployment_ids": ["first"]}]},
+            {"content_policy_fallbacks": [{"model": "group"}]},
+            id="content policy fallbacks",
+        ),
+        pytest.param(
+            {"router_settings_override": {"fallbacks": [{"model": "group", "_excluded_deployment_ids": ["first"]}]}},
+            {"router_settings_override": {"fallbacks": [{"model": "group"}]}},
+            id="router settings override",
+        ),
+        pytest.param(
+            {"fallbacks": [{"model": "group"}, {"_excluded_deployment_ids": ["first"]}]},
+            {"fallbacks": [{"model": "group"}, {}]},
+            id="a target that holds only lists",
+        ),
+        pytest.param(
+            {"fallbacks": [{"model": "group", "response_format": {"_target_order": 2}}]},
+            {"fallbacks": [{"model": "group", "response_format": {"_target_order": 2}}]},
+            id="a dict held as a dict value is the target's own payload",
+        ),
+    ],
+)
+async def test_the_fallback_target_strip_reaches_every_target_the_router_merges(
+    fallback_fields: dict[str, object], stripped: dict[str, object]
+) -> None:
+    updated = await _set_up_request({"model": "broken", **fallback_fields})
+
+    assert {key: updated[key] for key in stripped} == stripped
+
+
+@pytest.mark.asyncio
+async def test_weighted_failover_still_moves_a_429_after_the_proxy_strips_the_request() -> None:
+    router = Router(
+        model_list=[
+            _deployment("group", "first", "litellm.RateLimitError", weight=1),
+            _deployment("group", "second", "from second", weight=0),
+        ],
+        routing_strategy="simple-shuffle",
+        num_retries=0,
+        enable_weighted_failover=True,
+        disable_cooldowns=True,
+    )
+    data = await _set_up_request({"model": "group"})
+
+    response = await router.acompletion(**data)
+
+    assert response._hidden_params["model_id"] == "second"
+
+
+class _KeepEveryCandidate:
+    async def run(self, context: RoutingContext) -> RoutingContext:
+        return context
+
+
+def _deployment(group: str, model_id: str, mock_response: object, **params: object) -> dict[str, object]:
+    return {
+        "model_name": group,
+        "litellm_params": {
+            "model": f"openai/{model_id}",
+            "api_key": "fake",
+            "mock_response": mock_response,
+            **params,
+        },
+        "model_info": {"id": model_id},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body,served_by",
+    [
+        pytest.param({"model": "group", "_excluded_deployment_ids": ["first"]}, "first", id="root exclusion"),
+        pytest.param(
+            {"model": "broken", "fallbacks": [{"model": "group", "_excluded_deployment_ids": ["first"]}]},
+            "first",
+            id="fallback target exclusion",
+        ),
+        pytest.param(
+            {"model": "broken", "fallbacks": [{"model": "group", "_router_weights": {"group": {"second": 1.0}}}]},
+            "first",
+            id="fallback target weights",
+        ),
+        pytest.param(
+            {"model": "broken", "fallbacks": [{"model": "ordered", "_target_order": 2}]},
+            "first-in-order",
+            id="fallback target order",
+        ),
+        pytest.param(
+            {"model": "group", "metadata": {"_routing_plugin_candidate_models": ["openai/second"]}},
+            "first",
+            id="metadata plugin candidates",
+        ),
+        pytest.param(
+            {
+                "model": "broken",
+                "fallbacks": [{"model": "group", "metadata": {"_routing_plugin_candidate_models": ["openai/second"]}}],
+            },
+            "first",
+            id="fallback target metadata plugin candidates",
+        ),
+    ],
+)
+async def test_a_client_routing_field_does_not_change_which_deployment_serves(
+    body: dict[str, object], served_by: str
+) -> None:
+    router = Router(
+        model_list=[
+            _deployment("broken", "broken", Exception("primary down")),
+            _deployment("group", "first", "from first", weight=1),
+            _deployment("group", "second", "from second", weight=0),
+            _deployment("ordered", "first-in-order", "from first in order", order=1),
+            _deployment("ordered", "second-in-order", "from second in order", order=2),
+        ],
+        routing_strategy="simple-shuffle",
+        num_retries=0,
+        plugins=[_KeepEveryCandidate()],
+    )
+    data = await _set_up_request(body)
+
+    response = await router.acompletion(**data)
+
+    assert response._hidden_params["model_id"] == served_by
 
 
 @pytest.mark.asyncio

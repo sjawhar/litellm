@@ -630,7 +630,11 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         )
 
         litellm_keys_in_body: Final = MappingProxyType(
-            {k: _parsed_body.pop(k) for k in types_utils.all_litellm_params if k in _parsed_body}
+            {
+                k: _parsed_body.pop(k)
+                for k in (*types_utils.all_litellm_params, *ROUTER_OWNED_REQUEST_FIELDS)
+                if k in _parsed_body
+            }
         )
         litellm_params_in_body: Final = MappingProxyType(
             {k: v for k, v in litellm_keys_in_body.items() if k not in _KEPT_OUT_OF_LITELLM_PARAMS}
