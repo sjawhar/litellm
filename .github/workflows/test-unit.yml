@@ -1,4 +1,6 @@
 name: unit
+# legion gh finds its dispatch's run by this title after a lost answer, and every other run keeps GitHub's own title
+run-name: ${{ inputs.request_id && format('{0} · {1}', github.workflow, inputs.request_id) || '' }}
 
 on:
   pull_request:
@@ -9,6 +11,12 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      request_id:
+        description: The id `legion gh` gives a dispatch, which this run's title carries; leave it empty
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: read
