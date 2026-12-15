@@ -14743,6 +14743,48 @@ def _anthropic_messages_ping_chunk() -> bytes:
 
 
 @pytest.mark.asyncio
+async def test_anthropic_stream_closes_source_when_cancelled_during_fallback_check():
+    router = _anthropic_messages_make_router()
+    source = _AnthropicMessagesFakeByteStream([_anthropic_messages_content_chunk()])
+    entered = asyncio.Event()
+
+    async def pending_check(*args, **kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+        return False
+
+    with patch.object(router, "_anthropic_messages_stream_can_fall_back", new=pending_check):
+        wrapped = await router._aanthropic_messages_streaming_iterator(
+            response=source, initial_kwargs={"model": "primary"}
+        )
+        pending = asyncio.create_task(wrapped.__anext__())
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+        await wrapped.aclose()
+
+    assert source.closed
+
+
+@pytest.mark.asyncio
+async def test_anthropic_stream_closes_source_when_fallback_check_raises():
+    router = _anthropic_messages_make_router()
+    source = _AnthropicMessagesFakeByteStream([_anthropic_messages_content_chunk()])
+
+    with patch.object(
+        router, "_anthropic_messages_stream_can_fall_back", new=AsyncMock(side_effect=RuntimeError("cooldown lookup"))
+    ):
+        wrapped = await router._aanthropic_messages_streaming_iterator(
+            response=source, initial_kwargs={"model": "primary"}
+        )
+        with pytest.raises(RuntimeError, match="cooldown lookup"):
+            await wrapped.__anext__()
+
+    assert source.closed
+
+
+@pytest.mark.asyncio
 async def test_anthropic_messages_streaming_iterator_passthrough():
     """Without any error chunk, the wrapper forwards every chunk unchanged
     and carries the source iterator's _hidden_params through (so response

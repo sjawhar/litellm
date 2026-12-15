@@ -5703,10 +5703,15 @@ class Router:
             # to take over there is nothing to buffer for, so every frame,
             # including pings and provider error frames, is forwarded live.
             model: Final = cast(str, initial_kwargs.get("model"))  # cast-ok: kwargs always carries the model group
-            has_generated_content = not (  # rebind-ok: set once real content is seen, the buffer cap is hit, or neither a retry nor a fallback can take over
-                self._anthropic_messages_stream_can_retry(initial_kwargs)
-                or await self._anthropic_messages_stream_can_fall_back(model, initial_kwargs)
-            )
+            try:
+                has_generated_content = not (  # rebind-ok: set once real content is seen, the buffer cap is hit, or neither a retry nor a fallback can take over
+                    self._anthropic_messages_stream_can_retry(initial_kwargs)
+                    or await self._anthropic_messages_stream_can_fall_back(model, initial_kwargs)
+                )
+            except BaseException:
+                with anyio.CancelScope(shield=True), contextlib.suppress(BaseException):
+                    await aclose_if_supported(source_iterator)
+                raise
             buffered_lifecycle_chunks: tuple[bytes, ...] = ()  # rebind-ok: flushed once committed or on decline
             try:
                 async for chunk in source_iterator:
