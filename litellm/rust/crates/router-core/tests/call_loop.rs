@@ -5225,6 +5225,487 @@ async fn weighted_failover_swallows_only_api_and_rate_limit_errors(
     assert_eq!(host.selected().len(), 2);
 }
 
+#[rstest]
+#[tokio::test]
+async fn weighted_failover_after_the_order_tiers_does_not_return_to_a_failed_tier() {
+    let host = Arc::new(ScriptedHost::failing("primary", vec![server_error(); 3]));
+    let raised = router(
+        RouterConfig {
+            enable_weighted_failover: true,
+            ..tiers(true)
+        },
+        json!({"num_retries": 0}),
+        host.clone(),
+    )
+    .call(Op::from("acompletion"), request())
+    .await;
+    assert!(
+        matches!(&raised, Err(Error::Attempt { failure, .. }) if failure.is_a("InternalServerError")),
+        "{raised:?}"
+    );
+    assert_eq!(host.selected(), ["p1", "p2"]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_request_that_excludes_its_lowest_order_is_not_moved_to_the_next_order() {
+    let host = Arc::new(ScriptedHost::default());
+    let raised = router(tiers(true), json!({"num_retries": 0}), host.clone())
+        .call(
+            Op::from("acompletion"),
+            RouterRequest {
+                excluded_ids: vec!["p1".to_owned()],
+                disable_fallbacks: true,
+                ..request()
+            },
+        )
+        .await;
+    assert!(raised.is_err(), "{raised:?}");
+    assert_eq!(host.selected(), Vec::<String>::new());
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_regular_fallback_after_weighted_failover_starts_at_its_lowest_order_even_on_a_shared_id()
+{
+    let config: RouterConfig = serde_json::from_value(json!({
+        "model_list": [
+            {"model_name": "primary", "litellm_params": {"model": "openai/a1", "weight": 1}, "model_info": {"id": "a1"}},
+            {"model_name": "primary", "litellm_params": {"model": "openai/a2", "weight": 0}, "model_info": {"id": "a2"}},
+            {"model_name": "backup", "litellm_params": {"model": "anthropic/b1", "order": 1}, "model_info": {"id": "a1"}},
+            {"model_name": "backup", "litellm_params": {"model": "anthropic/b2", "order": 2}, "model_info": {"id": "b2"}},
+        ],
+        "enable_weighted_failover": true,
+        "disable_cooldowns": true,
+    }))
+    .unwrap();
+    let host = Arc::new(ScriptedHost::failing("primary", vec![server_error(); 2]));
+    let response = router(
+        config,
+        json!({"num_retries": 0, "max_fallbacks": 2, "fallbacks": [{"primary": ["backup"]}]}),
+        host.clone(),
+    )
+    .call(Op::from("acompletion"), request())
+    .await
+    .unwrap();
+    assert_eq!(host.selected(), ["a1", "a2", "a1"]);
+    assert_eq!(response.model_group, "backup");
+}
+
+#[rstest]
+#[tokio::test]
+async fn order_tiers_leave_a_deployment_a_pre_call_check_refused_to_weighted_failover() {
+    let mut refused = rate_limited();
+    refused.recorded = true;
+    refused.pre_call_refused = true;
+    let host = Arc::new(ScriptedHost {
+        first_failure: Mutex::new(Some(refused)),
+        ..ScriptedHost::failing("primary", vec![server_error()])
+    });
+    let response = router(
+        RouterConfig {
+            enable_weighted_failover: true,
+            ..tiers(true)
+        },
+        json!({"num_retries": 0}),
+        host.clone(),
+    )
+    .call(Op::from("acompletion"), request())
+    .await
+    .unwrap();
+    assert_eq!(host.selected(), ["p1", "p2", "p1"]);
+    assert_eq!(response.deployment_id, "p1");
+}
+
+#[rstest]
+#[tokio::test]
+async fn order_tiers_keep_a_deployment_its_provider_rate_limited_out_of_weighted_failover() {
+    let host = Arc::new(ScriptedHost {
+        first_failure: Mutex::new(Some(rate_limited())),
+        ..ScriptedHost::failing("primary", vec![server_error()])
+    });
+    router(
+        RouterConfig {
+            enable_weighted_failover: true,
+            disable_cooldowns: true,
+            ..tiers(true)
+        },
+        json!({"num_retries": 0}),
+        host.clone(),
+    )
+    .call(Op::from("acompletion"), request())
+    .await
+    .unwrap_err();
+    assert_eq!(host.selected(), ["p1", "p2"]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn order_tiers_leave_a_deployment_the_rate_limit_check_refused_to_weighted_failover() {
+    let config: RouterConfig = serde_json::from_value(json!({
+        "model_list": [
+            {"model_name": "primary", "litellm_params": {"model": "openai/p1", "order": 1, "rpm": 0}, "model_info": {"id": "p1"}},
+            {"model_name": "primary", "litellm_params": {"model": "openai/p2", "order": 2}, "model_info": {"id": "p2"}},
+        ],
+        "enable_weighted_failover": true,
+        "disable_cooldowns": true,
+        "pre_call_checks": ["enforce_model_rate_limits"],
+    }))
+    .unwrap();
+    let host = Arc::new(ScriptedHost::failing("primary", vec![server_error()]));
+    router(config, json!({"num_retries": 0}), host.clone())
+        .call(Op::from("acompletion"), request())
+        .await
+        .unwrap_err();
+    assert_eq!(host.selected(), ["p1", "p2", "p1"]);
+}
+
+#[rstest]
+#[case::spare_in_the_last_tier(json!([
+    {"model_name": "primary", "litellm_params": {"model": "openai/p1", "order": 1}, "model_info": {"id": "p1"}},
+    {"model_name": "primary", "litellm_params": {"model": "openai/p2", "order": 2, "weight": 1}, "model_info": {"id": "p2"}},
+    {"model_name": "primary", "litellm_params": {"model": "openai/p2-spare", "order": 2, "weight": 0}, "model_info": {"id": "p2-spare"}},
+]), ["p1", "p2", "p2-spare"])]
+#[case::spare_in_the_first_tier(json!([
+    {"model_name": "primary", "litellm_params": {"model": "openai/p1", "order": 1, "weight": 1}, "model_info": {"id": "p1"}},
+    {"model_name": "primary", "litellm_params": {"model": "openai/p1-spare", "order": 1, "weight": 0}, "model_info": {"id": "p1-spare"}},
+    {"model_name": "primary", "litellm_params": {"model": "openai/p2", "order": 2}, "model_info": {"id": "p2"}},
+]), ["p1", "p2", "p1-spare"])]
+#[tokio::test]
+async fn weighted_failover_after_the_order_tiers_moves_to_the_untried_deployment(
+    #[case] model_list: Value,
+    #[case] expected: [&str; 3],
+) {
+    let config: RouterConfig =
+        serde_json::from_value(json!({"model_list": model_list, "enable_weighted_failover": true}))
+            .unwrap();
+    let host = Arc::new(ScriptedHost::failing("primary", vec![server_error(); 2]));
+    let response = router(config, json!({"num_retries": 0}), host.clone())
+        .call(Op::from("acompletion"), request())
+        .await
+        .unwrap();
+    assert_eq!(host.selected(), expected);
+    assert_eq!(response.model_group, "primary");
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_stream_failing_after_the_order_tiers_moves_to_the_untried_deployment() {
+    let config: RouterConfig = serde_json::from_value(json!({
+        "model_list": [
+            {"model_name": "primary", "litellm_params": {"model": "openai/p1", "order": 1}, "model_info": {"id": "p1"}},
+            {"model_name": "primary", "litellm_params": {"model": "openai/p2", "order": 2, "weight": 1}, "model_info": {"id": "p2"}},
+            {"model_name": "primary", "litellm_params": {"model": "openai/p2-spare", "order": 2, "weight": 0}, "model_info": {"id": "p2-spare"}},
+        ],
+        "enable_weighted_failover": true,
+    }))
+    .unwrap();
+    let host = Arc::new(ScriptedHost::failing("primary", vec![server_error()]));
+    let router = router(config, json!({"num_retries": 0}), host.clone());
+    let opened = router
+        .call(Op::from("acompletion"), request())
+        .await
+        .unwrap();
+
+    taken_response(
+        router
+            .take_over(request(), opened.origin, server_error())
+            .await,
+    );
+
+    assert_eq!(host.selected(), ["p1", "p2", "p2-spare"]);
+}
+
+/// `primary` at order 1 and order 2, where order 2 picks `p2` first and only weighted failover
+/// reaches `p2-spare`, beside `backup`.
+fn tiers_with_a_spare() -> RouterConfig {
+    serde_json::from_value(json!({
+        "model_list": [
+            {"model_name": "primary", "litellm_params": {"model": "openai/p1", "order": 1}, "model_info": {"id": "p1"}},
+            {"model_name": "primary", "litellm_params": {"model": "openai/p2", "order": 2, "weight": 1}, "model_info": {"id": "p2"}},
+            {"model_name": "primary", "litellm_params": {"model": "openai/p2-spare", "order": 2, "weight": 0}, "model_info": {"id": "p2-spare"}},
+            {"model_name": "backup", "litellm_params": {"model": "anthropic/b1"}, "model_info": {"id": "b1"}},
+        ],
+        "enable_weighted_failover": true,
+    }))
+    .unwrap()
+}
+
+#[rstest]
+#[case::the_spare_answers(2, &["p1", "p2", "p2-spare"], "primary")]
+#[case::the_fallback_answers_after_the_spare(3, &["p1", "p2", "p2-spare", "b1"], "backup")]
+#[tokio::test]
+async fn weighted_failover_in_the_last_order_tier_runs_before_the_regular_fallbacks(
+    #[case] primary_failures: usize,
+    #[case] expected: &[&str],
+    #[case] model_group: &str,
+) {
+    let host = Arc::new(ScriptedHost::failing(
+        "primary",
+        vec![server_error(); primary_failures],
+    ));
+    let response = router(
+        tiers_with_a_spare(),
+        json!({"num_retries": 0, "fallbacks": [{"primary": ["backup"]}]}),
+        host.clone(),
+    )
+    .call(Op::from("acompletion"), request())
+    .await
+    .unwrap();
+    assert_eq!(host.selected(), expected);
+    assert_eq!(response.model_group, model_group);
+}
+
+#[rstest]
+#[tokio::test]
+async fn the_last_order_tier_raises_what_its_weighted_failover_hop_raised() {
+    let host = Arc::new(ScriptedHost::scripted(vec![
+        (
+            "primary",
+            vec![
+                server_error(),
+                server_error(),
+                failure(FailureKind::Authentication, 401),
+            ],
+        ),
+        ("backup", vec![server_error()]),
+    ]));
+    let raised = router(
+        tiers_with_a_spare(),
+        json!({"num_retries": 0, "fallbacks": [{"primary": ["backup"]}]}),
+        host.clone(),
+    )
+    .call(Op::from("acompletion"), request())
+    .await;
+    assert!(
+        matches!(&raised, Err(Error::Attempt { failure, .. }) if failure.is_a("AuthenticationError")),
+        "{raised:?} after {:?}",
+        host.selected()
+    );
+}
+
+#[rstest]
+#[case::the_backup_shares_an_id_with_the_group_before_it("a1")]
+#[case::every_id_differs("b2")]
+#[tokio::test]
+async fn a_backup_groups_weighted_failover_keeps_the_deployments_the_order_tiers_never_tried(
+    #[case] spare_id: &str,
+) {
+    let config: RouterConfig = serde_json::from_value(json!({
+        "model_list": [
+            {"model_name": "primary", "litellm_params": {"model": "openai/a1", "order": 1}, "model_info": {"id": "a1"}},
+            {"model_name": "primary", "litellm_params": {"model": "openai/a2", "order": 2}, "model_info": {"id": "a2"}},
+            {"model_name": "backup", "litellm_params": {"model": "anthropic/b1", "weight": 1}, "model_info": {"id": "b1"}},
+            {"model_name": "backup", "litellm_params": {"model": "anthropic/b2", "weight": 0}, "model_info": {"id": spare_id}},
+        ],
+        "enable_weighted_failover": true,
+    }))
+    .unwrap();
+    let host = Arc::new(ScriptedHost::scripted(vec![
+        ("primary", vec![server_error(); 2]),
+        ("backup", vec![server_error()]),
+    ]));
+    let response = router(
+        config,
+        json!({"num_retries": 0, "fallbacks": [{"primary": ["backup"]}]}),
+        host.clone(),
+    )
+    .call(Op::from("acompletion"), request())
+    .await
+    .unwrap();
+    assert_eq!(host.selected(), ["a1", "a2", "b1", spare_id]);
+    assert_eq!(response.model_group, "backup");
+}
+
+#[rstest]
+#[tokio::test]
+async fn weighted_failover_after_the_order_tiers_keeps_going_while_a_deployment_is_untried() {
+    let config: RouterConfig = serde_json::from_value(json!({
+        "model_list": [
+            {"model_name": "primary", "litellm_params": {"model": "openai/p1", "order": 1, "weight": 1}, "model_info": {"id": "p1"}},
+            {"model_name": "primary", "litellm_params": {"model": "openai/p1-spare", "order": 1, "weight": 0}, "model_info": {"id": "p1-spare"}},
+            {"model_name": "primary", "litellm_params": {"model": "openai/p2", "order": 2, "weight": 1}, "model_info": {"id": "p2"}},
+            {"model_name": "primary", "litellm_params": {"model": "openai/p2-spare", "order": 2, "weight": 0}, "model_info": {"id": "p2-spare"}},
+        ],
+        "enable_weighted_failover": true,
+    }))
+    .unwrap();
+    let host = Arc::new(ScriptedHost::failing("primary", vec![server_error(); 3]));
+    let response = router(config, json!({"num_retries": 0}), host.clone())
+        .call(Op::from("acompletion"), request())
+        .await
+        .unwrap();
+    assert_eq!(host.selected(), ["p1", "p2", "p1-spare", "p2-spare"]);
+    assert_eq!(response.deployment_id, "p2-spare");
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_stream_taken_over_from_a_weighted_failover_hop_leaves_its_deployment_alone() {
+    let host = Arc::new(ScriptedHost::failing("primary", vec![server_error(); 2]));
+    let router = router(
+        tiers_with_a_spare(),
+        json!({"num_retries": 0}),
+        host.clone(),
+    );
+    let opened = router
+        .call(Op::from("acompletion"), request())
+        .await
+        .unwrap();
+
+    let taken = router
+        .take_over(request(), opened.origin, server_error())
+        .await;
+
+    assert!(taken.is_some(), "{:?}", host.selected());
+    assert_eq!(host.selected(), ["p1", "p2", "p2-spare"]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_stream_retried_inside_a_weighted_failover_hop_stays_on_the_hops_deployments() {
+    let host = Arc::new(ScriptedHost::failing("primary", vec![server_error(); 2]));
+    let router = router(
+        tiers_with_a_spare(),
+        json!({"num_retries": 0}),
+        host.clone(),
+    );
+    let opened = router
+        .call(Op::from("acompletion"), request())
+        .await
+        .unwrap();
+    let retrying = RouterRequest {
+        num_retries: Some(1),
+        ..request()
+    };
+
+    let taken = taken_response(
+        router
+            .take_over(retrying, opened.origin, server_error())
+            .await,
+    );
+
+    assert_eq!(
+        (taken.deployment_id.as_str(), taken.attempted_retries),
+        ("p2-spare", 1)
+    );
+}
+
+fn refused_by_a_pre_call_check() -> AttemptError {
+    let mut refused = rate_limited();
+    refused.recorded = true;
+    refused.pre_call_refused = true;
+    refused
+}
+
+#[rstest]
+#[case::a_pre_call_check_refused_it(refused_by_a_pre_call_check(), &["p1", "p2", "p2"], "primary")]
+#[case::its_provider_failed(server_error(), &["p1", "p2", "b1"], "backup")]
+#[tokio::test]
+async fn the_last_order_tiers_weighted_failover_may_return_to_a_deployment_it_never_called(
+    #[case] last_tier_failure: AttemptError,
+    #[case] expected: &[&str],
+    #[case] model_group: &str,
+) {
+    let host = Arc::new(ScriptedHost::failing(
+        "primary",
+        vec![server_error(), last_tier_failure],
+    ));
+    let response = router(
+        RouterConfig {
+            enable_weighted_failover: true,
+            disable_cooldowns: true,
+            ..tiers(true)
+        },
+        json!({"num_retries": 0, "fallbacks": [{"primary": ["backup"]}]}),
+        host.clone(),
+    )
+    .call(Op::from("acompletion"), request())
+    .await
+    .unwrap();
+    assert_eq!(host.selected(), expected);
+    assert_eq!(response.model_group, model_group);
+}
+
+#[rstest]
+#[case::the_first_tiers_id("p1")]
+#[case::the_last_tiers_id("p2")]
+#[case::an_id_of_its_own("b1")]
+#[tokio::test]
+async fn the_fallback_after_the_order_tiers_picks_its_deployment_whatever_id_it_shares(
+    #[case] backup_id: &str,
+) {
+    let config: RouterConfig = serde_json::from_value(json!({
+        "model_list": [
+            {"model_name": "primary", "litellm_params": {"model": "openai/p1", "order": 1}, "model_info": {"id": "p1"}},
+            {"model_name": "primary", "litellm_params": {"model": "openai/p2", "order": 2, "weight": 1}, "model_info": {"id": "p2"}},
+            {"model_name": "primary", "litellm_params": {"model": "openai/p2-spare", "order": 2, "weight": 0}, "model_info": {"id": "p2-spare"}},
+            {"model_name": "backup", "litellm_params": {"model": "anthropic/b1"}, "model_info": {"id": backup_id}},
+        ],
+        "enable_weighted_failover": true,
+        "disable_cooldowns": true,
+    }))
+    .unwrap();
+    let host = Arc::new(ScriptedHost::failing("primary", vec![server_error(); 3]));
+    let response = router(
+        config,
+        json!({"num_retries": 0, "fallbacks": [{"primary": ["backup"]}]}),
+        host.clone(),
+    )
+    .call(Op::from("acompletion"), request())
+    .await
+    .unwrap();
+    assert_eq!(host.selected(), ["p1", "p2", "p2-spare", backup_id]);
+    assert_eq!(response.model_group, "backup");
+}
+
+#[rstest]
+#[case::a_dict_naming_the_group(json!({"model": "primary", "temperature": 0}))]
+#[case::a_dict_without_a_model(json!({"temperature": 0}))]
+#[tokio::test]
+async fn a_fallback_into_the_same_group_keeps_its_weighted_failover_history(#[case] target: Value) {
+    let config: RouterConfig = serde_json::from_value(json!({
+        "model_list": [
+            {"model_name": "primary", "litellm_params": {"model": "openai/p1", "weight": 1}, "model_info": {"id": "p1"}},
+            {"model_name": "primary", "litellm_params": {"model": "openai/p2", "weight": 0}, "model_info": {"id": "p2"}},
+        ],
+        "enable_weighted_failover": true,
+        "disable_cooldowns": true,
+    }))
+    .unwrap();
+    let host = Arc::new(ScriptedHost::failing("primary", vec![server_error(); 8]));
+    let raised = router(
+        config,
+        json!({"num_retries": 0, "fallbacks": [{"primary": [target]}]}),
+        host.clone(),
+    )
+    .call(Op::from("acompletion"), request())
+    .await;
+    assert!(raised.is_err(), "{raised:?}");
+    assert_eq!(host.selected(), ["p1", "p2", "p2"]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_same_group_fallback_with_its_own_params_still_reaches_a_provider_after_the_order_tiers()
+{
+    let host = Arc::new(ScriptedHost::failing("primary", vec![server_error(); 3]));
+    let response = router(
+        tiers_with_a_spare(),
+        json!({"num_retries": 0, "fallbacks": [{"primary": [{"model": "primary", "temperature": 0.1}]}]}),
+        host.clone(),
+    )
+    .call(Op::from("acompletion"), request())
+    .await
+    .unwrap();
+    assert_eq!(host.selected(), ["p1", "p2", "p2-spare", "p1"]);
+    assert_eq!(
+        host.params_sent.lock().last(),
+        Some(&Some(json!({"model": "primary", "temperature": 0.1})))
+    );
+    assert_eq!(response.model_group, "primary");
+}
+
 fn wildcard_tiers() -> RouterConfig {
     serde_json::from_value(json!({
         "model_list": [

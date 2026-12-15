@@ -448,6 +448,10 @@ pub struct AttemptError {
     /// was raised outside the litellm call, or a shared logging object already logged a failure),
     /// so the core records nothing.
     pub recorded: bool,
+    /// The host turned the attempt away before the provider call (a pre-call check or a full
+    /// slot), as [`RaisedBy::PreCallCheck`] marks a check of the core: the deployment was never
+    /// called.
+    pub pre_call_refused: bool,
     /// The exception names its provider (`llm_provider` is set), which marks a provider's own
     /// bad request for `fallback_on_unsupported_params`.
     pub names_provider: bool,
@@ -485,6 +489,7 @@ impl AttemptError {
             detail: None,
             classes: Box::default(),
             recorded: false,
+            pre_call_refused: false,
             names_provider: false,
             agentic_followup: false,
             create_may_exist: false,

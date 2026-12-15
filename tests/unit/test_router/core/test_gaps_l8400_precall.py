@@ -5,6 +5,7 @@ Gaps in the routing-strategy pre-call checks and the Responses-websocket turn ad
 takes part in those checks through ``pre_call_check`` / ``async_pre_call_check``.
 """
 
+import contextlib
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from typing import Final
@@ -13,13 +14,14 @@ import pytest
 
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.router_core import RouterCore
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.router_usage import CounterIncrement, RouterUsageStore, UsageCounter
+from litellm.router_core import RouterCore
+from litellm.router_utils.client_initalization_utils import MaxParallelRequestsLimit
 from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import async_admit_io_token_turn
 from tests.unit.test_router.core.endpoints_helpers import EndpointHost
 from tests.unit.test_router.core.retries_health_helpers import attempt, attempt_sync, cooled_down
-from tests.unit.test_router.core.scripted_host import ScriptedHost, deployment, rate_limit
+from tests.unit.test_router.core.scripted_host import ScriptedHost, deployment, rate_limit, server_error
 
 MakeCore = Callable[..., RouterCore]
 
@@ -121,6 +123,131 @@ async def test_only_a_deployment_at_its_itpm_limit_cools_down_when_it_refuses_a_
     assert list(cooled_down(core, ["a", "b"])) == cooled
 
 
+def served_deployment_id(deployment: Mapping[str, object]) -> str:
+    info: Final[object] = deployment["model_info"]
+    assert isinstance(info, Mapping)
+    assert isinstance(info["id"], str)
+    return info["id"]
+
+
+class RefusesOneDeploymentOnce(PreCallGate):
+    """Refuses ``refused_id`` the first time a pre-call check sees it, and passes every other check."""
+
+    def __init__(self, refused_id: str, error: Exception) -> None:
+        super().__init__(error)
+        self.refused_id: Final = refused_id
+
+    def _check(self, kind: str, deployment: Mapping[str, object]) -> None:
+        deployment_id: Final = served_deployment_id(deployment)
+        refuses: Final = deployment_id == self.refused_id and (kind, deployment_id) not in self.seen
+        self.seen.append((kind, deployment_id))
+        if refuses and self.error is not None:
+            raise self.error
+
+    async def async_pre_call_check(
+        self, deployment: dict[str, object], parent_otel_span: object
+    ) -> dict[str, object] | None:
+        self._check("async", deployment)
+        return None
+
+    def pre_call_check(self, deployment: dict[str, object]) -> dict[str, object] | None:
+        self._check("sync", deployment)
+        return None
+
+
+@pytest.mark.asyncio
+async def test_weighted_failover_after_the_order_tiers_may_return_to_a_deployment_a_pre_call_check_refused(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    core: Final = make_core(
+        model_list=[deployment("g", "a", order=1), deployment("g", "b", order=2)],
+        num_retries=0,
+        enable_weighted_failover=True,
+    )
+    host.lists["callbacks"].append(RefusesOneDeploymentOnce("a", await _itpm_turn_refusal(99)))
+    host.answer("openai/b", server_error())
+
+    response: Final = await attempt(core)
+
+    assert host.deployments_called("acompletion") == ["b", "a"]
+    assert getattr(response, "_hidden_params")["model_id"] == "a"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("refused_id", "b_outcome", "expected", "served_by"),
+    [("b", None, ["a", "b"], "b"), ("nobody", server_error(), ["a", "b", "z"], "z")],
+    ids=["a-pre-call-check-refused-it", "its-provider-failed"],
+)
+async def test_the_last_order_tiers_weighted_failover_may_return_to_a_deployment_it_never_called(
+    make_core: MakeCore,
+    host: ScriptedHost,
+    refused_id: str,
+    b_outcome: Exception | None,
+    expected: list[str],
+    served_by: str,
+) -> None:
+    core: Final = make_core(
+        model_list=[deployment("g", "a", order=1), deployment("g", "b", order=2), deployment("z", "z")],
+        num_retries=0,
+        enable_weighted_failover=True,
+        disable_cooldowns=True,
+        fallbacks=[{"g": ["z"]}],
+    )
+    host.lists["callbacks"].append(RefusesOneDeploymentOnce(refused_id, await _itpm_turn_refusal(99)))
+    host.answer("openai/a", server_error())
+    host.answer("openai/b", b_outcome)
+
+    response: Final = await attempt(core)
+
+    assert host.deployments_called("acompletion") == expected
+    assert getattr(response, "_hidden_params")["model_id"] == served_by
+
+
+@pytest.mark.asyncio
+async def test_weighted_failover_after_the_order_tiers_may_return_to_a_deployment_whose_slot_was_full(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    limited: Final = deployment("g", "a", order=1, max_parallel_requests=1)
+    core: Final = make_core(
+        model_list=[limited, deployment("g", "b", order=2)], num_retries=0, enable_weighted_failover=True
+    )
+    limit: Final = core.registry().client(limited, client_type="max_parallel_requests")
+    assert isinstance(limit, MaxParallelRequestsLimit)
+    held: Final = contextlib.ExitStack()
+    held.enter_context(limit)
+
+    def frees_a_and_fails(**_: object) -> Exception:
+        held.close()
+        return server_error()
+
+    host.answer("openai/b", frees_a_and_fails)
+
+    response: Final = await attempt(core)
+
+    assert host.deployments_called("acompletion") == ["b", "a"]
+    assert getattr(response, "_hidden_params")["model_id"] == "a"
+
+
+@pytest.mark.asyncio
+async def test_weighted_failover_after_the_order_tiers_does_not_return_to_a_deployment_its_provider_rate_limited(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    core: Final = make_core(
+        model_list=[deployment("g", "a", order=1), deployment("g", "b", order=2)],
+        num_retries=0,
+        enable_weighted_failover=True,
+        disable_cooldowns=True,
+    )
+    host.answer("openai/a", rate_limit(), None)
+    host.answer("openai/b", server_error())
+
+    error: Final = await attempt(core)
+
+    assert isinstance(error, litellm.InternalServerError)
+    assert host.deployments_called("acompletion") == ["a", "b"]
+
+
 @pytest.mark.asyncio
 async def test_any_other_error_from_a_pre_call_check_is_raised_without_a_cooldown(
     make_core: MakeCore, host: ScriptedHost
@@ -162,6 +289,23 @@ def test_a_rate_limit_from_a_sync_pre_call_check_is_raised_without_a_cooldown(
     assert host.calls == []
     assert [kind for kind, _ in gate.seen] == ["sync"]
     assert cooled_down(core, ["a", "b"]) == {}
+
+
+def test_sync_weighted_failover_after_the_order_tiers_may_return_to_a_deployment_a_pre_call_check_refused(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    core: Final = make_core(
+        model_list=[deployment("g", "a", order=1), deployment("g", "b", order=2)],
+        num_retries=0,
+        enable_weighted_failover=True,
+    )
+    host.lists["callbacks"].append(RefusesOneDeploymentOnce("a", rate_limit(message="gate says no")))
+    host.answer("openai/b", server_error())
+
+    response: Final = attempt_sync(core)
+
+    assert host.deployments_called("completion") == ["b", "a"]
+    assert getattr(response, "_hidden_params")["model_id"] == "a"
 
 
 # --- Responses websocket turn admission ----------------------------------------------------------

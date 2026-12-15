@@ -108,9 +108,15 @@ struct Target {
     /// `_failover_excluded_ids` in the level's metadata: the deployments weighted failover
     /// already excluded on the way here.
     failover_excluded: Arc<[String]>,
+    /// The deployments the group's order levels failed on, also in `failover_excluded`: weighted
+    /// failover skips them, but a regular fallback is never handed them as pick exclusions.
+    order_failed: Arc<[String]>,
     /// The group a pre-routing hook selected for the level's failed attempt, if it rewrote it.
     routed: Option<String>,
     last_resort: bool,
+    /// A weighted failover hop's level, whose pick drops `excluded` before it takes the lowest
+    /// order.
+    failover_hop: bool,
 }
 
 /// One level of the fallback chain as every step of it sees it: the call it belongs to, the
@@ -436,6 +442,15 @@ fn may_have_created(error: &Error) -> bool {
     retried_failure(error).is_some_and(|failure| failure.create_may_exist)
 }
 
+/// The attempt was turned away before the provider call (a pre-call check or a full slot), so its
+/// deployment was never called.
+fn refused_before_its_call(error: &Error) -> bool {
+    error.as_refused().is_some()
+        || error
+            .attempt()
+            .is_some_and(|failure| failure.pre_call_refused)
+}
+
 impl<H: RouterHost> Call<'_, H> {
     pub(crate) async fn call(
         &self,
@@ -450,8 +465,10 @@ impl<H: RouterHost> Call<'_, H> {
             params: None,
             excluded: Arc::from([]),
             failover_excluded: Arc::from([]),
+            order_failed: Arc::from([]),
             routed: None,
             last_resort: false,
+            failover_hop: false,
         };
         let level = Level {
             snapshot: &snapshot,
@@ -539,11 +556,33 @@ impl<H: RouterHost> Call<'_, H> {
         }
         level.target.routed = routed;
         // `_maybe_run_weighted_failover`: its own `run_async_fallback`, before the regular one.
-        let failover = if order_path {
+        let walks_a_higher_order = targets
+            .iter()
+            .flatten()
+            .any(|next| matches!(next, Next::Order(..)));
+        // An order level leaves out a deployment turned away before its call, which a later order
+        // level and its weighted failover may still pick.
+        let excludes_failed = !order_path || !refused_before_its_call(&error);
+        if order_path
+            && excludes_failed
+            && snapshot.settings.enable_weighted_failover
+            && let Some(id) = failed_id.as_ref()
+            && !level.target.failover_excluded.contains(id)
+        {
+            let target = &mut level.target;
+            target.failover_excluded = target
+                .failover_excluded
+                .iter()
+                .chain([id])
+                .cloned()
+                .collect();
+            target.order_failed = target.order_failed.iter().chain([id]).cloned().collect();
+        }
+        let failover = if walks_a_higher_order {
             None
         } else {
             match self
-                .weighted_failover(&level, &error, failed_id.as_deref())
+                .weighted_failover(&level, &error, failed_id.as_deref(), excludes_failed)
                 .await
             {
                 Ok(failover) => failover,
@@ -555,18 +594,17 @@ impl<H: RouterHost> Call<'_, H> {
                 }
             }
         };
+        let mut failover_error = None;
         if let Some(failover) = failover {
-            let excluded = match &failover {
-                Next::Failover(_, excluded) => excluded.clone(),
-                _ => Arc::from([]),
-            };
-            level.target.failover_excluded = excluded;
             match self.run_fallbacks(&mut level, vec![failover]).await {
                 Ok(response) => return Ok(response),
                 Err(Some(raised)) if ends_call(&raised) => return Err(raised),
                 Err(raised)
                     if !raised.as_ref().is_some_and(may_have_created)
-                        && defers_to_regular_fallbacks(raised.as_ref().unwrap_or(&error)) => {}
+                        && defers_to_regular_fallbacks(raised.as_ref().unwrap_or(&error)) =>
+                {
+                    failover_error = raised;
+                }
                 // Outside the `try` around the regular fallbacks: the level raises it as it is.
                 Err(raised) => {
                     self.host.observe(&RouterEvent::OrderChainFailed {
@@ -614,7 +652,9 @@ impl<H: RouterHost> Call<'_, H> {
             failure.is_a("ContextWindowExceededError")
                 || failure.is_a("ContentPolicyViolationError")
         });
-        let raised = last_hop_error.filter(|_| !keeps_original);
+        let raised = last_hop_error
+            .or(failover_error)
+            .filter(|_| !keeps_original);
         self.host.observe(&RouterEvent::OrderChainFailed {
             level: at.level,
             last_hop: raised.is_some(),
@@ -761,18 +801,46 @@ impl<H: RouterHost> Call<'_, H> {
                     max_fallbacks,
                     unroutable: unroutable.clone(),
                 });
-                let excluded = match &next {
-                    Next::Failover(_, excluded) => excluded.clone(),
-                    _ => target.excluded.clone(),
+                // The exclusions name deployments of the group the level's history describes, so
+                // a hop that leaves it starts with none. A regular fallback never takes the order
+                // levels' failures as pick exclusions, so it still starts at its lowest order.
+                let history_group = target.routed.as_deref().unwrap_or(&target.group);
+                let (excluded, failover_excluded, order_failed, failover_hop) = match &next {
+                    Next::Failover(_, excluded) => (
+                        excluded.clone(),
+                        excluded.clone(),
+                        target.order_failed.clone(),
+                        true,
+                    ),
+                    Next::Order(..) => (
+                        target.excluded.clone(),
+                        target.failover_excluded.clone(),
+                        target.order_failed.clone(),
+                        false,
+                    ),
+                    Next::Fallback(..) if group == history_group => (
+                        target
+                            .excluded
+                            .iter()
+                            .filter(|id| !target.order_failed.contains(id))
+                            .cloned()
+                            .collect(),
+                        target.failover_excluded.clone(),
+                        target.order_failed.clone(),
+                        false,
+                    ),
+                    Next::Fallback(..) => (Arc::from([]), Arc::from([]), Arc::from([]), false),
                 };
                 let next = Target {
                     group: group.clone(),
                     order,
                     params: params.clone(),
                     excluded,
-                    failover_excluded: target.failover_excluded.clone(),
+                    failover_excluded,
+                    order_failed,
                     routed: None,
                     last_resort: false,
+                    failover_hop,
                 };
                 let parent = at;
                 let at = FallbackHop {
@@ -822,13 +890,14 @@ impl<H: RouterHost> Call<'_, H> {
     }
 
     /// `_maybe_run_weighted_failover`'s hop for a failed deployment, when it applies: the
-    /// simple-shuffle group re-picked without every deployment already excluded, while one
-    /// that is not cooling down remains.
+    /// simple-shuffle group re-picked without every deployment already excluded, and without the
+    /// failed one when `excludes_failed`, while one that is not cooling down remains.
     async fn weighted_failover(
         &self,
         level: &Level<'_>,
         error: &Error,
         failed_id: Option<&str>,
+        excludes_failed: bool,
     ) -> Result<Option<Next>, Error> {
         let Level {
             snapshot,
@@ -869,7 +938,7 @@ impl<H: RouterHost> Call<'_, H> {
             return Ok(None);
         };
         let mut excluded: Vec<String> = target.failover_excluded.to_vec();
-        if !excluded.iter().any(|id| id == failed_id) {
+        if excludes_failed && !excluded.iter().any(|id| id == failed_id) {
             excluded.push(failed_id.to_owned());
         }
         let listing_team = request.listing_team_id.as_deref();
@@ -996,7 +1065,7 @@ impl<H: RouterHost> Call<'_, H> {
                 .collect();
             orders.sort_unstable();
             orders.dedup();
-            if orders.len() > 1 {
+            if orders.len() > 1 && !target.failover_hop {
                 let current = target
                     .order
                     .filter(|_| routed.is_none())
@@ -1082,6 +1151,7 @@ impl<H: RouterHost> Call<'_, H> {
             excluded_ids: target.excluded.clone(),
             requested: Some(target.group.clone()),
             fallback_hop: at.level > 0,
+            failover_hop: target.failover_hop,
             refuse_uncertain: level.refuses_uncertain(),
             ..SelectInputs::default()
         };

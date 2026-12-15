@@ -1391,7 +1391,7 @@ fn tokens_key(window: UsageWindow) -> String {
 /// and `"tracks_usage": bool`) or `{"ok": False, "kind": str, "status": int | None,
 /// "retry_after": float | None, "num_retries": int | None, "detail": str | None,
 /// "outside_deployment": bool, "caller_scoped": bool, "status_absent": bool,
-/// "uncounted_request": bool, "billed_response_tokens": int}`.
+/// "uncounted_request": bool, "pre_call_refused": bool, "billed_response_tokens": int}`.
 pub(crate) fn attempt_outcome(outcome: &Bound<'_, PyDict>) -> PyResult<Result<u64, AttemptError>> {
     fn item<'py, T: FromPyObjectOwned<'py>>(
         outcome: &Bound<'py, PyDict>,
@@ -1424,6 +1424,7 @@ pub(crate) fn attempt_outcome(outcome: &Bound<'_, PyDict>) -> PyResult<Result<u6
     failure.failed_deployment_id = item(outcome, "failed_deployment_id")?;
     failure.detail = item::<String>(outcome, "detail")?.map(Into::into);
     failure.recorded = item::<bool>(outcome, "recorded")?.unwrap_or(false);
+    failure.pre_call_refused = item::<bool>(outcome, "pre_call_refused")?.unwrap_or(false);
     failure.names_provider = item::<bool>(outcome, "llm_provider")?.unwrap_or(false);
     failure.agentic_followup = item::<bool>(outcome, "agentic_followup")?.unwrap_or(false);
     failure.create_may_exist = item::<bool>(outcome, "create_may_exist")?.unwrap_or(false);

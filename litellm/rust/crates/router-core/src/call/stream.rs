@@ -413,6 +413,7 @@ impl<H: RouterHost> Call<'_, H> {
             excluded_ids: target.excluded.clone(),
             requested: Some(target.group.clone()),
             fallback_hop: level.at.level > 0,
+            failover_hop: target.failover_hop,
             failed_ids: origin.deployment_id.iter().cloned().collect(),
             refused_ids: origin.refused_ids.clone(),
             refuse_uncertain: level.refuses_uncertain(),

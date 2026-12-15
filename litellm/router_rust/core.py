@@ -5747,7 +5747,7 @@ class _Driver:
                 )
                 done: Final = await core._drive_cache_steps(report)  # pyright: ignore[reportPrivateUsage]  # see above
                 _ = core.cooled_down(done, deployment_id, error.status_code)
-        return {**self._failed(step, deployment, call, error), "recorded": True}
+        return {**self._failed(step, deployment, call, error), "recorded": True, "pre_call_refused": True}
 
     def _pick_kwargs(self, step: Mapping[str, object]) -> Mapping[str, object]:
         """The request kwargs the pick sees: the request with its level's retry count."""
@@ -5994,6 +5994,7 @@ class _Driver:
         in_call: bool = False  # rebind-ok: set around the litellm call, whichever attempt logs its failure
         reading_stream: StreamAttempt | None = None  # rebind-ok: set while the first chunk is read
         admission: Admission | None = None  # rebind-ok: the dynamic queue's turn, held until the outcome is known
+        entering_slot: bool = False  # rebind-ok: True until the deployment's max_parallel_requests slot is entered
         refused_call: Final = self._default_call_error(step)
         if refused_call is not None:
             return {**self._failed(step, self._default_copy(step), None, refused_call), "recorded": True}
@@ -6010,7 +6011,9 @@ class _Driver:
                 return {**self._failed(step, deployment, call, refused), "recorded": True}
             admission = await self._admit(request, deployment, call)  # rebind-ok: see above
             port = self._core._port  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core  # rebind-ok: the same port on every attempt
+            entering_slot = True  # rebind-ok: see above
             with await self._slot_or_turn_back(port, deployment, call, admission) as slot:
+                entering_slot = False  # rebind-ok: see above
                 refused_pick: Final = await self._routing_refusal(step)
                 if refused_pick is not None:
                     await self._give_turn_back(admission)
@@ -6073,9 +6076,10 @@ class _Driver:
                 except asyncio.CancelledError:
                     _ = await self._queue_terminal(admission, error)
                     raise
-            return await self._attempt_failure(
+            failure: Final = await self._attempt_failure(
                 step, deployment, call, error, admission, reading_stream, logs_failure=logs_failure, in_call=in_call
             )
+            return {**failure, "pre_call_refused": True} if entering_slot else failure
         await self._report_served(admission)
         served: Final = self._succeeded(call, response, call.host_op, stream)
         # The session re-pin the Python core's success callback runs; a wrapped stream runs it when it ends.
@@ -6132,7 +6136,7 @@ class _Driver:
                 self._core._endpoints.sync_pre_call_checks(self._plan, deployment, self._request)  # pyright: ignore[reportPrivateUsage]  # see above
             except Exception as refused:  # noqa: BLE001  # handed to the Rust call loop like any attempt failure
                 # The sync path records no outcome for a refused pre-call check: no cooldown.
-                return {**self._failed(step, deployment, call, refused), "recorded": True}
+                return {**self._failed(step, deployment, call, refused), "recorded": True, "pre_call_refused": True}
             bounded: Final = within_total_timeout(call.kwargs)
             if bounded is None:
                 io_token_refund_failure(self._core._usage, call.kwargs)  # pyright: ignore[reportPrivateUsage]  # see above

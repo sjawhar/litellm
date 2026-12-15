@@ -139,6 +139,8 @@ pub(crate) struct SelectInputs {
     /// A fallback hop: `run_async_fallback` pops the request's `_target_order`, so only the
     /// hop's own order applies.
     pub fallback_hop: bool,
+    /// A weighted failover hop: its `excluded_ids` are dropped before the lowest order is taken.
+    pub failover_hop: bool,
     pub refuse_uncertain: bool,
 }
 
@@ -769,6 +771,10 @@ impl<H: RouterHost> Call<'_, H> {
         .find(|id| healthy.iter().any(|d| d.id == *id))
         {
             healthy.retain(|d| d.id == pinned);
+        }
+
+        if inputs.failover_hop {
+            healthy.retain(|d| !inputs.excluded_ids.contains(&d.id));
         }
 
         let order = inputs
