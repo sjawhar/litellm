@@ -155,6 +155,7 @@ from litellm.router_strategy.lowest_tpm_rpm import LowestTPMLoggingHandler
 from litellm.router_strategy.lowest_tpm_rpm_v2 import LowestTPMLoggingHandler_v2, PrefetchedUsage
 from litellm.router_strategy.simple_shuffle import simple_shuffle
 from litellm.router_strategy.tag_based_routing import (
+    deployments_the_tags_allow,
     get_deployments_for_tag,
     get_tags_from_request_kwargs,
     is_valid_deployment_tag,
@@ -213,6 +214,7 @@ from litellm.router_utils.cooldown_handlers import (
     async_get_cooldown_deployments,
     async_get_cooldown_deployments_with_debug_info,
     claim_deployment_failure_count,
+    cooling_deployment_ids,
     failed_attempt_call_details,
     failure_logging_already_completed,
     failure_logging_skipped_attempt,
@@ -220,6 +222,10 @@ from litellm.router_utils.cooldown_handlers import (
     is_advisor_orchestration_failure,
     is_background_response_cost_poll_not_found,
     is_caller_timeout_408,
+    model_cooldown_owners,
+    no_deployment_refusal,
+    outcome_counter_id,
+    served_model_of_attempt,
     set_cooldown_deployments,
 )
 from litellm.router_utils.deployment_pricing import deployment_pricing_models
@@ -258,6 +264,7 @@ from litellm.router_utils.get_retry_from_policy import (
 from litellm.router_utils.get_retry_from_policy import resolve_retry_policy
 from litellm.router_utils.handle_error import (
     async_raise_no_deployment_exception,
+    raise_no_deployment_exception,
     send_llm_exception_alert,
 )
 from litellm.router_utils.health_state_cache import DeploymentHealthCache
@@ -4242,9 +4249,10 @@ class Router:
 
     def _set_failed_deployment_id_on_exception(self, exception: Exception, deployment: Mapping[str, Any]) -> None:
         """
-        Stamp the failed deployment's `model_info.id` on the exception so the
-        fallback layer can exclude it from subsequent re-picks within the same
-        request (used by weighted-routing failover).
+        Stamp the failed deployment's `model_info.id`, and the model it was called
+        with, on the exception so the fallback layer can exclude it from subsequent
+        re-picks within the same request (used by weighted-routing failover) and
+        cool it down.
 
         Idempotent: never overwrites an existing value, so the id of the
         deployment that *first* failed in a chain is preserved if multiple
@@ -4256,6 +4264,7 @@ class Router:
         if deployment_id:
             try:
                 exception.failed_deployment_id = deployment_id
+                exception.failed_deployment_model = (deployment.get("litellm_params") or {}).get("model")  # pyright: ignore[reportAttributeAccessIssue]  # dynamic stamp, read by _trigger_cooldown_for_failed_deployment  # rebind-ok: the stamp on the raised exception is how the fallback layer learns the failed model
             except Exception:
                 pass
 
@@ -4267,7 +4276,10 @@ class Router:
         # the static shared deployment's id instead would let one tenant's bad credentials
         # cool down the deployment every other tenant sharing this config relies on.
         effective_model_info: Final = kwargs.get("model_info") or deployment.get("model_info") or MappingProxyType({})
-        self._set_failed_deployment_id_on_exception(exception, MappingProxyType({"model_info": effective_model_info}))
+        self._set_failed_deployment_id_on_exception(
+            exception,
+            MappingProxyType({"model_info": effective_model_info, "litellm_params": deployment.get("litellm_params")}),
+        )
 
     @staticmethod
     def _stamp_retry_skip_deployment_id(exception: Exception, kwargs: Mapping[str, object]) -> None:
@@ -4397,6 +4409,8 @@ class Router:
         metadata_variable_name: Final = get_router_metadata_variable_name(
             function_name=function_name,
         )
+        model_info["_router_cooldown_model"] = deployment_litellm_model_name
+        model_info["_router_cooldown_channel"] = metadata_variable_name
         deployment_that_just_failed: Final = _deployment_that_just_failed(
             _FALLBACK_HOP_ADAPTER.validate_python(kwargs).get(metadata_variable_name)
         )
@@ -7916,16 +7930,15 @@ class Router:
         candidates: Final = all_ids - excluded
         if not candidates:
             return frozenset()
-        # Query cooldowns only for the remaining candidates, not every router model id. This reads the
-        # deployment-ID cooldowns only (CooldownCache.get_cooldown_cache_key); model-scoped wildcard
-        # cooldowns live in a separate key namespace and are deliberately not read here. The
-        # wildcard-model-cooldown member layers them in at release composition by replacing this read
-        # with a model-scoped reader over the candidate deployments.
-        active_cooldowns: Final = await self.cooldown_cache.async_get_active_cooldowns(
-            model_ids=sorted(candidates), parent_otel_span=None
+        # Read only the remaining candidates' cooldowns, each wildcard candidate's cooldown for the requested
+        # model alone included: a wildcard can cool one model without its deployment id cooling.
+        owners: Final = model_cooldown_owners(
+            self, (d for d in all_deployments if _configured_model_info(d).get("id") in candidates)
         )
-        cooldown_ids: Final = {entry[0] for entry in active_cooldowns if isinstance(entry, tuple) and entry}
-        return candidates - cooldown_ids
+        active_cooldowns: Final = await self.cooldown_cache.async_get_active_cooldowns(
+            model_ids=(*sorted(candidates), *owners), parent_otel_span=None
+        )
+        return candidates - frozenset(cooling_deployment_ids(owners, active_cooldowns))
 
     async def _maybe_run_weighted_failover(
         self,
@@ -8249,6 +8262,7 @@ class Router:
             cooldown_info: Final = await async_get_cooldown_deployments_with_debug_info(
                 litellm_router_instance=self,
                 parent_otel_span=parent_otel_span,
+                deployments=self.get_model_list(model_name=kwargs.get("model", "")) or (),
             )
             verbose_router_logger.error(
                 "litellm.router.py::async_function_with_fallbacks() - "
@@ -8810,6 +8824,30 @@ class Router:
 
     ### HELPER FUNCTIONS
 
+    @staticmethod
+    def _validated_model_info(litellm_params: Mapping[str, object]) -> Mapping[str, object] | None:
+        raw: Final = litellm_params.get("model_info")
+        return _MODEL_INFO_ADAPTER.validate_python(raw) if isinstance(raw, Mapping) else None
+
+    @staticmethod
+    def _attempt_outcome_bucket(litellm_params: Mapping[str, object]) -> Mapping[str, object] | None:
+        """The metadata channel the router stamped this attempt into: `metadata` for chat routes,
+        `litellm_metadata` for native routes. The served model is read from the litellm-authored
+        `model_info` stamp instead, so this only tells a routed call from one the router did not route
+        and labels tpm/rpm usage."""
+        info: Final = Router._validated_model_info(litellm_params)
+        stamped: Final = info.get("_router_cooldown_channel") if info is not None else None
+        channels: Final = (
+            (stamped,) if stamped in ("metadata", "litellm_metadata") else ("metadata", "litellm_metadata")
+        )
+        for channel in channels:
+            candidate = litellm_params.get(channel)
+            if isinstance(candidate, Mapping):
+                bucket = _MODEL_INFO_ADAPTER.validate_python(candidate)
+                if stamped is not None or bucket.get("model_group") is not None:
+                    return bucket
+        return None
+
     async def deployment_callback_on_success(
         self,
         kwargs,  # kwargs to completion
@@ -8830,24 +8868,29 @@ class Router:
             if standard_logging_object is None:
                 raise ValueError("standard_logging_object is None")
             litellm_params: Final = kwargs["litellm_params"]
-            metadata: Final = litellm_params.get("metadata")
-            if metadata is None:
+            params: Final = _MODEL_INFO_ADAPTER.validate_python(litellm_params)
+            bucket: Final = self._attempt_outcome_bucket(params)
+            if bucket is None:
                 return
-            model_group: Final = metadata.get("model_group", None)
-            model_info: Final = litellm_params.get("model_info", {}) or {}
-            deployment_id: Final = model_info.get("id", None)
-            if model_group is None or deployment_id is None or self.get_deployment(model_id=str(deployment_id)) is None:
+            model_group: Final = bucket.get("model_group")
+            model_info: Final = self._validated_model_info(params)
+            deployment_id: Final = model_info.get("id") if model_info is not None else None
+            if (
+                not isinstance(model_group, str)
+                or deployment_id is None
+                or self.get_deployment(model_id=str(deployment_id)) is None
+            ):
                 return
 
             # Always track deployment successes for cooldown logic, regardless of TPM/RPM limits
             increment_deployment_successes_for_current_minute(
                 litellm_router_instance=self,
-                deployment_id=str(deployment_id),
+                deployment_id=outcome_counter_id(self, str(deployment_id), served_model_of_attempt(model_info)),
             )
 
             total_tokens: Final[float] = standard_logging_object.get("total_tokens", 0)
             counted_tokens: Final = get_counted_usage_tokens(litellm_params)
-            deployment_name: Final = metadata.get("deployment", None)
+            deployment_name: Final = bucket.get("deployment")
             return await self._increment_deployment_usage(
                 deployment_id=str(deployment_id),
                 deployment_name=deployment_name if isinstance(deployment_name, str) else None,
@@ -8974,26 +9017,18 @@ class Router:
         """
         if is_batch_retrieve_call_type(kwargs.get("call_type")):
             return None
-        id = None
-        if kwargs["litellm_params"].get("metadata") is None:
-            pass
-        else:
-            model_group: Final = kwargs["litellm_params"]["metadata"].get("model_group", None)
-            model_info: Final = kwargs["litellm_params"].get("model_info", {}) or {}
-            id = model_info.get("id", None)
-            if model_group is None or id is None:
-                return None
-            elif isinstance(id, int):
-                id = str(id)
-
-        if id is not None:
-            key: Final = increment_deployment_successes_for_current_minute(
-                litellm_router_instance=self,
-                deployment_id=id,
-            )
-            return key
-
-        return None
+        params: Final = _MODEL_INFO_ADAPTER.validate_python(kwargs["litellm_params"])
+        bucket: Final = self._attempt_outcome_bucket(params)
+        if bucket is None or not isinstance(bucket.get("model_group"), str):
+            return None
+        model_info: Final = self._validated_model_info(params)
+        deployment_id: Final = model_info.get("id") if model_info is not None else None
+        if deployment_id is None:
+            return None
+        return increment_deployment_successes_for_current_minute(
+            litellm_router_instance=self,
+            deployment_id=outcome_counter_id(self, str(deployment_id), served_model_of_attempt(model_info)),
+        )
 
     async def _areport_failed_attempt(
         self,
@@ -9133,11 +9168,21 @@ class Router:
                     "A timeout the caller set caused this 408, not the deployment's health."
                 )
                 return False
-            if (
-                isinstance(_model_info, dict)
-                and _model_info.get("id") is not None
-                and not claim_deployment_failure_count(exception, self._owner_token, _model_info.get("id"))
-            ):
+            if not isinstance(_model_info, dict):
+                verbose_router_logger.debug(
+                    "Router: Exiting 'deployment_callback_on_failure' without cooldown. No model_info found."
+                )
+                return False
+            info: Final = _MODEL_INFO_ADAPTER.validate_python(_model_info)
+            model_info_id: Final = info.get("id")
+            if model_info_id is None:
+                return False
+            deployment_id: Final = str(model_info_id)
+            served_model: Final = served_model_of_attempt(info)
+            # The claim and the increment share the cooled identity, so a wildcard failure counts and cools
+            # its one failed model exactly once.
+            counter_id: Final = outcome_counter_id(self, deployment_id, served_model)
+            if not claim_deployment_failure_count(exception, self._owner_token, counter_id):
                 return False
 
             exception_headers: Final = litellm.litellm_core_utils.exception_mapping_utils._get_response_headers(
@@ -9145,9 +9190,7 @@ class Router:
             )
 
             # Determine cooldown time with priority: deployment config > response header > router default
-            deployment_cooldown: Final = _first_present(
-                _model_info if isinstance(_model_info, dict) else None, litellm_params, key="cooldown_time"
-            )
+            deployment_cooldown: Final = _first_present(_model_info, litellm_params, key="cooldown_time")
 
             header_cooldown = None
             if exception_headers is not None:
@@ -9167,29 +9210,19 @@ class Router:
             else:
                 _time_to_cooldown = self.cooldown_time
 
-            if isinstance(_model_info, dict):
-                deployment_id: Final[str | None] = _model_info.get("id")
-                if deployment_id is None:
-                    return False
-                increment_deployment_failures_for_current_minute(
-                    litellm_router_instance=self,
-                    deployment_id=deployment_id,
-                )
-                result: Final = set_cooldown_deployments(
-                    litellm_router_instance=self,
-                    exception_status=exception_status,
-                    original_exception=exception,
-                    deployment=deployment_id,
-                    time_to_cooldown=_time_to_cooldown,
-                    requested_model_group=(get_litellm_metadata_from_kwargs(kwargs) or {}).get("model_group"),
-                )  # setting deployment_id in cooldown deployments
-
-                return result
-            else:
-                verbose_router_logger.debug(
-                    "Router: Exiting 'deployment_callback_on_failure' without cooldown. No model_info found."
-                )
-                return False
+            increment_deployment_failures_for_current_minute(litellm_router_instance=self, deployment_id=counter_id)
+            request_model_group: Final = _REQUEST_METADATA_ADAPTER.validate_python(
+                get_litellm_metadata_from_kwargs(kwargs) or {}
+            ).get("model_group")
+            return set_cooldown_deployments(
+                litellm_router_instance=self,
+                exception_status=exception_status,
+                original_exception=exception,
+                deployment=deployment_id,
+                time_to_cooldown=_time_to_cooldown,
+                requested_model_group=request_model_group if isinstance(request_model_group, str) else None,
+                deployment_model=served_model,
+            )
 
         except Exception as e:
             raise e
@@ -9520,7 +9553,11 @@ class Router:
             pass
 
         unhealthy_deployments: Final = get_cooldown_deployments(
-            litellm_router_instance=self, parent_otel_span=parent_otel_span
+            litellm_router_instance=self,
+            parent_otel_span=parent_otel_span,
+            deployments=cast(  # cast-ok: model_list is an untyped list of deployment mappings
+                Sequence[Mapping[str, object]], _all_deployments
+            ),
         )
         unhealthy_set: Final = set(unhealthy_deployments)
         healthy_deployments: list = [d for d in _all_deployments if d["model_info"]["id"] not in unhealthy_set]
@@ -9548,7 +9585,11 @@ class Router:
             pass
 
         unhealthy_deployments: Final = await async_get_cooldown_deployments(
-            litellm_router_instance=self, parent_otel_span=parent_otel_span
+            litellm_router_instance=self,
+            parent_otel_span=parent_otel_span,
+            deployments=cast(  # cast-ok: model_list is an untyped list of deployment mappings
+                Sequence[Mapping[str, object]], _all_deployments
+            ),
         )
         # Convert to set for O(1) lookup instead of O(n)
         unhealthy_deployments_set: Final = set(unhealthy_deployments)
@@ -14051,9 +14092,10 @@ class Router:
         specific_deployment: bool | None = False,
         parent_otel_span: Span | None = None,
         health_check_probe: bool = False,
+        pass_through: bool = False,
     ) -> list[dict] | dict:
         """
-        Get the healthy deployments for a model.
+        Get the healthy deployments for a model. With `pass_through`, a refusal answers for the pass-through copies alone.
 
         Returns:
         - List[Dict], if multiple models chosen
@@ -14105,7 +14147,13 @@ class Router:
 
         routing_read_batch: Final = RoutingReadBatch.active()
         cooldown_deployments: Final = (
-            await async_get_cooldown_deployments(litellm_router_instance=self, parent_otel_span=parent_otel_span)
+            await async_get_cooldown_deployments(
+                litellm_router_instance=self,
+                parent_otel_span=parent_otel_span,
+                deployments=cast(  # cast-ok: an untyped list of deployment mappings
+                    Sequence[Mapping[str, object]], healthy_deployments
+                ),
+            )
             if routing_read_batch is None
             else await routing_read_batch.async_get_cooldown_deployments(
                 litellm_router_instance=self,
@@ -14200,12 +14248,13 @@ class Router:
         )
 
         if len(healthy_deployments) == 0:
-            exception: Final = await async_raise_no_deployment_exception(
-                litellm_router_instance=self,
-                model=model,
-                parent_otel_span=parent_otel_span,
+            raise await self._async_refusal_of_request(
+                model,
+                _ROUTING_KWARGS_ADAPTER.validate_python(request_kwargs),
+                specific_deployment,
+                parent_otel_span,
+                pass_through,
             )
-            raise exception
 
         return healthy_deployments
 
@@ -14458,12 +14507,13 @@ class Router:
                     request_kwargs=request_kwargs,
                 )
             if deployment is None:
-                exception: Final = await async_raise_no_deployment_exception(
-                    litellm_router_instance=self,
-                    model=model,
-                    parent_otel_span=parent_otel_span,
+                raise await self._async_refusal_of_request(
+                    model,
+                    _ROUTING_KWARGS_ADAPTER.validate_python(request_kwargs),
+                    specific_deployment,
+                    parent_otel_span,
+                    pass_through=False,
                 )
-                raise exception
             await self._async_override_selector_pre_call_check(
                 strategy, strategy_selector, deployment, parent_otel_span
             )
@@ -14504,6 +14554,42 @@ class Router:
                         )
                     )
             raise e
+
+    async def _async_refusal_of_request(
+        self,
+        model: str,
+        request_kwargs: Mapping[str, object] | None,
+        specific_deployment: bool | None,
+        parent_otel_span: Span | None,
+        pass_through: bool,
+    ) -> RouterRateLimitError | litellm.BadRequestError:
+        """The refusal of a request no healthy deployment is left to serve, for every exit of the async routing path.
+        Its candidates are the deployments the request resolves to before any availability filter, as
+        async_get_healthy_deployments selects them: the alias, routing group, team route and wildcard resolution,
+        then the team, web search and tag filters."""
+        kwargs: Final = dict(request_kwargs or {})
+        resolution: Final = cast(  # cast-ok: the resolver's untyped candidate list, or the one deployment picked by id
+            tuple[str, list[dict[str, object]] | dict[str, object]],
+            self._common_checks_available_deployment(
+                model=model, specific_deployment=specific_deployment, request_kwargs=kwargs
+            ),
+        )
+        scoped: Final = cast(  # cast-ok: the filters return the untyped candidates they were given, or a subset
+            list[dict[str, object]] | dict[str, object],
+            filter_web_search_deployments(
+                healthy_deployments=filter_team_based_models(healthy_deployments=resolution[1], request_kwargs=kwargs),
+                request_kwargs=kwargs,
+            ),
+        )
+        return await async_raise_no_deployment_exception(
+            litellm_router_instance=self,
+            model=model,
+            parent_otel_span=parent_otel_span,
+            deployments=await deployments_the_tags_allow(
+                self, resolution[0], [scoped] if isinstance(scoped, dict) else scoped, kwargs
+            ),
+            pass_through=pass_through,
+        )
 
     async def async_get_available_deployment_for_pass_through(
         self,
@@ -14568,6 +14654,7 @@ class Router:
                 input=input,
                 specific_deployment=specific_deployment,
                 parent_otel_span=parent_otel_span,
+                pass_through=True,
             )
 
             strategy, strategy_selector = self._get_routing_context(model, request_kwargs)
@@ -14597,10 +14684,12 @@ class Router:
             pass_through_deployments = self._filter_pass_through_deployments(healthy_deployments=healthy_deployments)
 
             if len(pass_through_deployments) == 0:
-                raise litellm.BadRequestError(
-                    message=f"Model {model} has no deployments configured with use_in_pass_through=True. Please add use_in_pass_through: true to the deployment configuration",
-                    model=model,
-                    llm_provider="",
+                raise await self._async_refusal_of_request(
+                    model,
+                    _ROUTING_KWARGS_ADAPTER.validate_python(request_kwargs),
+                    specific_deployment,
+                    parent_otel_span,
+                    pass_through=True,
                 )
 
             # 5. Apply load balancing strategy
@@ -14623,12 +14712,13 @@ class Router:
             )
 
             if deployment is None:
-                exception: Final = await async_raise_no_deployment_exception(
-                    litellm_router_instance=self,
-                    model=model,
-                    parent_otel_span=parent_otel_span,
+                raise await self._async_refusal_of_request(
+                    model,
+                    _ROUTING_KWARGS_ADAPTER.validate_python(request_kwargs),
+                    specific_deployment,
+                    parent_otel_span,
+                    pass_through=True,
                 )
-                raise exception
             await self._async_override_selector_pre_call_check(
                 strategy, strategy_selector, deployment, parent_otel_span
             )
@@ -15308,6 +15398,10 @@ class Router:
         pick_attributes: Final = _deployment_pick_attributes(
             model, _ROUTING_KWARGS_ADAPTER.validate_python(request_kwargs)
         )
+        # The no-deployments error counts the candidates before the pause and health filters drop any.
+        _resolved_candidates: Final = cast(  # cast-ok: the untyped candidate list, or the one deployment picked by id
+            Sequence[Mapping[str, object]] | Mapping[str, object], healthy_deployments
+        )
 
         if isinstance(healthy_deployments, dict):
             if (healthy_deployments.get("model_info") or {}).get("blocked") is True:
@@ -15329,7 +15423,11 @@ class Router:
         )
 
         cooldown_deployments: Final = get_cooldown_deployments(
-            litellm_router_instance=self, parent_otel_span=parent_otel_span
+            litellm_router_instance=self,
+            parent_otel_span=parent_otel_span,
+            deployments=cast(  # cast-ok: an untyped list of deployment mappings
+                Sequence[Mapping[str, object]], healthy_deployments
+            ),
         )
         _pre_cooldown_deployments: Final = healthy_deployments
         healthy_deployments = self._filter_cooldown_deployments(
@@ -15381,17 +15479,13 @@ class Router:
         )
 
         if len(healthy_deployments) == 0:
-            model_ids = self.get_model_ids(model_name=model)
-            _cooldown_time = self.cooldown_cache.get_min_cooldown(
-                model_ids=model_ids, parent_otel_span=parent_otel_span
-            )
-            _cooldown_list = get_cooldown_deployments(litellm_router_instance=self, parent_otel_span=parent_otel_span)
-            raise RouterRateLimitError(
+            raise raise_no_deployment_exception(
+                litellm_router_instance=self,
                 model=model,
-                cooldown_time=_cooldown_time,
-                enable_pre_call_checks=self.enable_pre_call_checks,
-                cooldown_list=_cooldown_list,
-                model_ids=model_ids,
+                parent_otel_span=parent_otel_span,
+                deployments=cast(  # cast-ok: the one deployment picked by id returned above
+                    Sequence[Mapping[str, object]], _resolved_candidates
+                ),
             )
 
         if strategy == "simple-shuffle":
@@ -15417,17 +15511,13 @@ class Router:
 
         if deployment is None:
             verbose_router_logger.info("get_available_deployment for model: %s, No deployment available", model)
-            model_ids = self.get_model_ids(model_name=model)
-            _cooldown_time = self.cooldown_cache.get_min_cooldown(
-                model_ids=model_ids, parent_otel_span=parent_otel_span
-            )
-            _cooldown_list = get_cooldown_deployments(litellm_router_instance=self, parent_otel_span=parent_otel_span)
-            raise RouterRateLimitError(
+            raise raise_no_deployment_exception(
+                litellm_router_instance=self,
                 model=model,
-                cooldown_time=_cooldown_time,
-                enable_pre_call_checks=self.enable_pre_call_checks,
-                cooldown_list=_cooldown_list,
-                model_ids=model_ids,
+                parent_otel_span=parent_otel_span,
+                deployments=cast(  # cast-ok: the one deployment picked by id returned above
+                    Sequence[Mapping[str, object]], _resolved_candidates
+                ),
             )
         self._override_selector_pre_call_check(strategy, strategy_selector, deployment)
         verbose_router_logger.info(
@@ -15501,16 +15591,19 @@ class Router:
         pass_through_deployments = self._filter_pass_through_deployments(healthy_deployments=healthy_deployments)
 
         if len(pass_through_deployments) == 0:
-            # No deployments support pass-through
-            raise litellm.BadRequestError(
-                message=f"Model {model} has no deployment configured with use_in_pass_through=True. Please add use_in_pass_through: true in the deployment configuration",
-                model=model,
-                llm_provider="",
+            raise no_deployment_refusal(
+                model,
+                cast(  # cast-ok: the candidate list; the one deployment picked by id returned above
+                    Sequence[Mapping[str, object]], healthy_deployments
+                ),
+                (),
+                pass_through=True,
+                default_cooldown_time=self.cooldown_cache.default_cooldown_time,
+                enable_pre_call_checks=self.enable_pre_call_checks,
             )
-        pass_through_model_ids: Final = tuple(
-            deployment["model_info"]["id"]
-            for deployment in pass_through_deployments
-            if "id" in deployment.get("model_info", {})
+        # The no-deployments error counts the candidates before the pause and health filters drop any.
+        _resolved_pass_through: Final = cast(  # cast-ok: an untyped list of deployment mappings
+            Sequence[Mapping[str, object]], pass_through_deployments
         )
 
         # 4. Apply health-check and cooldown filtering
@@ -15520,7 +15613,11 @@ class Router:
             parent_otel_span=parent_otel_span,
         )
         cooldown_deployments: Final = get_cooldown_deployments(
-            litellm_router_instance=self, parent_otel_span=parent_otel_span
+            litellm_router_instance=self,
+            parent_otel_span=parent_otel_span,
+            deployments=cast(  # cast-ok: an untyped list of deployment mappings
+                Sequence[Mapping[str, object]], pass_through_deployments
+            ),
         )
         pass_through_deployments = self._filter_cooldown_deployments(
             healthy_deployments=pass_through_deployments,
@@ -15545,17 +15642,12 @@ class Router:
             )
 
         if len(pass_through_deployments) == 0:
-            model_ids = self.get_model_ids(model_name=model)
-            _cooldown_time = self.cooldown_cache.get_min_cooldown(
-                model_ids=model_ids, parent_otel_span=parent_otel_span
-            )
-            _cooldown_list = get_cooldown_deployments(litellm_router_instance=self, parent_otel_span=parent_otel_span)
-            raise RouterRateLimitError(
+            raise raise_no_deployment_exception(
+                litellm_router_instance=self,
                 model=model,
-                cooldown_time=_cooldown_time,
-                enable_pre_call_checks=self.enable_pre_call_checks,
-                cooldown_list=_cooldown_list,
-                model_ids=pass_through_model_ids,
+                parent_otel_span=parent_otel_span,
+                deployments=_resolved_pass_through,
+                pass_through=True,
             )
 
         # 6. Apply load balancing strategy
@@ -15580,17 +15672,12 @@ class Router:
             verbose_router_logger.info(
                 "get_available_deployment_for_pass_through model: %s, no available deployments", model
             )
-            model_ids = self.get_model_ids(model_name=model)
-            _cooldown_time = self.cooldown_cache.get_min_cooldown(
-                model_ids=model_ids, parent_otel_span=parent_otel_span
-            )
-            _cooldown_list = get_cooldown_deployments(litellm_router_instance=self, parent_otel_span=parent_otel_span)
-            raise RouterRateLimitError(
+            raise raise_no_deployment_exception(
+                litellm_router_instance=self,
                 model=model,
-                cooldown_time=_cooldown_time,
-                enable_pre_call_checks=self.enable_pre_call_checks,
-                cooldown_list=_cooldown_list,
-                model_ids=model_ids,
+                parent_otel_span=parent_otel_span,
+                deployments=_resolved_pass_through,
+                pass_through=True,
             )
         self._override_selector_pre_call_check(strategy, strategy_selector, deployment)
 

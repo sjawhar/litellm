@@ -8,11 +8,11 @@ Router cooldown handlers
 
 import asyncio
 import math
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
 from threading import Lock
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, cast
 
 import litellm
 from litellm._internal_context import service_target
@@ -26,8 +26,16 @@ from litellm.constants import (
     SINGLE_DEPLOYMENT_TRAFFIC_FAILURE_THRESHOLD,
 )
 from litellm.litellm_core_utils.core_helpers import get_metadata_variable_name_from_kwargs
-from litellm.router_utils.cooldown_cache import ROUTER_COOLDOWNS_TARGET, CooldownCacheValue
+from litellm.router_utils.cooldown_cache import (
+    ROUTER_COOLDOWNS_TARGET,
+    CooldownCacheValue,
+    CooldownId,
+    ModelCooldownId,
+    cooldown_owner,
+    soonest_retry,
+)
 from litellm.router_utils.cooldown_callbacks import router_cooldown_event_callback
+from litellm.types.router import RouterRateLimitError
 from litellm.types.utils import BACKGROUND_RESPONSE_COST_POLL_CALL_ORIGIN
 
 from .router_callbacks.track_deployment_metrics import (
@@ -126,6 +134,12 @@ def _first_present(*sources: Mapping[str, Any] | None, key: str) -> int | float 
     return None
 
 
+def _registered_deployment(litellm_router_instance: LitellmRouter, deployment_id: str) -> Mapping[str, object] | None:
+    return cast(  # cast-ok: get_model_info returns an untyped deployment dict
+        Mapping[str, object] | None, litellm_router_instance.get_model_info(id=deployment_id)
+    )
+
+
 def _get_deployment_cooldown_policy(
     litellm_router_instance: LitellmRouter,
     deployment: str,
@@ -139,10 +153,12 @@ def _get_deployment_cooldown_policy(
     field placed there would leak into the outgoing LLM request instead of staying
     router-internal.
     """
-    dep: Final = litellm_router_instance.get_model_info(id=deployment)
+    dep: Final = _registered_deployment(litellm_router_instance, deployment)
     if dep is None:
         return None, None
-    mi: Final[Mapping[str, Any]] = dep.get("model_info") or MappingProxyType({})
+    mi: Final = cast(  # cast-ok: model_info is a string-keyed deployment field
+        Mapping[str, Any], dep.get("model_info") or MappingProxyType({})
+    )
     raw: Final = mi.get("allowed_fails_policy")
     policy: Final[Mapping[str, int] | None] = raw if isinstance(raw, dict) else None
     allowed: Final[int | None] = mi.get("allowed_fails")
@@ -171,6 +187,7 @@ def _should_cooldown_based_on_deployment_policy(
     dep_policy: Mapping[str, int] | None,
     dep_allowed_fails: int | None,
     is_single_deployment_model_group: bool,
+    counter_id: CooldownId | None = None,
 ) -> bool:
     """Resolve deployment-level allowed-fails and delegate to the shared counting logic.
 
@@ -207,7 +224,7 @@ def _should_cooldown_based_on_deployment_policy(
 
     return should_cooldown_based_on_allowed_fails_policy(
         litellm_router_instance=litellm_router_instance,
-        deployment=deployment,
+        deployment=counter_id or deployment,
         original_exception=original_exception,
         allowed_fails_override=allowed_fails_override,
         cooldown_time_override=cooldown_time_override,
@@ -296,6 +313,7 @@ def _should_run_cooldown_logic(
     exception_status: str | int,
     original_exception: Exception,
     time_to_cooldown: float | None = None,
+    model_scoped: bool = False,
 ) -> bool:
     """
     Helper that decides if cooldown logic should be run
@@ -305,7 +323,8 @@ def _should_run_cooldown_logic(
     - router.disable_cooldowns is True
     - deployment is None
     - _is_cooldown_required() returns False
-    - deployment is in litellm_router_instance.provider_default_deployment_ids
+    - deployment is in litellm_router_instance.provider_default_deployment_ids and the cooldown is not
+      `model_scoped`, so it would cover every model the wildcard serves
     - exception_status is not one that should be immediately retried (e.g. 401)
     """
     if deployment is None or litellm_router_instance.get_model_group(id=deployment) is None:
@@ -342,7 +361,7 @@ def _should_run_cooldown_logic(
         verbose_router_logger.debug("Should Not Run Cooldown Logic: _is_cooldown_required returned False")
         return False
 
-    if deployment in litellm_router_instance.provider_default_deployment_ids:
+    if not model_scoped and deployment in litellm_router_instance.provider_default_deployment_ids:
         verbose_router_logger.debug("Should Not Run Cooldown Logic: deployment is in provider_default_deployment_ids")
         return False
 
@@ -355,6 +374,7 @@ def _should_cooldown_deployment(
     exception_status: str | int,
     original_exception: Exception,
     requested_model_group: str | None = None,
+    counter_id: CooldownId | None = None,
 ) -> bool:
     """
     Helper that decides if a deployment should be put in cooldown
@@ -371,9 +391,11 @@ def _should_cooldown_deployment(
         - got 401 Auth error, 404 NotFounder - checked by litellm._should_retry()
 
 
-
     - v1 logic (Legacy): if allowed fails or allowed fail policy set, coolsdown if num fails in this minute > allowed fails
+
+    The fail and success counts are `counter_id`'s, one model's at a wildcard deployment, when given.
     """
+    outcome_id: Final = counter_id or deployment
     model_group: Final = litellm_router_instance.get_model_group(id=deployment)
     is_single_deployment_model_group = False
     if model_group is not None and len(model_group) == 1:
@@ -401,6 +423,7 @@ def _should_cooldown_deployment(
             dep_policy,
             dep_allowed_fails,
             is_single_deployment_model_group,
+            counter_id=outcome_id,
         )
 
     ## BASE CASE - single deployment
@@ -409,10 +432,10 @@ def _should_cooldown_deployment(
         and _is_allowed_fails_set_on_router(litellm_router_instance=litellm_router_instance) is False
     ):
         num_successes_this_minute: Final = get_deployment_successes_for_current_minute(
-            litellm_router_instance=litellm_router_instance, deployment_id=deployment
+            litellm_router_instance=litellm_router_instance, deployment_id=outcome_id
         )
         num_fails_this_minute: Final = get_deployment_failures_for_current_minute(
-            litellm_router_instance=litellm_router_instance, deployment_id=deployment
+            litellm_router_instance=litellm_router_instance, deployment_id=outcome_id
         )
 
         total_requests_this_minute: Final = num_successes_this_minute + num_fails_this_minute
@@ -447,11 +470,71 @@ def _should_cooldown_deployment(
     else:
         return should_cooldown_based_on_allowed_fails_policy(
             litellm_router_instance=litellm_router_instance,
-            deployment=deployment,
+            deployment=outcome_id,
             original_exception=original_exception,
         )
 
     return False
+
+
+def model_cooldown_id(
+    litellm_router_instance: LitellmRouter, deployment_id: str, deployment_model: object
+) -> ModelCooldownId | None:
+    """
+    A wildcard deployment/model pair. Its cooldown key is `model-cooldown:<hex id>:<hex model>`,
+    separate from legacy `deployment:<id>:cooldown` keys for named deployments.
+    """
+    if not isinstance(deployment_model, str) or "*" in deployment_model:
+        return None
+    registered: Final = _registered_deployment(litellm_router_instance, deployment_id)
+    if registered is None:
+        return None
+    registered_params: Final = cast(  # cast-ok: litellm_params is a string-keyed deployment field
+        Mapping[str, object], registered["litellm_params"]
+    )
+    if "*" not in str(registered_params["model"]):
+        return None
+    return ModelCooldownId(deployment_id, deployment_model)
+
+
+def outcome_counter_id(
+    litellm_router_instance: LitellmRouter, deployment_id: str, deployment_model: object
+) -> CooldownId:
+    return model_cooldown_id(litellm_router_instance, deployment_id, deployment_model) or deployment_id
+
+
+def served_model_of_attempt(model_info: Mapping[str, object] | None) -> str | None:
+    """Read the router's per-attempt model stamp from the litellm-authored `model_info`, never a
+    caller-writable metadata bucket, so a caller cannot name the model a wildcard deployment cools."""
+    model: Final = model_info.get("_router_cooldown_model") if model_info is not None else None
+    return model if isinstance(model, str) else None
+
+
+def _model_cooldown_owner(
+    litellm_router_instance: LitellmRouter, deployment: Mapping[str, object]
+) -> tuple[ModelCooldownId, str] | None:
+    model_info: Final = deployment.get("model_info")
+    litellm_params: Final = deployment.get("litellm_params")
+    if not isinstance(model_info, Mapping) or not isinstance(litellm_params, Mapping):
+        return None
+    deployment_id: Final = cast(  # cast-ok: model_info narrowed to Mapping above
+        Mapping[str, object], model_info
+    ).get("id")
+    if not isinstance(deployment_id, str):
+        return None
+    cooldown_id: Final = model_cooldown_id(
+        litellm_router_instance,
+        deployment_id,
+        cast(Mapping[str, object], litellm_params).get("model"),  # cast-ok: litellm_params narrowed to Mapping above
+    )
+    return None if cooldown_id is None else (cooldown_id, deployment_id)
+
+
+def model_cooldown_owners(
+    litellm_router_instance: LitellmRouter, deployments: Iterable[Mapping[str, object]]
+) -> Mapping[ModelCooldownId, str]:
+    owners: Final = (_model_cooldown_owner(litellm_router_instance, deployment) for deployment in deployments)
+    return MappingProxyType(dict(owner for owner in owners if owner is not None))
 
 
 def set_cooldown_deployments(
@@ -461,6 +544,7 @@ def set_cooldown_deployments(
     deployment: str | None = None,
     time_to_cooldown: float | None = None,
     requested_model_group: str | None = None,
+    deployment_model: str | None = None,
 ) -> bool:
     """
     Add a model to the list of models being cooled down for that minute, if it exceeds the allowed fails / minute
@@ -473,14 +557,17 @@ def set_cooldown_deployments(
     - True if the deployment should be put in cooldown
     - False if the deployment should not be put in cooldown
     """
+    model_cooldown: Final = (
+        None if deployment is None else model_cooldown_id(litellm_router_instance, deployment, deployment_model)
+    )
     if isinstance(original_exception, BaseException):
         setattr(original_exception, "_litellm_router_failure_reported", True)  # noqa: B010  # deduplicate pre-call cooldowns
         # One cooldown evaluation per (owning Router, cooled identity), to avoid double-incrementing the
-        # allowed-fails counter and double-cooling. deployment is the deployment id on this side; a
-        # model-scoped consumer (wildcard) passes its model id as a distinct identity and so evaluates its
-        # own bucket once, in the same set rather than a second dedup layer. The pre-call path counts the
-        # failure before this evaluation, so a pre-count evaluation never declines on a stale count here.
-        cooldown_key: Final = (getattr(litellm_router_instance, "_owner_token", None), deployment)
+        # allowed-fails counter and double-cooling. The cooled identity is the deployment id, or a wildcard
+        # failure's model-scoped id, so one model of a wildcard evaluates its own bucket once in the same set
+        # rather than a second dedup layer. The pre-call path counts the failure before this evaluation, so a
+        # pre-count evaluation never declines on a stale count here.
+        cooldown_key: Final = (getattr(litellm_router_instance, "_owner_token", None), model_cooldown or deployment)
         evaluated: Final = getattr(original_exception, "_litellm_router_cooldown_evaluated_by", frozenset())
         if cooldown_key in evaluated and getattr(original_exception, "_litellm_router_failure_counted_by", None):
             return False
@@ -496,6 +583,7 @@ def set_cooldown_deployments(
             exception_status=exception_status,
             original_exception=original_exception,
             time_to_cooldown=time_to_cooldown,
+            model_scoped=model_cooldown is not None,
         )
         is False
         or deployment is None
@@ -512,9 +600,10 @@ def set_cooldown_deployments(
         exception_status=exception_status,
         original_exception=original_exception,
         requested_model_group=requested_model_group,
+        counter_id=model_cooldown,
     ):
         litellm_router_instance.cooldown_cache.add_deployment_to_cooldown(
-            model_id=deployment,
+            model_id=model_cooldown or deployment,
             original_exception=original_exception,
             exception_status=exception_status_int,
             cooldown_time=time_to_cooldown,
@@ -527,6 +616,7 @@ def set_cooldown_deployments(
                 deployment_id=deployment,
                 exception_status=exception_status,
                 cooldown_time=time_to_cooldown,
+                deployment_down=model_cooldown is None,
             )
         )
         return True
@@ -536,16 +626,28 @@ def set_cooldown_deployments(
 _set_cooldown_deployments = set_cooldown_deployments
 
 
+def cooling_deployment_ids(
+    owners: Mapping[ModelCooldownId, str], active_cooldowns: Iterable[tuple[CooldownId, CooldownCacheValue]]
+) -> list[str]:
+    return list(
+        dict.fromkeys(
+            owners[cooldown_id] if isinstance(cooldown_id, ModelCooldownId) else cooldown_id
+            for cooldown_id, _ in active_cooldowns
+        )
+    )
+
+
 async def async_get_cooldown_deployments(
     litellm_router_instance: LitellmRouter,
     parent_otel_span: Span | None,
+    deployments: Iterable[Mapping[str, object]] = (),
 ) -> list[str]:
     """
     Async implementation of 'get_cooldown_deployments'
     """
-    model_ids: Final = litellm_router_instance.get_model_ids()
+    owners: Final = model_cooldown_owners(litellm_router_instance, deployments)
     cooldown_models: Final = await litellm_router_instance.cooldown_cache.async_get_active_cooldowns(
-        model_ids=model_ids,
+        model_ids=[*litellm_router_instance.get_model_ids(), *owners],
         parent_otel_span=parent_otel_span,
     )
 
@@ -556,7 +658,7 @@ async def async_get_cooldown_deployments(
         and len(cooldown_models) > 0
         and isinstance(cooldown_models[0], tuple)
     ):
-        cached_value_deployment_ids = [cv[0] for cv in cooldown_models]
+        cached_value_deployment_ids = cooling_deployment_ids(owners, cooldown_models)
 
     verbose_router_logger.debug("retrieve cooldown models: %s", cooldown_models)
     return cached_value_deployment_ids
@@ -568,13 +670,17 @@ _async_get_cooldown_deployments = async_get_cooldown_deployments
 async def async_get_cooldown_deployments_with_debug_info(
     litellm_router_instance: LitellmRouter,
     parent_otel_span: Span | None,
-) -> list[tuple[str, CooldownCacheValue]]:
+    deployments: Iterable[Mapping[str, object]] = (),
+) -> list[tuple[CooldownId, CooldownCacheValue]]:
     """
     Async implementation of 'get_cooldown_deployments'
     """
-    model_ids: Final = litellm_router_instance.get_model_ids()
     cooldown_models: Final = await litellm_router_instance.cooldown_cache.async_get_active_cooldowns(
-        model_ids=model_ids, parent_otel_span=parent_otel_span
+        model_ids=[
+            *litellm_router_instance.get_model_ids(),
+            *model_cooldown_owners(litellm_router_instance, deployments),
+        ],
+        parent_otel_span=parent_otel_span,
     )
 
     verbose_router_logger.debug("retrieve cooldown models: %s", cooldown_models)
@@ -584,19 +690,24 @@ async def async_get_cooldown_deployments_with_debug_info(
 _async_get_cooldown_deployments_with_debug_info = async_get_cooldown_deployments_with_debug_info
 
 
-def get_cooldown_deployments(litellm_router_instance: LitellmRouter, parent_otel_span: Span | None) -> list[str]:
+def get_cooldown_deployments(
+    litellm_router_instance: LitellmRouter,
+    parent_otel_span: Span | None,
+    deployments: Iterable[Mapping[str, object]] = (),
+) -> list[str]:
     """
-    Get the list of models being cooled down for this minute
+    Get the list of models being cooled down for this minute. `deployments`, the candidates of one requested model,
+    adds each wildcard pattern copy that is cooling down for its own model alone.
     """
     # get the current cooldown list for that minute
 
     # ----------------------
     # Return cooldown models
     # ----------------------
-    model_ids: Final = litellm_router_instance.get_model_ids()
+    owners: Final = model_cooldown_owners(litellm_router_instance, deployments)
 
     cooldown_models: Final = litellm_router_instance.cooldown_cache.get_active_cooldowns(
-        model_ids=model_ids, parent_otel_span=parent_otel_span
+        model_ids=[*litellm_router_instance.get_model_ids(), *owners], parent_otel_span=parent_otel_span
     )
 
     cached_value_deployment_ids = []
@@ -606,7 +717,7 @@ def get_cooldown_deployments(litellm_router_instance: LitellmRouter, parent_otel
         and len(cooldown_models) > 0
         and isinstance(cooldown_models[0], tuple)
     ):
-        cached_value_deployment_ids = [cv[0] for cv in cooldown_models]
+        cached_value_deployment_ids = cooling_deployment_ids(owners, cooldown_models)
 
     return cached_value_deployment_ids
 
@@ -614,9 +725,74 @@ def get_cooldown_deployments(litellm_router_instance: LitellmRouter, parent_otel
 _get_cooldown_deployments = get_cooldown_deployments
 
 
+def _deployment_id_of(deployment: Mapping[str, object]) -> str | None:
+    model_info: Final = deployment.get("model_info")
+    if not isinstance(model_info, Mapping):
+        return None
+    deployment_id: Final = cast(  # cast-ok: model_info is a string-keyed deployment field
+        Mapping[str, object], model_info
+    ).get("id")
+    return deployment_id if isinstance(deployment_id, str) else None
+
+
+def _uses_pass_through(deployment: Mapping[str, object]) -> bool:
+    litellm_params: Final = deployment.get("litellm_params")
+    return isinstance(litellm_params, Mapping) and bool(
+        cast(Mapping[str, object], litellm_params).get("use_in_pass_through")  # cast-ok: narrowed to Mapping above
+    )
+
+
+def no_deployment_cooldown_ids(
+    litellm_router_instance: LitellmRouter, candidates: Sequence[Mapping[str, object]]
+) -> tuple[CooldownId, ...]:
+    """Every cooldown a refusal of `candidates` reads: each candidate's own and, at a wildcard copy, the requested
+    model's."""
+    own_ids: Final = (_deployment_id_of(candidate) for candidate in candidates)
+    return (
+        *dict.fromkeys(deployment_id for deployment_id in own_ids if deployment_id),
+        *model_cooldown_owners(litellm_router_instance, candidates),
+    )
+
+
+def no_deployment_refusal(
+    model: str,
+    candidates: Sequence[Mapping[str, object]],
+    active_cooldowns: Sequence[tuple[CooldownId, CooldownCacheValue]],
+    *,
+    pass_through: bool,
+    default_cooldown_time: float,
+    enable_pre_call_checks: bool,
+) -> RouterRateLimitError | litellm.BadRequestError:
+    """
+    The refusal of a request no deployment can serve, the one answer the sync and async routing paths give.
+
+    `candidates` are the deployments the request resolved to before a pause, health or cooldown filter dropped any,
+    and `active_cooldowns` what a read of `no_deployment_cooldown_ids(candidates)` found. A pass-through request
+    answers for its pass-through copies alone, and is a bad request when it has none. The refusal lists the copies
+    that are cooling, says whether all of them are, and waits for the soonest copy that can serve again.
+    """
+    pool: Final = tuple(candidate for candidate in candidates if not pass_through or _uses_pass_through(candidate))
+    if pass_through and not pool:
+        return litellm.BadRequestError(
+            message=f"Model {model} has no deployments configured with use_in_pass_through=True. Please add "
+            "use_in_pass_through: true to the deployment configuration",
+            model=model,
+            llm_provider="",
+        )
+    pool_ids: Final = frozenset(deployment_id for deployment_id in map(_deployment_id_of, pool) if deployment_id)
+    cooling: Final = tuple(entry for entry in active_cooldowns if cooldown_owner(entry[0]) in pool_ids)
+    return RouterRateLimitError(
+        model=model,
+        cooldown_time=soonest_retry(cooling, default_cooldown_time),
+        enable_pre_call_checks=enable_pre_call_checks,
+        cooldown_list=list(dict.fromkeys(cooldown_owner(cooldown_id) for cooldown_id, _ in cooling)),
+        model_ids=tuple(pool_ids),
+    )
+
+
 def should_cooldown_based_on_allowed_fails_policy(
     litellm_router_instance: LitellmRouter,
-    deployment: str,
+    deployment: CooldownId,
     original_exception: Exception,
     allowed_fails_override: int | None = None,
     cooldown_time_override: float | None = None,
@@ -631,9 +807,11 @@ def should_cooldown_based_on_allowed_fails_policy(
     The counter lives in the router's shared ``DualCache`` (Redis when configured), so
     every worker process increments the same key and the threshold applies fleet-wide.
 
-    When *cache_key_suffix* is supplied the fail counter is keyed as
-    ``deployment:{deployment}:allowed_fails:{cache_key_suffix}`` so that different
-    exception types are tracked independently per deployment.
+    The counter key is ``deployment:{deployment}:allowed_fails`` for a deployment id, or
+    ``model-allowed-fails:{encoded}`` for a ``ModelCooldownId`` (one model at a wildcard
+    deployment, with each field encoded as UTF-8 hex), so the two cannot collide. When
+    *cache_key_suffix* is supplied it is appended as ``:{cache_key_suffix}`` so that
+    different exception types are tracked independently.
 
     Returns:
     - True if fails exceed the allowed limit (should cooldown)
@@ -657,7 +835,11 @@ def should_cooldown_based_on_allowed_fails_policy(
         else (litellm_router_instance.cooldown_time or DEFAULT_COOLDOWN_TIME_SECONDS)
     )
 
-    base_key: Final = f"deployment:{deployment}:allowed_fails"
+    base_key: Final = (
+        f"model-allowed-fails:{deployment.encoded()}"
+        if isinstance(deployment, ModelCooldownId)
+        else f"deployment:{deployment}:allowed_fails"
+    )
     cache_key: Final = f"{base_key}:{cache_key_suffix}" if cache_key_suffix else base_key
     updated_fails: Final = _increment_allowed_fails(
         cache=litellm_router_instance.cache, cache_key=cache_key, ttl=cooldown_time
@@ -759,7 +941,16 @@ def failed_attempt_call_details(
     details: Final = dict(logged) if isinstance(logged, Mapping) else {}
     logged_params: Final = details.get("litellm_params")
     deployment: Final = litellm_router_instance.get_model_info(id=deployment_id) or {}
+    registered_model_info: Final = deployment.get("model_info")
     metadata_key: Final = get_metadata_variable_name_from_kwargs(request_kwargs)
+    attempt_metadata: Final = request_kwargs.get(metadata_key)
+    attempt_model_info: Final = attempt_metadata.get("model_info") if isinstance(attempt_metadata, Mapping) else None
+    # The router's served-model stamp for this attempt, so a wildcard attempt cools the one model it served.
+    served_model: Final = (
+        served_model_of_attempt(attempt_model_info)
+        if isinstance(attempt_model_info, Mapping) and attempt_model_info.get("id") == deployment_id
+        else None
+    )
     attempt_start: Final = getattr(exception, "_litellm_attempt_start_time", None)
     return {
         **details,
@@ -771,7 +962,9 @@ def failed_attempt_call_details(
             **(dict(logged_params) if isinstance(logged_params, Mapping) else {}),
             "cooldown_time": (deployment.get("litellm_params") or {}).get("cooldown_time"),
             **{key: request_kwargs[key] for key in ("timeout", "client_side_timeout") if key in request_kwargs},
-            "model_info": deployment.get("model_info"),
+            "model_info": registered_model_info
+            if served_model is None or not isinstance(registered_model_info, Mapping)
+            else {**registered_model_info, "_router_cooldown_model": served_model},
             metadata_key: request_kwargs.get(metadata_key),
         },
     }
