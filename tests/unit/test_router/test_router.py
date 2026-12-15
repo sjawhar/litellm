@@ -16731,6 +16731,25 @@ def test_anthropic_messages_retry_budget_precedence_direct_call():
     assert policy_router._anthropic_messages_retry_budget(reset, committed) == (5, True)
 
 
+def test_anthropic_messages_retry_budget_reads_the_configured_deployment_for_a_client_credential_call():
+    """A client-credential /v1/messages attempt gets a dynamic effective id while the deployment it was
+    picked from keeps its configured id. The retry budget must read the configured deployment's num_retries,
+    not fall back to the router default because the dynamic id is not a registered deployment."""
+    from litellm.router_utils.fallback_event_handlers import ROUTED_DEPLOYMENT_KEY, RoutedDeployment
+
+    router = _anthropic_messages_retry_router(num_retries=3, deployment_params={"num_retries": 7})
+    configured_id = router.get_model_list(model_name="glm")[0]["model_info"]["id"]
+    drop = litellm.APIConnectionError(message="closed", llm_provider="anthropic", model="glm")
+    client_credential = {
+        "model": "glm",
+        "litellm_metadata": {
+            ROUTED_DEPLOYMENT_KEY: RoutedDeployment(configured_id, "dyn-per-request-key"),
+            "model_info": {"id": "dyn-per-request-key"},
+        },
+    }
+    assert router._anthropic_messages_retry_budget(drop, client_credential) == (7, False)
+
+
 def test_anthropic_messages_stream_can_retry_direct_call():
     router = _anthropic_messages_retry_router(num_retries=1)
     policy_router = _anthropic_messages_retry_router(

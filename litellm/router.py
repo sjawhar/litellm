@@ -5892,7 +5892,7 @@ class Router:
         request_num_retries: Final = kwargs.get("num_retries")
         if isinstance(request_num_retries, int):
             return request_num_retries
-        deployment_id: Final = routed_deployment_id(kwargs)
+        deployment_id: Final = routed_configured_deployment_id(kwargs)
         deployment: Final = self.get_deployment(deployment_id) if deployment_id is not None else None
         deployment_num_retries: Final = _deployment_num_retries(deployment)
         if deployment_num_retries is not None:
