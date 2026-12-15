@@ -15,6 +15,7 @@ import litellm
 from litellm import Router
 from litellm.caching.redis_cache import RedisCache
 from litellm.router_strategy.lowest_tpm_rpm_v2 import LowestTPMLoggingHandler_v2
+from litellm.router_utils.cooldown_cache import CooldownCache, ModelCooldownId
 
 _MODEL_GROUP = "claude"
 _MESSAGES = [{"role": "user", "content": "ping"}]
@@ -64,9 +65,7 @@ async def test_usage_based_routing_reads_cooldowns_and_counters_in_one_redis_rou
     redis = _redis_answering({})
     router = _router(redis, "usage-based-routing-v2")
 
-    deployment = await router.async_get_available_deployment(
-        model=_MODEL_GROUP, request_kwargs={}, messages=_MESSAGES
-    )
+    deployment = await router.async_get_available_deployment(model=_MODEL_GROUP, request_kwargs={}, messages=_MESSAGES)
 
     assert deployment["model_info"]["id"] in {"dep-a", "dep-b"}
     assert _redis_key_families(redis) == [
@@ -162,9 +161,7 @@ async def test_batched_read_still_excludes_a_cooled_down_deployment():
     )
     router = _router(redis, "usage-based-routing-v2")
 
-    deployment = await router.async_get_available_deployment(
-        model=_MODEL_GROUP, request_kwargs={}, messages=_MESSAGES
-    )
+    deployment = await router.async_get_available_deployment(model=_MODEL_GROUP, request_kwargs={}, messages=_MESSAGES)
 
     assert deployment["model_info"]["id"] == "dep-a", "dep-b has the lowest tpm but is cooling down"
     assert redis.async_batch_get_cache.await_count == 1
@@ -181,11 +178,44 @@ async def test_batched_read_ignores_an_expired_cooldown():
     )
     router = _router(redis, "usage-based-routing-v2")
 
-    deployment = await router.async_get_available_deployment(
-        model=_MODEL_GROUP, request_kwargs={}, messages=_MESSAGES
-    )
+    deployment = await router.async_get_available_deployment(model=_MODEL_GROUP, request_kwargs={}, messages=_MESSAGES)
 
     assert deployment["model_info"]["id"] == "dep-b"
+
+
+@pytest.mark.asyncio
+async def test_batched_read_excludes_a_wildcard_deployment_only_for_the_model_it_is_cooling_for():
+    redis: Final = _redis_answering(
+        {
+            "dep-a:anthropic/claude-x:tpm": 100,
+            "dep-b:anthropic/claude-x:tpm": 10,
+            "dep-a:anthropic/claude-y:tpm": 100,
+            "dep-b:anthropic/claude-y:tpm": 10,
+            CooldownCache.get_cooldown_cache_key(ModelCooldownId("dep-b", "anthropic/claude-x")): _cooldown(seconds=60),
+        }
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "anthropic/*",
+                "litellm_params": {"model": "anthropic/*", "api_key": "test", "mock_response": "pong"},
+                "model_info": {"id": deployment_id},
+            }
+            for deployment_id in ("dep-a", "dep-b")
+        ],
+        routing_strategy="usage-based-routing-v2",
+    )
+    router.update_redis_cache(cache=redis)
+
+    picks: Final = [
+        await router.async_get_available_deployment(model=model, request_kwargs={}, messages=_MESSAGES)
+        for model in ("anthropic/claude-x", "anthropic/claude-y")
+    ]
+
+    assert [pick["model_info"]["id"] for pick in picks] == ["dep-a", "dep-b"], (
+        "dep-b has the lowest tpm and is cooling down for claude-x alone"
+    )
+    assert redis.async_batch_get_cache.await_count == 2
 
 
 @pytest.mark.asyncio
@@ -213,8 +243,6 @@ async def test_a_failed_batched_read_leaves_simple_shuffle_routing():
     redis.async_batch_get_cache = AsyncMock(side_effect=ConnectionError("redis unavailable"))
     router = _router(redis, "simple-shuffle")
 
-    deployment = await router.async_get_available_deployment(
-        model=_MODEL_GROUP, request_kwargs={}, messages=_MESSAGES
-    )
+    deployment = await router.async_get_available_deployment(model=_MODEL_GROUP, request_kwargs={}, messages=_MESSAGES)
 
     assert deployment["model_info"]["id"] in {"dep-a", "dep-b"}

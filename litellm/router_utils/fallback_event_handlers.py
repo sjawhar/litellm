@@ -23,6 +23,7 @@ from litellm.router_utils.cooldown_handlers import (
     cast_exception_status_to_int,
     is_advisor_orchestration_failure,
     is_caller_timeout_408,
+    outcome_counter_id,
     set_cooldown_deployments,
 )
 from litellm.router_utils.router_callbacks.track_deployment_metrics import (
@@ -137,9 +138,10 @@ def _trigger_cooldown_for_failed_deployment(
             )
         )
 
+        served_model: Final = getattr(exception, "failed_deployment_model", None)
         increment_deployment_failures_for_current_minute(
             litellm_router_instance=litellm_router,
-            deployment_id=deployment_id,
+            deployment_id=outcome_counter_id(litellm_router, deployment_id, served_model),
         )
         set_cooldown_deployments(
             litellm_router_instance=litellm_router,
@@ -147,6 +149,7 @@ def _trigger_cooldown_for_failed_deployment(
             original_exception=exception,
             deployment=deployment_id,
             time_to_cooldown=time_to_cooldown,
+            deployment_model=served_model,
         )
 
         verbose_router_logger.debug("Triggered cooldown for fallback deployment %s", deployment_id)

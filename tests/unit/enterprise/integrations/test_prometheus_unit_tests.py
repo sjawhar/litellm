@@ -146,9 +146,7 @@ async def test_prometheus_metric_tracking():
     # Setup provider budget limiting
     provider_budget = RouterBudgetLimiting(
         dual_cache=DualCache(),
-        provider_budget_config={
-            "openai": BudgetConfig(budget_duration="1d", max_budget=100)
-        },
+        provider_budget_config={"openai": BudgetConfig(budget_duration="1d", max_budget=100)},
     )
 
     litellm._async_success_callback = [mock_prometheus]
@@ -210,9 +208,7 @@ class CustomPrometheusLogger(PrometheusLogger):
         api_base: str,
         api_provider: str,
     ):
-        self.deployment_complete_outages.append(
-            [litellm_model_name, model_id, api_base, api_provider]
-        )
+        self.deployment_complete_outages.append([litellm_model_name, model_id, api_base, api_provider])
 
     def increment_deployment_cooled_down(
         self,
@@ -222,9 +218,7 @@ class CustomPrometheusLogger(PrometheusLogger):
         api_provider: str,
         exception_status: str,
     ):
-        self.deployment_cooled_downs.append(
-            [litellm_model_name, model_id, api_base, api_provider, exception_status]
-        )
+        self.deployment_cooled_downs.append([litellm_model_name, model_id, api_base, api_provider, exception_status])
 
 
 @pytest.mark.asyncio
@@ -292,6 +286,44 @@ async def test_router_cooldown_event_callback():
         "openai",
         "429",
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("configured_model", "outages"), (("anthropic/claude-a", 1), ("anthropic/*", 0)))
+async def test_a_cooldown_marks_the_deployment_down_unless_it_covers_one_model_of_a_wildcard(
+    configured_model: str, outages: int
+):
+    from litellm.router_utils.cooldown_handlers import set_cooldown_deployments
+
+    for collector in list(REGISTRY._collector_to_names.keys()):
+        REGISTRY.unregister(collector)
+    router = Router(
+        model_list=[
+            {
+                "model_name": configured_model,
+                "litellm_params": {"model": configured_model, "api_key": "fake"},
+                "model_info": {"id": deployment_id},
+            }
+            for deployment_id in ("dep-1", "dep-2")
+        ]
+    )
+    prometheus_logger = CustomPrometheusLogger()
+
+    with patch.object(litellm, "callbacks", [prometheus_logger]):
+        set_cooldown_deployments(
+            litellm_router_instance=router,
+            original_exception=litellm.RateLimitError(message="limit", llm_provider="anthropic", model="claude-a"),
+            exception_status=429,
+            deployment="dep-1",
+            time_to_cooldown=60,
+            deployment_model="anthropic/claude-a",
+        )
+        await asyncio.sleep(0.5)
+
+    assert (len(prometheus_logger.deployment_complete_outages), len(prometheus_logger.deployment_cooled_downs)) == (
+        outages,
+        1,
+    )
 
 
 @pytest.mark.asyncio

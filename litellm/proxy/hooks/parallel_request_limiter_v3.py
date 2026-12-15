@@ -24,6 +24,7 @@ from typing import (
     Protocol,
     TypeAlias,
     TypedDict,
+    cast,
 )
 
 from fastapi import HTTPException
@@ -3351,6 +3352,7 @@ class _PROXY_MaxParallelRequestsHandler_v3(CustomLogger):
         Returns True if any deployment has failures in the current minute.
         """
         from litellm.proxy.proxy_server import llm_router
+        from litellm.router_utils.cooldown_handlers import outcome_counter_id
         from litellm.router_utils.router_callbacks.track_deployment_metrics import (
             get_deployment_failures_for_current_minute,
         )
@@ -3366,14 +3368,26 @@ class _PROXY_MaxParallelRequestsHandler_v3(CustomLogger):
 
             # Check each deployment's failure count
             for deployment in model_list:
-                deployment_id = deployment.get("model_info", {}).get("id")
-                if not deployment_id:
+                entry = cast(Mapping[str, object], deployment)  # cast-ok: a deployment entry is string-keyed
+                model_info = entry.get("model_info")
+                if not isinstance(model_info, Mapping):
                     continue
+                deployment_id = cast(  # cast-ok: a deployment's model_info is string-keyed
+                    Mapping[str, object], model_info
+                ).get("id")
+                if not isinstance(deployment_id, str) or not deployment_id:
+                    continue
+                params = entry.get("litellm_params")
+                deployment_model = (
+                    cast(Mapping[str, object], params).get("model")  # cast-ok: litellm_params narrowed to Mapping above
+                    if isinstance(params, Mapping)
+                    else None
+                )
 
                 # Use router's existing failure tracking
                 failure_count = get_deployment_failures_for_current_minute(
                     litellm_router_instance=llm_router,
-                    deployment_id=deployment_id,
+                    deployment_id=outcome_counter_id(llm_router, deployment_id, deployment_model),
                 )
 
                 if failure_count > DYNAMIC_RATE_LIMIT_ERROR_THRESHOLD_PER_MINUTE:
