@@ -955,6 +955,11 @@ _PRE_CALL_ATTEMPT: Final["contextvars.ContextVar[object | None]"] = contextvars.
     "litellm_router_pre_call_attempt", default=None
 )
 
+# The model group the request named for the pre-call check attempt in progress, so a nested check inherits it.
+_PRE_CALL_REQUESTED_GROUP: Final["contextvars.ContextVar[str | None]"] = contextvars.ContextVar(
+    "litellm_router_pre_call_requested_group", default=None
+)
+
 
 # Routers that are still in use, so a price data reload can rebuild the cost-map
 # entries their deployments own. Weak so a router nothing references any more, such
@@ -4129,6 +4134,7 @@ class Router:
                     deployment=deployment,
                     logging_obj=logging_obj,
                     parent_otel_span=parent_otel_span,
+                    requested_model_group=model,
                 )
                 response = await litellm.acompletion(**compacted_input)
 
@@ -5050,7 +5056,9 @@ class Router:
             )
 
             self.total_calls[model_name] += 1
-            async with self._deployment_slot(deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span):
+            async with self._deployment_slot(
+                deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span, requested_model_group=model
+            ):
                 response = await litellm.aimage_generation(
                     **{
                         **data,
@@ -5135,7 +5143,9 @@ class Router:
             )
 
             self.total_calls[model_name] += 1
-            async with self._deployment_slot(deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span):
+            async with self._deployment_slot(
+                deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span, requested_model_group=model
+            ):
                 response = await litellm.atranscription(
                     **{
                         **data,
@@ -5230,7 +5240,9 @@ class Router:
             )
 
             self.total_calls[model_name] += 1
-            async with self._deployment_slot(deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span):
+            async with self._deployment_slot(
+                deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span, requested_model_group=model
+            ):
                 response = await litellm.aspeech(
                     **{
                         **data,
@@ -5408,7 +5420,9 @@ class Router:
             )
             self.total_calls[model_name] += 1
 
-            async with self._deployment_slot(deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span):
+            async with self._deployment_slot(
+                deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span, requested_model_group=model
+            ):
                 response = await litellm.atext_completion(
                     **{
                         **data,
@@ -5481,7 +5495,9 @@ class Router:
             )
             self.total_calls[model_name] += 1
 
-            async with self._deployment_slot(deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span):
+            async with self._deployment_slot(
+                deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span, requested_model_group=model
+            ):
                 response = await litellm.aadapter_completion(
                     **{
                         **data,
@@ -5746,7 +5762,9 @@ class Router:
                 response_kwargs,
                 surface_for_call(getattr(original_generic_function, "__name__", "")),
             )
-            async with self._deployment_slot(deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span):
+            async with self._deployment_slot(
+                deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span, requested_model_group=model
+            ):
                 response = await original_generic_function(**compacted_input)
 
             if self._should_raise_anthropic_refusal_error(
@@ -6669,7 +6687,9 @@ class Router:
             )
 
             self.total_calls[model_name] += 1
-            async with self._deployment_slot(deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span):
+            async with self._deployment_slot(
+                deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span, requested_model_group=model
+            ):
                 response = await litellm.aembedding(
                     **{
                         **data,
@@ -6790,7 +6810,10 @@ class Router:
                 ):  # TODO: Remove this once we have a better way to handle GCS bucket name:  Problem is that we need to pass the gcs_bucket_name to the router for the create_file call but it doesn't show up there
                     kwargs_copy.setdefault("litellm_metadata", {})["gcs_bucket_name"] = data["gcs_bucket_name"]
                 async with self._deployment_slot(
-                    deployment=deployment, kwargs=kwargs_copy, parent_otel_span=parent_otel_span
+                    deployment=deployment,
+                    kwargs=kwargs_copy,
+                    parent_otel_span=parent_otel_span,
+                    requested_model_group=model,
                 ):
                     response = await litellm.acreate_file(
                         **{
@@ -6892,7 +6915,9 @@ class Router:
             )
             custom_llm_provider = custom_llm_provider or inferred_custom_llm_provider
 
-            async with self._deployment_slot(deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span):
+            async with self._deployment_slot(
+                deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span, requested_model_group=model
+            ):
                 response = await avector_store_create_sdk(
                     **{
                         **data,
@@ -6988,7 +7013,9 @@ class Router:
             )
             custom_llm_provider = custom_llm_provider or inferred_custom_llm_provider
 
-            async with self._deployment_slot(deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span):
+            async with self._deployment_slot(
+                deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span, requested_model_group=model
+            ):
                 response = await litellm.acreate_batch(
                     **{
                         **data,
@@ -7195,7 +7222,9 @@ class Router:
             )
             custom_llm_provider = custom_llm_provider or inferred_custom_llm_provider
 
-            async with self._deployment_slot(deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span):
+            async with self._deployment_slot(
+                deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span, requested_model_group=model
+            ):
                 response = await litellm.acancel_batch(
                     **{
                         **data,
@@ -9579,6 +9608,7 @@ class Router:
         deployment: dict,
         parent_otel_span: Span | None,
         logging_obj: LiteLLMLogging | None = None,
+        requested_model_group: str | None = None,
     ):
         """
         For usage-based-routing-v2, enables running rpm checks before the call is made, inside the semaphore.
@@ -9596,13 +9626,15 @@ class Router:
         enclosing_attempt: Final = _PRE_CALL_ATTEMPT.get()
         attempt: Final = enclosing_attempt if enclosing_attempt is not None else object()
         bound: Final = _PRE_CALL_ATTEMPT.set(attempt)
+        group: Final = requested_model_group if requested_model_group is not None else _PRE_CALL_REQUESTED_GROUP.get()
+        bound_group: Final = _PRE_CALL_REQUESTED_GROUP.set(group)
         try:
             for _callback in litellm.callbacks:
                 if isinstance(_callback, CustomLogger):
                     try:
                         await _callback.async_pre_call_check(deployment, parent_otel_span)
                     except litellm.RateLimitError as e:
-                        self._count_pre_call_rate_limit(e, deployment["model_info"]["id"], attempt)
+                        self._count_pre_call_rate_limit(e, deployment["model_info"]["id"], attempt, group)
                         ## LOG FAILURE EVENT
                         if logging_obj is not None:
                             asyncio.create_task(
@@ -9625,10 +9657,15 @@ class Router:
                             )
                         raise e
         finally:
+            _PRE_CALL_REQUESTED_GROUP.reset(bound_group)
             _PRE_CALL_ATTEMPT.reset(bound)
 
     def _count_pre_call_rate_limit(
-        self, e: litellm.RateLimitError, precall_deployment_id: str, attempt: object
+        self,
+        e: litellm.RateLimitError,
+        precall_deployment_id: str,
+        attempt: object,
+        requested_model_group: str | None,
     ) -> None:
         if getattr(e, "_litellm_router_pre_call_attempt", None) is not attempt:
             # A hook can raise one exception object on separate attempts, and that object never passes through the
@@ -9656,6 +9693,7 @@ class Router:
             original_exception=e,
             deployment=precall_deployment_id,
             time_to_cooldown=self.cooldown_time,
+            requested_model_group=requested_model_group,
         )
         # Counted and cooled above. Marked reported so the global dispatch's cooldown callback, which runs on the
         # logging thread pool without the owner ContextVar and reads the caller's top-level model_info, skips it.
@@ -9663,7 +9701,11 @@ class Router:
 
     @contextlib.asynccontextmanager
     async def _deployment_slot(
-        self, deployment: dict, kwargs: Mapping[str, object], parent_otel_span: Span | None
+        self,
+        deployment: dict,
+        kwargs: Mapping[str, object],
+        parent_otel_span: Span | None,
+        requested_model_group: str | None = None,
     ) -> AsyncGenerator[None, None]:
         """Holds the deployment's max_parallel_requests slot, if it has one, around the provider call. Routing
         strategy pre-call checks run inside the slot so their rpm accounting stays concurrency-safe."""
@@ -9675,7 +9717,11 @@ class Router:
         async with contextlib.AsyncExitStack() as slot:
             if isinstance(max_parallel_requests_limit, MaxParallelRequestsLimit):
                 slot.enter_context(max_parallel_requests_limit)
-            await self.async_routing_strategy_pre_call_checks(deployment=deployment, parent_otel_span=parent_otel_span)
+            await self.async_routing_strategy_pre_call_checks(
+                deployment=deployment,
+                parent_otel_span=parent_otel_span,
+                requested_model_group=requested_model_group,
+            )
             yield
 
     async def async_callback_filter_deployments(
