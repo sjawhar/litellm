@@ -58,6 +58,8 @@ def _trigger_cooldown_for_failed_deployment(
     fallback deployment is evaluated for cooldown regardless.
     """
     try:
+        if getattr(exception, "_litellm_router_failure_reported", False):
+            return
         if is_advisor_orchestration_failure(exception):
             verbose_router_logger.debug(
                 "Not triggering cooldown for fallback deployment: failure originated "

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import copy
 import json
 import time
@@ -25,7 +26,12 @@ from litellm.constants import (
 )
 from litellm.exceptions import MidStreamFallbackError, RateLimitError
 from litellm.litellm_core_utils.asyncify import run_async_function
-from litellm.litellm_core_utils.core_helpers import process_response_headers
+from litellm.litellm_core_utils.core_helpers import (
+    RouterStreamFailureContext,
+    active_router_stream_failure_context,
+    process_response_headers,
+    report_router_stream_failure,
+)
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.llm_response_utils.get_api_base import get_api_base
 from litellm.litellm_core_utils.llm_response_utils.response_metadata import (
@@ -905,12 +911,17 @@ class BaseResponsesAPIStreamingIterator:
 
         traceback_exception: Final = traceback.format_exc()
         end_time: Final = datetime.now()
+        # The routed stream's failure context as it stands now, while this stream is being read: the logging
+        # task below runs later, after the Router may have closed the stream.
+        router_stream_context: Final = active_router_stream_failure_context()
         running_loop: Final = _running_loop()
         if running_loop is not None:
             self._record_pending_logging_task(
                 _spawn_logging_task(
                     running_loop,
-                    self._run_failure_handlers_in_order(exception, traceback_exception, end_time),
+                    self._run_failure_handlers_in_order(
+                        exception, traceback_exception, end_time, router_stream_context
+                    ),
                     task_name="Responses stream failure logging",
                 )
             )
@@ -928,9 +939,18 @@ class BaseResponsesAPIStreamingIterator:
         self._submit_sync_failure_handler(exception, traceback_exception, end_time)
 
     async def _run_failure_handlers_in_order(
-        self, exception: Exception, traceback_exception: str, end_time: datetime
+        self,
+        exception: Exception,
+        traceback_exception: str,
+        end_time: datetime,
+        router_stream_context: RouterStreamFailureContext | None = None,
     ) -> None:
         try:
+            if router_stream_context is not None:
+                # The Router that opened this stream counts this attempt's failure itself, so it is counted even
+                # when the request's shared logger already ran its one failure dispatch; a reported failure is
+                # marked so the dispatch below does not count it again.
+                await report_router_stream_failure(exception, context=router_stream_context)
             await self.logging_obj.async_failure_handler(
                 exception=exception,
                 traceback_exception=traceback_exception,
@@ -942,7 +962,11 @@ class BaseResponsesAPIStreamingIterator:
 
     def _submit_sync_failure_handler(self, exception: Exception, traceback_exception: str, end_time: datetime) -> None:
         try:
+            # Run in the current context so the owning Router's token reaches the cooldown callback instead of
+            # an empty context on the thread-pool worker, which would count the failure against every Router.
+            failure_context: Final = contextvars.copy_context()
             executor.submit(
+                failure_context.run,
                 self.logging_obj.failure_handler,
                 exception,
                 traceback_exception,

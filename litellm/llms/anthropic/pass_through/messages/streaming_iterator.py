@@ -368,8 +368,10 @@ class AnthropicMessagesStreamingResponse:
         completion_stream: AsyncIterator[bytes],
         hidden_params: AnthropicMessagesStreamHiddenParams,
         transport: SupportsAclose | None = None,
+        litellm_logging_obj: LiteLLMLoggingObj | None = None,
     ) -> None:
         self.completion_stream = completion_stream
+        self.litellm_logging_obj = litellm_logging_obj
         self._hidden_params = hidden_params
         self._transport = transport
         self._started = False

@@ -2112,6 +2112,24 @@ def client(original_function):
                 result = await original_function(*args, **call_kwargs)
             except Exception as deployment_error:
                 _deployment_call_end_time = datetime.datetime.now()  # noqa: DTZ005  # matches the naive datetimes this whole function already times start_time/end_time with
+                if getattr(deployment_error, "_litellm_router_failure_reported", False):
+                    for name in (
+                        "failed_deployment_id",
+                        "retry_skip_deployment_id",
+                        "failed_deployment_model",
+                        "_litellm_router_owner_token",
+                        "_litellm_router_failure_counted_by",
+                        "_litellm_router_cooldown_evaluated_by",
+                    ):
+                        if hasattr(deployment_error, name):
+                            delattr(deployment_error, name)
+                setattr(deployment_error, "_litellm_router_failure_reported", False)  # noqa: B010  # a reused exception is a new attempt
+                setattr(  # noqa: B010  # capture this attempt before failure hooks
+                    deployment_error,
+                    "_litellm_attempt_start_time",
+                    logging_obj.model_call_details.get("api_call_start_time") or start_time,
+                )
+                setattr(deployment_error, "_litellm_attempt_end_time", _deployment_call_end_time)  # noqa: B010  # preserve provider duration
                 try:
                     await async_post_call_failure_deployment_hook(
                         request_data=call_kwargs,
@@ -3284,6 +3302,8 @@ def _get_builtin_model_info_for_registration(model: str, custom_llm_provider: st
 
 
 _runtime_registered_model_cost: Final[dict[str, dict[str, object]]] = {}  # mutable-ok: replayed on reload
+
+
 class _RegisteredPricingFields:
     """Explicitly registered rates per cost-map key, tied to the ``litellm.model_cost`` object they were
     registered on so a replaced catalog starts without them, as the entries they describe do."""

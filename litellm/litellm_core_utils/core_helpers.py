@@ -1,9 +1,12 @@
 # What is this?
 ## Helper utilities
+import contextvars
 import copy
+import datetime
 import logging
 import re
-from collections.abc import Collection, Iterable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast, runtime_checkable
 
@@ -367,6 +370,65 @@ def proxy_stamped_used_client_oauth_token(metadata: object, litellm_params: Mapp
     if isinstance(litellm_metadata, Mapping) and "used_client_oauth_token" in litellm_metadata:
         return litellm_metadata["used_client_oauth_token"]
     return metadata.get("used_client_oauth_token") if isinstance(metadata, Mapping) else None
+
+
+@dataclass(slots=True)
+class RouterStreamFailureContext:
+    """One routed stream's failure state. The Router that opened the stream builds it; a reporter inside the stream's
+    reads hands the stream's own failure to ``report`` once, unless the stream has ``committed`` past the point where
+    the Router counts its failures or is no longer ``active``."""
+
+    started: datetime.datetime
+    report: Callable[[Exception, bytes | None], Awaitable[bool]] | None = None
+    committed: Callable[[Sequence[bytes]], bool] | None = None
+    active: bool = True
+    reported: bool = False
+    ended: datetime.datetime | None = None
+
+
+# The attempt-scoped failure context of the routed stream whose read is running. The Router binds it to each read
+# of the stream it wraps -- set just before the source's next item is awaited, reset just after -- so a reporter
+# inside that read, or a task spawned from it (which copies the context), sees this stream's context and no other's.
+# A shared request Logging object can carry several streams at once; binding to the read instead of the logger keeps
+# one stream from reporting through another's context, and a stream that is not being read exposes none.
+ROUTER_STREAM_FAILURE_CONTEXT: Final[contextvars.ContextVar[RouterStreamFailureContext | None]] = (
+    contextvars.ContextVar("litellm_router_stream_failure_context", default=None)
+)
+
+
+def active_router_stream_failure_context() -> RouterStreamFailureContext | None:
+    """The failure context of the routed stream being read here, if that stream still wants its failures."""
+    context: Final = ROUTER_STREAM_FAILURE_CONTEXT.get()
+    return context if context is not None and context.active else None
+
+
+async def report_router_stream_failure(
+    exception: Exception,
+    raw_chunks: Sequence[bytes] | None = None,
+    frame: bytes | None = None,
+    context: RouterStreamFailureContext | None = None,
+) -> bool:
+    """Hand a routed stream's own failure to the Router that opened it, once.
+
+    ``context`` is the stream's failure context as captured when the failure happened, for a reporter that runs
+    later in a spawned task; by default it is the context of the stream being read here.
+    """
+    stream_context: Final = context if context is not None else active_router_stream_failure_context()
+    if stream_context is None or stream_context.report is None:
+        return False
+    if raw_chunks is not None and stream_context.committed is not None and stream_context.committed(raw_chunks):
+        return False
+    if stream_context.ended is None:
+        stream_context.ended = datetime.datetime.now()  # noqa: DTZ005  # matches logging timestamps
+    try:
+        reported: Final = await stream_context.report(exception, frame)
+    except Exception as report_error:  # noqa: BLE001  # stream logging must preserve the provider failure
+        verbose_logger.exception("Could not report routed stream failure: %s", report_error)
+        return False
+    if reported:
+        setattr(exception, "_litellm_router_stream_failure", True)  # noqa: B010  # the router already reported this failure
+        setattr(exception, "_litellm_attempt_end_time", stream_context.ended)  # noqa: B010  # freeze the provider failure time
+    return reported
 
 
 def get_litellm_metadata_from_kwargs(kwargs: dict):
