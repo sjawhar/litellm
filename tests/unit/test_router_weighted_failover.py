@@ -352,7 +352,7 @@ async def test_maybe_run_weighted_failover_persists_excluded_ids_to_kwargs(monke
     )
     # The dict inside kwargs must reflect the write — proves `meta` was the
     # same object as kwargs["metadata"] (no disconnected copy).
-    assert kwargs["metadata"].get("_failover_excluded_ids") == ["A"]
+    assert kwargs["metadata"].get("_failover_excluded_ids") == ("A",)
 
 
 # ---------------------------------------------------------------------------

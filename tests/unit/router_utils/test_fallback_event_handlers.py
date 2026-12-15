@@ -18,8 +18,10 @@ from litellm.router_utils.cooldown_handlers import mark_advisor_orchestration_fa
 from litellm.router_utils.fallback_event_handlers import (
     MID_STREAM_FALLBACK_CONTROLS_KEY,
     PRE_ROUTING_SELECTED_MODEL_KEY,
+    ROUTED_DEPLOYMENT_KEY,
     AttemptedFallbackTargets,
     MidStreamFallbackControls,
+    RoutedDeployment,
     _trigger_cooldown_for_failed_deployment,
     attempted_retries_for_request,
     carry_over_routed_deployment,
@@ -34,6 +36,8 @@ from litellm.router_utils.fallback_event_handlers import (
     mid_stream_retry_kwargs,
     record_pre_routing_selection,
     record_retry_attempt,
+    record_routed_deployment,
+    routed_configured_deployment_id,
     routed_deployment_id,
     run_async_fallback,
 )
@@ -1571,15 +1575,83 @@ def test_committed_retry_budget_for_request_is_the_budget_a_retry_stamped(kwargs
     assert committed_retry_budget_for_request(kwargs) == expected
 
 
-def test_carry_over_routed_deployment_copies_model_info_into_the_snapshot():
-    live_kwargs = {"litellm_metadata": {"model_info": {"id": "dep-1"}, "deployment": "anthropic/glm-a"}}
+def test_carry_over_routed_deployment_copies_the_pick_into_the_snapshot():
+    live_kwargs = {"litellm_metadata": {"model_info": {"id": "dyn-1"}, "deployment": "anthropic/glm-a"}}
+    record_routed_deployment(live_kwargs, "litellm_metadata", "dep-1", "dyn-1")
     snapshot = {"litellm_metadata": {"model_group": "glm"}}
 
     carry_over_routed_deployment(live_kwargs=live_kwargs, snapshot=snapshot)
 
-    assert snapshot["litellm_metadata"] == {"model_group": "glm", "model_info": {"id": "dep-1"}}
+    assert snapshot["litellm_metadata"]["model_info"] == {"id": "dyn-1"}
     assert snapshot["litellm_metadata"]["model_info"] is not live_kwargs["litellm_metadata"]["model_info"]
-    assert routed_deployment_id(snapshot) == "dep-1"
+    assert (routed_configured_deployment_id(snapshot), routed_deployment_id(snapshot)) == ("dep-1", "dyn-1")
+
+
+def test_carry_over_routed_deployment_clears_a_stale_pick_when_the_attempt_picked_none():
+    snapshot = {
+        "litellm_metadata": {ROUTED_DEPLOYMENT_KEY: RoutedDeployment("dep-1", "dep-1"), "model_info": {"id": "dep-1"}}
+    }
+
+    carry_over_routed_deployment(live_kwargs={"litellm_metadata": {}}, snapshot=snapshot)
+
+    assert routed_deployment_id(snapshot) is None
+    assert routed_configured_deployment_id(snapshot) is None
+    assert "model_info" not in snapshot["litellm_metadata"]
+
+
+def test_carry_over_routed_deployment_keeps_the_pick_when_the_snapshot_shares_the_live_bucket():
+    """safe_memory_mode skips the bucket copy, so the snapshot and the live kwargs hold the same bucket."""
+    live_kwargs = {"litellm_metadata": {"model_info": {"id": "dyn-1"}}}
+    record_routed_deployment(live_kwargs, "litellm_metadata", "dep-1", "dyn-1")
+
+    carry_over_routed_deployment(live_kwargs=live_kwargs, snapshot=live_kwargs)
+
+    assert (routed_configured_deployment_id(live_kwargs), routed_deployment_id(live_kwargs)) == ("dep-1", "dyn-1")
+    assert live_kwargs["litellm_metadata"]["model_info"] == {"id": "dyn-1"}
+
+
+def test_routed_deployment_ignores_a_pick_inside_a_read_only_mapping():
+    from types import MappingProxyType
+
+    kwargs = {"metadata": MappingProxyType({ROUTED_DEPLOYMENT_KEY: RoutedDeployment("dep-1", "dep-1")})}
+
+    assert routed_deployment_id(kwargs) is None
+    assert routed_configured_deployment_id(kwargs) is None
+
+
+@pytest.mark.parametrize(
+    "caller_value",
+    [{"configured_id": "dep-1", "effective_id": "dep-1"}, ["dep-1", "dep-1"], ("dep-1", "dep-1")],
+)
+def test_routed_deployment_ignores_a_caller_value_at_the_router_key(caller_value):
+    kwargs = {"metadata": {ROUTED_DEPLOYMENT_KEY: caller_value}, "litellm_metadata": {"model_info": {"id": "dep-1"}}}
+
+    assert routed_deployment_id(kwargs) is None
+    assert routed_configured_deployment_id(kwargs) is None
+
+
+def test_record_routed_deployment_keeps_a_single_router_stamp_across_buckets():
+    kwargs = {"metadata": {}, "litellm_metadata": {ROUTED_DEPLOYMENT_KEY: RoutedDeployment("old", "old")}}
+
+    record_routed_deployment(kwargs, "metadata", "dep-1", "dyn-1")
+
+    assert ROUTED_DEPLOYMENT_KEY not in kwargs["litellm_metadata"]
+    assert (routed_configured_deployment_id(kwargs), routed_deployment_id(kwargs)) == ("dep-1", "dyn-1")
+
+
+def test_mid_stream_hop_kwargs_keep_the_router_pick_and_exclusions_through_the_bucket_copy():
+    from litellm.router import FailoverExcludedIds, _weighted_failover_tried_ids
+    from litellm.router_utils.fallback_event_handlers import mid_stream_fallback_hop_kwargs
+
+    kwargs = {"model": "glm", "litellm_metadata": {"_failover_excluded_ids": FailoverExcludedIds(("dep-a",))}}
+    record_routed_deployment(kwargs, "litellm_metadata", "dep-b", "dyn-b")
+
+    hop = mid_stream_fallback_hop_kwargs(model="glm", original_generic_function=print, controls=None, kwargs=kwargs)
+
+    assert hop["litellm_metadata"] is not kwargs["litellm_metadata"]
+    assert (routed_configured_deployment_id(hop), routed_deployment_id(hop)) == ("dep-b", "dyn-b")
+    assert _weighted_failover_tried_ids(hop) == frozenset({"dep-a"})
+
 
 
 def test_carry_over_routed_deployment_leaves_a_snapshot_without_a_bucket_alone():

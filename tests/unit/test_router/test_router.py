@@ -15097,9 +15097,19 @@ def _anthropic_messages_weighted_pool_router(
     )
 
 
-def _anthropic_messages_attempt_on(deployment_id: str, **metadata: object) -> dict[str, object]:
-    """An attempt's kwargs once carry_over_routed_deployment has recorded the deployment it routed to."""
-    return {"model": "glm", "litellm_metadata": {"model_info": {"id": deployment_id}, **metadata}}
+def _anthropic_messages_attempt_on(
+    deployment_id: str, tried: tuple[str, ...] = (), **metadata: object
+) -> dict[str, object]:
+    """An attempt's kwargs once the router picked ``deployment_id`` and weighted failover excluded ``tried``."""
+    from litellm.router import FailoverExcludedIds
+    from litellm.router_utils.fallback_event_handlers import ROUTED_DEPLOYMENT_KEY, RoutedDeployment
+
+    router_stamps = {
+        ROUTED_DEPLOYMENT_KEY: RoutedDeployment(deployment_id, deployment_id),
+        "model_info": {"id": deployment_id},
+        **({"_failover_excluded_ids": FailoverExcludedIds(tried)} if tried else {}),
+    }
+    return {"model": "glm", "litellm_metadata": {**router_stamps, **metadata}}
 
 
 @pytest.mark.asyncio
@@ -15124,7 +15134,7 @@ def _anthropic_messages_attempt_on(deployment_id: str, **metadata: object) -> di
         pytest.param(
             _ANTHROPIC_MESSAGES_WEIGHTED_POOL,
             (),
-            _anthropic_messages_attempt_on("dep-a", _failover_excluded_ids=["dep-b"]),
+            _anthropic_messages_attempt_on("dep-a", tried=("dep-b",)),
             False,
             id="other-deployment-already-tried",
         ),
@@ -15236,6 +15246,385 @@ async def test_anthropic_messages_weighted_failover_passes_the_last_deployments_
 
     assert body == [_anthropic_messages_message_start_chunk(), _anthropic_messages_rate_limit_error_chunk()]
     assert sorted(model for model, _, _ in provider.calls) == ["anthropic/glm-dep-a", "anthropic/glm-dep-b"]
+
+
+def _weighted_failover_selector_input_kwargs(router: Router, exception: Exception) -> dict[str, object]:
+    return {
+        "litellm_router": router,
+        "original_exception": exception,
+        "max_fallbacks": 1,
+        "fallback_depth": 0,
+    }
+
+
+def _picked(router: Router, deployment_id: str, kwargs: dict[str, object]) -> dict[str, object]:
+    """Stamp ``kwargs`` the way a real /v1/messages pick of ``deployment_id`` does."""
+    deployment = next(d for d in router.get_model_list(model_name="glm") if d["model_info"]["id"] == deployment_id)
+    router._update_kwargs_with_deployment(
+        deployment=deployment, kwargs=kwargs, function_name="_ageneric_api_call_with_fallbacks"
+    )
+    return kwargs
+
+
+def _record_weighted_failover_dispatches(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    """Replace run_async_fallback with a recorder of the ids each weighted-failover re-pick excludes."""
+    dispatched: list[list[str]] = []
+
+    async def fake_run_async_fallback(*args, **fallback_kwargs):
+        dispatched.append(sorted(fallback_kwargs["fallback_model_group"][0]["_excluded_deployment_ids"]))
+        return "re-picked"
+
+    monkeypatch.setattr("litellm.router.run_async_fallback", fake_run_async_fallback)
+    return dispatched
+
+
+async def _run_weighted_failover_selector(router: Router, kwargs: dict[str, object], failed_id: str) -> object:
+    exception = Exception("rate limited")
+    exception.failed_deployment_id = failed_id
+    return await router._maybe_run_weighted_failover(
+        exception=exception,
+        original_model_group="glm",
+        all_deployments=router.get_model_list(model_name="glm"),
+        args=(),
+        kwargs=kwargs,
+        input_kwargs=_weighted_failover_selector_input_kwargs(router, exception),
+    )
+
+
+def _client_credential_attempt(router: Router) -> dict[str, object]:
+    """A pick of the group's only deployment for a request carrying its own provider credential."""
+    kwargs: dict[str, object] = {"model": "glm", "api_key": "caller-key", "litellm_metadata": {}}
+    router._update_kwargs_before_fallbacks(model="glm", kwargs=kwargs, metadata_variable_name="litellm_metadata")
+    _picked(router, "dep-a", kwargs)
+    assert kwargs["model_info"]["id"] != "dep-a", "a client credential must give the attempt a dynamic id"
+    return kwargs
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_weighted_failover_excludes_configured_id_for_client_credential():
+    """A client credential gives the attempt a dynamic id while the group's only deployment keeps its
+    configured id. The predicate excludes the configured id, so nothing is left to re-pick."""
+    router = _anthropic_messages_weighted_pool_router(("dep-a",))
+    kwargs = _client_credential_attempt(router)
+    assert await router._anthropic_messages_weighted_failover_can_take_over("glm", kwargs) is False
+
+
+@pytest.mark.asyncio
+async def test_weighted_failover_selector_excludes_configured_id_not_dynamic_credential_id(monkeypatch):
+    """The selector excludes the configured id too, so a client-credential failure on the group's only
+    deployment dispatches no re-pick back onto that deployment."""
+    router = _anthropic_messages_weighted_pool_router(("dep-a",))
+    dispatched = _record_weighted_failover_dispatches(monkeypatch)
+    kwargs = _client_credential_attempt(router)
+    assert await _run_weighted_failover_selector(router, kwargs, kwargs["model_info"]["id"]) is None
+    assert dispatched == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "caller_bucket",
+    [
+        pytest.param({}, id="no-litellm-metadata"),
+        pytest.param({"litellm_metadata": {"source": "caller"}}, id="caller-litellm-metadata"),
+    ],
+)
+async def test_weighted_failover_client_credential_chat_calls_its_only_deployment_once(caller_bucket):
+    """Chat records the pick in `metadata`. A caller-supplied `litellm_metadata` must not hide that pick
+    from weighted failover: the group's only deployment fails once and is not called again."""
+    router = _anthropic_messages_weighted_pool_router(("dep-a",))
+    calls: list[str] = []
+
+    async def rate_limited(**kwargs):
+        calls.append(kwargs["model"])
+        raise litellm.RateLimitError(message="Too many requests", llm_provider="anthropic", model="glm")
+
+    with patch("litellm.acompletion", new=rate_limited), pytest.raises(litellm.RateLimitError):
+        await router.acompletion(
+            model="glm", messages=[{"role": "user", "content": "hi"}], api_key="caller-key", **caller_bucket
+        )
+    assert calls == ["anthropic/glm-dep-a"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stale_pick", ["caller-model-info", "previous-attempt-pick"])
+async def test_anthropic_messages_no_selection_passthrough_snapshot_names_no_deployment(monkeypatch, stale_pick):
+    """With no deployment selected, a pass-through attempt's stream snapshot names no routed deployment,
+    whether the bucket held a caller's model_info or the previous attempt's pick."""
+    from litellm.router_utils.fallback_event_handlers import routed_configured_deployment_id, routed_deployment_id
+
+    router = _anthropic_messages_weighted_pool_router(("dep-a",))
+    kwargs = (
+        {"litellm_metadata": {"model_info": {"id": "dep-a"}}}
+        if stale_pick == "caller-model-info"
+        else _picked(router, "dep-a", {"model": "glm", "litellm_metadata": {}})
+    )
+    snapshots: list[dict[str, object]] = []
+
+    async def capture_stream(response, initial_kwargs):
+        snapshots.append(initial_kwargs)
+        return response
+
+    async def passthrough_provider(**provider_kwargs):
+        return _AnthropicMessagesFakeByteStream([_anthropic_messages_message_start_chunk()])
+
+    monkeypatch.setattr(router, "_aanthropic_messages_streaming_iterator", capture_stream)
+    await router._ageneric_api_call_with_fallbacks_anthropic_messages_attempt(
+        model="no-such-group",
+        original_generic_function=passthrough_provider,
+        stream=True,
+        passthrough_on_no_deployment=True,
+        litellm_metadata=kwargs["litellm_metadata"],
+    )
+    assert routed_deployment_id(snapshots[0]) is None
+    assert routed_configured_deployment_id(snapshots[0]) is None
+    assert "model_info" not in snapshots[0]["litellm_metadata"]
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_read_only_caller_metadata_cannot_name_the_routed_deployment():
+    """The router writes its pick only into dict buckets, so a RoutedDeployment inside a caller's read-only
+    mapping is not router state: the group's only deployment fails once and is not called again."""
+    from types import MappingProxyType
+
+    from litellm.router_utils.fallback_event_handlers import ROUTED_DEPLOYMENT_KEY, RoutedDeployment
+
+    router = _anthropic_messages_weighted_pool_router(("dep-a",))
+    provider = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_rate_limited_stream, _anthropic_messages_rate_limited_stream
+    )
+    forged: Final = MappingProxyType({ROUTED_DEPLOYMENT_KEY: RoutedDeployment("elsewhere", "elsewhere")})
+
+    stream = await _anthropic_messages_stream_through_router(router, provider, metadata=forged)
+    body = [chunk async for chunk in stream]
+
+    assert body == [_anthropic_messages_message_start_chunk(), _anthropic_messages_rate_limit_error_chunk()]
+    assert [model for model, _, _ in provider.calls] == ["anthropic/glm-dep-a"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller_type", ["list", "router-type"])
+async def test_weighted_failover_ignores_caller_supplied_exclusions(monkeypatch, caller_type):
+    """Exclusions a caller puts in its metadata, even built with the router's own type, are not router
+    state, so the healthy peer stays available to the predicate and the selector."""
+    from litellm.router import FailoverExcludedIds
+
+    router = _anthropic_messages_weighted_pool_router()  # dep-a, dep-b
+    dispatched = _record_weighted_failover_dispatches(monkeypatch)
+    caller_value: Final = ["dep-b"] if caller_type == "list" else FailoverExcludedIds(("dep-b",))
+    kwargs: dict[str, object] = {"model": "glm", "litellm_metadata": {"_failover_excluded_ids": caller_value}}
+    router._update_kwargs_before_fallbacks(model="glm", kwargs=kwargs, metadata_variable_name="litellm_metadata")
+    _picked(router, "dep-a", kwargs)
+    assert await router._anthropic_messages_weighted_failover_can_take_over("glm", kwargs) is True
+    assert await _run_weighted_failover_selector(router, kwargs, "dep-a") == "re-picked"
+    assert dispatched == [["dep-a"]]
+
+
+@pytest.mark.asyncio
+async def test_weighted_failover_metadata_reused_for_a_new_request_carries_no_exclusions(monkeypatch):
+    """The router writes its pick and exclusions into the caller's own metadata dict. A caller that reuses the
+    dict for its next request must not carry the earlier request's exclusions into it, or a peer that failed
+    then and is healthy now stays excluded."""
+    router = _anthropic_messages_weighted_pool_router()  # dep-a, dep-b
+    dispatched = _record_weighted_failover_dispatches(monkeypatch)
+    reused_metadata: dict[str, object] = {}
+    for failed in ("dep-b", "dep-a"):
+        kwargs: dict[str, object] = {"model": "glm", "litellm_metadata": reused_metadata}
+        router._update_kwargs_before_fallbacks(model="glm", kwargs=kwargs, metadata_variable_name="litellm_metadata")
+        await _run_weighted_failover_selector(router, _picked(router, failed, kwargs), failed)
+    assert dispatched == [["dep-b"], ["dep-a"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["image_generation", "aadapter_completion"])
+async def test_entries_outside_the_shared_preamble_drop_exclusions_from_a_reused_metadata_dict(monkeypatch, entry):
+    """image_generation and aadapter_completion reach the fallback dispatcher without
+    _update_kwargs_before_fallbacks; they too must start a request without the exclusions a reused metadata
+    dict carries from an earlier one."""
+    from litellm.router import FailoverExcludedIds
+
+    router = _anthropic_messages_weighted_pool_router()
+    reused_metadata: dict[str, object] = {"_failover_excluded_ids": FailoverExcludedIds(("dep-b",))}
+    dispatched: list[dict[str, object]] = []
+
+    def capture(*args, **kwargs):
+        dispatched.append(dict(kwargs["metadata"]))
+        return "ok"
+
+    async def capture_async(*args, **kwargs):
+        return capture(*args, **kwargs)
+
+    if entry == "image_generation":
+        monkeypatch.setattr(router, "function_with_fallbacks", capture)
+        router.image_generation(prompt="a cat", model="glm", metadata=reused_metadata)
+    else:
+        monkeypatch.setattr(router, "async_function_with_fallbacks", capture_async)
+        await router.aadapter_completion(adapter_id="adapter", model="glm", metadata=reused_metadata)
+
+    assert "_failover_excluded_ids" not in dispatched[0]
+
+
+@pytest.mark.asyncio
+async def test_weighted_failover_accumulator_grows_across_midstream_reentry(monkeypatch):
+    """Across two weighted-failover hops separated by a mid-stream re-entry, the exclusion set grows to
+    both failed deployments, so the second hop cannot re-pick the first failed deployment."""
+    router = _anthropic_messages_weighted_pool_router(("dep-a", "dep-b", "dep-c"))
+    dispatched = _record_weighted_failover_dispatches(monkeypatch)
+    kwargs: dict[str, object] = {"model": "glm", "litellm_metadata": {}}
+    router._update_kwargs_before_fallbacks(model="glm", kwargs=kwargs, metadata_variable_name="litellm_metadata")
+    await _run_weighted_failover_selector(router, _picked(router, "dep-a", kwargs), "dep-a")
+    router._update_kwargs_before_fallbacks(
+        model="glm", kwargs=kwargs, metadata_variable_name="litellm_metadata", continues_request=True
+    )
+    await _run_weighted_failover_selector(router, _picked(router, "dep-b", kwargs), "dep-b")
+    assert dispatched == [["dep-a"], ["dep-a", "dep-b"]]
+
+
+class _StreamDroppedBeforeContent:
+    """A chat stream, sync or async, that fails before its first chunk."""
+
+    def __init__(self) -> None:
+        self.model = "gpt-4"
+        self.custom_llm_provider = "openai"
+        self.logging_obj = MagicMock()
+        self.chunks: list[object] = []
+
+    def _dropped(self) -> MidStreamFallbackError:
+        return MidStreamFallbackError(message="429", model="gpt-4", llm_provider="openai", is_pre_first_chunk=True)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        raise self._dropped()
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        raise self._dropped()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["chat-async", "chat-sync", "responses"])
+async def test_stream_fallback_reentry_keeps_the_requests_exclusions(surface):
+    """A stream that drops before content re-enters the fallback chain for the same request, so the
+    dispatcher must still see the exclusions that request built up."""
+    from litellm.router import FailoverExcludedIds
+
+    router = _make_router_with_fallback()
+    bucket_name: Final = "litellm_metadata" if surface == "responses" else "metadata"
+    initial_kwargs: dict[str, object] = {
+        "model": "gpt-4",
+        "stream": True,
+        "input": "Hello",
+        bucket_name: {"_failover_excluded_ids": FailoverExcludedIds(("dep-x",))},
+    }
+    fallback_response = MagicMock()
+    fallback_response.__iter__ = MagicMock(return_value=iter([]))
+    dispatcher = AsyncMock(return_value=fallback_response if surface == "chat-sync" else _AsyncList([]))
+
+    with patch.object(router, "async_function_with_fallbacks_common_utils", new=dispatcher):
+        if surface == "chat-sync":
+            list(router._completion_streaming_iterator(_StreamDroppedBeforeContent(), [], initial_kwargs))
+        elif surface == "chat-async":
+            stream = await router._acompletion_streaming_iterator(_StreamDroppedBeforeContent(), [], initial_kwargs)
+            [chunk async for chunk in stream]
+        else:
+            dropped = MidStreamFallbackError(message="429", model="gpt-4", llm_provider="openai", is_pre_first_chunk=True)
+            stream = await router._aresponses_streaming_iterator(
+                response=_make_responses_iterator(error=dropped), initial_kwargs=initial_kwargs
+            )
+            [chunk async for chunk in stream]
+
+    dispatched_kwargs: Final = dispatcher.await_args.kwargs["kwargs"]
+    assert dispatched_kwargs[bucket_name]["_failover_excluded_ids"] == ("dep-x",)
+
+
+
+def _anthropic_messages_ranked_pool_router() -> Router:
+    """Group "glm" whose weights make simple-shuffle pick dep-a, then dep-b, then dep-c, almost surely."""
+    return Router(
+        model_list=[
+            {
+                "model_name": "glm",
+                "litellm_params": {"model": f"anthropic/glm-{deployment_id}", "api_key": "sk-test", "weight": weight},
+                "model_info": {"id": deployment_id},
+            }
+            for deployment_id, weight in (("dep-a", 10**9), ("dep-b", 10**6), ("dep-c", 1))
+        ],
+        routing_strategy="simple-shuffle",
+        enable_weighted_failover=True,
+        num_retries=0,
+    )
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_weighted_failover_tries_each_deployment_once_across_stream_reentries():
+    """Each rate-limited stream re-enters the fallback chain; the exclusions must survive every re-entry, or
+    the heavily weighted dep-a is picked again instead of the untried dep-c."""
+    router = _anthropic_messages_ranked_pool_router()
+    provider = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_rate_limited_stream,
+        _anthropic_messages_rate_limited_stream,
+        lambda: _AnthropicMessagesFakeByteStream(
+            [_anthropic_messages_message_start_chunk(), _anthropic_messages_content_chunk("from dep-c")]
+        ),
+    )
+
+    stream = await _anthropic_messages_stream_through_router(router, provider)
+    body = [chunk async for chunk in stream]
+
+    assert body == [_anthropic_messages_message_start_chunk(), _anthropic_messages_content_chunk("from dep-c")]
+    assert [model for model, _, _ in provider.calls] == [
+        "anthropic/glm-dep-a",
+        "anthropic/glm-dep-b",
+        "anthropic/glm-dep-c",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_weighted_failover_reaches_the_other_deployment_in_safe_memory_mode(monkeypatch):
+    """safe_memory_mode makes a stream's snapshot share the live metadata, so recording the pick on the snapshot
+    must not erase it before it is read: the other deployment still takes over."""
+    monkeypatch.setattr(litellm, "safe_memory_mode", True)
+    router = _anthropic_messages_weighted_pool_router()
+    provider = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_rate_limited_stream,
+        lambda: _AnthropicMessagesFakeByteStream(
+            [_anthropic_messages_message_start_chunk(), _anthropic_messages_content_chunk("from the other")]
+        ),
+    )
+
+    stream = await _anthropic_messages_stream_through_router(router, provider)
+    body = [chunk async for chunk in stream]
+
+    assert body == [_anthropic_messages_message_start_chunk(), _anthropic_messages_content_chunk("from the other")]
+    assert sorted(model for model, _, _ in provider.calls) == ["anthropic/glm-dep-a", "anthropic/glm-dep-b"]
+
+
+def test_proxy_strips_caller_failover_excluded_ids():
+    """The proxy strips a client-supplied _failover_excluded_ids like the other router-owned stamps."""
+    from litellm.proxy.litellm_pre_call_utils import _strip_router_reserved_metadata
+
+    data = {"litellm_metadata": {"_failover_excluded_ids": ["dep-b"], "keep": 1}}
+    _strip_router_reserved_metadata(data)
+    assert data["litellm_metadata"] == {"keep": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "caller_value",
+    [pytest.param({"dep-b": True}, id="mapping"), pytest.param([{"unhashable": 1}], id="unhashable-element")],
+)
+async def test_weighted_failover_readers_ignore_malformed_excluded_ids(monkeypatch, caller_value):
+    """A malformed _failover_excluded_ids neither raises nor makes the predicate and selector disagree:
+    both read it as excluding nothing, so the free peer is re-picked."""
+    router = _anthropic_messages_weighted_pool_router()  # dep-a, dep-b
+    dispatched = _record_weighted_failover_dispatches(monkeypatch)
+    kwargs = _picked(router, "dep-a", {"model": "glm", "litellm_metadata": {"_failover_excluded_ids": caller_value}})
+    assert await router._anthropic_messages_weighted_failover_can_take_over("glm", kwargs) is True
+    assert await _run_weighted_failover_selector(router, kwargs, "dep-a") == "re-picked"
+    assert dispatched == [["dep-a"]]
 
 
 def test_anthropic_messages_order_levels_direct_call():
@@ -16324,7 +16713,7 @@ def test_anthropic_messages_retry_budget_precedence_direct_call():
     deployment's, which outranks the router's; num_retries=0 on the request turns a policy off too."""
     router = _anthropic_messages_retry_router(num_retries=3, deployment_params={"num_retries": 2})
     deployment_id = router.get_model_list(model_name="glm")[0]["model_info"]["id"]
-    routed = {"model": "glm", "litellm_metadata": {"model_info": {"id": deployment_id}}}
+    routed = _anthropic_messages_attempt_on(deployment_id)
     drop = litellm.APIConnectionError(message="closed", llm_provider="databricks", model="glm")
     reset = litellm.InternalServerError(message="reset", llm_provider="databricks", model="glm")
     policy_router = _anthropic_messages_retry_router(

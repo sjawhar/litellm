@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
 import litellm
 from litellm._logging import verbose_router_logger
@@ -433,23 +433,88 @@ def _routed_model_info(kwargs: Mapping[str, object]) -> Mapping[str, object] | N
     return model_info if isinstance(model_info, Mapping) else None
 
 
+class RoutedDeployment(NamedTuple):
+    """
+    The deployment an attempt picked, written only by Router._update_kwargs_with_deployment. A
+    client-credential call gives the attempt a dynamic ``effective_id`` while the deployment it was
+    picked from keeps its ``configured_id``; request-local exclusion needs the configured one.
+    """
+
+    configured_id: str
+    effective_id: str
+
+
+ROUTED_DEPLOYMENT_KEY: Final = "_routed_deployment"
+
+
+def _router_buckets(kwargs: Mapping[str, object]) -> tuple[dict[str, object], ...]:
+    """The metadata buckets the router writes its request state into, which are the only ones it reads back."""
+    buckets: Final = (kwargs.get(name) for name in _ROUTER_METADATA_BUCKETS)
+    return tuple(bucket for bucket in buckets if isinstance(bucket, dict))
+
+
+def _routed_deployment(kwargs: Mapping[str, object]) -> RoutedDeployment | None:
+    stamps: Final = (bucket.get(ROUTED_DEPLOYMENT_KEY) for bucket in _router_buckets(kwargs))
+    return next((stamp for stamp in stamps if isinstance(stamp, RoutedDeployment)), None)
+
+
+def clear_routed_deployment(kwargs: Mapping[str, object]) -> None:
+    for bucket in _router_buckets(kwargs):
+        bucket.pop(ROUTED_DEPLOYMENT_KEY, None)
+
+
+FAILOVER_EXCLUDED_IDS_KEY: Final = "_failover_excluded_ids"
+
+
+def clear_failover_excluded_ids(kwargs: Mapping[str, object]) -> None:
+    """
+    Drop weighted-failover exclusions at a new request's entry. The router writes them into the caller's
+    own metadata, so a caller reusing that dict would otherwise start its next request with them.
+    """
+    for bucket in _router_buckets(kwargs):
+        bucket.pop(FAILOVER_EXCLUDED_IDS_KEY, None)
+
+
+def record_routed_deployment(
+    kwargs: Mapping[str, object], metadata_variable_name: str, configured_id: object, effective_id: object
+) -> None:
+    clear_routed_deployment(kwargs)
+    bucket: Final = kwargs.get(metadata_variable_name)
+    if not isinstance(bucket, dict) or not isinstance(configured_id, str) or not isinstance(effective_id, str):
+        return
+    if configured_id and effective_id:
+        bucket[ROUTED_DEPLOYMENT_KEY] = RoutedDeployment(configured_id, effective_id)
+
+
 def routed_deployment_id(kwargs: Mapping[str, object]) -> str | None:
-    model_info: Final = _routed_model_info(kwargs)
-    deployment_id: Final = model_info.get("id") if model_info is not None else None
-    return deployment_id if isinstance(deployment_id, str) else None
+    routed: Final = _routed_deployment(kwargs)
+    return routed.effective_id if routed is not None else None
+
+
+def routed_configured_deployment_id(kwargs: Mapping[str, object]) -> str | None:
+    routed: Final = _routed_deployment(kwargs)
+    return routed.configured_id if routed is not None else None
 
 
 def carry_over_routed_deployment(live_kwargs: Mapping[str, object], snapshot: Mapping[str, object]) -> None:
     """
-    Copy the deployment this attempt routed to into the snapshot's metadata bucket, which was
-    taken before routing: a same-group retry reads the deployment's own num_retries off it and
-    records which deployment failed.
+    Make the snapshot, taken before routing, name exactly the deployment this attempt picked, or none
+    when it picked none: a same-group retry reads the deployment's own num_retries off it and records
+    which deployment failed. The live pick is read before the snapshot is cleared because under
+    safe_memory_mode the snapshot shares the live bucket.
     """
     snapshot_bucket: Final = snapshot.get(get_metadata_variable_name_from_kwargs(snapshot))
-    model_info: Final = _routed_model_info(live_kwargs)
-    if not isinstance(snapshot_bucket, dict) or model_info is None:
+    if not isinstance(snapshot_bucket, dict):
         return
-    snapshot_bucket["model_info"] = dict(model_info)
+    routed: Final = _routed_deployment(live_kwargs)
+    model_info: Final = _routed_model_info(live_kwargs)
+    clear_routed_deployment(snapshot)
+    if routed is None:
+        snapshot_bucket.pop("model_info", None)
+        return
+    snapshot_bucket[ROUTED_DEPLOYMENT_KEY] = routed
+    if model_info is not None:
+        snapshot_bucket["model_info"] = dict(model_info)
 
 
 DISABLE_FALLBACKS_METADATA_KEY: Final = "_disable_fallbacks"
