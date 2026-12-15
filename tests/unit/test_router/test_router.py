@@ -12,7 +12,7 @@ import warnings
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Final, Literal
+from typing import TYPE_CHECKING, Final, Literal, NamedTuple
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import httpx
@@ -66,6 +66,11 @@ from litellm.router_utils.cooldown_handlers import (
 from litellm.router_utils.fallback_event_handlers import (
     DISABLE_FALLBACKS_METADATA_KEY,
     MID_STREAM_FALLBACK_CONTROLS_KEY,
+    RequestRoutingState,
+    RoutedDeployment,
+    current_request_routing_state,
+    fallback_entry_routing_scope,
+    request_routing_scope,
 )
 from litellm.router_utils.router_callbacks.track_deployment_metrics import get_deployment_successes_for_current_minute
 from litellm.scheduler import FlowItem
@@ -15097,24 +15102,26 @@ def _anthropic_messages_weighted_pool_router(
     )
 
 
+class _RoutedAttempt(NamedTuple):
+    """An attempt's kwargs and its request's routing state."""
+
+    kwargs: dict[str, object]
+    state: RequestRoutingState
+
+
 def _anthropic_messages_attempt_on(
     deployment_id: str, tried: tuple[str, ...] = (), **metadata: object
-) -> dict[str, object]:
-    """An attempt's kwargs once the router picked ``deployment_id`` and weighted failover excluded ``tried``."""
-    from litellm.router import FailoverExcludedIds
-    from litellm.router_utils.fallback_event_handlers import ROUTED_DEPLOYMENT_KEY, RoutedDeployment
-
-    router_stamps = {
-        ROUTED_DEPLOYMENT_KEY: RoutedDeployment(deployment_id, deployment_id),
-        "model_info": {"id": deployment_id},
-        **({"_failover_excluded_ids": FailoverExcludedIds(tried)} if tried else {}),
-    }
-    return {"model": "glm", "litellm_metadata": {**router_stamps, **metadata}}
+) -> _RoutedAttempt:
+    """An attempt once the router picked ``deployment_id`` and weighted failover excluded ``tried``."""
+    return _RoutedAttempt(
+        {"model": "glm", "litellm_metadata": {"model_info": {"id": deployment_id}, **metadata}},
+        RequestRoutingState(routed=RoutedDeployment(deployment_id, deployment_id), failover_excluded=frozenset(tried)),
+    )
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("deployment_ids", "cooling", "request_kwargs", "expected"),
+    ("deployment_ids", "cooling", "attempt", "expected"),
     [
         pytest.param(("dep-a",), (), _anthropic_messages_attempt_on("dep-a"), False, id="one-deployment"),
         pytest.param(
@@ -15141,14 +15148,14 @@ def _anthropic_messages_attempt_on(
         pytest.param(
             _ANTHROPIC_MESSAGES_WEIGHTED_POOL,
             (),
-            {"model": "glm", "litellm_metadata": {}},
+            _RoutedAttempt({"model": "glm", "litellm_metadata": {}}, RequestRoutingState()),
             False,
             id="no-routed-deployment",
         ),
     ],
 )
 async def test_anthropic_messages_stream_can_fall_back_weighted_failover_needs_a_deployment_left(
-    deployment_ids, cooling, request_kwargs, expected
+    deployment_ids, cooling, attempt, expected
 ):
     """Weighted failover can take over a stream only when the group keeps a deployment that is neither
     cooling down nor already tried, the attempt's own deployment counting as tried: the set
@@ -15156,7 +15163,8 @@ async def test_anthropic_messages_stream_can_fall_back_weighted_failover_needs_a
     router = _anthropic_messages_weighted_pool_router(deployment_ids)
     _cool_down(router, *cooling)
 
-    assert await router._anthropic_messages_stream_can_fall_back("glm", request_kwargs) is expected
+    with request_routing_scope(attempt.state):
+        assert await router._anthropic_messages_stream_can_fall_back("glm", attempt.kwargs) is expected
 
 
 @pytest.mark.asyncio
@@ -15179,8 +15187,9 @@ async def test_anthropic_messages_stream_can_fall_back_weighted_failover_other_s
     )
     attempt = _anthropic_messages_attempt_on("dep-a")
 
-    assert await router._anthropic_messages_stream_can_fall_back("glm", attempt) is expected
-    assert await without_failover._anthropic_messages_stream_can_fall_back("glm", attempt) is expected
+    with request_routing_scope(attempt.state):
+        assert await router._anthropic_messages_stream_can_fall_back("glm", attempt.kwargs) is expected
+        assert await without_failover._anthropic_messages_stream_can_fall_back("glm", attempt.kwargs) is expected
 
 
 def _anthropic_messages_rate_limited_stream():
@@ -15305,8 +15314,9 @@ async def test_anthropic_messages_weighted_failover_excludes_configured_id_for_c
     """A client credential gives the attempt a dynamic id while the group's only deployment keeps its
     configured id. The predicate excludes the configured id, so nothing is left to re-pick."""
     router = _anthropic_messages_weighted_pool_router(("dep-a",))
-    kwargs = _client_credential_attempt(router)
-    assert await router._anthropic_messages_weighted_failover_can_take_over("glm", kwargs) is False
+    with request_routing_scope(RequestRoutingState()):
+        kwargs = _client_credential_attempt(router)
+        assert await router._anthropic_messages_weighted_failover_can_take_over("glm", kwargs) is False
 
 
 @pytest.mark.asyncio
@@ -15315,8 +15325,9 @@ async def test_weighted_failover_selector_excludes_configured_id_not_dynamic_cre
     deployment dispatches no re-pick back onto that deployment."""
     router = _anthropic_messages_weighted_pool_router(("dep-a",))
     dispatched = _record_weighted_failover_dispatches(monkeypatch)
-    kwargs = _client_credential_attempt(router)
-    assert await _run_weighted_failover_selector(router, kwargs, kwargs["model_info"]["id"]) is None
+    with request_routing_scope(RequestRoutingState()):
+        kwargs = _client_credential_attempt(router)
+        assert await _run_weighted_failover_selector(router, kwargs, kwargs["model_info"]["id"]) is None
     assert dispatched == []
 
 
@@ -15349,15 +15360,11 @@ async def test_weighted_failover_client_credential_chat_calls_its_only_deploymen
 @pytest.mark.parametrize("stale_pick", ["caller-model-info", "previous-attempt-pick"])
 async def test_anthropic_messages_no_selection_passthrough_snapshot_names_no_deployment(monkeypatch, stale_pick):
     """With no deployment selected, a pass-through attempt's stream snapshot names no routed deployment,
-    whether the bucket held a caller's model_info or the previous attempt's pick."""
+    whether the bucket held a caller's model_info or the request's state held the previous attempt's pick."""
     from litellm.router_utils.fallback_event_handlers import routed_configured_deployment_id, routed_deployment_id
 
     router = _anthropic_messages_weighted_pool_router(("dep-a",))
-    kwargs = (
-        {"litellm_metadata": {"model_info": {"id": "dep-a"}}}
-        if stale_pick == "caller-model-info"
-        else _picked(router, "dep-a", {"model": "glm", "litellm_metadata": {}})
-    )
+    kwargs: dict[str, object] = {"model": "glm", "litellm_metadata": {}}
     snapshots: list[dict[str, object]] = []
 
     async def capture_stream(response, initial_kwargs):
@@ -15368,31 +15375,35 @@ async def test_anthropic_messages_no_selection_passthrough_snapshot_names_no_dep
         return _AnthropicMessagesFakeByteStream([_anthropic_messages_message_start_chunk()])
 
     monkeypatch.setattr(router, "_aanthropic_messages_streaming_iterator", capture_stream)
-    await router._ageneric_api_call_with_fallbacks_anthropic_messages_attempt(
-        model="no-such-group",
-        original_generic_function=passthrough_provider,
-        stream=True,
-        passthrough_on_no_deployment=True,
-        litellm_metadata=kwargs["litellm_metadata"],
-    )
-    assert routed_deployment_id(snapshots[0]) is None
-    assert routed_configured_deployment_id(snapshots[0]) is None
+    with request_routing_scope(RequestRoutingState()):
+        router._update_kwargs_before_fallbacks(model="glm", kwargs=kwargs, metadata_variable_name="litellm_metadata")
+        if stale_pick == "caller-model-info":
+            kwargs["litellm_metadata"] = {"model_info": {"id": "dep-a"}}
+        else:
+            _picked(router, "dep-a", kwargs)
+        await router._ageneric_api_call_with_fallbacks_anthropic_messages_attempt(
+            model="no-such-group",
+            original_generic_function=passthrough_provider,
+            stream=True,
+            passthrough_on_no_deployment=True,
+            litellm_metadata=kwargs["litellm_metadata"],
+        )
+        assert routed_deployment_id() is None
+        assert routed_configured_deployment_id() is None
     assert "model_info" not in snapshots[0]["litellm_metadata"]
 
 
 @pytest.mark.asyncio
 async def test_anthropic_messages_read_only_caller_metadata_cannot_name_the_routed_deployment():
-    """The router writes its pick only into dict buckets, so a RoutedDeployment inside a caller's read-only
-    mapping is not router state: the group's only deployment fails once and is not called again."""
+    """A RoutedDeployment a caller puts in its metadata is not router state: the group's only deployment fails
+    once and is not called again."""
     from types import MappingProxyType
-
-    from litellm.router_utils.fallback_event_handlers import ROUTED_DEPLOYMENT_KEY, RoutedDeployment
 
     router = _anthropic_messages_weighted_pool_router(("dep-a",))
     provider = _AnthropicMessagesScriptedProvider(
         _anthropic_messages_rate_limited_stream, _anthropic_messages_rate_limited_stream
     )
-    forged: Final = MappingProxyType({ROUTED_DEPLOYMENT_KEY: RoutedDeployment("elsewhere", "elsewhere")})
+    forged: Final = MappingProxyType({"_routed_deployment": RoutedDeployment("elsewhere", "elsewhere")})
 
     stream = await _anthropic_messages_stream_through_router(router, provider, metadata=forged)
     body = [chunk async for chunk in stream]
@@ -15402,65 +15413,71 @@ async def test_anthropic_messages_read_only_caller_metadata_cannot_name_the_rout
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("caller_type", ["list", "router-type"])
-async def test_weighted_failover_ignores_caller_supplied_exclusions(monkeypatch, caller_type):
-    """Exclusions a caller puts in its metadata, even built with the router's own type, are not router
-    state, so the healthy peer stays available to the predicate and the selector."""
-    from litellm.router import FailoverExcludedIds
-
+@pytest.mark.parametrize("caller_value", ["list", "routing-state"])
+async def test_weighted_failover_ignores_caller_supplied_exclusions(monkeypatch, caller_value):
+    """Exclusions a caller puts in its metadata, even inside the router's own state type, are not router state,
+    so the healthy peer stays available to the predicate and the selector."""
     router = _anthropic_messages_weighted_pool_router()  # dep-a, dep-b
     dispatched = _record_weighted_failover_dispatches(monkeypatch)
-    caller_value: Final = ["dep-b"] if caller_type == "list" else FailoverExcludedIds(("dep-b",))
-    kwargs: dict[str, object] = {"model": "glm", "litellm_metadata": {"_failover_excluded_ids": caller_value}}
-    router._update_kwargs_before_fallbacks(model="glm", kwargs=kwargs, metadata_variable_name="litellm_metadata")
-    _picked(router, "dep-a", kwargs)
-    assert await router._anthropic_messages_weighted_failover_can_take_over("glm", kwargs) is True
-    assert await _run_weighted_failover_selector(router, kwargs, "dep-a") == "re-picked"
+    forged: Final = (
+        {"_failover_excluded_ids": ["dep-b"]}
+        if caller_value == "list"
+        else {"_router_request_state": RequestRoutingState(failover_excluded=frozenset({"dep-b"}))}
+    )
+    kwargs: dict[str, object] = {"model": "glm", "litellm_metadata": dict(forged)}
+    with request_routing_scope(RequestRoutingState()):
+        router._update_kwargs_before_fallbacks(model="glm", kwargs=kwargs, metadata_variable_name="litellm_metadata")
+        _picked(router, "dep-a", kwargs)
+        assert await router._anthropic_messages_weighted_failover_can_take_over("glm", kwargs) is True
+        assert await _run_weighted_failover_selector(router, kwargs, "dep-a") == "re-picked"
     assert dispatched == [["dep-a"]]
 
 
 @pytest.mark.asyncio
 async def test_weighted_failover_metadata_reused_for_a_new_request_carries_no_exclusions(monkeypatch):
-    """The router writes its pick and exclusions into the caller's own metadata dict. A caller that reuses the
-    dict for its next request must not carry the earlier request's exclusions into it, or a peer that failed
-    then and is healthy now stays excluded."""
+    """A caller that reuses one metadata dict for its next request must not carry the earlier request's
+    exclusions into it, or a peer that failed then and is healthy now stays excluded."""
     router = _anthropic_messages_weighted_pool_router()  # dep-a, dep-b
     dispatched = _record_weighted_failover_dispatches(monkeypatch)
     reused_metadata: dict[str, object] = {}
     for failed in ("dep-b", "dep-a"):
         kwargs: dict[str, object] = {"model": "glm", "litellm_metadata": reused_metadata}
-        router._update_kwargs_before_fallbacks(model="glm", kwargs=kwargs, metadata_variable_name="litellm_metadata")
-        await _run_weighted_failover_selector(router, _picked(router, failed, kwargs), failed)
+        with fallback_entry_routing_scope():
+            router._update_kwargs_before_fallbacks(
+                model="glm", kwargs=kwargs, metadata_variable_name="litellm_metadata"
+            )
+            await _run_weighted_failover_selector(router, _picked(router, failed, kwargs), failed)
     assert dispatched == [["dep-b"], ["dep-a"]]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("entry", ["image_generation", "aadapter_completion"])
-async def test_entries_outside_the_shared_preamble_drop_exclusions_from_a_reused_metadata_dict(monkeypatch, entry):
+async def test_entries_outside_the_shared_preamble_start_a_fresh_routing_state(monkeypatch, entry):
     """image_generation and aadapter_completion reach the fallback dispatcher without
-    _update_kwargs_before_fallbacks; they too must start a request without the exclusions a reused metadata
-    dict carries from an earlier one."""
-    from litellm.router import FailoverExcludedIds
-
+    _update_kwargs_before_fallbacks. Called from inside another request, as a hook of it would, their attempt still
+    runs in a fresh routing state of its own, never the enclosing request's."""
     router = _anthropic_messages_weighted_pool_router()
-    reused_metadata: dict[str, object] = {"_failover_excluded_ids": FailoverExcludedIds(("dep-b",))}
-    dispatched: list[dict[str, object]] = []
+    enclosing: Final = RequestRoutingState(failover_excluded=frozenset({"dep-b"}))
+    seen: list[RequestRoutingState | None] = []
 
     def capture(*args, **kwargs):
-        dispatched.append(dict(kwargs["metadata"]))
-        return "ok"
+        seen.append(current_request_routing_state())
+        return litellm.ImageResponse()
 
     async def capture_async(*args, **kwargs):
-        return capture(*args, **kwargs)
+        seen.append(current_request_routing_state())
+        return litellm.ModelResponse()
 
-    if entry == "image_generation":
-        monkeypatch.setattr(router, "function_with_fallbacks", capture)
-        router.image_generation(prompt="a cat", model="glm", metadata=reused_metadata)
-    else:
-        monkeypatch.setattr(router, "async_function_with_fallbacks", capture_async)
-        await router.aadapter_completion(adapter_id="adapter", model="glm", metadata=reused_metadata)
+    with request_routing_scope(enclosing):
+        if entry == "image_generation":
+            monkeypatch.setattr(router, "_image_generation", capture)
+            router.image_generation(prompt="a cat", model="glm")
+        else:
+            monkeypatch.setattr(router, "_aadapter_completion", capture_async)
+            await router.aadapter_completion(adapter_id="adapter", model="glm")
 
-    assert "_failover_excluded_ids" not in dispatched[0]
+    assert seen == [RequestRoutingState()]
+    assert seen[0] is not enclosing
 
 
 @pytest.mark.asyncio
@@ -15470,12 +15487,11 @@ async def test_weighted_failover_accumulator_grows_across_midstream_reentry(monk
     router = _anthropic_messages_weighted_pool_router(("dep-a", "dep-b", "dep-c"))
     dispatched = _record_weighted_failover_dispatches(monkeypatch)
     kwargs: dict[str, object] = {"model": "glm", "litellm_metadata": {}}
-    router._update_kwargs_before_fallbacks(model="glm", kwargs=kwargs, metadata_variable_name="litellm_metadata")
-    await _run_weighted_failover_selector(router, _picked(router, "dep-a", kwargs), "dep-a")
-    router._update_kwargs_before_fallbacks(
-        model="glm", kwargs=kwargs, metadata_variable_name="litellm_metadata", continues_request=True
-    )
-    await _run_weighted_failover_selector(router, _picked(router, "dep-b", kwargs), "dep-b")
+    with request_routing_scope(RequestRoutingState()):
+        router._update_kwargs_before_fallbacks(model="glm", kwargs=kwargs, metadata_variable_name="litellm_metadata")
+        await _run_weighted_failover_selector(router, _picked(router, "dep-a", kwargs), "dep-a")
+        router._update_kwargs_before_fallbacks(model="glm", kwargs=kwargs, metadata_variable_name="litellm_metadata")
+        await _run_weighted_failover_selector(router, _picked(router, "dep-b", kwargs), "dep-b")
     assert dispatched == [["dep-a"], ["dep-a", "dep-b"]]
 
 
@@ -15506,38 +15522,44 @@ class _StreamDroppedBeforeContent:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("surface", ["chat-async", "chat-sync", "responses"])
-async def test_stream_fallback_reentry_keeps_the_requests_exclusions(surface):
-    """A stream that drops before content re-enters the fallback chain for the same request, so the
-    dispatcher must still see the exclusions that request built up."""
-    from litellm.router import FailoverExcludedIds
-
+async def test_stream_fallback_reentry_keeps_the_requests_routing_state(surface):
+    """A stream that drops before content re-enters the fallback chain for the same request. The stream is created
+    inside the request's routing scope and drained after it, by a consumer outside it, and the dispatcher still runs
+    with that request's routing state, and so the exclusions it built up."""
     router = _make_router_with_fallback()
     bucket_name: Final = "litellm_metadata" if surface == "responses" else "metadata"
-    initial_kwargs: dict[str, object] = {
-        "model": "gpt-4",
-        "stream": True,
-        "input": "Hello",
-        bucket_name: {"_failover_excluded_ids": FailoverExcludedIds(("dep-x",))},
-    }
+    routing_state: Final = RequestRoutingState(failover_excluded=frozenset({"dep-x"}))
+    initial_kwargs: dict[str, object] = {"model": "gpt-4", "stream": True, "input": "Hello", bucket_name: {}}
     fallback_response = MagicMock()
     fallback_response.__iter__ = MagicMock(return_value=iter([]))
-    dispatcher = AsyncMock(return_value=fallback_response if surface == "chat-sync" else _AsyncList([]))
+    dispatched_states: list[RequestRoutingState | None] = []
 
-    with patch.object(router, "async_function_with_fallbacks_common_utils", new=dispatcher):
+    async def dispatch(**kwargs):
+        dispatched_states.append(current_request_routing_state())
+        return fallback_response if surface == "chat-sync" else _AsyncList([])
+
+    with patch.object(router, "async_function_with_fallbacks_common_utils", new=AsyncMock(side_effect=dispatch)):
+        with request_routing_scope(routing_state):
+            if surface == "chat-sync":
+                sync_stream = router._completion_streaming_iterator(_StreamDroppedBeforeContent(), [], initial_kwargs)
+            elif surface == "chat-async":
+                stream = await router._acompletion_streaming_iterator(_StreamDroppedBeforeContent(), [], initial_kwargs)
+            else:
+                dropped = MidStreamFallbackError(
+                    message="429", model="gpt-4", llm_provider="openai", is_pre_first_chunk=True
+                )
+                stream = await router._aresponses_streaming_iterator(
+                    response=_make_responses_iterator(error=dropped), initial_kwargs=initial_kwargs
+                )
         if surface == "chat-sync":
-            list(router._completion_streaming_iterator(_StreamDroppedBeforeContent(), [], initial_kwargs))
-        elif surface == "chat-async":
-            stream = await router._acompletion_streaming_iterator(_StreamDroppedBeforeContent(), [], initial_kwargs)
-            [chunk async for chunk in stream]
+            list(sync_stream)
         else:
-            dropped = MidStreamFallbackError(message="429", model="gpt-4", llm_provider="openai", is_pre_first_chunk=True)
-            stream = await router._aresponses_streaming_iterator(
-                response=_make_responses_iterator(error=dropped), initial_kwargs=initial_kwargs
-            )
             [chunk async for chunk in stream]
 
-    dispatched_kwargs: Final = dispatcher.await_args.kwargs["kwargs"]
-    assert dispatched_kwargs[bucket_name]["_failover_excluded_ids"] == ("dep-x",)
+    assert current_request_routing_state() is None
+    assert dispatched_states == [routing_state]
+    assert dispatched_states[0] is routing_state
+    assert routing_state.failover_excluded == frozenset({"dep-x"})
 
 
 
@@ -15611,20 +15633,311 @@ def test_proxy_strips_caller_failover_excluded_ids():
     assert data["litellm_metadata"] == {"keep": 1}
 
 
+_PUBLIC_POOL_PROMPT_KEY: Final = "content"
+
+
+class _AnthropicMessagesPerRequestProvider:
+    """Stands in for litellm.anthropic_messages. Each request, told apart by its prompt, gets a rate_limit_error
+    frame before content from its first ``failing_calls`` calls and a healthy stream from every later one; the
+    calls record which request reached which deployment, in order."""
+
+    def __init__(self, failing_calls: int = 1) -> None:
+        self.failing_calls = failing_calls
+        self.calls: list[tuple[str, str]] = []
+
+    def models(self, prompt: str = "ping") -> list[str]:
+        return [model for caller, model in self.calls if caller == prompt]
+
+    async def __call__(self, **kwargs):
+        prompt = kwargs["messages"][0][_PUBLIC_POOL_PROMPT_KEY]
+        failing = len(self.models(prompt)) < self.failing_calls
+        self.calls.append((prompt, kwargs["model"]))
+        if failing:
+            return _anthropic_messages_rate_limited_stream()
+        return _AnthropicMessagesFakeByteStream(
+            [_anthropic_messages_message_start_chunk(), _anthropic_messages_content_chunk("pong")]
+        )
+
+
+def _anthropic_messages_public_pool(
+    provider: _AnthropicMessagesPerRequestProvider, **router_settings: object
+) -> Router:
+    """The public /v1/messages surface over group "glm" (dep-a weighted so simple-shuffle picks it first, almost
+    surely, then dep-b) plus a one-deployment group "fb", weighted failover on, no retries."""
+    with patch.object(litellm, "anthropic_messages", provider):
+        return Router(
+            model_list=[
+                *(
+                    {
+                        "model_name": "glm",
+                        "litellm_params": {
+                            "model": f"anthropic/glm-{deployment_id}",
+                            "api_key": "sk-test",
+                            "weight": weight,
+                        },
+                        "model_info": {"id": deployment_id},
+                    }
+                    for deployment_id, weight in (("dep-a", 10**9), ("dep-b", 1))
+                ),
+                {"model_name": "fb", "litellm_params": {"model": "anthropic/fb-model", "api_key": "sk-test"}},
+            ],
+            routing_strategy="simple-shuffle",
+            enable_weighted_failover=True,
+            num_retries=0,
+            **router_settings,
+        )
+
+
+async def _open_public_stream(router: Router, prompt: str = "ping", model: str = "glm", **request_kwargs):
+    return await router.aanthropic_messages(
+        model=model,
+        messages=[{"role": "user", _PUBLIC_POOL_PROMPT_KEY: prompt}],
+        max_tokens=16,
+        stream=True,
+        **request_kwargs,
+    )
+
+
+def _reached_the_healthy_peer(body: list[bytes]) -> bool:
+    return (
+        _anthropic_messages_content_chunk("pong") in body and _anthropic_messages_rate_limit_error_chunk() not in body
+    )
+
+
+def _forged_routing_state(peer_ids: tuple[str, ...]) -> RequestRoutingState:
+    return RequestRoutingState(routed=RoutedDeployment(peer_ids[-1], peer_ids[-1]), failover_excluded=frozenset(peer_ids))
+
+
+def _forged_metadata(peer_ids: tuple[str, ...]) -> dict[str, object]:
+    """Every routing value the router ever kept in metadata or kwargs, each naming ``peer_ids``."""
+    return {
+        "_failover_excluded_ids": peer_ids,
+        "_routed_deployment": RoutedDeployment(peer_ids[-1], peer_ids[-1]),
+        "_router_request_state": _forged_routing_state(peer_ids),
+    }
+
+
+def _forged_entry_metadata() -> dict[str, object]:
+    return {"litellm_metadata": _forged_metadata(("dep-a", "dep-b"))}
+
+
+def _forged_entry_read_only_metadata() -> dict[str, object]:
+    from types import MappingProxyType
+
+    return {"litellm_metadata": MappingProxyType(_forged_metadata(("dep-a", "dep-b")))}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "caller_value",
-    [pytest.param({"dep-b": True}, id="mapping"), pytest.param([{"unhashable": 1}], id="unhashable-element")],
+    "forge",
+    [
+        pytest.param(dict, id="control-no-forge"),
+        pytest.param(_forged_entry_metadata, id="nested-metadata"),
+        pytest.param(_forged_entry_read_only_metadata, id="read-only-nested-metadata"),
+    ],
 )
-async def test_weighted_failover_readers_ignore_malformed_excluded_ids(monkeypatch, caller_value):
-    """A malformed _failover_excluded_ids neither raises nor makes the predicate and selector disagree:
-    both read it as excluding nothing, so the free peer is re-picked."""
-    router = _anthropic_messages_weighted_pool_router()  # dep-a, dep-b
-    dispatched = _record_weighted_failover_dispatches(monkeypatch)
-    kwargs = _picked(router, "dep-a", {"model": "glm", "litellm_metadata": {"_failover_excluded_ids": caller_value}})
-    assert await router._anthropic_messages_weighted_failover_can_take_over("glm", kwargs) is True
-    assert await _run_weighted_failover_selector(router, kwargs, "dep-a") == "re-picked"
-    assert dispatched == [["dep-a"]]
+async def test_anthropic_messages_caller_fallback_entry_cannot_suppress_a_healthy_peer(forge):
+    """run_async_fallback merges a caller's dict-shaped fallbacks entry, nested metadata and all, into the hop's
+    kwargs. Nothing that entry carries may become the router's weighted-failover exclusions: the hop's
+    rate-limited first pick still fails over to the healthy peer."""
+    provider = _AnthropicMessagesPerRequestProvider(failing_calls=2)
+    router = _anthropic_messages_public_pool(provider)
+
+    stream = await _open_public_stream(router, model="fb", fallbacks=[{"model": "glm", **forge()}])
+    body = [chunk async for chunk in stream]
+
+    assert _reached_the_healthy_peer(body)
+    assert provider.models() == ["anthropic/fb-model", "anthropic/glm-dep-a", "anthropic/glm-dep-b"]
+
+
+def _write_forged_routing_values(metadata: dict[str, object]) -> None:
+    metadata.update(_forged_metadata(("dep-b",)))
+
+
+def _write_nothing(metadata: dict[str, object]) -> None:
+    return None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "write",
+    [
+        pytest.param(_write_nothing, id="control-no-write"),
+        pytest.param(_write_forged_routing_values, id="pick-and-exclusions"),
+    ],
+)
+async def test_anthropic_messages_open_stream_ignores_later_writes_to_the_callers_metadata(monkeypatch, write):
+    """Under safe_memory_mode a stream's snapshot keeps the caller's own metadata dict. What the caller writes
+    there after the stream opened must not change where the stream fails over to."""
+    monkeypatch.setattr(litellm, "safe_memory_mode", True)
+    provider = _AnthropicMessagesPerRequestProvider()
+    router = _anthropic_messages_public_pool(provider)
+    metadata: dict[str, object] = {}
+
+    stream = await _open_public_stream(router, litellm_metadata=metadata)
+    write(metadata)
+    body = [chunk async for chunk in stream]
+
+    assert _reached_the_healthy_peer(body)
+    assert provider.models() == ["anthropic/glm-dep-a", "anthropic/glm-dep-b"]
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_overlapping_streams_sharing_a_metadata_dict_keep_their_own_picks(monkeypatch):
+    """Two open streams built from one caller metadata dict, which safe_memory_mode shares with both snapshots,
+    each fail over from their own pick: the second stream's pick never becomes the first stream's."""
+    monkeypatch.setattr(litellm, "safe_memory_mode", True)
+    provider = _AnthropicMessagesPerRequestProvider()
+    router = _anthropic_messages_public_pool(provider)
+    shared: dict[str, object] = {}
+
+    first = await _open_public_stream(router, prompt="first", litellm_metadata=shared)
+    _cool_down(router, "dep-a")
+    await _open_public_stream(router, prompt="second", litellm_metadata=shared)
+    body = [chunk async for chunk in first]
+
+    assert _reached_the_healthy_peer(body)
+    assert provider.calls == [
+        ("first", "anthropic/glm-dep-a"),
+        ("second", "anthropic/glm-dep-b"),
+        ("first", "anthropic/glm-dep-b"),
+    ]
+
+
+_OVERLAPPING_REQUESTS: Final = 8
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_overlapping_requests_with_forged_inputs_keep_their_own_failover(monkeypatch):
+    """Overlapping requests share one caller metadata dict and each open on a different deployment. Each also
+    writes a forged pick and exclusion into the shared dict, all naming its peer, yet each still fails over from
+    its own pick to its own peer."""
+    monkeypatch.setattr(litellm, "safe_memory_mode", True)
+    provider = _AnthropicMessagesPerRequestProvider()
+    router = _anthropic_messages_public_pool(provider, disable_cooldowns=True)
+    shared: dict[str, object] = {}
+    first_picks: Final = tuple("dep-a" if index % 2 == 0 else "dep-b" for index in range(_OVERLAPPING_REQUESTS))
+    peers: Final = tuple("dep-b" if first == "dep-a" else "dep-a" for first in first_picks)
+
+    streams = await asyncio.gather(
+        *(
+            _open_public_stream(
+                router,
+                prompt=f"request-{index}",
+                litellm_metadata=shared,
+                _excluded_deployment_ids=[peers[index]],
+            )
+            for index in range(_OVERLAPPING_REQUESTS)
+        )
+    )
+    for peer in peers:
+        shared.update(_forged_metadata((peer,)))
+
+    async def drain(stream) -> list[bytes]:
+        return [chunk async for chunk in stream]
+
+    bodies = await asyncio.gather(*(drain(stream) for stream in streams))
+
+    assert all(_reached_the_healthy_peer(body) for body in bodies)
+    assert [provider.models(f"request-{index}") for index in range(_OVERLAPPING_REQUESTS)] == [
+        [f"anthropic/glm-{first}", f"anthropic/glm-{peer}"] for first, peer in zip(first_picks, peers, strict=True)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_weighted_failover_still_skips_the_deployment_it_tried():
+    """Control: with nothing forged, weighted failover moves the rate-limited first pick to the peer and never
+    re-tries the deployment it already tried."""
+    provider = _AnthropicMessagesPerRequestProvider()
+    router = _anthropic_messages_public_pool(provider)
+
+    body = [chunk async for chunk in await _open_public_stream(router)]
+
+    assert _reached_the_healthy_peer(body)
+    assert provider.models() == ["anthropic/glm-dep-a", "anthropic/glm-dep-b"]
+
+
+@pytest.mark.asyncio
+async def test_chat_weighted_failover_still_skips_the_deployment_it_tried():
+    """Control on chat completions: the first deployment fails, the second is tried, and when it fails too the
+    first is not tried again."""
+    router = Router(
+        model_list=[
+            {
+                "model_name": "glm",
+                "litellm_params": {"model": f"openai/glm-{deployment_id}", "api_key": "sk-test", "weight": weight},
+                "model_info": {"id": deployment_id},
+            }
+            for deployment_id, weight in (("dep-a", 10**9), ("dep-b", 1))
+        ],
+        routing_strategy="simple-shuffle",
+        enable_weighted_failover=True,
+        num_retries=0,
+    )
+    calls: list[str] = []
+
+    async def rate_limited(**kwargs):
+        calls.append(kwargs["model"])
+        raise litellm.RateLimitError(message="Too many requests", llm_provider="openai", model="glm")
+
+    with patch("litellm.acompletion", new=rate_limited), pytest.raises(litellm.RateLimitError):
+        await router.acompletion(model="glm", messages=[{"role": "user", "content": "hi"}])
+
+    assert calls == ["openai/glm-dep-a", "openai/glm-dep-b"]
+
+
+class _InterleavingPerRequestProvider(_AnthropicMessagesPerRequestProvider):
+    """Yields to the event loop before every call, so overlapping requests interleave at each provider call."""
+
+    async def __call__(self, **kwargs):
+        await asyncio.sleep(0)
+        return await super().__call__(**kwargs)
+
+
+async def _drain_alternately(*streams: AsyncIterator[bytes]) -> tuple[list[bytes], ...]:
+    """Drains ``streams`` from one task, one chunk from each in turn, so their mid-stream re-entries alternate."""
+    bodies: Final = tuple([] for _ in streams)
+    live = list(range(len(streams)))
+    while live:
+        for index in tuple(live):
+            try:
+                bodies[index].append(await anext(streams[index]))
+            except StopAsyncIteration:
+                live.remove(index)
+    return bodies
+
+
+@pytest.mark.asyncio
+async def test_overlapping_requests_and_interleaved_streams_each_keep_their_own_routing_state():
+    """Eight overlapping requests open on alternating deployments and are drained by other tasks, and two streams
+    opened and drained in one task alternate their mid-stream re-entries. Every request still fails over from its
+    own pick to its own peer: no pick or exclusion crosses requests."""
+    provider = _InterleavingPerRequestProvider()
+    router = _anthropic_messages_public_pool(provider, disable_cooldowns=True)
+    first_picks: Final = tuple("dep-a" if index % 2 == 0 else "dep-b" for index in range(_OVERLAPPING_REQUESTS))
+    peers: Final = tuple("dep-b" if first == "dep-a" else "dep-a" for first in first_picks)
+
+    streams = await asyncio.gather(
+        *(
+            _open_public_stream(router, prompt=f"request-{index}", _excluded_deployment_ids=[peers[index]])
+            for index in range(_OVERLAPPING_REQUESTS)
+        )
+    )
+
+    async def drain(stream) -> list[bytes]:
+        return [chunk async for chunk in stream]
+
+    bodies = await asyncio.gather(*(drain(stream) for stream in streams))
+    first = await _open_public_stream(router, prompt="first", _excluded_deployment_ids=["dep-b"])
+    second = await _open_public_stream(router, prompt="second", _excluded_deployment_ids=["dep-a"])
+    alternated = await _drain_alternately(first, second)
+
+    assert all(_reached_the_healthy_peer(body) for body in (*bodies, *alternated))
+    assert [provider.models(f"request-{index}") for index in range(_OVERLAPPING_REQUESTS)] == [
+        [f"anthropic/glm-{first}", f"anthropic/glm-{peer}"] for first, peer in zip(first_picks, peers, strict=True)
+    ]
+    assert provider.models("first") == ["anthropic/glm-dep-a", "anthropic/glm-dep-b"]
+    assert provider.models("second") == ["anthropic/glm-dep-b", "anthropic/glm-dep-a"]
 
 
 def test_anthropic_messages_order_levels_direct_call():
@@ -16721,12 +17034,16 @@ def test_anthropic_messages_retry_budget_precedence_direct_call():
     )
 
     assert router._anthropic_messages_retry_budget(drop, {"model": "glm"}) == (3, False)
-    assert router._anthropic_messages_retry_budget(drop, routed) == (2, False)
-    assert router._anthropic_messages_retry_budget(drop, {**routed, "num_retries": 1}) == (1, False)
+    with request_routing_scope(routed.state):
+        assert router._anthropic_messages_retry_budget(drop, routed.kwargs) == (2, False)
+        assert router._anthropic_messages_retry_budget(drop, {**routed.kwargs, "num_retries": 1}) == (1, False)
     assert policy_router._anthropic_messages_retry_budget(reset, {"model": "glm", "num_retries": 1}) == (4, True)
     assert policy_router._anthropic_messages_retry_budget(drop, {"model": "glm", "num_retries": 1}) == (1, False)
     assert policy_router._anthropic_messages_retry_budget(reset, {"model": "glm", "num_retries": 0}) == (0, False)
-    committed = {**routed, "litellm_metadata": {**routed["litellm_metadata"], "attempted_retries": 1, "max_retries": 5}}
+    committed = {
+        **routed.kwargs,
+        "litellm_metadata": {**routed.kwargs["litellm_metadata"], "attempted_retries": 1, "max_retries": 5},
+    }
     assert router._anthropic_messages_retry_budget(drop, committed) == (5, False)
     assert policy_router._anthropic_messages_retry_budget(reset, committed) == (5, True)
 
@@ -25616,6 +25933,388 @@ async def test_acompletion_keeps_include_fallback_errors_off_the_wire_and_return
             model="primary", messages=[{"role": "user", "content": "hi"}], include_fallback_errors=True
         )
     _assert_fallback_errors_reached_the_caller_and_not_the_wire(response, primary, backup)
+
+
+def _holds_routing_state(value: object) -> bool:
+    """Whether ``value``, walked through every mapping, list, tuple and set it nests, holds a RequestRoutingState."""
+    pending: list[object] = [value]
+    seen: set[int] = set()
+    while pending:
+        item = pending.pop()
+        if isinstance(item, RequestRoutingState):
+            return True
+        if id(item) in seen:
+            continue
+        seen.add(id(item))
+        if isinstance(item, Mapping):
+            pending.extend((*item.keys(), *item.values()))
+        elif isinstance(item, (list, tuple, set, frozenset)):
+            pending.extend(item)
+    return False
+
+
+_THIRD_WIRE_BACKUP: Final = "http://third.wire.test/v1"
+_SIDE_WIRE_FIRST: Final = "http://side-first.wire.test/v1"
+_SIDE_WIRE_SECOND: Final = "http://side-second.wire.test/v1"
+_RANKED_WIRE_POOL: Final = (
+    ("pool", "dep-a", _FALLBACK_WIRE_PRIMARY, 10**12),
+    ("pool", "dep-b", _FALLBACK_WIRE_BACKUP, 10**6),
+    ("pool", "dep-c", _THIRD_WIRE_BACKUP, 1),
+)
+_SIDE_WIRE_POOL: Final = (
+    ("side", "side-x", _SIDE_WIRE_FIRST, 10**9),
+    ("side", "side-y", _SIDE_WIRE_SECOND, 1),
+)
+_RATE_LIMITED_WIRE_REPLY: Final = {"error": {"message": "rate limited", "type": "rate_limit_error"}}
+
+
+def _weighted_wire_router(*deployments: tuple[str, str, str, int]) -> Router:
+    """Weighted-failover groups of OpenAI deployments, each on its own wire, simple-shuffle, no retries or cooldowns."""
+    return Router(
+        model_list=[
+            {
+                "model_name": model_name,
+                "litellm_params": {
+                    "model": "openai/gpt-5.6",
+                    "api_key": "sk-test",
+                    "api_base": api_base,
+                    "max_retries": 0,
+                    "weight": weight,
+                },
+                "model_info": {"id": deployment_id},
+            }
+            for model_name, deployment_id, api_base, weight in deployments
+        ],
+        routing_strategy="simple-shuffle",
+        enable_weighted_failover=True,
+        num_retries=0,
+        disable_cooldowns=True,
+    )
+
+
+def _wire_reply(api_base: str, status: int, calls: list[str], request: httpx.Request) -> httpx.Response:
+    calls.append(api_base)
+    return httpx.Response(status, json=_FALLBACK_WIRE_BACKUP_REPLY if status == 200 else _RATE_LIMITED_WIRE_REPLY)
+
+
+def _answer_wires(respx_mock: respx.MockRouter, statuses: Mapping[str, int], calls: list[str]) -> None:
+    """Answer each wire with its status, recording every call's wire in order."""
+    for api_base, status in statuses.items():
+        respx_mock.post(f"{api_base}/chat/completions").mock(
+            side_effect=functools.partial(_wire_reply, api_base, status, calls)
+        )
+
+
+class _RoutingStateWalker(CustomLogger):
+    """Walks every argument each hook receives for a RequestRoutingState, recording per hook whether one was found."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.walks: list[tuple[str, bool]] = []
+        self.inputs: list[tuple[str, tuple[object, ...]]] = []
+        self.logged_success = asyncio.Event()
+        self.logged_failure = asyncio.Event()
+
+    def walk(self, hook: str, *arguments: object) -> None:
+        self.inputs.append((hook, arguments))
+        self.walks.append((hook, _holds_routing_state(arguments)))
+
+    async def async_filter_deployments(
+        self, model, healthy_deployments, messages, request_kwargs=None, parent_otel_span=None
+    ):
+        self.walk("filter", model, healthy_deployments, messages, request_kwargs)
+        return healthy_deployments
+
+    async def async_pre_call_deployment_hook(self, kwargs, call_type):
+        self.walk("pre-deployment", kwargs, call_type)
+
+    async def async_post_call_success_deployment_hook(self, request_data, response, call_type):
+        self.walk("post-success", request_data, call_type)
+
+    async def async_post_call_failure_deployment_hook(self, request_data, exception, call_type, fallback_depth=None):
+        self.walk("post-failure", request_data, call_type, fallback_depth)
+
+    async def async_should_run_agentic_loop(self, response, model, messages, tools, stream, custom_llm_provider, kwargs):
+        self.walk("agentic", model, messages, tools, stream, custom_llm_provider, kwargs)
+        return False, []
+
+    async def log_success_fallback_event(self, original_model_group, kwargs, original_exception):
+        self.walk("fallback-success", original_model_group, kwargs)
+
+    async def log_failure_fallback_event(self, original_model_group, kwargs, original_exception):
+        self.walk("fallback-failure", original_model_group, kwargs)
+
+    def log_pre_api_call(self, model, messages, kwargs):
+        self.walk("pre-api-call", model, messages, kwargs)
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+        self.walk("success", kwargs)
+        self.logged_success.set()
+
+    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+        self.walk("failure", kwargs)
+        self.logged_failure.set()
+
+
+@pytest.mark.asyncio
+async def test_no_callback_hook_or_provider_call_sees_the_routing_state(monkeypatch):
+    """A weighted failover that ends on its third deployment and one that fails on all three hand no callback, hook
+    or provider call a RequestRoutingState anywhere in what it receives. The same walk finds one planted in a copy
+    of the provider call's kwargs, so it can fail."""
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    walker: Final = _RoutingStateWalker()
+    monkeypatch.setattr(litellm, "callbacks", [walker])
+    real_acompletion: Final = litellm.acompletion
+
+    async def provider_call(**kwargs):
+        walker.walk("provider", kwargs)
+        return await real_acompletion(**kwargs)
+
+    monkeypatch.setattr(litellm, "acompletion", provider_call)
+    router: Final = _weighted_wire_router(*_RANKED_WIRE_POOL)
+    calls: list[str] = []
+    with respx.mock(assert_all_called=True) as respx_mock:
+        _answer_wires(
+            respx_mock, {_FALLBACK_WIRE_PRIMARY: 429, _FALLBACK_WIRE_BACKUP: 429, _THIRD_WIRE_BACKUP: 200}, calls
+        )
+        response = await router.acompletion(model="pool", messages=[{"role": "user", "content": "hi"}])
+    with respx.mock(assert_all_called=True) as respx_mock:
+        _answer_wires(
+            respx_mock, {_FALLBACK_WIRE_PRIMARY: 429, _FALLBACK_WIRE_BACKUP: 429, _THIRD_WIRE_BACKUP: 429}, calls
+        )
+        with pytest.raises(litellm.RateLimitError):
+            await router.acompletion(model="pool", messages=[{"role": "user", "content": "hi"}])
+    await asyncio.wait_for(walker.logged_success.wait(), timeout=10)
+    await asyncio.wait_for(walker.logged_failure.wait(), timeout=10)
+    provider_kwargs: Final = next(arguments[0] for hook, arguments in walker.inputs if hook == "provider")
+    planted: Final = {**provider_kwargs, "metadata": {"copied": [(RequestRoutingState(),)]}}
+
+    assert response.choices[0].message.content == "pong"
+    assert calls == [_FALLBACK_WIRE_PRIMARY, _FALLBACK_WIRE_BACKUP, _THIRD_WIRE_BACKUP] * 2
+    assert {hook for hook, _ in walker.walks} == {
+        "filter",
+        "pre-deployment",
+        "post-success",
+        "post-failure",
+        "agentic",
+        "fallback-success",
+        "fallback-failure",
+        "pre-api-call",
+        "success",
+        "failure",
+        "provider",
+    }
+    assert [hook for hook, found in walker.walks if found] == []
+    assert _holds_routing_state(planted)
+
+
+class _WalkingRoutingStrategy(CustomRoutingStrategyBase):
+    """A custom routing strategy that picks the group's first deployment and walks every argument it receives."""
+
+    def __init__(self, router: Router) -> None:
+        self.router = router
+        self.found_routing_state: list[bool] = []
+
+    async def async_get_available_deployment(
+        self, model, messages=None, input=None, specific_deployment=False, request_kwargs=None
+    ):
+        self.found_routing_state.append(
+            _holds_routing_state((model, messages, input, specific_deployment, request_kwargs))
+        )
+        return next(deployment for deployment in self.router.model_list if deployment["model_name"] == model)
+
+
+@pytest.mark.asyncio
+async def test_custom_routing_strategy_never_receives_the_routing_state():
+    """A strategy installed with set_custom_routing_strategy replaces the router's own deployment selection, and
+    nothing it receives holds the request's routing state."""
+    router: Final = _weighted_wire_router(*_RANKED_WIRE_POOL)
+    strategy: Final = _WalkingRoutingStrategy(router)
+    router.set_custom_routing_strategy(strategy)
+
+    response = await router.acompletion(
+        model="pool", messages=[{"role": "user", "content": "hi"}], mock_response="pong"
+    )
+
+    assert response.choices[0].message.content == "pong"
+    assert strategy.found_routing_state == [False]
+
+
+@pytest.mark.asyncio
+async def test_cancel_batch_call_never_receives_the_routing_state():
+    """litellm.acancel_batch has no client wrapper, so the router's kwargs reach it as the router built them; none
+    of them holds the request's routing state."""
+    from litellm.types.utils import LiteLLMBatch
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "batches",
+                "litellm_params": {"model": "openai/gpt-5.6", "api_key": "sk-test"},
+                "model_info": {"id": "dep-a"},
+            }
+        ]
+    )
+    cancelled: Final = LiteLLMBatch(
+        id="batch_1",
+        completion_window="24h",
+        created_at=1,
+        endpoint="/v1/chat/completions",
+        input_file_id="file-1",
+        object="batch",
+        status="cancelling",
+    )
+    with patch.object(litellm, "acancel_batch", new=AsyncMock(return_value=cancelled)) as cancel_batch:
+        response = await router.acancel_batch(model="batches", batch_id="batch_1")
+
+    assert response.id == "batch_1"
+    cancel_batch.assert_awaited_once()
+    assert not _holds_routing_state(cancel_batch.await_args.kwargs)
+
+
+class _KeepsRequestKwargs(CustomLogger):
+    """A deployment filter that keeps a reference to the live request kwargs it is handed."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.kept: list[object] = []
+
+    async def async_filter_deployments(
+        self, model, healthy_deployments, messages, request_kwargs=None, parent_otel_span=None
+    ):
+        self.kept.append(request_kwargs)
+        return healthy_deployments
+
+
+@pytest.mark.asyncio
+async def test_filter_deployments_callback_keeping_request_kwargs_never_sees_the_routing_state(monkeypatch):
+    """A filter callback that keeps the live request kwargs finds no routing state in them once the request ended."""
+    keeper: Final = _KeepsRequestKwargs()
+    monkeypatch.setattr(litellm, "callbacks", [keeper])
+    router: Final = _weighted_wire_router(*_RANKED_WIRE_POOL)
+
+    response = await router.acompletion(
+        model="pool", messages=[{"role": "user", "content": "hi"}], mock_response="pong"
+    )
+
+    assert response.choices[0].message.content == "pong"
+    assert keeper.kept
+    assert not any(_holds_routing_state(request_kwargs) for request_kwargs in keeper.kept)
+
+
+class _NestsARequest(CustomLogger):
+    """Runs a whole router request for group "side", itself a weighted failover, from inside ``hook`` of every
+    attempt on group "pool"."""
+
+    def __init__(self, router: Router, hook: Literal["filter", "failure"]) -> None:
+        super().__init__()
+        self.router = router
+        self.hook = hook
+        self.nested_replies: list[str] = []
+
+    async def _nest(self) -> None:
+        response = await self.router.acompletion(model="side", messages=[{"role": "user", "content": "nested"}])
+        self.nested_replies.append(response.choices[0].message.content)
+
+    async def async_filter_deployments(
+        self, model, healthy_deployments, messages, request_kwargs=None, parent_otel_span=None
+    ):
+        if self.hook == "filter" and model == "pool":
+            await self._nest()
+        return healthy_deployments
+
+    async def async_post_call_failure_deployment_hook(self, request_data, exception, call_type, fallback_depth=None):
+        if self.hook == "failure" and request_data.get("api_base") not in (_SIDE_WIRE_FIRST, _SIDE_WIRE_SECOND):
+            await self._nest()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hook", ["filter", "failure"])
+async def test_nested_request_in_a_hook_keeps_the_outer_requests_routing_state(monkeypatch, hook):
+    """A request for another group run from inside a hook of the outer request neither replaces nor reuses the
+    outer request's routing state: the nested request fails over on its own, and the outer one still fails over
+    from its own pick to each untried deployment in turn. The failure hook runs between the outer attempt's pick and
+    its failover, so a nested pick written into the outer state would re-pick the failed deployment."""
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = _weighted_wire_router(*_RANKED_WIRE_POOL, *_SIDE_WIRE_POOL)
+    nester: Final = _NestsARequest(router, hook)
+    monkeypatch.setattr(litellm, "callbacks", [nester])
+    calls: list[str] = []
+    with respx.mock(assert_all_called=True) as respx_mock:
+        _answer_wires(
+            respx_mock,
+            {
+                _FALLBACK_WIRE_PRIMARY: 429,
+                _FALLBACK_WIRE_BACKUP: 429,
+                _THIRD_WIRE_BACKUP: 200,
+                _SIDE_WIRE_FIRST: 429,
+                _SIDE_WIRE_SECOND: 200,
+            },
+            calls,
+        )
+        response = await router.acompletion(model="pool", messages=[{"role": "user", "content": "hi"}])
+    side_wires: Final = (_SIDE_WIRE_FIRST, _SIDE_WIRE_SECOND)
+
+    assert response.choices[0].message.content == "pong"
+    assert [call for call in calls if call not in side_wires] == [
+        _FALLBACK_WIRE_PRIMARY,
+        _FALLBACK_WIRE_BACKUP,
+        _THIRD_WIRE_BACKUP,
+    ]
+    assert nester.nested_replies == ["pong"] * (3 if hook == "filter" else 2)
+    assert [call for call in calls if call in side_wires] == [*side_wires] * len(nester.nested_replies)
+
+
+@pytest.mark.asyncio
+async def test_silent_experiment_runs_with_its_own_routing_state():
+    """The silent experiment a deployment mirrors traffic to is a request of its own. It picks its deployment
+    after the primary attempt picked and before that attempt fails, and still the primary fails over from the
+    deployment it tried."""
+    silent_reached: Final = asyncio.Event()
+    calls: list[str] = []
+
+    async def provider(**kwargs):
+        calls.append(kwargs["model"])
+        if kwargs["model"] == "openai/glm-dep-a":
+            await asyncio.wait_for(silent_reached.wait(), timeout=10)
+            raise litellm.RateLimitError(message="Too many requests", llm_provider="openai", model="glm")
+        silent_reached.set()
+        return litellm.ModelResponse(choices=[{"message": {"role": "assistant", "content": "pong"}}])
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "glm",
+                "litellm_params": {
+                    "model": "openai/glm-dep-a",
+                    "api_key": "sk-test",
+                    "weight": 10**9,
+                    "silent_model": "shadow",
+                },
+                "model_info": {"id": "dep-a"},
+            },
+            {
+                "model_name": "glm",
+                "litellm_params": {"model": "openai/glm-dep-b", "api_key": "sk-test", "weight": 1},
+                "model_info": {"id": "dep-b"},
+            },
+            {
+                "model_name": "shadow",
+                "litellm_params": {"model": "openai/shadow-x", "api_key": "sk-test"},
+                "model_info": {"id": "shadow-x"},
+            },
+        ],
+        routing_strategy="simple-shuffle",
+        enable_weighted_failover=True,
+        num_retries=0,
+    )
+
+    with patch("litellm.acompletion", new=provider):
+        response = await router.acompletion(model="glm", messages=[{"role": "user", "content": "hi"}])
+
+    assert response.choices[0].message.content == "pong"
+    assert [model for model in calls if model != "openai/shadow-x"] == ["openai/glm-dep-a", "openai/glm-dep-b"]
+    assert "openai/shadow-x" in calls
 
 
 @pytest.mark.asyncio

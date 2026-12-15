@@ -1,4 +1,5 @@
 import asyncio
+import contextvars
 import functools
 import threading
 from collections.abc import Awaitable, Callable
@@ -118,9 +119,9 @@ def run_async_function(async_function, *args, **kwargs):
         # First, try to get the current event loop
         _ = asyncio.get_running_loop()
         # If we're already in an event loop, run in a separate thread
-        # to avoid nested event loop issues
+        # to avoid nested event loop issues. Like run_until_complete below, it runs in a copy of the caller's context
         with ThreadPoolExecutor(max_workers=1) as executor:
-            future: Final = executor.submit(run_in_new_loop)
+            future: Final = executor.submit(contextvars.copy_context().run, run_in_new_loop)
             return future.result()
 
     except RuntimeError:

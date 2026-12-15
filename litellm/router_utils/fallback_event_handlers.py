@@ -1,11 +1,13 @@
 import hashlib
 import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Generator, Mapping, Sequence
+from contextlib import suppress
+from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
-from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, NamedTuple
+from types import MappingProxyType, TracebackType
+from typing import TYPE_CHECKING, Any, Final, NamedTuple, TypeVar
 
 import litellm
 from litellm._logging import verbose_router_logger
@@ -444,77 +446,177 @@ class RoutedDeployment(NamedTuple):
     effective_id: str
 
 
-ROUTED_DEPLOYMENT_KEY: Final = "_routed_deployment"
-
-
-def _router_buckets(kwargs: Mapping[str, object]) -> tuple[dict[str, object], ...]:
-    """The metadata buckets the router writes its request state into, which are the only ones it reads back."""
-    buckets: Final = (kwargs.get(name) for name in _ROUTER_METADATA_BUCKETS)
-    return tuple(bucket for bucket in buckets if isinstance(bucket, dict))
-
-
-def _routed_deployment(kwargs: Mapping[str, object]) -> RoutedDeployment | None:
-    stamps: Final = (bucket.get(ROUTED_DEPLOYMENT_KEY) for bucket in _router_buckets(kwargs))
-    return next((stamp for stamp in stamps if isinstance(stamp, RoutedDeployment)), None)
-
-
-def clear_routed_deployment(kwargs: Mapping[str, object]) -> None:
-    for bucket in _router_buckets(kwargs):
-        bucket.pop(ROUTED_DEPLOYMENT_KEY, None)
-
-
-FAILOVER_EXCLUDED_IDS_KEY: Final = "_failover_excluded_ids"
-
-
-def clear_failover_excluded_ids(kwargs: Mapping[str, object]) -> None:
+@dataclass(slots=True)
+class RequestRoutingState:
     """
-    Drop weighted-failover exclusions at a new request's entry. The router writes them into the caller's
-    own metadata, so a caller reusing that dict would otherwise start its next request with them.
+    The router's own routing state for one request: the deployment its current attempt picked and the
+    deployments weighted failover already excluded. It lives only in a context variable that the request's
+    fallback wrapper scopes (fallback_entry_routing_scope), never in kwargs, so nothing a caller sends, and no
+    hook, strategy or callback handed the router's kwargs, can see or steer it. The request's retries, fallback
+    hops and mid-stream re-entries share it.
     """
-    for bucket in _router_buckets(kwargs):
-        bucket.pop(FAILOVER_EXCLUDED_IDS_KEY, None)
+
+    routed: RoutedDeployment | None = None
+    failover_excluded: frozenset[str] = frozenset()
+
+    def record_pick(self, configured_id: object, effective_id: object) -> None:
+        self.routed = (
+            RoutedDeployment(configured_id, effective_id)
+            if isinstance(configured_id, str) and isinstance(effective_id, str) and configured_id and effective_id
+            else None
+        )
+
+    def clear_pick(self) -> None:
+        self.routed = None
+
+    def exclude(self, deployment_ids: frozenset[str]) -> None:
+        self.failover_excluded = self.failover_excluded | deployment_ids
 
 
-def record_routed_deployment(
-    kwargs: Mapping[str, object], metadata_variable_name: str, configured_id: object, effective_id: object
-) -> None:
-    clear_routed_deployment(kwargs)
-    bucket: Final = kwargs.get(metadata_variable_name)
-    if not isinstance(bucket, dict) or not isinstance(configured_id, str) or not isinstance(effective_id, str):
-        return
-    if configured_id and effective_id:
-        bucket[ROUTED_DEPLOYMENT_KEY] = RoutedDeployment(configured_id, effective_id)
+_REQUEST_ROUTING_STATE: Final = ContextVar[RequestRoutingState | None](
+    "litellm_router_request_routing_state", default=None
+)
+_HOP_ROUTING_STATE: Final = ContextVar[RequestRoutingState | None]("litellm_router_hop_routing_state", default=None)
 
 
-def routed_deployment_id(kwargs: Mapping[str, object]) -> str | None:
-    routed: Final = _routed_deployment(kwargs)
+@dataclass(slots=True)
+class _RoutingStateBinding:
+    """
+    Holds ``variable`` at ``state`` inside the block and gives it back its earlier value on exit. A coroutine the
+    GC closes from another context has no earlier value there to give back.
+    """
+
+    variable: ContextVar[RequestRoutingState | None]
+    state: RequestRoutingState | None
+    token: Token[RequestRoutingState | None] | None = None
+
+    def __enter__(self) -> None:
+        self.token = self.variable.set(self.state)
+
+    def __exit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None
+    ) -> None:
+        if self.token is None:
+            return
+        with suppress(ValueError):
+            self.variable.reset(self.token)
+
+
+def request_routing_scope(state: RequestRoutingState | None) -> _RoutingStateBinding:
+    """Runs the router code inside the block as part of the request that owns ``state``."""
+    return _RoutingStateBinding(_REQUEST_ROUTING_STATE, state)
+
+
+def fallback_entry_routing_scope() -> _RoutingStateBinding:
+    """
+    The scope a fallback wrapper runs its request in: the state the hop or mid-stream re-entry calling it handed
+    over, a hand-over this consumes, else a fresh one. So a new request, including one a hook of another request
+    starts, never shares or replaces another request's state.
+    """
+    inherited: Final = _HOP_ROUTING_STATE.get()
+    _HOP_ROUTING_STATE.set(None)
+    return request_routing_scope(inherited if inherited is not None else RequestRoutingState())
+
+
+def hand_over_request_routing_state() -> _RoutingStateBinding:
+    """Hands the current request's state to the fallback wrapper call made inside the block, which continues it."""
+    return _RoutingStateBinding(_HOP_ROUTING_STATE, _REQUEST_ROUTING_STATE.get())
+
+
+def separate_request_routing_scope() -> _RoutingStateBinding:
+    """
+    The scope of a deployment pick made outside the fallback wrappers, which no failover reads: the pick lands in a
+    state of its own, never in the state of a request whose hook made the call.
+    """
+    return request_routing_scope(RequestRoutingState())
+
+
+def current_request_routing_state() -> RequestRoutingState | None:
+    return _REQUEST_ROUTING_STATE.get()
+
+
+_StreamItem = TypeVar("_StreamItem")
+
+
+async def stream_in_request_routing_scope(
+    stream: AsyncGenerator[_StreamItem, None], state: RequestRoutingState | None
+) -> AsyncGenerator[_StreamItem, None]:
+    """
+    ``stream`` with each of its steps run as part of the request that owns ``state``. A router stream iterator's
+    generator runs in the context of whatever consumes it, after the request's own scope ended, so the router binds
+    the request's state where it creates the iterator; between steps the consumer's context stays as it was.
+    """
+    try:
+        while True:
+            with request_routing_scope(state):
+                try:
+                    item = await anext(stream)
+                except StopAsyncIteration:
+                    return
+            yield item
+    finally:
+        with request_routing_scope(state):
+            await stream.aclose()
+
+
+def sync_stream_in_request_routing_scope(
+    stream: Generator[_StreamItem, None, None], state: RequestRoutingState | None
+) -> Generator[_StreamItem, None, None]:
+    """stream_in_request_routing_scope for a sync stream iterator."""
+    try:
+        while True:
+            with request_routing_scope(state):
+                try:
+                    item = next(stream)
+                except StopIteration:
+                    return
+            yield item
+    finally:
+        with request_routing_scope(state):
+            stream.close()
+
+
+def record_routed_deployment(configured_id: object, effective_id: object) -> None:
+    state: Final = _REQUEST_ROUTING_STATE.get()
+    if state is not None:
+        state.record_pick(configured_id, effective_id)
+
+
+def clear_routed_deployment() -> None:
+    state: Final = _REQUEST_ROUTING_STATE.get()
+    if state is not None:
+        state.clear_pick()
+
+
+def _routed_deployment() -> RoutedDeployment | None:
+    state: Final = _REQUEST_ROUTING_STATE.get()
+    return state.routed if state is not None else None
+
+
+def routed_deployment_id() -> str | None:
+    routed: Final = _routed_deployment()
     return routed.effective_id if routed is not None else None
 
 
-def routed_configured_deployment_id(kwargs: Mapping[str, object]) -> str | None:
-    routed: Final = _routed_deployment(kwargs)
+def routed_configured_deployment_id() -> str | None:
+    routed: Final = _routed_deployment()
     return routed.configured_id if routed is not None else None
 
 
 def carry_over_routed_deployment(live_kwargs: Mapping[str, object], snapshot: Mapping[str, object]) -> None:
     """
-    Make the snapshot, taken before routing, name exactly the deployment this attempt picked, or none
-    when it picked none: a same-group retry reads the deployment's own num_retries off it and records
-    which deployment failed. The live pick is read before the snapshot is cleared because under
-    safe_memory_mode the snapshot shares the live bucket.
+    Make the snapshot's metadata bucket, taken before routing, carry the model_info of the deployment this
+    attempt picked, or none when it picked none: the hop a later failure opens reads it as the deployment that
+    just failed. The pick itself needs no copy, because the request's routing state holds it.
     """
     snapshot_bucket: Final = snapshot.get(get_metadata_variable_name_from_kwargs(snapshot))
     if not isinstance(snapshot_bucket, dict):
         return
-    routed: Final = _routed_deployment(live_kwargs)
     model_info: Final = _routed_model_info(live_kwargs)
-    clear_routed_deployment(snapshot)
-    if routed is None:
+    if _routed_deployment() is None or model_info is None:
         snapshot_bucket.pop("model_info", None)
         return
-    snapshot_bucket[ROUTED_DEPLOYMENT_KEY] = routed
-    if model_info is not None:
-        snapshot_bucket["model_info"] = dict(model_info)
+    snapshot_bucket["model_info"] = dict(model_info)
 
 
 DISABLE_FALLBACKS_METADATA_KEY: Final = "_disable_fallbacks"
@@ -849,7 +951,8 @@ async def run_async_fallback(
             kwargs["attempted_targets"] = attempted
             if include_fallback_errors:
                 kwargs["include_fallback_errors"] = include_fallback_errors
-            response = await litellm_router.async_function_with_fallbacks(*args, **kwargs)
+            with hand_over_request_routing_state():
+                response = await litellm_router.async_function_with_fallbacks(*args, **kwargs)
             verbose_router_logger.info("Successful fallback b/w models.")
             response = add_fallback_headers_to_response(
                 response=response,

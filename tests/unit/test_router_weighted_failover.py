@@ -15,6 +15,11 @@ import pytest
 
 import litellm
 from litellm import Router
+from litellm.router_utils.fallback_event_handlers import (
+    RequestRoutingState,
+    current_request_routing_state,
+    request_routing_scope,
+)
 from litellm.utils import get_excluded_filtered_deployments
 
 
@@ -311,11 +316,10 @@ async def test_maybe_run_weighted_failover_returns_none_without_failed_id():
 
 
 @pytest.mark.asyncio
-async def test_maybe_run_weighted_failover_persists_excluded_ids_to_kwargs(monkeypatch):
-    """Regression: writing to the metadata dict returned by `setdefault` must
-    update the dict in `kwargs` itself so the next hop sees prior exclusions.
-    Previously `setdefault(..., {}) or {}` returned a disconnected dict on the
-    first hop, dropping `_failover_excluded_ids` writes.
+async def test_maybe_run_weighted_failover_hands_its_exclusions_to_the_hop(monkeypatch):
+    """The hop a weighted failover opens runs with the request's routing state, which run_async_fallback hands on,
+    so that hop, and every later failover of the request, sees the deployment this one excluded. Nothing goes into
+    the caller's metadata.
     """
     router = Router(
         model_list=[
@@ -334,7 +338,10 @@ async def test_maybe_run_weighted_failover_persists_excluded_ids_to_kwargs(monke
         enable_weighted_failover=True,
     )
 
+    hops: list[RequestRoutingState | None] = []
+
     async def _stub_run_async_fallback(*args, **kwargs):
+        hops.append(current_request_routing_state())
         return "ok"
 
     monkeypatch.setattr("litellm.router.run_async_fallback", _stub_run_async_fallback)
@@ -342,17 +349,20 @@ async def test_maybe_run_weighted_failover_persists_excluded_ids_to_kwargs(monke
     exc = Exception("fail")
     exc.failed_deployment_id = "A"
     kwargs: dict = {"metadata": {}}
-    await router._maybe_run_weighted_failover(
-        exception=exc,
-        original_model_group="test-model",
-        all_deployments=[_make_dep("A"), _make_dep("B")],
-        args=(),
-        kwargs=kwargs,
-        input_kwargs={},
-    )
-    # The dict inside kwargs must reflect the write — proves `meta` was the
-    # same object as kwargs["metadata"] (no disconnected copy).
-    assert kwargs["metadata"].get("_failover_excluded_ids") == ("A",)
+    routing_state = RequestRoutingState()
+    with request_routing_scope(routing_state):
+        await router._maybe_run_weighted_failover(
+            exception=exc,
+            original_model_group="test-model",
+            all_deployments=[_make_dep("A"), _make_dep("B")],
+            args=(),
+            kwargs=kwargs,
+            input_kwargs={},
+        )
+    assert hops == [routing_state]
+    assert hops[0] is routing_state
+    assert routing_state.failover_excluded == frozenset({"A"})
+    assert kwargs["metadata"] == {}
 
 
 # ---------------------------------------------------------------------------

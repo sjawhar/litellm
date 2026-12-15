@@ -1,4 +1,5 @@
 import asyncio
+import contextvars
 import importlib
 import json
 from collections.abc import AsyncIterator
@@ -18,18 +19,21 @@ from litellm.router_utils.cooldown_handlers import mark_advisor_orchestration_fa
 from litellm.router_utils.fallback_event_handlers import (
     MID_STREAM_FALLBACK_CONTROLS_KEY,
     PRE_ROUTING_SELECTED_MODEL_KEY,
-    ROUTED_DEPLOYMENT_KEY,
     AttemptedFallbackTargets,
     MidStreamFallbackControls,
+    RequestRoutingState,
     RoutedDeployment,
     _trigger_cooldown_for_failed_deployment,
     attempted_retries_for_request,
     carry_over_routed_deployment,
     clear_pre_routing_selection,
     committed_retry_budget_for_request,
+    current_request_routing_state,
     fallback_attempt_key,
+    fallback_entry_routing_scope,
     get_fallback_model_group,
     get_pre_routing_selection,
+    hand_over_request_routing_state,
     log_failure_fallback_event,
     log_success_fallback_event,
     mid_stream_fallback_snapshot_kwargs,
@@ -37,9 +41,12 @@ from litellm.router_utils.fallback_event_handlers import (
     record_pre_routing_selection,
     record_retry_attempt,
     record_routed_deployment,
+    request_routing_scope,
     routed_configured_deployment_id,
     routed_deployment_id,
     run_async_fallback,
+    stream_in_request_routing_scope,
+    sync_stream_in_request_routing_scope,
 )
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 from typing import Dict
@@ -1575,92 +1582,217 @@ def test_committed_retry_budget_for_request_is_the_budget_a_retry_stamped(kwargs
     assert committed_retry_budget_for_request(kwargs) == expected
 
 
-def test_carry_over_routed_deployment_copies_the_pick_into_the_snapshot():
-    live_kwargs = {"litellm_metadata": {"model_info": {"id": "dyn-1"}, "deployment": "anthropic/glm-a"}}
-    record_routed_deployment(live_kwargs, "litellm_metadata", "dep-1", "dyn-1")
+def test_record_routed_deployment_records_the_pick_in_the_current_requests_state():
+    state = RequestRoutingState()
+
+    with request_routing_scope(state):
+        record_routed_deployment("dep-1", "dyn-1")
+        picked = (routed_configured_deployment_id(), routed_deployment_id())
+
+    assert picked == ("dep-1", "dyn-1")
+    assert state.routed == RoutedDeployment("dep-1", "dyn-1")
+    assert routed_deployment_id() is None
+
+
+@pytest.mark.parametrize("identity", [("", "dyn-1"), ("dep-1", ""), (None, "dyn-1"), ("dep-1", 7)])
+def test_record_routed_deployment_clears_the_pick_for_an_incomplete_identity(identity):
+    with request_routing_scope(RequestRoutingState(routed=RoutedDeployment("old", "old"))):
+        record_routed_deployment(*identity)
+
+        assert routed_deployment_id() is None
+        assert routed_configured_deployment_id() is None
+
+
+def test_record_routed_deployment_records_nothing_outside_a_request():
+    record_routed_deployment("dep-1", "dep-1")
+
+    assert current_request_routing_state() is None
+    assert routed_deployment_id() is None
+
+
+def test_routing_state_exclusions_accumulate():
+    state = RequestRoutingState(failover_excluded=frozenset({"dep-a"}))
+
+    state.exclude(frozenset({"dep-b"}))
+
+    assert state.failover_excluded == frozenset({"dep-a", "dep-b"})
+
+
+def test_fallback_entry_routing_scope_gives_a_new_request_its_own_state_and_restores_the_enclosing_one():
+    enclosing = RequestRoutingState(routed=RoutedDeployment("dep-a", "dep-a"), failover_excluded=frozenset({"dep-a"}))
+
+    with request_routing_scope(enclosing):
+        with fallback_entry_routing_scope():
+            nested = current_request_routing_state()
+        after = current_request_routing_state()
+
+    assert nested == RequestRoutingState()
+    assert nested is not enclosing
+    assert after is enclosing
+    assert current_request_routing_state() is None
+
+
+def test_fallback_entry_routing_scope_continues_the_state_a_hop_handed_over_and_consumes_the_hand_over():
+    request = RequestRoutingState(failover_excluded=frozenset({"dep-a"}))
+
+    with request_routing_scope(request), hand_over_request_routing_state():
+        with fallback_entry_routing_scope():
+            hop = current_request_routing_state()
+            with fallback_entry_routing_scope():
+                nested_in_the_hop = current_request_routing_state()
+
+    assert hop is request
+    assert nested_in_the_hop == RequestRoutingState()
+    assert nested_in_the_hop is not request
+
+
+def test_hand_over_does_not_outlive_its_block_when_no_entry_consumes_it():
+    handed = RequestRoutingState(failover_excluded=frozenset({"dep-a"}))
+    with request_routing_scope(handed), hand_over_request_routing_state():
+        pass
+
+    with fallback_entry_routing_scope():
+        assert current_request_routing_state() == RequestRoutingState()
+
+
+def test_a_pick_made_outside_the_fallback_wrappers_never_lands_in_the_enclosing_requests_state():
+    """A deployment pick that runs no failover (here the sync generic call) records into a state of its own, so a hook
+    of an enclosing request that makes such a call cannot overwrite that request's pick."""
+    router = Router(
+        model_list=[
+            {
+                "model_name": "glm",
+                "litellm_params": {"model": "openai/glm-x", "api_key": "sk-test"},
+                "model_info": {"id": "dep-x"},
+            }
+        ]
+    )
+    enclosing = RequestRoutingState(routed=RoutedDeployment("dep-enclosing", "dep-enclosing"))
+
+    with request_routing_scope(enclosing):
+        result = router._generic_api_call_with_fallbacks(model="glm", original_function=lambda **kwargs: "ok")
+
+    assert result == "ok"
+    assert enclosing.routed == RoutedDeployment("dep-enclosing", "dep-enclosing")
+
+
+class _Suspend:
+    def __await__(self):
+        yield
+
+
+def test_a_suspended_routing_scope_closed_from_another_context_does_not_raise():
+    """The garbage collector can close a suspended fallback coroutine from a context other than the one its scope
+    was entered in; leaving the scope there must not raise."""
+
+    async def holds_a_scope() -> None:
+        with request_routing_scope(RequestRoutingState()):
+            await _Suspend()
+
+    coroutine = holds_a_scope()
+    contextvars.copy_context().run(coroutine.send, None)
+
+    contextvars.Context().run(coroutine.close)
+
+    assert current_request_routing_state() is None
+
+
+@pytest.mark.asyncio
+async def test_stream_in_request_routing_scope_runs_each_step_and_the_close_in_the_bound_request():
+    """The steps see the request the stream was bound to, never its consumer's, and the consumer's own state is
+    back in place between steps."""
+    bound = RequestRoutingState(failover_excluded=frozenset({"bound"}))
+    consumer = RequestRoutingState(failover_excluded=frozenset({"consumer"}))
+    seen: list[RequestRoutingState | None] = []
+
+    async def steps():
+        try:
+            seen.append(current_request_routing_state())
+            yield 1
+            seen.append(current_request_routing_state())
+            yield 2
+        finally:
+            seen.append(current_request_routing_state())
+
+    stream = stream_in_request_routing_scope(steps(), bound)
+    with request_routing_scope(consumer):
+        first = await anext(stream)
+        between = current_request_routing_state()
+        second = await anext(stream)
+        await stream.aclose()
+
+    assert (first, second) == (1, 2)
+    assert between is consumer
+    assert len(seen) == 3 and all(state is bound for state in seen)
+
+
+def test_sync_stream_in_request_routing_scope_runs_each_step_and_the_close_in_the_bound_request():
+    bound = RequestRoutingState(failover_excluded=frozenset({"bound"}))
+    consumer = RequestRoutingState(failover_excluded=frozenset({"consumer"}))
+    seen: list[RequestRoutingState | None] = []
+
+    def steps():
+        try:
+            seen.append(current_request_routing_state())
+            yield 1
+            seen.append(current_request_routing_state())
+            yield 2
+        finally:
+            seen.append(current_request_routing_state())
+
+    stream = sync_stream_in_request_routing_scope(steps(), bound)
+    with request_routing_scope(consumer):
+        first = next(stream)
+        between = current_request_routing_state()
+        second = next(stream)
+        stream.close()
+
+    assert (first, second) == (1, 2)
+    assert between is consumer
+    assert len(seen) == 3 and all(state is bound for state in seen)
+
+
+def test_carry_over_routed_deployment_copies_the_picked_model_info_into_the_snapshot():
+    live_kwargs = {"litellm_metadata": {"model_info": {"id": "dyn-1"}}}
     snapshot = {"litellm_metadata": {"model_group": "glm"}}
 
-    carry_over_routed_deployment(live_kwargs=live_kwargs, snapshot=snapshot)
+    with request_routing_scope(RequestRoutingState(routed=RoutedDeployment("dep-1", "dyn-1"))):
+        carry_over_routed_deployment(live_kwargs=live_kwargs, snapshot=snapshot)
 
     assert snapshot["litellm_metadata"]["model_info"] == {"id": "dyn-1"}
     assert snapshot["litellm_metadata"]["model_info"] is not live_kwargs["litellm_metadata"]["model_info"]
-    assert (routed_configured_deployment_id(snapshot), routed_deployment_id(snapshot)) == ("dep-1", "dyn-1")
 
 
-def test_carry_over_routed_deployment_clears_a_stale_pick_when_the_attempt_picked_none():
-    snapshot = {
-        "litellm_metadata": {ROUTED_DEPLOYMENT_KEY: RoutedDeployment("dep-1", "dep-1"), "model_info": {"id": "dep-1"}}
-    }
+def test_carry_over_routed_deployment_drops_model_info_when_the_attempt_picked_none():
+    live_kwargs: dict[str, object] = {"litellm_metadata": {"model_info": {"id": "caller"}}}
+    snapshot = {"litellm_metadata": {"model_info": {"id": "dep-1"}}}
 
-    carry_over_routed_deployment(live_kwargs={"litellm_metadata": {}}, snapshot=snapshot)
+    with request_routing_scope(RequestRoutingState()):
+        carry_over_routed_deployment(live_kwargs=live_kwargs, snapshot=snapshot)
 
-    assert routed_deployment_id(snapshot) is None
-    assert routed_configured_deployment_id(snapshot) is None
     assert "model_info" not in snapshot["litellm_metadata"]
 
 
-def test_carry_over_routed_deployment_keeps_the_pick_when_the_snapshot_shares_the_live_bucket():
+def test_carry_over_routed_deployment_keeps_model_info_when_the_snapshot_shares_the_live_bucket():
     """safe_memory_mode skips the bucket copy, so the snapshot and the live kwargs hold the same bucket."""
     live_kwargs = {"litellm_metadata": {"model_info": {"id": "dyn-1"}}}
-    record_routed_deployment(live_kwargs, "litellm_metadata", "dep-1", "dyn-1")
 
-    carry_over_routed_deployment(live_kwargs=live_kwargs, snapshot=live_kwargs)
+    with request_routing_scope(RequestRoutingState(routed=RoutedDeployment("dep-1", "dyn-1"))):
+        carry_over_routed_deployment(live_kwargs=live_kwargs, snapshot=live_kwargs)
 
-    assert (routed_configured_deployment_id(live_kwargs), routed_deployment_id(live_kwargs)) == ("dep-1", "dyn-1")
     assert live_kwargs["litellm_metadata"]["model_info"] == {"id": "dyn-1"}
-
-
-def test_routed_deployment_ignores_a_pick_inside_a_read_only_mapping():
-    from types import MappingProxyType
-
-    kwargs = {"metadata": MappingProxyType({ROUTED_DEPLOYMENT_KEY: RoutedDeployment("dep-1", "dep-1")})}
-
-    assert routed_deployment_id(kwargs) is None
-    assert routed_configured_deployment_id(kwargs) is None
-
-
-@pytest.mark.parametrize(
-    "caller_value",
-    [{"configured_id": "dep-1", "effective_id": "dep-1"}, ["dep-1", "dep-1"], ("dep-1", "dep-1")],
-)
-def test_routed_deployment_ignores_a_caller_value_at_the_router_key(caller_value):
-    kwargs = {"metadata": {ROUTED_DEPLOYMENT_KEY: caller_value}, "litellm_metadata": {"model_info": {"id": "dep-1"}}}
-
-    assert routed_deployment_id(kwargs) is None
-    assert routed_configured_deployment_id(kwargs) is None
-
-
-def test_record_routed_deployment_keeps_a_single_router_stamp_across_buckets():
-    kwargs = {"metadata": {}, "litellm_metadata": {ROUTED_DEPLOYMENT_KEY: RoutedDeployment("old", "old")}}
-
-    record_routed_deployment(kwargs, "metadata", "dep-1", "dyn-1")
-
-    assert ROUTED_DEPLOYMENT_KEY not in kwargs["litellm_metadata"]
-    assert (routed_configured_deployment_id(kwargs), routed_deployment_id(kwargs)) == ("dep-1", "dyn-1")
-
-
-def test_mid_stream_hop_kwargs_keep_the_router_pick_and_exclusions_through_the_bucket_copy():
-    from litellm.router import FailoverExcludedIds, _weighted_failover_tried_ids
-    from litellm.router_utils.fallback_event_handlers import mid_stream_fallback_hop_kwargs
-
-    kwargs = {"model": "glm", "litellm_metadata": {"_failover_excluded_ids": FailoverExcludedIds(("dep-a",))}}
-    record_routed_deployment(kwargs, "litellm_metadata", "dep-b", "dyn-b")
-
-    hop = mid_stream_fallback_hop_kwargs(model="glm", original_generic_function=print, controls=None, kwargs=kwargs)
-
-    assert hop["litellm_metadata"] is not kwargs["litellm_metadata"]
-    assert (routed_configured_deployment_id(hop), routed_deployment_id(hop)) == ("dep-b", "dyn-b")
-    assert _weighted_failover_tried_ids(hop) == frozenset({"dep-a"})
-
 
 
 def test_carry_over_routed_deployment_leaves_a_snapshot_without_a_bucket_alone():
     snapshot = {"model": "glm"}
 
-    carry_over_routed_deployment(live_kwargs={"litellm_metadata": {"model_info": {"id": "dep-1"}}}, snapshot=snapshot)
+    with request_routing_scope(RequestRoutingState(routed=RoutedDeployment("dep-1", "dep-1"))):
+        carry_over_routed_deployment(
+            live_kwargs={"litellm_metadata": {"model_info": {"id": "dep-1"}}},
+            snapshot=snapshot,
+        )
 
     assert snapshot == {"model": "glm"}
-    assert routed_deployment_id(snapshot) is None
 
 
 @pytest.fixture()

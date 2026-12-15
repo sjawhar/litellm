@@ -217,17 +217,17 @@ from litellm.router_utils.cooldown_handlers import (
 )
 from litellm.router_utils.deployment_pricing import deployment_pricing_models
 from litellm.router_utils.fallback_event_handlers import (
-    FAILOVER_EXCLUDED_IDS_KEY,
     MID_STREAM_FALLBACK_CONTROLS_KEY,
     AttemptedFallbackTargets,
     attempted_retries_for_request,
     carry_over_pre_routing_selection,
     carry_over_routed_deployment,
     check_non_standard_fallback_format,
-    clear_failover_excluded_ids,
     clear_pre_routing_selection,
     clear_routed_deployment,
     committed_retry_budget_for_request,
+    current_request_routing_state,
+    fallback_entry_routing_scope,
     fallback_lookup_groups,
     fallbacks_disabled_for_request,
     get_fallback_model_group_for_lookup_groups,
@@ -244,6 +244,9 @@ from litellm.router_utils.fallback_event_handlers import (
     routed_configured_deployment_id,
     routed_deployment_id,
     run_async_fallback,
+    separate_request_routing_scope,
+    stream_in_request_routing_scope,
+    sync_stream_in_request_routing_scope,
 )
 from litellm.router_utils.get_retry_from_policy import (
     get_num_retries_from_retry_policy as _get_num_retries_from_retry_policy,
@@ -559,30 +562,10 @@ def _as_retry_skipped_deployment_ids(value: object) -> tuple[str, ...]:
     return tuple(item for item in value if isinstance(item, str)) if isinstance(value, tuple) else ()
 
 
-class FailoverExcludedIds(tuple[str, ...]):
-    """
-    The deployment ids weighted failover already excluded for this request, built only by
-    Router._maybe_run_weighted_failover. The readers accept no other shape, so a malformed value
-    neither raises nor makes them disagree; a new request drops it at entry
-    (Router._update_kwargs_before_fallbacks).
-    """
-
-
-def _coerce_failover_excluded_ids(value: object) -> frozenset[str]:
-    return frozenset(value) if isinstance(value, FailoverExcludedIds) else frozenset()
-
-
-def _weighted_failover_tried_ids(kwargs: Mapping[str, object]) -> frozenset[str] | None:
-    """
-    The deployments Router._maybe_run_weighted_failover already excluded for this request, or None when the
-    request's metadata is no dict, where it does not fail over.
-    """
-    metadata: Final = kwargs.get(get_metadata_variable_name_from_kwargs(kwargs))
-    if not isinstance(metadata, dict):
-        return None
-    return _coerce_failover_excluded_ids(
-        _REQUEST_METADATA_ADAPTER.validate_python(metadata).get(FAILOVER_EXCLUDED_IDS_KEY)
-    )
+def _weighted_failover_tried_ids() -> frozenset[str]:
+    """The deployments Router._maybe_run_weighted_failover already excluded for the current request."""
+    state: Final = current_request_routing_state()
+    return state.failover_excluded if state is not None else frozenset()
 
 
 def _silent_experiment_targets(silent_model: object) -> tuple[str, ...]:
@@ -3176,9 +3159,7 @@ class Router:
                     )
                     initial_kwargs["original_function"] = self._acompletion
                     initial_kwargs["messages"] = messages
-                    self._update_kwargs_before_fallbacks(
-                        model=model_group, kwargs=initial_kwargs, continues_request=True
-                    )
+                    self._update_kwargs_before_fallbacks(model=model_group, kwargs=initial_kwargs)
                     fallback_response = await self.async_function_with_fallbacks_common_utils(
                         e=e,
                         disable_fallbacks=fallbacks_disabled_for_request(initial_kwargs),
@@ -3245,7 +3226,9 @@ class Router:
                                 e,
                             )
 
-        wrapped_response: Final = FallbackStreamWrapper(stream_with_fallbacks())
+        wrapped_response: Final = FallbackStreamWrapper(
+            stream_in_request_routing_scope(stream_with_fallbacks(), current_request_routing_state())
+        )
         # weak, so the generator closing over it does not keep the wrapper out of
         # refcount teardown and delay the `finally` that releases the deployment slot
         wrapper_ref: Final = weakref.ref(wrapped_response)
@@ -3637,7 +3620,9 @@ class Router:
                                 exc,
                             )
 
-        wrapper: Final = FallbackResponsesStreamWrapper(stream_with_fallbacks())
+        wrapper: Final = FallbackResponsesStreamWrapper(
+            stream_in_request_routing_scope(stream_with_fallbacks(), current_request_routing_state())
+        )
         return wrapper
 
     async def _aresponses_fallback_attempt(
@@ -3689,7 +3674,6 @@ class Router:
                 model=model_group,
                 kwargs=initial_kwargs,
                 metadata_variable_name="litellm_metadata",
-                continues_request=True,
             )
             # The content-policy dispatch branch matches on the trigger's own type, so a refusal's
             # MidStreamFallbackError envelope is unwrapped here or the wrong fallback list is consulted.
@@ -3808,9 +3792,7 @@ class Router:
                     )
                     initial_kwargs["original_function"] = router_self._completion
                     initial_kwargs["messages"] = messages
-                    router_self._update_kwargs_before_fallbacks(
-                        model=model_group, kwargs=initial_kwargs, continues_request=True
-                    )
+                    router_self._update_kwargs_before_fallbacks(model=model_group, kwargs=initial_kwargs)
                     fallback_response = run_async_function(
                         router_self.async_function_with_fallbacks_common_utils,
                         e=e,
@@ -3873,7 +3855,9 @@ class Router:
                             close_err,
                         )
 
-        wrapped_response: Final = SyncFallbackStreamWrapper(stream_with_fallbacks())
+        wrapped_response: Final = SyncFallbackStreamWrapper(
+            sync_stream_in_request_routing_scope(stream_with_fallbacks(), current_request_routing_state())
+        )
         # weak, for the same reason as the async twin
         wrapper_ref: Final = weakref.ref(wrapped_response)
         return wrapped_response
@@ -4072,7 +4056,6 @@ class Router:
         model: str,
         kwargs: dict,
         metadata_variable_name: str | None = "metadata",
-        continues_request: bool = False,
     ) -> None:
         """
         Adds/updates to kwargs:
@@ -4083,12 +4066,7 @@ class Router:
         async_function_with_retries resolves the router/global default itself, and it can only
         honour the precedence request > deployment litellm_params > litellm_settings while an
         absent num_retries still means "the caller did not ask for one".
-
-        A new request starts without weighted-failover exclusions (clear_failover_excluded_ids). A mid-stream
-        fallback re-entry passes ``continues_request=True`` to keep the exclusions its request has built up.
         """
-        if not continues_request:
-            clear_failover_excluded_ids(kwargs)
         kwargs.setdefault("litellm_trace_id", str(uuid.uuid4()))
         model_group_alias: str | None = None
         if self.get_model_from_alias(model=model):
@@ -4274,9 +4252,7 @@ class Router:
                 "deployment_model_name": deployment_model_name,
             }
         )
-        record_routed_deployment(
-            kwargs, metadata_variable_name, (deployment.get("model_info") or {}).get("id"), model_info.get("id")
-        )
+        record_routed_deployment((deployment.get("model_info") or {}).get("id"), model_info.get("id"))
 
         # A retry/fallback reuses this same kwargs dict for the next deployment.
         # Refund and clear any reservation the previous deployment attempt left
@@ -4746,7 +4722,8 @@ class Router:
             request_kwargs=kwargs,
         )
 
-        self._update_kwargs_with_deployment(deployment=prompt_management_deployment, kwargs=kwargs)
+        with separate_request_routing_scope():
+            self._update_kwargs_with_deployment(deployment=prompt_management_deployment, kwargs=kwargs)
         data: Final = prompt_management_deployment["litellm_params"].copy()
 
         litellm_model: Final = data.get("model", None)
@@ -4815,7 +4792,6 @@ class Router:
             kwargs["model"] = model
             kwargs["prompt"] = prompt
             kwargs["original_function"] = self._image_generation
-            clear_failover_excluded_ids(kwargs)
             kwargs.setdefault("metadata", {}).update({"model_group": model})
             response: Final = self.function_with_fallbacks(**kwargs)
 
@@ -5291,7 +5267,6 @@ class Router:
             kwargs["model"] = model
             kwargs["adapter_id"] = adapter_id
             kwargs["original_function"] = self._aadapter_completion
-            clear_failover_excluded_ids(kwargs)
             kwargs.setdefault("metadata", {}).update({"model_group": model})
             response: Final = await self.async_function_with_fallbacks(**kwargs)
 
@@ -5533,7 +5508,7 @@ class Router:
         """
 
         passthrough_on_no_deployment: Final = kwargs.pop("passthrough_on_no_deployment", False)
-        clear_routed_deployment(kwargs)
+        clear_routed_deployment()
         function_name: Final = "_ageneric_api_call_with_fallbacks"
         deployment = None  # rebind-ok: pre-init so the except block can stamp a failure with no deployment picked
         try:
@@ -5790,7 +5765,7 @@ class Router:
                                 original_exception=recoverable_frame_error,
                                 is_pre_first_chunk=True,
                             ),
-                            {"model_info": {"id": routed_deployment_id(initial_kwargs)}},
+                            {"model_info": {"id": routed_deployment_id()}},
                         )
                         raise frame_fallback_error
                     for buffered_chunk in buffered_lifecycle_chunks:
@@ -5816,7 +5791,9 @@ class Router:
         # Referenced by stream_with_fallbacks via closure - assigned here, before
         # the generator body ever runs, so the reference resolves fine despite
         # being defined textually after the function that captures it.
-        wrapper: Final = FallbackAwareAnthropicMessagesStream(stream_with_fallbacks(), source_iterator)
+        wrapper: Final = FallbackAwareAnthropicMessagesStream(
+            stream_in_request_routing_scope(stream_with_fallbacks(), current_request_routing_state()), source_iterator
+        )
         return wrapper
 
     async def _aanthropic_messages_recover_stream_error(
@@ -5892,7 +5869,7 @@ class Router:
         request_num_retries: Final = kwargs.get("num_retries")
         if isinstance(request_num_retries, int):
             return request_num_retries
-        deployment_id: Final = routed_deployment_id(kwargs)
+        deployment_id: Final = routed_deployment_id()
         deployment: Final = self.get_deployment(deployment_id) if deployment_id is not None else None
         deployment_num_retries: Final = _deployment_num_retries(deployment)
         if deployment_num_retries is not None:
@@ -6116,7 +6093,6 @@ class Router:
                 model=model_group,
                 kwargs=initial_kwargs,
                 metadata_variable_name="litellm_metadata",
-                continues_request=True,
             )
             # The content-policy and context-window dispatch branches match on the trigger's own type, so
             # such an error's MidStreamFallbackError envelope is unwrapped here or the wrong fallback list is consulted.
@@ -6238,7 +6214,10 @@ class Router:
                 specific_deployment=kwargs.pop("specific_deployment", None),
                 request_kwargs=kwargs,
             )
-            self._update_kwargs_with_deployment(deployment=deployment, kwargs=kwargs, function_name="generic_api_call")
+            with separate_request_routing_scope():
+                self._update_kwargs_with_deployment(
+                    deployment=deployment, kwargs=kwargs, function_name="generic_api_call"
+                )
 
             data: Final = deployment["litellm_params"].copy()
             model_name: Final = data["model"]
@@ -6453,11 +6432,12 @@ class Router:
                 from litellm.litellm_core_utils.core_helpers import safe_deep_copy
 
                 kwargs_copy: Final = safe_deep_copy(kwargs)
-                self._update_kwargs_with_deployment(
-                    deployment=deployment,
-                    kwargs=kwargs_copy,
-                    function_name="acreate_file",
-                )
+                with separate_request_routing_scope():
+                    self._update_kwargs_with_deployment(
+                        deployment=deployment,
+                        kwargs=kwargs_copy,
+                        function_name="acreate_file",
+                    )
                 data: Final = deployment["litellm_params"].copy()
                 model_name: Final = data["model"]
 
@@ -6588,11 +6568,12 @@ class Router:
             )
             data: Final = deployment["litellm_params"].copy()
             model_name: Final = data["model"]
-            self._update_kwargs_with_deployment(
-                deployment=deployment,
-                kwargs=kwargs,
-                function_name="avector_store_create",
-            )
+            with separate_request_routing_scope():
+                self._update_kwargs_with_deployment(
+                    deployment=deployment,
+                    kwargs=kwargs,
+                    function_name="avector_store_create",
+                )
 
             model_client: Final = self._get_async_openai_model_client(
                 deployment=deployment,
@@ -6772,11 +6753,12 @@ class Router:
                     if not custom_llm_provider:
                         _, custom_llm_provider, _, _ = get_llm_provider(model=model)
                     new_kwargs: Final = safe_deep_copy(kwargs)
-                    self._update_kwargs_with_deployment(
-                        deployment=cast(dict, model_name),
-                        kwargs=new_kwargs,
-                        function_name="aretrieve_batch",
-                    )
+                    with separate_request_routing_scope():
+                        self._update_kwargs_with_deployment(
+                            deployment=cast(dict, model_name),
+                            kwargs=new_kwargs,
+                            function_name="aretrieve_batch",
+                        )
                     model_group: Final = requested_model_group or model_name["model_name"]
                     if not new_kwargs[metadata_variable_name].get("model_group"):
                         new_kwargs[metadata_variable_name]["model_group"] = model_group
@@ -6997,10 +6979,11 @@ class Router:
             )
             kwargs["model"] = deployment["litellm_params"]["model"]
             data: Final = deployment["litellm_params"].copy()
-            self._update_kwargs_with_deployment(
-                deployment=deployment,
-                kwargs=kwargs,
-            )
+            with separate_request_routing_scope():
+                self._update_kwargs_with_deployment(
+                    deployment=deployment,
+                    kwargs=kwargs,
+                )
             kwargs.update(data)
 
         return await original_function(**kwargs)
@@ -7645,20 +7628,11 @@ class Router:
         if not effective_id:
             return None
 
-        metadata_variable_name: Final = self._get_metadata_variable_name_from_kwargs(kwargs)
-        meta = kwargs.get(metadata_variable_name)
-        if meta is None:
-            meta = {}
-            kwargs[metadata_variable_name] = meta
-        if not isinstance(meta, dict):
-            return None
         # Exclude by the CONFIGURED id, not the effective id: the re-pick filters configured ids, so a
         # client-credential failure whose dynamic id differs from the configured id must still keep the
-        # re-pick off the just-failed configured deployment. _coerce_failover_excluded_ids gives the two
-        # readers one representation and never raises on a malformed carried value.
-        configured_id: Final = routed_configured_deployment_id(kwargs) or effective_id
-        prev_excluded: Final = set(_coerce_failover_excluded_ids(meta.get(FAILOVER_EXCLUDED_IDS_KEY)))
-        excluded: Final = prev_excluded | {configured_id}
+        # re-pick off the just-failed configured deployment.
+        configured_id: Final = routed_configured_deployment_id() or effective_id
+        excluded: Final = _weighted_failover_tried_ids() | {configured_id}
 
         remaining: Final = await self._weighted_failover_remaining_ids(all_deployments, excluded)
         if not remaining:
@@ -7671,7 +7645,9 @@ class Router:
             original_model_group,
         )
 
-        meta[FAILOVER_EXCLUDED_IDS_KEY] = FailoverExcludedIds(sorted(excluded))
+        routing_state: Final = current_request_routing_state()
+        if routing_state is not None:
+            routing_state.exclude(excluded)
 
         entry: Final = {
             "model": original_model_group,
@@ -7972,71 +7948,79 @@ class Router:
         """
         Try calling the function_with_retries
         If it fails after num_retries, fall back to another model group
+
+        The request's routing state is scoped to this call: a hop or mid-stream re-entry continues the state it
+        handed over, and anything else, a request a hook of another request starts included, gets a fresh one.
         """
-        model_group: Final[str | None] = kwargs.get("model")
-        compaction_surface: Final = surface_for_call(
-            getattr(kwargs.get("original_generic_function") or kwargs.get("original_function"), "__name__", "")
-        )
-        if compaction_surface is not None:
-            kwargs["_context_compaction_state"] = initialize_compaction_state(kwargs, compaction_surface)
-        clear_pre_routing_selection(kwargs)  # pyright: ignore[reportUnknownArgumentType]  # **kwargs is untyped at this boundary
-        if not isinstance(kwargs.get("attempted_targets"), AttemptedFallbackTargets):
-            _fallback_metadata_key: Final = get_router_metadata_variable_name(
-                function_name=getattr(kwargs.get("original_function"), "__name__", None)
+        with fallback_entry_routing_scope():
+            model_group: Final[str | None] = kwargs.get("model")
+            compaction_surface: Final = surface_for_call(
+                getattr(kwargs.get("original_generic_function") or kwargs.get("original_function"), "__name__", "")
             )
-            _sibling_metadata_key: Final = (
-                "metadata" if _fallback_metadata_key == "litellm_metadata" else "litellm_metadata"
+            if compaction_surface is not None:
+                kwargs["_context_compaction_state"] = initialize_compaction_state(kwargs, compaction_surface)
+            clear_pre_routing_selection(kwargs)  # pyright: ignore[reportUnknownArgumentType]  # **kwargs is untyped at this boundary
+            if not isinstance(kwargs.get("attempted_targets"), AttemptedFallbackTargets):
+                _fallback_metadata_key: Final = get_router_metadata_variable_name(
+                    function_name=getattr(kwargs.get("original_function"), "__name__", None)
+                )
+                _sibling_metadata_key: Final = (
+                    "metadata" if _fallback_metadata_key == "litellm_metadata" else "litellm_metadata"
+                )
+                if isinstance(_sibling_metadata := kwargs.get(_sibling_metadata_key), dict):
+                    # In place, like every other router bucket write: downstream resolves the bucket by
+                    # key presence, so rebinding kwargs to a copy detaches the proxy's request_data write-backs
+                    _sibling_metadata.pop("attempted_fallbacks", None)
+                    _sibling_metadata.pop("original_model_group", None)
+                if isinstance(_fallback_metadata := kwargs.get(_fallback_metadata_key), dict):
+                    _fallback_metadata["attempted_fallbacks"] = 0
+                    if model_group is not None:
+                        _fallback_metadata["original_model_group"] = model_group
+            include_fallback_errors: Final = kwargs.get("include_fallback_errors", False) is True
+            disable_fallbacks: Final[bool | None] = kwargs.pop("disable_fallbacks", False)
+            record_disable_fallbacks(kwargs, disable_fallbacks is True)
+            fallbacks: Final[list | None] = kwargs.get("fallbacks", self.fallbacks)
+            context_window_fallbacks: list | None = kwargs.get(
+                "context_window_fallbacks", self.context_window_fallbacks
             )
-            if isinstance(_sibling_metadata := kwargs.get(_sibling_metadata_key), dict):
-                # In place, like every other router bucket write: downstream resolves the bucket by
-                # key presence, so rebinding kwargs to a copy detaches the proxy's request_data write-backs
-                _sibling_metadata.pop("attempted_fallbacks", None)
-                _sibling_metadata.pop("original_model_group", None)
-            if isinstance(_fallback_metadata := kwargs.get(_fallback_metadata_key), dict):
-                _fallback_metadata["attempted_fallbacks"] = 0
-                if model_group is not None:
-                    _fallback_metadata["original_model_group"] = model_group
-        include_fallback_errors: Final = kwargs.get("include_fallback_errors", False) is True
-        disable_fallbacks: Final[bool | None] = kwargs.pop("disable_fallbacks", False)
-        record_disable_fallbacks(kwargs, disable_fallbacks is True)
-        fallbacks: Final[list | None] = kwargs.get("fallbacks", self.fallbacks)
-        context_window_fallbacks: list | None = kwargs.get("context_window_fallbacks", self.context_window_fallbacks)
-        content_policy_fallbacks: list | None = kwargs.get("content_policy_fallbacks", self.content_policy_fallbacks)
-
-        mock_timeout: Final = kwargs.pop("mock_timeout", None)
-
-        try:
-            self._handle_mock_testing_fallbacks(
-                kwargs=kwargs,
-                model_group=model_group,
-                fallbacks=fallbacks,
-                context_window_fallbacks=context_window_fallbacks,
-                content_policy_fallbacks=content_policy_fallbacks,
+            content_policy_fallbacks: list | None = kwargs.get(
+                "content_policy_fallbacks", self.content_policy_fallbacks
             )
 
-            if mock_timeout is not None:
-                response = await self.async_function_with_retries(*args, **kwargs, mock_timeout=mock_timeout)
-            else:
-                response = await self.async_function_with_retries(*args, **kwargs)
-            if verbose_router_logger.isEnabledFor(logging.DEBUG):
-                verbose_router_logger.debug("Async Response: %s", response)
-            response = add_fallback_headers_to_response(
-                response=response,
-                attempted_fallbacks=0,
-            )
-            return response
-        except Exception as e:
-            return await self.async_function_with_fallbacks_common_utils(
-                e,
-                disable_fallbacks,
-                fallbacks,
-                context_window_fallbacks,
-                content_policy_fallbacks,
-                model_group,
-                args,
-                kwargs,
-                include_fallback_errors=include_fallback_errors,
-            )
+            mock_timeout: Final = kwargs.pop("mock_timeout", None)
+
+            try:
+                self._handle_mock_testing_fallbacks(
+                    kwargs=kwargs,
+                    model_group=model_group,
+                    fallbacks=fallbacks,
+                    context_window_fallbacks=context_window_fallbacks,
+                    content_policy_fallbacks=content_policy_fallbacks,
+                )
+
+                if mock_timeout is not None:
+                    response = await self.async_function_with_retries(*args, **kwargs, mock_timeout=mock_timeout)
+                else:
+                    response = await self.async_function_with_retries(*args, **kwargs)
+                if verbose_router_logger.isEnabledFor(logging.DEBUG):
+                    verbose_router_logger.debug("Async Response: %s", response)
+                response = add_fallback_headers_to_response(
+                    response=response,
+                    attempted_fallbacks=0,
+                )
+                return response
+            except Exception as e:
+                return await self.async_function_with_fallbacks_common_utils(
+                    e,
+                    disable_fallbacks,
+                    fallbacks,
+                    context_window_fallbacks,
+                    content_policy_fallbacks,
+                    model_group,
+                    args,
+                    kwargs,
+                    include_fallback_errors=include_fallback_errors,
+                )
 
     def _handle_mock_testing_fallbacks(
         self,
@@ -8997,12 +8981,10 @@ class Router:
         # Exclude by the configured id so a client-credential attempt (whose effective id is a dynamic
         # per-request id) is still recognised as the just-failed configured deployment; this agrees with
         # _maybe_run_weighted_failover, which also excludes the configured id.
-        failed_id: Final = routed_configured_deployment_id(kwargs)
+        failed_id: Final = routed_configured_deployment_id()
         if failed_id is None:
             return False
-        tried: Final = _weighted_failover_tried_ids(kwargs)
-        if tried is None:
-            return False
+        tried: Final = _weighted_failover_tried_ids()
         remaining: Final = await self._weighted_failover_remaining_ids(
             self._anthropic_messages_group_deployments(model_group, kwargs), tried | {failed_id}
         )
