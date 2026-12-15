@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
+import uuid
 from typing import Final
 from unittest.mock import AsyncMock
 
@@ -13,6 +15,8 @@ import litellm
 from litellm import Router
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.router import AllowedFailsPolicy, RetryPolicy
+from litellm.router_utils.cooldown_handlers import async_get_cooldown_deployments
+from litellm.utils import Rules, function_setup
 import os
 
 internal_server_error = litellm.InternalServerError(
@@ -933,3 +937,245 @@ timeout_error = litellm.Timeout(
     model="gpt-12",
     llm_provider="azure",
 )
+
+
+_HI_MESSAGES: Final = [{"role": "user", "content": "hi"}]
+
+
+class _PreCallRateLimit(CustomLogger):
+    """A routing-strategy pre-call check that rate-limits every deployment it is asked about, the way
+    usage-based-routing-v2 refuses a deployment already over its rpm. The router runs it inside the
+    per-attempt slot, before the provider call."""
+
+    async def async_pre_call_check(self, deployment: object, parent_otel_span: object) -> None:
+        raise litellm.RateLimitError(message="pre-call limit", model="pool", llm_provider="openai")
+
+
+def _multi_member_group_router() -> Router:
+    """One routing group, "pool", over two single-deployment members. A member that fails must cool so
+    selection moves to the group's alternative."""
+    return Router(
+        model_list=[
+            {
+                "model_name": "first",
+                "litellm_params": {"model": "openai/first", "api_key": "sk-test"},
+                "model_info": {"id": "first"},
+            },
+            {
+                "model_name": "second",
+                "litellm_params": {"model": "openai/second", "api_key": "sk-test"},
+                "model_info": {"id": "second"},
+            },
+        ],
+        routing_groups=[{"group_name": "pool", "models": ["first", "second"], "routing_strategy": "simple-shuffle"}],
+        num_retries=0,
+    )
+
+
+def _single_deployment_router() -> Router:
+    """A model group with one deployment and no routing-group alternative: it must keep the
+    single-deployment cooldown exemption."""
+    return Router(
+        model_list=[
+            {
+                "model_name": "solo",
+                "litellm_params": {"model": "openai/solo", "api_key": "sk-test"},
+                "model_info": {"id": "solo"},
+            },
+        ],
+        num_retries=0,
+    )
+
+
+def _precall_proxy_logging_object(call_type: str, **setup_kwargs: object) -> object:
+    """A proxy-style per-request Logging object, the one the proxy builds and hands the router. Chat
+    passes it to the pre-call checks; the slot endpoints do not, so it does not change the cooldown
+    either way. It is here so the call matches what the proxy sends. Named apart from member 6's own
+    `_proxy_logging_object` so both test blocks survive a compose."""
+    logging_obj, _ = function_setup(
+        call_type, Rules(), datetime.datetime.now(), litellm_call_id=str(uuid.uuid4()), **setup_kwargs
+    )
+    return logging_obj
+
+
+async def _invoke_endpoint(router: Router, endpoint: str, model: str) -> None:
+    """Drive one router endpoint whose pre-call cooldown this change threads the model group through:
+    chat, the generic helper (anthropic_messages, the responses API and every other `_ageneric` caller),
+    and the ten slot callers. Each binds `model` as a named parameter, so the request's group reaches the
+    pre-call cooldown only when the endpoint passes it."""
+    match endpoint:
+        case "acompletion":
+            await router.acompletion(
+                model=model,
+                messages=_HI_MESSAGES,
+                litellm_logging_obj=_precall_proxy_logging_object("acompletion", model=model, messages=_HI_MESSAGES),
+            )
+        case "aresponses":
+            await router.aresponses(
+                model=model,
+                input="hi",
+                litellm_logging_obj=_precall_proxy_logging_object("aresponses", model=model, input="hi"),
+            )
+        case "aanthropic_messages":
+            await router.aanthropic_messages(
+                model=model,
+                messages=_HI_MESSAGES,
+                max_tokens=16,
+                litellm_logging_obj=_precall_proxy_logging_object("aanthropic_messages", model=model),
+            )
+        case "aembedding":
+            await router.aembedding(
+                model=model,
+                input="hi",
+                litellm_logging_obj=_precall_proxy_logging_object("aembedding", model=model, input="hi"),
+            )
+        case "atext_completion":
+            await router.atext_completion(
+                model=model,
+                prompt="hi",
+                litellm_logging_obj=_precall_proxy_logging_object("atext_completion", model=model, prompt="hi"),
+            )
+        case "aimage_generation":
+            await router.aimage_generation(
+                model=model,
+                prompt="hi",
+                litellm_logging_obj=_precall_proxy_logging_object("aimage_generation", model=model, prompt="hi"),
+            )
+        case "aspeech":
+            await router.aspeech(
+                model=model,
+                input="hi",
+                voice="alloy",
+                litellm_logging_obj=_precall_proxy_logging_object("aspeech", model=model, input="hi"),
+            )
+        case "atranscription":
+            await router.atranscription(
+                model=model,
+                file=b"x",
+                litellm_logging_obj=_precall_proxy_logging_object("atranscription", model=model, file=b"x"),
+            )
+        case "aadapter_completion":
+            await router.aadapter_completion(
+                adapter_id="noop",
+                model=model,
+                litellm_logging_obj=_precall_proxy_logging_object("aadapter_completion", model=model),
+            )
+        case "acreate_file":
+            await router.acreate_file(
+                model=model,
+                file=b"x",
+                purpose="batch",
+                litellm_logging_obj=_precall_proxy_logging_object("acreate_file", model=model),
+            )
+        case "avector_store_create":
+            await router.avector_store_create(
+                model=model,
+                litellm_logging_obj=_precall_proxy_logging_object("avector_store_create", model=model),
+            )
+        case "acreate_batch":
+            await router.acreate_batch(
+                model=model,
+                completion_window="24h",
+                endpoint="/v1/chat/completions",
+                input_file_id="file-abc",
+                litellm_logging_obj=_precall_proxy_logging_object("acreate_batch", model=model),
+            )
+        case "acancel_batch":
+            await router.acancel_batch(
+                model=model,
+                batch_id="batch-abc",
+                litellm_logging_obj=_precall_proxy_logging_object("acancel_batch", model=model),
+            )
+        case _:
+            raise AssertionError(f"unhandled endpoint {endpoint}")
+
+
+_SINGLE_PICK_ENDPOINTS: Final = [
+    "acompletion",
+    "aresponses",
+    "aanthropic_messages",
+    "aembedding",
+    "atext_completion",
+    "aimage_generation",
+    "aspeech",
+    "atranscription",
+    "aadapter_completion",
+    "avector_store_create",
+    "acreate_batch",
+    "acancel_batch",
+]
+
+_FANOUT_ENDPOINTS: Final = ["acreate_file"]
+
+_ALL_ENDPOINTS: Final = [*_SINGLE_PICK_ENDPOINTS, *_FANOUT_ENDPOINTS]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", _SINGLE_PICK_ENDPOINTS)
+async def test_pre_call_rate_limit_cools_a_member_of_a_multi_member_group(
+    endpoint: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pre-call rate limit on a member of a multi-member routing group must cool that member, for every
+    endpoint, so selection moves to the group's alternative. On the base the pre-call cooldown passes no
+    model group, so the member sees None, takes the single-deployment exemption and cools nothing."""
+    monkeypatch.setattr(litellm, "callbacks", [_PreCallRateLimit()])
+    router: Final = _multi_member_group_router()
+
+    with pytest.raises(litellm.RateLimitError):
+        await _invoke_endpoint(router, endpoint, "pool")
+
+    cooled: Final = await async_get_cooldown_deployments(litellm_router_instance=router, parent_otel_span=None)
+    assert len(cooled) == 1
+    assert cooled[0] in {"first", "second"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", _FANOUT_ENDPOINTS)
+async def test_pre_call_rate_limit_cools_every_member_of_a_fanout_group(
+    endpoint: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A fan-out endpoint (file upload) runs one attempt per member of the group. The pre-call check here
+    refuses every attempt, so every member cools. On the base each attempt sees a None group and takes the
+    single-deployment exemption, so none cools."""
+    monkeypatch.setattr(litellm, "callbacks", [_PreCallRateLimit()])
+    router: Final = _multi_member_group_router()
+
+    with pytest.raises(litellm.RateLimitError):
+        await _invoke_endpoint(router, endpoint, "pool")
+
+    cooled: Final = await async_get_cooldown_deployments(litellm_router_instance=router, parent_otel_span=None)
+    assert sorted(cooled) == ["first", "second"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", _ALL_ENDPOINTS)
+async def test_pre_call_rate_limit_keeps_the_single_deployment_exemption(
+    endpoint: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A genuinely single-deployment model group has no alternative to move to, so the pre-call cooldown
+    keeps exempting it even after the endpoint threads the request's model group."""
+    monkeypatch.setattr(litellm, "callbacks", [_PreCallRateLimit()])
+    router: Final = _single_deployment_router()
+
+    with pytest.raises(litellm.RateLimitError):
+        await _invoke_endpoint(router, endpoint, "solo")
+
+    cooled: Final = await async_get_cooldown_deployments(litellm_router_instance=router, parent_otel_span=None)
+    assert cooled == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", _ALL_ENDPOINTS)
+async def test_pre_call_rate_limit_keeps_the_exemption_for_a_direct_member_call(
+    endpoint: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A caller that names one member of a multi-member group directly, by its own one-deployment name,
+    has no alternative of its own, so the member keeps the exemption even though the group has others."""
+    monkeypatch.setattr(litellm, "callbacks", [_PreCallRateLimit()])
+    router: Final = _multi_member_group_router()
+
+    with pytest.raises(litellm.RateLimitError):
+        await _invoke_endpoint(router, endpoint, "first")
+
+    cooled: Final = await async_get_cooldown_deployments(litellm_router_instance=router, parent_otel_span=None)
+    assert cooled == []

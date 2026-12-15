@@ -3981,6 +3981,7 @@ class Router:
                     deployment=deployment,
                     logging_obj=logging_obj,
                     parent_otel_span=parent_otel_span,
+                    requested_model_group=model,
                 )
                 response = await litellm.acompletion(**compacted_input)
 
@@ -4873,7 +4874,9 @@ class Router:
             )
 
             self.total_calls[model_name] += 1
-            async with self._deployment_slot(deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span):
+            async with self._deployment_slot(
+                deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span, requested_model_group=model
+            ):
                 response = await litellm.aimage_generation(
                     **{
                         **data,
@@ -4956,7 +4959,9 @@ class Router:
             )
 
             self.total_calls[model_name] += 1
-            async with self._deployment_slot(deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span):
+            async with self._deployment_slot(
+                deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span, requested_model_group=model
+            ):
                 response = await litellm.atranscription(
                     **{
                         **data,
@@ -5049,7 +5054,9 @@ class Router:
             )
 
             self.total_calls[model_name] += 1
-            async with self._deployment_slot(deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span):
+            async with self._deployment_slot(
+                deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span, requested_model_group=model
+            ):
                 response = await litellm.aspeech(
                     **{
                         **data,
@@ -5223,7 +5230,9 @@ class Router:
             )
             self.total_calls[model_name] += 1
 
-            async with self._deployment_slot(deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span):
+            async with self._deployment_slot(
+                deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span, requested_model_group=model
+            ):
                 response = await litellm.atext_completion(
                     **{
                         **data,
@@ -5293,7 +5302,9 @@ class Router:
             )
             self.total_calls[model_name] += 1
 
-            async with self._deployment_slot(deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span):
+            async with self._deployment_slot(
+                deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span, requested_model_group=model
+            ):
                 response = await litellm.aadapter_completion(
                     **{
                         **data,
@@ -5544,7 +5555,9 @@ class Router:
                 response_kwargs,
                 surface_for_call(getattr(original_generic_function, "__name__", "")),
             )
-            async with self._deployment_slot(deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span):
+            async with self._deployment_slot(
+                deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span, requested_model_group=model
+            ):
                 response = await original_generic_function(**compacted_input)
 
             if self._should_raise_anthropic_refusal_error(
@@ -6349,7 +6362,9 @@ class Router:
             )
 
             self.total_calls[model_name] += 1
-            async with self._deployment_slot(deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span):
+            async with self._deployment_slot(
+                deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span, requested_model_group=model
+            ):
                 response = await litellm.aembedding(
                     **{
                         **data,
@@ -6469,7 +6484,10 @@ class Router:
                 ):  # TODO: Remove this once we have a better way to handle GCS bucket name:  Problem is that we need to pass the gcs_bucket_name to the router for the create_file call but it doesn't show up there
                     kwargs_copy.setdefault("litellm_metadata", {})["gcs_bucket_name"] = data["gcs_bucket_name"]
                 async with self._deployment_slot(
-                    deployment=deployment, kwargs=kwargs_copy, parent_otel_span=parent_otel_span
+                    deployment=deployment,
+                    kwargs=kwargs_copy,
+                    parent_otel_span=parent_otel_span,
+                    requested_model_group=model,
                 ):
                     response = await litellm.acreate_file(
                         **{
@@ -6571,7 +6589,9 @@ class Router:
             )
             custom_llm_provider = custom_llm_provider or inferred_custom_llm_provider
 
-            async with self._deployment_slot(deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span):
+            async with self._deployment_slot(
+                deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span, requested_model_group=model
+            ):
                 response = await avector_store_create_sdk(
                     **{
                         **data,
@@ -6666,7 +6686,9 @@ class Router:
             )
             custom_llm_provider = custom_llm_provider or inferred_custom_llm_provider
 
-            async with self._deployment_slot(deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span):
+            async with self._deployment_slot(
+                deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span, requested_model_group=model
+            ):
                 response = await litellm.acreate_batch(
                     **{
                         **data,
@@ -6871,7 +6893,9 @@ class Router:
             )
             custom_llm_provider = custom_llm_provider or inferred_custom_llm_provider
 
-            async with self._deployment_slot(deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span):
+            async with self._deployment_slot(
+                deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span, requested_model_group=model
+            ):
                 response = await litellm.acancel_batch(
                     **{
                         **data,
@@ -9099,6 +9123,7 @@ class Router:
         deployment: dict,
         parent_otel_span: Span | None,
         logging_obj: LiteLLMLogging | None = None,
+        requested_model_group: str | None = None,
     ):
         """
         For usage-based-routing-v2, enables running rpm checks before the call is made, inside the semaphore.
@@ -9131,6 +9156,7 @@ class Router:
                         original_exception=e,
                         deployment=deployment["model_info"]["id"],
                         time_to_cooldown=self.cooldown_time,
+                        requested_model_group=requested_model_group,
                     )
                     raise e
                 except Exception as e:
@@ -9147,7 +9173,11 @@ class Router:
 
     @contextlib.asynccontextmanager
     async def _deployment_slot(
-        self, deployment: dict, kwargs: Mapping[str, object], parent_otel_span: Span | None
+        self,
+        deployment: dict,
+        kwargs: Mapping[str, object],
+        parent_otel_span: Span | None,
+        requested_model_group: str | None = None,
     ) -> AsyncGenerator[None, None]:
         """Holds the deployment's max_parallel_requests slot, if it has one, around the provider call. Routing
         strategy pre-call checks run inside the slot so their rpm accounting stays concurrency-safe."""
@@ -9159,7 +9189,11 @@ class Router:
         async with contextlib.AsyncExitStack() as slot:
             if isinstance(max_parallel_requests_limit, MaxParallelRequestsLimit):
                 slot.enter_context(max_parallel_requests_limit)
-            await self.async_routing_strategy_pre_call_checks(deployment=deployment, parent_otel_span=parent_otel_span)
+            await self.async_routing_strategy_pre_call_checks(
+                deployment=deployment,
+                parent_otel_span=parent_otel_span,
+                requested_model_group=requested_model_group,
+            )
             yield
 
     async def async_callback_filter_deployments(
