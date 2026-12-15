@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import importlib
 import json
 from collections.abc import AsyncIterator
@@ -794,6 +795,28 @@ def test_fallback_attempt_key_is_stable_across_key_order():
     assert fallback_attempt_key({"model": "group-a", "_target_order": 2}) == fallback_attempt_key(
         {"_target_order": 2, "model": "group-a"}
     )
+
+
+@pytest.mark.parametrize(
+    "fallback_target",
+    ["fallback-model", {"model": "fallback-model", "temperature": 0.5}],
+    ids=["original-request", "changed-request"],
+)
+def test_a_record_holding_a_failure_copies_into_an_independent_record(fallback_target: object):
+    request: Final = {"model": "primary-model", "messages": [{"role": "user", "content": "hi"}]}
+    record: Final = AttemptedFallbackTargets()
+    key: Final = record.attempt_key(request, fallback_target)
+    assert key is not None
+    record.record(key)
+    record.remember_original_params(request, fallback_target)
+    record.record_failure(key, litellm.InternalServerError(message="down", model="gpt-4o", llm_provider="openai"))
+
+    copied: Final = copy.deepcopy(record)
+    copied.record("another-model")
+
+    assert (key in copied, "another-model" in record) == (True, False)
+    assert copied.attempt_key(request, fallback_target) == key
+    assert copied.failure_of(key) == record.failure_of(key) == "litellm.InternalServerError: down"
 
 
 def test_get_fallback_model_group_does_not_mutate_fallbacks():

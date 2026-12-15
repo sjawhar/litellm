@@ -5,7 +5,13 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, NamedTuple
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Final,
+    NamedTuple,
+    cast,  # noqa: TID251  # fallback entries and kwargs reach the walk untyped; each call names its reason in cast-ok
+)
 
 import litellm
 from litellm._logging import verbose_router_logger
@@ -181,25 +187,110 @@ def fallback_attempt_key(fallback_target: object) -> str | None:
     return hashlib.sha256(serialized.encode()).hexdigest()
 
 
+_DEPLOYMENT_SELECTION_KEYS: Final = frozenset({"model", "_target_order", "_excluded_deployment_ids"})
+_FAILED_LEVEL_SELECTION_KEYS: Final = frozenset({"_target_order", "_excluded_deployment_ids"})
+
+
+def _value_digest(value: object) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _entry_fields(fallback_target: object) -> Mapping[str, object] | None:
+    """The fields a fallback entry sets on the hop's kwargs, or None for a shape the walk does not apply."""
+    if isinstance(fallback_target, str):
+        return MappingProxyType({"model": fallback_target})
+    if not isinstance(fallback_target, dict):
+        return None
+    return cast(Mapping[str, object], fallback_target)  # cast-ok: a dict entry comes untyped from config or the request
+
+
+def _sent_value(kwargs: Mapping[str, object], fields: Mapping[str, object], name: str) -> object:
+    """The value the hop for this entry sends for `name`: the entry's, else the walk's own minus the failed level's selection."""
+    if name in fields:
+        return fields[name]
+    return None if name in _FAILED_LEVEL_SELECTION_KEYS else kwargs.get(name)
+
+
+def _changed_params(fields: Mapping[str, object]) -> frozenset[str]:
+    return frozenset(fields) - _DEPLOYMENT_SELECTION_KEYS
+
+
 @dataclass(slots=True)
 class AttemptedFallbackTargets:
     """
-    The fallback attempts a single request has already made.
+    The fallback attempts a single request has already made, and the error text each one raised.
 
-    One instance is created on the first fallback hop and shared by reference for the rest
-    of the walk, so an attempt made in one branch is not repeated in a sibling branch.
-    Without it the walk enumerates paths rather than attempts: a fallback graph containing
-    a cycle retries one deterministic failure once per path through the cycle, and a
-    client-side fallback list is re-walked at every level of the recursion.
+    A request level creates one before its weighted failover and its fallbacks diverge, and every
+    walk below it shares it, so an attempt made in one branch is not repeated in a sibling branch
+    or by the level above. Without it the walk enumerates paths rather than attempts: a fallback
+    graph containing a cycle retries one deterministic failure once per path through the cycle, and
+    a client-side fallback list is re-walked at every level of the recursion. An attempt is the model,
+    the deployment selection and every request param that differs from the request's own value, as the
+    hop would send them (`attempt_key`). Failures are kept as text so a copy of the kwargs carrying
+    the record (a silent experiment's) gets an independent record.
     """
 
     keys: frozenset[str] = frozenset()
+    failures: tuple[tuple[str, str], ...] = ()
+    original_params: tuple[tuple[str, str], ...] = ()
 
     def __contains__(self, key: str) -> bool:
         return key in self.keys
 
     def record(self, key: str) -> None:
         self.keys = self.keys | frozenset((key,))
+
+    def record_failure(self, key: str, error: Exception) -> None:
+        self.failures = (*self.failures, (key, str(error)))
+
+    def failure_of(self, key: str) -> str | None:
+        details: Final = tuple(detail for recorded, detail in self.failures if recorded == key)
+        return details[-1] if details else None
+
+    def remember_original_params(self, kwargs: Mapping[str, object], fallback_target: object) -> None:
+        """Before an entry first changes a request param, keep the digest of the request's own value."""
+        fields: Final = _entry_fields(fallback_target)
+        known: Final = dict(self.original_params)
+        unseen: Final = _changed_params(fields or {}) - frozenset(known)
+        if unseen:
+            originals: Final = {**known, **{name: _value_digest(kwargs.get(name)) for name in unseen}}
+            self.original_params = tuple(sorted(originals.items()))
+
+    def attempt_key(self, kwargs: Mapping[str, object], fallback_target: object) -> str | None:
+        """The identity of the attempt the hop for this entry would make from these kwargs."""
+        fields: Final = _entry_fields(fallback_target)
+        if fields is None:
+            return None
+        selection: Final = fallback_attempt_key(
+            {name: _sent_value(kwargs, fields, name) for name in sorted(_DEPLOYMENT_SELECTION_KEYS & fields.keys())}
+            | {"model": _sent_value(kwargs, fields, "model")}
+        )
+        if selection is None:
+            return None
+        current: Final = {name: _value_digest(kwargs.get(name)) for name in _changed_params(fields)}
+        originals: Final = {**current, **dict(self.original_params)}
+        sent: Final = {name: _value_digest(_sent_value(kwargs, fields, name)) for name in originals}
+        changed: Final = tuple(sorted((name, digest) for name, digest in sent.items() if digest != originals[name]))
+        return f"{_value_digest(changed)}:{selection}" if changed else selection
+
+
+def request_attempted_targets(kwargs: Mapping[str, object]) -> AttemptedFallbackTargets:
+    """The fallback attempts this request carries, or a new record when it has made none yet."""
+    carried: Final = kwargs.get("attempted_targets")
+    return carried if isinstance(carried, AttemptedFallbackTargets) else AttemptedFallbackTargets()
+
+
+def recorded_fallback_failure(
+    fallback_model_group: object, attempted: AttemptedFallbackTargets, kwargs: Mapping[str, object]
+) -> str | None:
+    """The error text the last of these entries raised when an earlier walk of this request tried it, if one did."""
+    if not isinstance(fallback_model_group, list):
+        return None
+    entries: Final = cast(list[object], fallback_model_group)  # cast-ok: the fallback list comes untyped from kwargs
+    keys: Final = tuple(attempted.attempt_key(kwargs, entry) for entry in entries)
+    details: Final = tuple(attempted.failure_of(key) for key in keys if key is not None)
+    found: Final = tuple(detail for detail in details if detail is not None)
+    return found[-1] if found else None
 
 
 def has_unattempted_fallback_target(
@@ -211,7 +302,8 @@ def has_unattempted_fallback_target(
     attempted: Final = kwargs.get("attempted_targets")
     if not isinstance(attempted, AttemptedFallbackTargets):
         return True
-    return any((key := fallback_attempt_key(target)) is None or key not in attempted for target in fallback_model_group)
+    keys: Final = tuple(attempted.attempt_key(kwargs, entry) for entry in fallback_model_group)
+    return any(key is None or key not in attempted for key in keys)
 
 
 def _check_stripped_model_group(model_group: str, fallback_key: str) -> bool:
@@ -761,13 +853,14 @@ async def run_async_fallback(
         original_model_group: The original model group. example: "gpt-3.5-turbo"
         original_exception: The original exception.
         **kwargs: Keyword arguments. `attempted_targets` carries the fallback attempts
-            already made for this request, created on the first hop and shared by reference
-            for the rest of the walk. A target already in it is skipped, so neither a
-            fallback graph that loops back on itself nor a client-side fallback list
-            re-walked at each level can repeat an attempt that has already failed. Identity
-            comes from `fallback_attempt_key`, so an entry that overrides request params or
-            re-targets the failed group with a different deployment selection stays distinct
-            from a bare name.
+            already made for this request, created by the request level before its walks
+            and shared by reference for the rest of the walk. A target already in it is
+            skipped, so neither a fallback graph that loops back on itself nor a client-side
+            fallback list re-walked at each level can repeat an attempt that has already
+            failed. Identity comes from `fallback_attempt_key`, so an entry that overrides
+            request params or re-targets the failed group with a different deployment
+            selection stays distinct from a bare name, and an entry that changes request params
+            keys its attempt by every param that then differs from the request's own value.
 
     Returns:
         The response from the successful fallback model group.
@@ -790,12 +883,12 @@ async def run_async_fallback(
     # Read out of kwargs and narrowed here rather than declared as a parameter: every caller
     # reaches this function by spreading a loosely-typed kwargs dict, so a declared parameter
     # would carry an annotation that no call site can actually be checked against.
-    carried_targets: Final = kwargs.get("attempted_targets")
-    attempted: Final = (
-        carried_targets if isinstance(carried_targets, AttemptedFallbackTargets) else AttemptedFallbackTargets()
-    )
+    request_kwargs: Final = cast(Mapping[str, object], kwargs)  # cast-ok: callers spread an untyped kwargs dict here
+    attempted: Final = request_attempted_targets(request_kwargs)
     failed_model_group: Final = get_pre_routing_selection(kwargs) or original_model_group
-    attempted.record(failed_model_group)
+    failed_level_key: Final = attempted.attempt_key(request_kwargs, failed_model_group)
+    if failed_level_key is not None:
+        attempted.record(failed_level_key)
 
     # A dict target is merged straight into kwargs below, and kwargs win over the deployment's own
     # params, so a stored key/team/global fallback could otherwise set a federation field that the
@@ -819,7 +912,7 @@ async def run_async_fallback(
             continue
         if not await _is_fallback_target_within_budget(litellm_router, mg, original_model_group, kwargs):
             continue
-        attempt_key = fallback_attempt_key(mg)
+        attempt_key = attempted.attempt_key(cast(Mapping[str, object], kwargs), mg)  # cast-ok: kwargs is untyped here
         if attempt_key is not None:
             if attempt_key in attempted:
                 verbose_router_logger.info(
@@ -832,7 +925,9 @@ async def run_async_fallback(
             # LOGGING
             kwargs = litellm_router.log_retry(kwargs=kwargs, e=original_exception)
             verbose_router_logger.info("Falling back to model_group = %s", mask_sensitive_structure(mg))
+            attempted.remember_original_params(cast(Mapping[str, object], kwargs), mg)  # cast-ok: kwargs is untyped
             kwargs.pop("_target_order", None)
+            kwargs.pop("_excluded_deployment_ids", None)
             if isinstance(mg, str):
                 kwargs["model"] = mg
             elif isinstance(mg, dict):
@@ -867,6 +962,8 @@ async def run_async_fallback(
             return response
         except Exception as e:
             error_from_fallbacks = e
+            if attempt_key is not None:
+                attempted.record_failure(attempt_key, e)
             fallback_errors = fallback_errors + (get_fallback_error_info(e),)
             await log_failure_fallback_event(
                 original_model_group=original_model_group,

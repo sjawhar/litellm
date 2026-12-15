@@ -248,6 +248,8 @@ from litellm.router_utils.fallback_event_handlers import (
     record_pre_routing_selection,
     record_retry_attempt,
     record_routed_deployment,
+    recorded_fallback_failure,
+    request_attempted_targets,
     routed_configured_deployment_id,
     routed_deployment_id,
     run_async_fallback,
@@ -8031,10 +8033,14 @@ class Router:
         if disable_fallbacks is True or original_model_group is None or is_guardrail_intervention(e):
             raise e
 
+        attempted_targets: Final = request_attempted_targets(
+            cast(Mapping[str, object], kwargs)  # cast-ok: this method's kwargs is an untyped dict at this boundary
+        )
         input_kwargs: Final = {
             "litellm_router": self,
             "original_exception": original_exception,
             **kwargs,
+            "attempted_targets": attempted_targets,
         }
 
         if input_kwargs.get("max_fallbacks") is None:
@@ -8245,7 +8251,16 @@ class Router:
                 return response
         except Exception as new_exception:
             parent_otel_span: Final = get_parent_otel_span_from_kwargs(kwargs)
-            fallback_failure_exception_str = truncate_fallback_error_detail(redact_string(str(new_exception)))
+            fallback_kwargs: Final = cast(Mapping[str, object], input_kwargs)  # cast-ok: spreads the untyped kwargs
+            reported_fallback_failure: Final = (
+                recorded_fallback_failure(
+                    fallback_kwargs.get("fallback_model_group"), attempted_targets, fallback_kwargs
+                )
+                or str(new_exception)
+                if new_exception is original_exception
+                else str(new_exception)
+            )
+            fallback_failure_exception_str = truncate_fallback_error_detail(redact_string(reported_fallback_failure))
             cooldown_info: Final = await async_get_cooldown_deployments_with_debug_info(
                 litellm_router_instance=self,
                 parent_otel_span=parent_otel_span,

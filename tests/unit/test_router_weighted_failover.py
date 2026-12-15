@@ -7,14 +7,18 @@ SAME model group (weighted across the remaining deployments) before any
 cross-group fallback runs.
 """
 
+import asyncio
 from collections import Counter
-from typing import Optional
-from unittest.mock import AsyncMock, patch
+from collections.abc import Callable, Mapping
+from typing import Final, Optional
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 import litellm
 from litellm import Router
+from litellm.exceptions import MidStreamFallbackError
+from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.utils import get_excluded_filtered_deployments
 
 
@@ -23,12 +27,16 @@ from litellm.utils import get_excluded_filtered_deployments
 # ---------------------------------------------------------------------------
 
 
-def _make_dep(dep_id: str, weight: Optional[int] = None) -> dict:
+def _make_dep(
+    dep_id: str, weight: Optional[int] = None, model_name: str = "test-model", order: Optional[int] = None
+) -> dict:
     params: dict = {"model": "gpt-4o", "api_key": "key"}
     if weight is not None:
         params["weight"] = weight
+    if order is not None:
+        params["order"] = order
     return {
-        "model_name": "test-model",
+        "model_name": model_name,
         "litellm_params": params,
         "model_info": {"id": dep_id},
     }
@@ -946,3 +954,629 @@ async def test_failover_falls_through_to_external_fallback_when_remaining_in_coo
     )
 
     assert response._hidden_params["model_id"] == "fallback"
+
+
+_Call = tuple[str, object]
+
+
+def _fails_on(calls: list[_Call], refuses: Callable[[str, Mapping[str, object]], bool]):
+    async def fake_acompletion(**kwargs):
+        deployment_id: Final = kwargs["model_info"]["id"]
+        calls.append((deployment_id, kwargs.get("temperature")))
+        if refuses(deployment_id, kwargs):
+            raise litellm.InternalServerError(message=f"{deployment_id} is down", model="gpt-4o", llm_provider="openai")
+        return litellm.ModelResponse(model="gpt-4o")
+
+    return fake_acompletion
+
+
+def _failing(*deployment_ids: str) -> Callable[[str, Mapping[str, object]], bool]:
+    return lambda deployment_id, _kwargs: deployment_id in deployment_ids
+
+
+async def _one_request(router: Router, fake_acompletion: Callable, **request: object) -> str:
+    with patch("litellm.acompletion", new=fake_acompletion):
+        try:
+            response: Final = await router.acompletion(
+                model="test-model", messages=[{"role": "user", "content": "original"}], **request
+            )
+        except litellm.InternalServerError as error:
+            return f"raised {error}"
+    return f"served by {response._hidden_params['model_id']}"
+
+
+def _pool_with_a_fallback_group(**router_settings: object) -> Router:
+    return Router(
+        model_list=[
+            _make_dep("A", weight=1),
+            _make_dep("B", weight=0),
+            _make_dep("fallback", model_name="fallback-model"),
+        ],
+        num_retries=0,
+        enable_weighted_failover=True,
+        **router_settings,
+    )
+
+
+_EVERY_FALLBACK_SOURCE: Final = pytest.mark.parametrize(
+    ("router_settings", "request_settings"),
+    [({"fallbacks": [{"test-model": ["fallback-model"]}]}, {}), ({}, {"fallbacks": ["fallback-model"]})],
+    ids=["router-fallbacks", "caller-fallbacks"],
+)
+
+
+@pytest.mark.asyncio
+@_EVERY_FALLBACK_SOURCE
+async def test_failover_and_the_fallbacks_after_it_walk_a_failing_fallback_group_once(
+    router_settings: dict, request_settings: dict
+):
+    calls: Final[list[_Call]] = []
+
+    outcome: Final = await _one_request(
+        _pool_with_a_fallback_group(**router_settings),
+        _fails_on(calls, _failing("A", "B", "fallback")),
+        **request_settings,
+    )
+
+    assert [deployment_id for deployment_id, _ in calls] == ["A", "B", "fallback"]
+    assert outcome.startswith("raised litellm.InternalServerError: A is down")
+    assert "Fallback to fallback-model also failed: litellm.InternalServerError: fallback is down" in outcome
+
+
+@pytest.mark.asyncio
+@_EVERY_FALLBACK_SOURCE
+async def test_failover_and_the_fallbacks_after_it_call_a_serving_fallback_group_once(
+    router_settings: dict, request_settings: dict
+):
+    calls: Final[list[_Call]] = []
+
+    outcome: Final = await _one_request(
+        _pool_with_a_fallback_group(**router_settings), _fails_on(calls, _failing("A", "B")), **request_settings
+    )
+
+    assert [deployment_id for deployment_id, _ in calls] == ["A", "B", "fallback"]
+    assert outcome == "served by fallback"
+
+
+@pytest.mark.asyncio
+@_EVERY_FALLBACK_SOURCE
+async def test_failover_that_serves_makes_no_fallback_call(router_settings: dict, request_settings: dict):
+    calls: Final[list[_Call]] = []
+
+    outcome: Final = await _one_request(
+        _pool_with_a_fallback_group(**router_settings), _fails_on(calls, _failing("A")), **request_settings
+    )
+
+    assert [deployment_id for deployment_id, _ in calls] == ["A", "B"]
+    assert outcome == "served by B"
+
+
+@pytest.mark.asyncio
+@_EVERY_FALLBACK_SOURCE
+async def test_fallback_group_still_runs_once_when_failover_has_no_deployment_left(
+    router_settings: dict, request_settings: dict
+):
+    router: Final = _pool_with_a_fallback_group(**router_settings)
+    _cool_down(router, "B")
+    calls: Final[list[_Call]] = []
+
+    outcome: Final = await _one_request(router, _fails_on(calls, _failing("A")), **request_settings)
+
+    assert [deployment_id for deployment_id, _ in calls] == ["A", "fallback"]
+    assert outcome == "served by fallback"
+
+
+@pytest.mark.asyncio
+async def test_fallback_group_runs_from_the_outer_level_when_the_failover_hop_spent_the_fallback_depth():
+    calls: Final[list[_Call]] = []
+
+    outcome: Final = await _one_request(
+        _pool_with_a_fallback_group(fallbacks=[{"test-model": ["fallback-model"]}], max_fallbacks=1),
+        _fails_on(calls, _failing("A", "B")),
+    )
+
+    assert [deployment_id for deployment_id, _ in calls] == ["A", "B", "fallback"]
+    assert outcome == "served by fallback"
+
+
+@pytest.mark.asyncio
+async def test_fallback_after_the_failover_hop_is_not_held_to_the_hops_excluded_deployment():
+    calls: Final[list[_Call]] = []
+
+    def refuses(deployment_id: str, kwargs: Mapping[str, object]) -> bool:
+        return deployment_id == "B" or kwargs.get("temperature") is None
+
+    outcome: Final = await _one_request(
+        _pool_with_a_fallback_group(),
+        _fails_on(calls, refuses),
+        fallbacks=[{"model": "test-model", "temperature": 0.5}],
+    )
+
+    assert calls == [("A", None), ("B", None), ("A", 0.5)]
+    assert outcome == "served by A"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("special_error", [litellm.ContextWindowExceededError, litellm.ContentPolicyViolationError])
+@pytest.mark.parametrize(
+    ("override_target", "expected_override_calls"),
+    [
+        ("backup", [("H", "overridden"), ("J", "overridden")]),
+        ("intermediate", [("K", "overridden"), ("H", "overridden")]),
+    ],
+    ids=["override-names-the-fallback-group", "override-reaches-the-fallback-group-downstream"],
+)
+async def test_outer_fallback_with_the_original_messages_runs_after_the_hop_tried_its_group_with_other_messages(
+    special_error: type[Exception], override_target: str, expected_override_calls: list[tuple[str, str]]
+):
+    special_fallbacks_setting: Final = (
+        "context_window_fallbacks"
+        if special_error is litellm.ContextWindowExceededError
+        else "content_policy_fallbacks"
+    )
+    router: Final = Router(
+        model_list=[
+            _make_dep("A", weight=1),
+            _make_dep("B", weight=0),
+            _make_dep("H", model_name="backup"),
+            _make_dep("K", model_name="intermediate"),
+            _make_dep("J", model_name="dead-end"),
+        ],
+        fallbacks=[
+            {"test-model": ["backup"]},
+            {override_target: ["dead-end" if override_target == "backup" else "backup"]},
+        ],
+        num_retries=0,
+        enable_weighted_failover=True,
+        disable_cooldowns=True,
+        **{
+            special_fallbacks_setting: [
+                {"test-model": [{"model": override_target, "messages": [{"role": "user", "content": "overridden"}]}]}
+            ]
+        },
+    )
+    calls: Final[list[tuple[str, str]]] = []
+
+    async def fake_acompletion(**kwargs):
+        deployment_id: Final = kwargs["model_info"]["id"]
+        content: Final = kwargs["messages"][0]["content"]
+        calls.append((deployment_id, content))
+        if deployment_id == "B":
+            raise special_error(message="B refuses", model="gpt-4o", llm_provider="openai")
+        if deployment_id != "H" or content != "original":
+            raise litellm.InternalServerError(message=f"{deployment_id} is down", model="gpt-4o", llm_provider="openai")
+        return litellm.ModelResponse(model="gpt-4o")
+
+    outcome: Final = await _one_request(router, fake_acompletion)
+
+    assert calls == [("A", "original"), ("B", "original"), *expected_override_calls, ("H", "original")]
+    assert outcome == "served by H"
+
+
+@pytest.mark.asyncio
+async def test_outer_fallback_with_the_original_messages_runs_after_a_sibling_entry_inherited_other_messages():
+    router: Final = Router(
+        model_list=[
+            _make_dep("A", weight=1),
+            _make_dep("B", weight=0),
+            _make_dep("H", model_name="backup"),
+            _make_dep("K", model_name="intermediate"),
+        ],
+        fallbacks=[{"test-model": ["backup"]}],
+        context_window_fallbacks=[
+            {
+                "test-model": [
+                    {"model": "intermediate", "messages": [{"role": "user", "content": "overridden"}]},
+                    "backup",
+                ]
+            }
+        ],
+        num_retries=0,
+        enable_weighted_failover=True,
+        disable_cooldowns=True,
+    )
+    calls: Final[list[tuple[str, str]]] = []
+
+    async def fake_acompletion(**kwargs):
+        deployment_id: Final = kwargs["model_info"]["id"]
+        content: Final = kwargs["messages"][0]["content"]
+        calls.append((deployment_id, content))
+        if deployment_id == "B":
+            raise litellm.ContextWindowExceededError(message="B refuses", model="gpt-4o", llm_provider="openai")
+        if deployment_id != "H" or content != "original":
+            raise litellm.InternalServerError(message=f"{deployment_id} is down", model="gpt-4o", llm_provider="openai")
+        return litellm.ModelResponse(model="gpt-4o")
+
+    outcome: Final = await _one_request(router, fake_acompletion)
+
+    assert calls == [
+        ("A", "original"),
+        ("B", "original"),
+        ("K", "overridden"),
+        ("H", "overridden"),
+        ("H", "original"),
+    ]
+    assert outcome == "served by H"
+
+
+_OVERRIDDEN_ENTRY: Final = {"model": "backup", "messages": [{"role": "user", "content": "overridden"}]}
+
+
+async def _calls_with_messages(router: Router, refuses: Callable[[str, str], Exception | None], **request: object):
+    calls: Final[list[tuple[str, str]]] = []
+
+    async def fake_acompletion(**kwargs):
+        deployment_id: Final = kwargs["model_info"]["id"]
+        content: Final = kwargs["messages"][0]["content"]
+        calls.append((deployment_id, content))
+        refusal: Final = refuses(deployment_id, content)
+        if refusal is not None:
+            raise refusal
+        return litellm.ModelResponse(model="gpt-4o")
+
+    outcome: Final = await _one_request(router, fake_acompletion, **request)
+    return calls, outcome
+
+
+def _down(deployment_id: str, content: str) -> Exception:
+    return litellm.InternalServerError(message=f"{deployment_id} is down", model="gpt-4o", llm_provider="openai")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("router_fallbacks", "request_settings", "expected_after_b"),
+    [
+        (None, {"fallbacks": [_OVERRIDDEN_ENTRY]}, [("H", "overridden")]),
+        ([{"test-model": [_OVERRIDDEN_ENTRY]}], {}, [("H", "overridden")]),
+        (
+            [{"test-model": [_OVERRIDDEN_ENTRY]}, {"backup": ["intermediate"]}, {"intermediate": [_OVERRIDDEN_ENTRY]}],
+            {},
+            [("H", "overridden"), ("K", "overridden")],
+        ),
+    ],
+    ids=["caller-list", "router-list", "router-list-with-a-cycle"],
+)
+async def test_failover_and_the_fallbacks_after_it_send_an_identical_changed_request_once(
+    router_fallbacks: Optional[list[dict]], request_settings: dict, expected_after_b: list[tuple[str, str]]
+):
+    router: Final = Router(
+        model_list=[
+            _make_dep("A", weight=1),
+            _make_dep("B", weight=0),
+            _make_dep("H", model_name="backup"),
+            _make_dep("K", model_name="intermediate"),
+        ],
+        num_retries=0,
+        max_fallbacks=8,
+        enable_weighted_failover=True,
+        disable_cooldowns=True,
+        **({} if router_fallbacks is None else {"fallbacks": router_fallbacks}),
+    )
+
+    calls, outcome = await _calls_with_messages(router, _down, **request_settings)
+
+    assert calls == [("A", "original"), ("B", "original"), *expected_after_b]
+    assert outcome.startswith("raised litellm.InternalServerError: A is down")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second_order_level", [False, True], ids=["one-order-level", "two-order-levels"])
+async def test_a_changed_request_reaches_a_group_already_tried_with_the_original_request(second_order_level: bool):
+    router: Final = Router(
+        model_list=[
+            _make_dep("A", weight=1),
+            _make_dep("B", weight=0),
+            _make_dep("H", model_name="backup"),
+            _make_dep("K", model_name="intermediate", order=1),
+            *([_make_dep("L", model_name="intermediate", order=2)] if second_order_level else []),
+        ],
+        context_window_fallbacks=[{"test-model": ["backup"]}],
+        fallbacks=[
+            {"test-model": [{"model": "intermediate", "messages": [{"role": "user", "content": "overridden"}]}]},
+            {"intermediate": ["backup"]},
+        ],
+        num_retries=0,
+        max_fallbacks=8,
+        enable_weighted_failover=True,
+        disable_cooldowns=True,
+    )
+
+    def refuses(deployment_id: str, content: str) -> Exception | None:
+        if deployment_id == "B":
+            return litellm.ContextWindowExceededError(message="B refuses", model="gpt-4o", llm_provider="openai")
+        return None if (deployment_id, content) == ("H", "overridden") else _down(deployment_id, content)
+
+    calls, outcome = await _calls_with_messages(router, refuses)
+
+    assert calls == [
+        ("A", "original"),
+        ("B", "original"),
+        ("H", "original"),
+        ("K", "overridden"),
+        *([("L", "overridden")] if second_order_level else []),
+        ("H", "overridden"),
+    ]
+    assert outcome == "served by H"
+
+
+@pytest.mark.asyncio
+async def test_a_silent_experiment_on_the_failover_hop_walks_its_own_copy_of_the_record():
+    mirrored_fallback_called: Final = asyncio.Event()
+    calls: Final[list[str]] = []
+
+    async def fake_acompletion(**kwargs):
+        deployment_id: Final = kwargs["model_info"]["id"]
+        calls.append(deployment_id)
+        if deployment_id == "fallback":
+            mirrored_fallback_called.set()
+            return litellm.ModelResponse(model="gpt-4o")
+        if deployment_id == "B":
+            await asyncio.wait_for(mirrored_fallback_called.wait(), timeout=10)
+        raise litellm.InternalServerError(message=f"{deployment_id} is down", model="gpt-4o", llm_provider="openai")
+
+    mirroring_b: Final = _make_dep("B", weight=0)
+    router: Final = Router(
+        model_list=[
+            _make_dep("A", weight=1),
+            {**mirroring_b, "litellm_params": {**mirroring_b["litellm_params"], "silent_model": "silent-model"}},
+            _make_dep("S", model_name="silent-model"),
+            _make_dep("fallback", model_name="fallback-model"),
+        ],
+        num_retries=0,
+        enable_weighted_failover=True,
+        fallbacks=[{"test-model": ["fallback-model"]}, {"silent-model": ["fallback-model"]}],
+    )
+
+    outcome: Final = await _one_request(router, fake_acompletion)
+
+    assert calls == ["A", "B", "S", "fallback", "fallback"]
+    assert outcome == "served by fallback"
+
+
+_OVERRIDDEN_MESSAGES: Final = [{"role": "user", "content": "overridden"}]
+_ORIGINAL_BACKUP_ENTRY: Final = {"model": "backup", "messages": [{"role": "user", "content": "original"}]}
+_OVERRIDDEN_INTERMEDIATE_ENTRY: Final = {"model": "intermediate", "messages": _OVERRIDDEN_MESSAGES}
+
+
+def _b_overflows_and_only_serves(serving: tuple[str, str] | None) -> Callable[[str, str], Exception | None]:
+    def refuses(deployment_id: str, content: str) -> Exception | None:
+        if deployment_id == "B":
+            return litellm.ContextWindowExceededError(message="B refuses", model="gpt-4o", llm_provider="openai")
+        return None if (deployment_id, content) == serving else _down(deployment_id, content)
+
+    return refuses
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("context_window_group", "expected_context_window_call"),
+    [("backup", ("H", "overridden")), ("other", ("J", "overridden"))],
+    ids=["same-group", "different-group-control"],
+)
+async def test_a_budget_skipped_entry_does_not_change_the_attempt_after_it(
+    context_window_group: str, expected_context_window_call: tuple[str, str]
+):
+    async def within_budget(*, model: str, **_: object) -> bool:
+        return model != "intermediate"
+
+    router: Final = Router(
+        model_list=[
+            _make_dep("A", weight=1),
+            _make_dep("B", weight=0),
+            _make_dep("H", model_name="backup"),
+            _make_dep("K", model_name="intermediate"),
+            _make_dep("J", model_name="other"),
+        ],
+        context_window_fallbacks=[{"test-model": [{"model": context_window_group, "messages": _OVERRIDDEN_MESSAGES}]}],
+        fallbacks=[{"test-model": [_OVERRIDDEN_INTERMEDIATE_ENTRY, "backup"]}],
+        fallback_budget_check=within_budget,
+        num_retries=0,
+        max_fallbacks=2,
+        enable_weighted_failover=True,
+        disable_cooldowns=True,
+    )
+
+    calls, outcome = await _calls_with_messages(router, _b_overflows_and_only_serves(("H", "original")))
+
+    assert calls == [("A", "original"), ("B", "original"), expected_context_window_call, ("H", "original")]
+    assert outcome == "served by H"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outer_entry",
+    [{"messages": _OVERRIDDEN_MESSAGES}, {"model": "test-model", "messages": _OVERRIDDEN_MESSAGES}],
+    ids=["implicit-group", "explicit-group-control"],
+)
+async def test_a_parameter_only_entry_is_keyed_by_the_group_it_runs_on(outer_entry: dict):
+    router: Final = Router(
+        model_list=[_make_dep("A", weight=1), _make_dep("B", weight=0), _make_dep("K", model_name="intermediate")],
+        context_window_fallbacks=[{"test-model": ["intermediate"]}],
+        fallbacks=[{"test-model": [outer_entry]}, {"intermediate": [{"messages": _OVERRIDDEN_MESSAGES}]}],
+        num_retries=0,
+        max_fallbacks=3,
+        enable_weighted_failover=True,
+        disable_cooldowns=True,
+    )
+
+    def refuses(deployment_id: str, content: str) -> Exception | None:
+        if (deployment_id, content) == ("B", "original"):
+            return litellm.ContextWindowExceededError(message="B refuses", model="gpt-4o", llm_provider="openai")
+        return None if (deployment_id, content) == ("A", "overridden") else _down(deployment_id, content)
+
+    calls, outcome = await _calls_with_messages(router, refuses)
+
+    assert calls == [
+        ("A", "original"),
+        ("B", "original"),
+        ("K", "original"),
+        ("K", "overridden"),
+        ("A", "overridden"),
+    ]
+    assert outcome == "served by A"
+
+
+def _router_with_a_context_window_fallback(first: object, regular: list[object], *deployments: dict) -> Router:
+    return Router(
+        model_list=[
+            _make_dep("A", weight=1),
+            _make_dep("B", weight=0),
+            _make_dep("H", model_name="backup"),
+            _make_dep("K", model_name="intermediate", order=1),
+            *deployments,
+        ],
+        context_window_fallbacks=[{"test-model": [first]}],
+        fallbacks=[{"test-model": regular}, {"intermediate": [_ORIGINAL_BACKUP_ENTRY]}],
+        num_retries=0,
+        max_fallbacks=2,
+        enable_weighted_failover=True,
+        disable_cooldowns=True,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("first", "regular", "deployments", "expected_after_b"),
+    [
+        ("backup", ["backup"], (), [("H", "original")]),
+        ("backup", [_ORIGINAL_BACKUP_ENTRY], (), [("H", "original")]),
+        ("backup", [_OVERRIDDEN_INTERMEDIATE_ENTRY], (), [("H", "original"), ("K", "overridden")]),
+        (
+            "backup",
+            [_OVERRIDDEN_INTERMEDIATE_ENTRY],
+            (_make_dep("L", model_name="intermediate", order=2),),
+            [("H", "original"), ("K", "overridden"), ("L", "overridden")],
+        ),
+        (
+            {"model": "backup", "messages": _OVERRIDDEN_MESSAGES, "temperature": 0.5},
+            [{"temperature": 0.5, "messages": [{"content": "overridden", "role": "user"}], "model": "backup"}],
+            (),
+            [("H", "overridden")],
+        ),
+    ],
+    ids=[
+        "bare-name-control",
+        "entry-restates-the-original",
+        "nested-entry-restores-the-original",
+        "order-level-entry-restores-the-original",
+        "reordered-keys-control",
+    ],
+)
+async def test_an_effectively_identical_request_is_sent_once(
+    first: object, regular: list[object], deployments: tuple[dict, ...], expected_after_b: list[tuple[str, str]]
+):
+    calls, outcome = await _calls_with_messages(
+        _router_with_a_context_window_fallback(first, regular, *deployments), _b_overflows_and_only_serves(None)
+    )
+
+    assert calls == [("A", "original"), ("B", "original"), *expected_after_b]
+    assert outcome.startswith("raised litellm.InternalServerError: A is down")
+
+
+class _StreamFailingBeforeItsFirstChunk(CustomStreamWrapper):
+    def __init__(self, deployment_id: str) -> None:
+        super().__init__(
+            completion_stream=object(), model="gpt-4o", custom_llm_provider="openai", logging_obj=MagicMock()
+        )
+        self.deployment_id = deployment_id
+
+    def __aiter__(self) -> "_StreamFailingBeforeItsFirstChunk":
+        return self
+
+    async def __anext__(self) -> litellm.ModelResponseStream:
+        error: Final = MidStreamFallbackError(
+            message=f"{self.deployment_id} is down",
+            model="gpt-4o",
+            llm_provider="openai",
+            is_pre_first_chunk=True,
+            original_exception=_down(self.deployment_id, "original"),
+        )
+        error.failed_deployment_id = self.deployment_id
+        raise error
+
+
+@pytest.mark.asyncio
+async def test_an_effectively_identical_request_is_sent_once_after_a_stream_fails_before_its_first_chunk():
+    router: Final = _router_with_a_context_window_fallback("backup", [_ORIGINAL_BACKUP_ENTRY])
+    refuses: Final = _b_overflows_and_only_serves(None)
+    calls: Final[list[tuple[str, str]]] = []
+
+    async def fake_acompletion(**kwargs):
+        deployment_id: Final = kwargs["model_info"]["id"]
+        content: Final = kwargs["messages"][0]["content"]
+        calls.append((deployment_id, content))
+        if deployment_id == "A":
+            return _StreamFailingBeforeItsFirstChunk(deployment_id)
+        raise refuses(deployment_id, content)
+
+    with patch("litellm.acompletion", new=fake_acompletion):
+        stream: Final = await router.acompletion(
+            model="test-model", messages=[{"role": "user", "content": "original"}], stream=True
+        )
+        with pytest.raises(litellm.InternalServerError, match="A is down"):
+            _ = [chunk async for chunk in stream]
+
+    assert calls == [("A", "original"), ("B", "original"), ("H", "original")]
+
+
+@pytest.mark.asyncio
+async def test_request_params_changed_at_two_levels_key_the_attempt_by_both():
+    router: Final = Router(
+        model_list=[
+            _make_dep("A", weight=1),
+            _make_dep("B", weight=0),
+            _make_dep("fallback", model_name="fallback-model"),
+            _make_dep("K", model_name="k-model"),
+        ],
+        fallbacks=[
+            {"test-model": [{"model": "fallback-model", "temperature": 0.5}, {"model": "k-model", "top_p": 0.9}]}
+        ],
+        context_window_fallbacks=[{"test-model": [{"model": "k-model", "top_p": 0.9}]}],
+        num_retries=0,
+        enable_weighted_failover=True,
+        disable_cooldowns=True,
+    )
+    calls: Final[list[tuple[str, object, object]]] = []
+
+    async def fake_acompletion(**kwargs):
+        deployment_id: Final = kwargs["model_info"]["id"]
+        temperature: Final = kwargs.get("temperature")
+        calls.append((deployment_id, temperature, kwargs.get("top_p")))
+        if deployment_id == "B":
+            raise litellm.ContextWindowExceededError(message="B refuses", model="gpt-4o", llm_provider="openai")
+        if deployment_id != "K" or temperature is None:
+            raise _down(deployment_id, "original")
+        return litellm.ModelResponse(model="gpt-4o")
+
+    outcome: Final = await _one_request(router, fake_acompletion)
+
+    assert calls == [("A", None, None), ("B", None, None), ("K", None, 0.9), ("fallback", 0.5, 0.9), ("K", 0.5, 0.9)]
+    assert outcome == "served by K"
+
+
+@pytest.mark.asyncio
+async def test_an_entry_after_a_skipped_entry_is_keyed_by_the_request_it_sends():
+    router: Final = Router(
+        model_list=[
+            _make_dep("A", weight=1),
+            _make_dep("B", weight=0),
+            _make_dep("fallback", model_name="fallback-model"),
+            _make_dep("K", model_name="k-model"),
+        ],
+        num_retries=0,
+        enable_weighted_failover=True,
+        disable_cooldowns=True,
+    )
+    calls: Final[list[_Call]] = []
+
+    def refuses(deployment_id: str, kwargs: Mapping[str, object]) -> bool:
+        return deployment_id in ("A", "B", "fallback") or kwargs.get("temperature") == 0.5
+
+    outcome: Final = await _one_request(
+        router,
+        _fails_on(calls, refuses),
+        fallbacks=[{"model": "fallback-model", "temperature": 0.5}, {"model": "k-model"}],
+    )
+
+    assert calls == [("A", None), ("B", None), ("fallback", 0.5), ("K", 0.5), ("K", None)]
+    assert outcome == "served by K"
