@@ -34,6 +34,18 @@ def _make_dep(dep_id: str, weight: Optional[int] = None) -> dict:
     }
 
 
+def _cool_down(router: Router, *deployment_ids: str) -> None:
+    """Put deployments into real cooldown state so the weighted-failover candidate-scoped cooldown
+    read sees them, rather than patching a specific cooldown function the predicate may no longer call."""
+    for deployment_id in deployment_ids:
+        router.cooldown_cache.add_deployment_to_cooldown(
+            model_id=deployment_id,
+            original_exception=litellm.RateLimitError(message="upstream 429", llm_provider="openai", model="gpt-4o"),
+            exception_status=429,
+            cooldown_time=60,
+        )
+
+
 class TestGetExcludedFilteredDeployments:
     def test_no_excluded_returns_all(self):
         deps = [_make_dep("a"), _make_dep("b")]
@@ -798,6 +810,7 @@ async def test_maybe_run_weighted_failover_skips_when_remaining_all_in_cooldown(
     # A just failed; B and C are both in cooldown.
     exc = Exception("A down")
     exc.failed_deployment_id = "A"
+    _cool_down(router, "B", "C")
 
     run_async_fallback_called = False
 
@@ -808,19 +821,14 @@ async def test_maybe_run_weighted_failover_skips_when_remaining_all_in_cooldown(
 
     monkeypatch.setattr("litellm.router.run_async_fallback", _should_not_be_called)
 
-    # Patch cooldown so B and C appear in cooldown.
-    with patch(
-        "litellm.router.async_get_cooldown_deployments",
-        new=AsyncMock(return_value=["B", "C"]),
-    ):
-        result = await router._maybe_run_weighted_failover(
-            exception=exc,
-            original_model_group="test-model",
-            all_deployments=[_make_dep("A"), _make_dep("B"), _make_dep("C")],
-            args=(),
-            kwargs={"metadata": {}},
-            input_kwargs={},
-        )
+    result = await router._maybe_run_weighted_failover(
+        exception=exc,
+        original_model_group="test-model",
+        all_deployments=[_make_dep("A"), _make_dep("B"), _make_dep("C")],
+        args=(),
+        kwargs={"metadata": {}},
+        input_kwargs={},
+    )
 
     assert result is None, "Should return None when all remaining deployments are in cooldown"
     assert not run_async_fallback_called, "run_async_fallback must NOT be called when no healthy deployments remain"
@@ -858,6 +866,7 @@ async def test_maybe_run_weighted_failover_proceeds_when_one_healthy_remains(
     # A just failed; B is in cooldown; C is healthy.
     exc = Exception("A down")
     exc.failed_deployment_id = "A"
+    _cool_down(router, "B")
 
     run_async_fallback_called = False
 
@@ -868,18 +877,14 @@ async def test_maybe_run_weighted_failover_proceeds_when_one_healthy_remains(
 
     monkeypatch.setattr("litellm.router.run_async_fallback", _stub_run_async_fallback)
 
-    with patch(
-        "litellm.router.async_get_cooldown_deployments",
-        new=AsyncMock(return_value=["B"]),
-    ):
-        result = await router._maybe_run_weighted_failover(
-            exception=exc,
-            original_model_group="test-model",
-            all_deployments=[_make_dep("A"), _make_dep("B"), _make_dep("C")],
-            args=(),
-            kwargs={"metadata": {}},
-            input_kwargs={},
-        )
+    result = await router._maybe_run_weighted_failover(
+        exception=exc,
+        original_model_group="test-model",
+        all_deployments=[_make_dep("A"), _make_dep("B"), _make_dep("C")],
+        args=(),
+        kwargs={"metadata": {}},
+        input_kwargs={},
+    )
 
     assert result == "ok from C"
     assert run_async_fallback_called, "run_async_fallback must be called when a healthy deployment remains"
@@ -934,13 +939,10 @@ async def test_failover_falls_through_to_external_fallback_when_remaining_in_coo
     )
 
     # Put B in cooldown so weighted failover can't use it after A fails.
-    with patch(
-        "litellm.router.async_get_cooldown_deployments",
-        new=AsyncMock(return_value=["B"]),
-    ):
-        response = await router.acompletion(
-            model="test-model",
-            messages=[{"role": "user", "content": "hi"}],
-        )
+    _cool_down(router, "B")
+    response = await router.acompletion(
+        model="test-model",
+        messages=[{"role": "user", "content": "hi"}],
+    )
 
     assert response._hidden_params["model_id"] == "fallback"

@@ -367,9 +367,12 @@ class AnthropicMessagesStreamingResponse:
         self,
         completion_stream: AsyncIterator[bytes],
         hidden_params: AnthropicMessagesStreamHiddenParams,
+        transport: SupportsAclose | None = None,
     ) -> None:
         self.completion_stream = completion_stream
         self._hidden_params = hidden_params
+        self._transport = transport
+        self._started = False
 
     @property
     def hidden_params(self) -> AnthropicMessagesStreamHiddenParams:
@@ -387,10 +390,19 @@ class AnthropicMessagesStreamingResponse:
         return self
 
     async def __anext__(self) -> bytes:
+        self._started = True
         return await self.completion_stream.__anext__()
 
     async def aclose(self) -> None:
-        await aclose_if_supported(self.completion_stream)
+        """
+        Closing the relay generator before its first read never runs its body, so nothing would release
+        the provider's HTTP response; the stream releases it itself until the relay has started.
+        """
+        try:
+            await aclose_if_supported(self.completion_stream)
+        finally:
+            if not self._started and self._transport is not None:
+                await self._transport.aclose()
 
 
 class BaseAnthropicMessagesStreamingIterator:

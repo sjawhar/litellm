@@ -2375,6 +2375,7 @@ class BaseLLMHTTPHandler:
                 return AnthropicMessagesStreamingResponse(
                     completion_stream=completion_stream,
                     hidden_params=stream_hidden_params,
+                    transport=response,
                 )
 
             from litellm.llms.anthropic.pass_through.messages.agentic_streaming_iterator import (
@@ -2401,6 +2402,7 @@ class BaseLLMHTTPHandler:
             return AnthropicMessagesStreamingResponse(
                 completion_stream=initial_response,
                 hidden_params=stream_hidden_params,
+                transport=response,
             )
         else:
             initial_response = anthropic_messages_provider_config.transform_anthropic_messages_response(

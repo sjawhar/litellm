@@ -977,6 +977,109 @@ async def test_async_anthropic_messages_handler_agentic_streaming_forwards_provi
     assert b"message_stop" in collected
 
 
+class ObservableUpstreamStream(httpx.AsyncByteStream):
+    """The provider's HTTP response body; httpx.Response.aclose() closes it, which is the transport release."""
+
+    def __init__(self, body: bytes) -> None:
+        self._body = body
+        self.close_calls = 0
+
+    async def __aiter__(self):
+        yield self._body
+
+    async def aclose(self) -> None:
+        self.close_calls += 1
+
+
+async def open_native_anthropic_messages_stream(upstream: ObservableUpstreamStream, agentic: bool = False):
+    """The stream async_anthropic_messages_handler returns over a real provider response."""
+    from litellm.integrations.custom_logger import CustomLogger
+    from litellm.llms.anthropic.pass_through.messages.transformation import AnthropicMessagesConfig
+
+    class NoOpAgenticCallback(CustomLogger):
+        async def async_should_run_agentic_loop(
+            self, response, model, messages, tools, stream, custom_llm_provider, kwargs
+        ):
+            return False, {}
+
+    upstream_response = httpx.Response(
+        200, stream=upstream, request=httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+    )
+    mock_client = AsyncMock(spec=AsyncHTTPHandler)
+    mock_client.post = AsyncMock(return_value=upstream_response)
+    mock_logging_obj = Mock()
+    mock_logging_obj.model_call_details = {}
+    if agentic:
+        mock_logging_obj.dynamic_success_callbacks = [NoOpAgenticCallback()]
+    return await BaseLLMHTTPHandler().async_anthropic_messages_handler(
+        model="claude-sonnet-4-20250514",
+        messages=[{"role": "user", "content": "Hello"}],
+        anthropic_messages_provider_config=AnthropicMessagesConfig(),
+        anthropic_messages_optional_request_params={"max_tokens": 32},
+        custom_llm_provider="anthropic",
+        litellm_params=GenericLiteLLMParams(),
+        logging_obj=mock_logging_obj,
+        client=mock_client,
+        api_key="sk-test",
+        stream=True,
+        kwargs={},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("agentic", [False, True], ids=["direct", "agentic"])
+async def test_async_anthropic_messages_stream_closed_before_iteration_closes_the_provider_response(agentic):
+    """A caller can close the returned stream before reading a byte, for instance on a disconnect or
+    when the router abandons the attempt. The relay generator never started then, so only the stream
+    itself can release the provider's HTTP response."""
+    upstream = ObservableUpstreamStream(b'event: message_start\ndata: {"type": "message_start"}\n\n')
+    stream = await open_native_anthropic_messages_stream(upstream, agentic=agentic)
+
+    await stream.aclose()
+
+    assert upstream.close_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_async_anthropic_messages_stream_read_to_the_end_releases_the_provider_response_once():
+    """Reading the stream to its end releases the response through httpx; a later close adds no second
+    release, so ownership passes to the relay once it starts."""
+    upstream = ObservableUpstreamStream(b'event: message_stop\ndata: {"type": "message_stop"}\n\n')
+    stream = await open_native_anthropic_messages_stream(upstream)
+
+    assert b"message_stop" in b"".join([chunk async for chunk in stream])
+    await stream.aclose()
+
+    assert upstream.close_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_stream_closed_after_its_relay_started_leaves_the_response_to_the_relay():
+    """Once the relay has started it owns the provider response: async_sse_wrapper keeps draining it after a
+    client leaves so the full usage is billed, so closing the stream then must not release it underneath."""
+    from litellm.llms.anthropic.pass_through.messages.streaming_iterator import AnthropicMessagesStreamingResponse
+
+    transport = ObservableUpstreamStream(b"")
+    relay_closed = asyncio.Event()
+
+    async def relay():
+        try:
+            yield b'event: message_start\ndata: {"type": "message_start"}\n\n'
+            yield b'event: message_stop\ndata: {"type": "message_stop"}\n\n'
+        finally:
+            relay_closed.set()
+
+    stream = AnthropicMessagesStreamingResponse(
+        completion_stream=relay(), hidden_params={"additional_headers": {}}, transport=transport
+    )
+
+    assert b"message_start" in await stream.__anext__()
+    await stream.aclose()
+
+    assert relay_closed.is_set()
+    assert transport.close_calls == 0
+
+
 @pytest.mark.asyncio
 async def test_anthropic_messages_streaming_response_aclose_closes_upstream_stream():
     """

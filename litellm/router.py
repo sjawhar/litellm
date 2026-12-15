@@ -791,6 +791,7 @@ class FallbackAwareAnthropicMessagesStream:
         self.fallback_headers_adopted = False
         self._hidden_params = dict(getattr(source_iterator, "_hidden_params", None) or {})
         self._followed_source_params: object = None
+        self._started = False
 
     @property
     def has_buffered_provider_output(self) -> bool:
@@ -843,10 +844,15 @@ class FallbackAwareAnthropicMessagesStream:
         return self
 
     async def __anext__(self) -> bytes:
+        self._started = True
         return await self._async_generator.__anext__()
 
     async def aclose(self) -> None:
         await self._async_generator.aclose()
+        if not self._started:
+            from litellm.llms.anthropic.pass_through.messages.streaming_iterator import aclose_if_supported
+
+            await aclose_if_supported(self._source_iterator)
 
     def merge_fallback_hidden_params(
         self,
@@ -5548,6 +5554,17 @@ class Router:
                 )
             except Exception as e:
                 if passthrough_on_no_deployment:
+                    # No deployment was picked, so no attempt-side routing stamps belong on this call;
+                    # drop a caller-supplied ``model_info`` (and ``deployment``) that would otherwise
+                    # survive as the just-routed deployment for the fallback / stream-wrapper layer
+                    # to read (finding 6). Each metadata-bucket variant the surface may use is cleared,
+                    # and the request-level kwarg is popped too so the live call does not receive it.
+                    for metadata_key in ("metadata", "litellm_metadata"):
+                        bucket = kwargs.get(metadata_key)
+                        if isinstance(bucket, dict):
+                            bucket.pop("model_info", None)
+                            bucket.pop("deployment", None)
+                    kwargs.pop("model_info", None)
                     return await original_generic_function(model=model, **kwargs)
                 raise e
 
@@ -5716,34 +5733,39 @@ class Router:
         )
 
         source_iterator: Final = response
+        model: Final = cast(str, initial_kwargs.get("model"))  # cast-ok: kwargs always carries the model group
+
+        # The provider response is already open, and the relay generator below has not started; an
+        # error or cancellation during this cooldown read must close the source, which releases it.
+        try:
+            initial_has_generated_content: Final = not (
+                self._anthropic_messages_stream_can_retry(initial_kwargs)
+                or await self._anthropic_messages_stream_can_fall_back(model, initial_kwargs)
+            )
+        except BaseException:
+            with anyio.CancelScope(shield=True), contextlib.suppress(BaseException):
+                await aclose_if_supported(source_iterator)
+            raise
 
         async def stream_with_fallbacks() -> AsyncGenerator[bytes, None]:
             from litellm.exceptions import MidStreamFallbackError
 
-            # Lifecycle/bookkeeping frames (message_start, content_block_start,
-            # ...) are held back rather than forwarded immediately, but only
-            # while a fallback can still take over: Anthropic routinely sends
-            # message_start before an overload error, and once a byte reaches
-            # the client a fallback attempt can only append its OWN
-            # message_start, producing two overlapping message lifecycles on
-            # one SSE stream. A `ping` keepalive carries no lifecycle, so it
-            # is forwarded live even behind buffered frames, keeping the
-            # connection alive through a long thinking pass. Buffered frames
-            # are flushed the moment real content (content_block_delta)
-            # arrives - at that point the primary attempt has committed and a
-            # clean retry is no longer possible anyway - or once the primary
-            # stream ends without ever producing content. Hitting
-            # MAX_BUFFERED_PRE_CONTENT_ANTHROPIC_CHUNKS forces the same early
-            # commit as real content arriving, so a hostile or pathological
-            # upstream can't grow the buffer forever. With no fallback able
-            # to take over there is nothing to buffer for, so every frame,
-            # including pings and provider error frames, is forwarded live.
-            model: Final = cast(str, initial_kwargs.get("model"))  # cast-ok: kwargs always carries the model group
-            has_generated_content = not (  # rebind-ok: set once real content is seen, the buffer cap is hit, or neither a retry nor a fallback can take over
-                self._anthropic_messages_stream_can_retry(initial_kwargs)
-                or await self._anthropic_messages_stream_can_fall_back(model, initial_kwargs)
-            )
+            # Lifecycle/bookkeeping frames (message_start, content_block_start, ...) are held back
+            # rather than forwarded immediately, but only while a fallback can still take over:
+            # Anthropic routinely sends message_start before an overload error, and once a byte reaches
+            # the client a fallback attempt can only append its OWN message_start, producing two
+            # overlapping message lifecycles on one SSE stream. A `ping` keepalive carries no
+            # lifecycle, so it is forwarded live even behind buffered frames, keeping the connection
+            # alive through a long thinking pass. Buffered frames are flushed the moment real content
+            # (content_block_delta) arrives - at that point the primary attempt has committed and a
+            # clean retry is no longer possible anyway - or once the primary stream ends without ever
+            # producing content. Hitting MAX_BUFFERED_PRE_CONTENT_ANTHROPIC_CHUNKS forces the same
+            # early commit as real content arriving, so a hostile or pathological upstream can't grow
+            # the buffer forever. With no fallback able to take over there is nothing to buffer for,
+            # so every frame, including pings and provider error frames, is forwarded live.
+            has_generated_content = initial_has_generated_content  # rebind-ok: set once real content is seen, the buffer cap is hit, or neither a retry nor a fallback can take over
             buffered_lifecycle_chunks: tuple[bytes, ...] = ()  # rebind-ok: flushed once committed or on decline
+            held_error_frame: bytes | None = None  # rebind-ok: the provider frame a recovery forwards if nothing opens
             try:
                 async for chunk in source_iterator:
                     if _anthropic_stream_forwards_ping_live(chunk, has_generated_content):
@@ -5792,6 +5814,7 @@ class Router:
                             ),
                             {"model_info": {"id": routed_deployment_id(initial_kwargs)}},
                         )
+                        held_error_frame = chunk
                         raise frame_fallback_error
                     for buffered_chunk in buffered_lifecycle_chunks:
                         yield buffered_chunk
@@ -5804,6 +5827,7 @@ class Router:
                     stream_error,
                     has_generated_content,
                     buffered_lifecycle_chunks,
+                    held_error_frame,
                     model,
                     initial_kwargs,
                     wrapper,
@@ -5824,6 +5848,7 @@ class Router:
         stream_error: Exception,
         has_generated_content: bool,
         buffered_lifecycle_chunks: tuple[bytes, ...],
+        provider_error_frame: bytes | None,
         model: str,
         initial_kwargs: dict[str, Any],  # mutable-ok: handed to _aanthropic_messages_fallback_attempt, which mutates it
         wrapper: "FallbackAwareAnthropicMessagesStream",
@@ -5852,7 +5877,12 @@ class Router:
                 async for item in self._aanthropic_messages_yield_recovered(retried, wrapper, (attempted, budget)):
                     yield item
             case _AnthropicStreamRetriesExhausted(error=last_error):
-                async for item in self._aanthropic_messages_fallback_attempt(last_error, initial_kwargs, wrapper):
+                frames_if_nothing_opens: Final = (
+                    None if provider_error_frame is None else (*buffered_lifecycle_chunks, provider_error_frame)
+                )
+                async for item in self._aanthropic_messages_fallback_attempt(
+                    last_error, initial_kwargs, wrapper, frames_if_nothing_opens
+                ):
                     yield item
             case _:
                 assert_never(outcome)
@@ -6090,16 +6120,20 @@ class Router:
         e: "MidStreamFallbackError",
         initial_kwargs: dict[str, Any],  # mutable-ok: mutated in-place before re-entering the fallback chain
         wrapper: "FallbackAwareAnthropicMessagesStream",
+        frames_if_nothing_opens: tuple[bytes, ...] | None = None,
     ) -> AsyncGenerator[bytes, None]:
         """
         Re-enters the Router's fallback chain for a mid-stream
         anthropic_messages error and yields whatever the fallback attempt
         produces. Split out of _aanthropic_messages_streaming_iterator to
         keep each function's cyclomatic complexity within the repo's C901
-        budget.
+        budget. A provider error frame is held back only for a replacement,
+        so when none opens the client gets ``frames_if_nothing_opens`` as the
+        provider sent them rather than the router's error.
         """
         from litellm.exceptions import MidStreamFallbackError
 
+        replacement_opened = False  # rebind-ok: set once the fallback chain returns a response to stream
         try:
             model_group: Final = cast(str, initial_kwargs.get("model"))  # cast-ok: model group
             fallbacks: Final[list | None] = initial_kwargs.get(  # mutable-ok: matches the common_utils list|None param
@@ -6138,10 +6172,15 @@ class Router:
                 kwargs=initial_kwargs,
                 include_fallback_errors=initial_kwargs.get("include_fallback_errors", False) is True,
             )
+            replacement_opened = True
             async for fallback_item in self._aanthropic_messages_yield_recovered(fallback_response, wrapper):
                 yield fallback_item
         except Exception as fallback_error:
             verbose_router_logger.error("Anthropic messages streaming fallback also failed: %s", fallback_error)
+            if not replacement_opened and frames_if_nothing_opens is not None:
+                for frame in frames_if_nothing_opens:
+                    yield frame
+                return
             if isinstance(fallback_error, MidStreamFallbackError) and fallback_error.original_exception is not None:
                 raise fallback_error.original_exception from fallback_error
             raise
@@ -7611,19 +7650,33 @@ class Router:
     async def _weighted_failover_remaining_ids(
         self, all_deployments: Sequence[DeploymentTypedDict], excluded: Set[str]
     ) -> frozenset[str]:
-        """The ids of the group's deployments a weighted failover can re-pick: neither cooling down nor in `excluded`."""
+        """The ids of the group's deployments a weighted failover can re-pick: request-eligible,
+        not already excluded, and not cooling down."""
+        # Request-eligible candidates, not raw configured ids: a paused deployment (model_info.blocked)
+        # is removed at selection (finding 2), and an empty id cannot be stamped or dispatched
+        # (finding 9), so neither is a replacement a re-pick could ever open.
         all_ids: Final = frozenset(
             deployment_id
-            for deployment_id in (_configured_model_info(d).get("id") for d in all_deployments)
-            if isinstance(deployment_id, str)
+            for model_info in (_configured_model_info(d) for d in all_deployments)
+            if model_info.get("blocked") is not True
+            for deployment_id in (model_info.get("id"),)
+            if isinstance(deployment_id, str) and deployment_id
         )
-        # Only consider deployments that are currently healthy (not in cooldown).
-        # Using all_ids here would cause a wasteful run_async_fallback invocation
-        # that fails with RouterRateLimitError whenever the "remaining" entries
-        # are all in cooldown — the inner async_get_healthy_deployments call
-        # would find an empty list and raise immediately.
-        cooldown_ids = set(await async_get_cooldown_deployments(litellm_router_instance=self, parent_otel_span=None))
-        return (all_ids - cooldown_ids) - excluded
+        # Subtract exclusions before any cooldown read (finding 8): with nothing left there is no
+        # cooldown query to pay for, and the one-deployment group returns before its first byte.
+        candidates: Final = all_ids - excluded
+        if not candidates:
+            return frozenset()
+        # Query cooldowns only for the remaining candidates, not every router model id. This reads the
+        # deployment-ID cooldowns only (CooldownCache.get_cooldown_cache_key); model-scoped wildcard
+        # cooldowns live in a separate key namespace and are deliberately not read here. The
+        # wildcard-model-cooldown member layers them in at release composition by replacing this read
+        # with a model-scoped reader over the candidate deployments.
+        active_cooldowns: Final = await self.cooldown_cache.async_get_active_cooldowns(
+            model_ids=sorted(candidates), parent_otel_span=None
+        )
+        cooldown_ids: Final = {entry[0] for entry in active_cooldowns if isinstance(entry, tuple) and entry}
+        return candidates - cooldown_ids
 
     async def _maybe_run_weighted_failover(
         self,
@@ -7735,7 +7788,7 @@ class Router:
             **kwargs,
         }
 
-        if "max_fallbacks" not in input_kwargs:
+        if input_kwargs.get("max_fallbacks") is None:
             input_kwargs["max_fallbacks"] = self.max_fallbacks
         if "fallback_depth" not in input_kwargs:
             input_kwargs["fallback_depth"] = 0
@@ -7748,7 +7801,9 @@ class Router:
             e,
             (litellm.ContextWindowExceededError, litellm.ContentPolicyViolationError),
         )
-        _request_team_id: Final[str | None] = (kwargs.get("metadata", {}) or {}).get("user_api_key_team_id")
+        # Read the team from whichever metadata bucket the surface wrote it to (the /v1/messages path
+        # uses litellm_metadata), so this lookup and the predicate's find the same team-scoped peers.
+        _request_team_id: Final[str | None] = get_request_team_id(kwargs)
         # Use wildcard-aware lookup so order-based fallback also works for model
         # groups resolved via pattern routing (e.g. `openai/*` -> `openai/gpt-4.1-mini`).
         order_model_group: Final = get_pre_routing_selection(kwargs) or original_model_group
@@ -8964,7 +9019,9 @@ class Router:
         The deployments async_function_with_fallbacks_common_utils reads for this request: the tier a
         pre-routing hook selected wins over the requested group.
         """
-        request_team_id: Final[str | None] = (kwargs.get("metadata", {}) or {}).get("user_api_key_team_id")
+        # The /v1/messages surface carries the team in litellm_metadata, so read it from whichever bucket
+        # it lands in; this matches the dispatcher's lookup so the predicate sees the same team peers.
+        request_team_id: Final[str | None] = get_request_team_id(kwargs)
         order_model_group: Final = get_pre_routing_selection(kwargs) or model_group
         return self.get_model_list(model_name=order_model_group, team_id=request_team_id) or ()
 
@@ -9017,6 +9074,12 @@ class Router:
         True whenever a dispatcher path might reach a fallback.
         """
         if fallbacks_disabled_for_request(kwargs):
+            return False
+        # run_async_fallback checks the same budget before selecting a replacement; max_fallbacks=None, like an
+        # absent one, means the router's own budget there too.
+        requested_max_fallbacks: Final = kwargs.get("max_fallbacks")
+        max_fallbacks: Final = self.max_fallbacks if requested_max_fallbacks is None else requested_max_fallbacks
+        if kwargs.get("fallback_depth", 0) >= max_fallbacks:
             return False
         if self.enable_weighted_failover and await self._anthropic_messages_weighted_failover_can_take_over(
             model_group, kwargs

@@ -15189,6 +15189,32 @@ def _anthropic_messages_rate_limited_stream():
     )
 
 
+class _AnthropicMessagesGatedByteStream:
+    """Byte stream whose chunks are each gated by a shared asyncio.Event; a chunk is yielded only
+    once its gate is set. Lets a test assert what reaches the client BEFORE a later provider frame
+    is released, which is the only way to tell "forwarded live" apart from "buffered until the
+    error landed, then flushed in order"."""
+
+    def __init__(self, chunks: list, gates: list) -> None:
+        assert len(chunks) == len(gates)
+        self._chunks = list(chunks)
+        self._gates = list(gates)
+        self._hidden_params = {"additional_headers": {"x-amzn-requestid": "req-1"}}
+        self.closed = False
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self) -> bytes:
+        if not self._chunks:
+            raise StopAsyncIteration
+        await self._gates.pop(0).wait()
+        return self._chunks.pop(0)
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("deployment_ids", "cooling"),
@@ -15200,16 +15226,28 @@ def _anthropic_messages_rate_limited_stream():
 async def test_anthropic_messages_weighted_failover_with_no_deployment_left_passes_the_frame_through(
     deployment_ids, cooling
 ):
-    """With nothing left for weighted failover to re-pick, a rate_limit_error frame before content reaches the
-    client as the provider sent it, after the message_start it followed, instead of a LiteLLM exception."""
+    """Finding 10: with nothing left for weighted failover to re-pick, lifecycle frames are forwarded
+    live rather than buffered. Gate the provider's error frame so the test can assert the first
+    anext() yields message_start BEFORE the error is released — the weak version (drain then assert)
+    would also pass with buffering until the error landed, which is the wrong behavior here."""
     router = _anthropic_messages_weighted_pool_router(deployment_ids)
     _cool_down(router, *cooling)
-    provider = _AnthropicMessagesScriptedProvider(_anthropic_messages_rate_limited_stream)
+    message_start_gate: Final = asyncio.Event()
+    message_start_gate.set()
+    error_gate: Final = asyncio.Event()
+    provider = _AnthropicMessagesScriptedProvider(
+        lambda: _AnthropicMessagesGatedByteStream(
+            [_anthropic_messages_message_start_chunk(), _anthropic_messages_rate_limit_error_chunk()],
+            [message_start_gate, error_gate],
+        )
+    )
 
     stream = await _anthropic_messages_stream_through_router(router, provider)
-    body = [chunk async for chunk in stream]
-
-    assert body == [_anthropic_messages_message_start_chunk(), _anthropic_messages_rate_limit_error_chunk()]
+    first = await asyncio.wait_for(stream.__anext__(), timeout=2)
+    assert first == _anthropic_messages_message_start_chunk()
+    error_gate.set()
+    rest = [chunk async for chunk in stream]
+    assert rest == [_anthropic_messages_rate_limit_error_chunk()]
     assert [model for model, _, _ in provider.calls] == ["anthropic/glm-dep-a"]
 
 
@@ -15232,20 +15270,113 @@ async def test_anthropic_messages_weighted_failover_moves_a_rate_limited_stream_
     assert sorted(model for model, _, _ in provider.calls) == ["anthropic/glm-dep-a", "anthropic/glm-dep-b"]
 
 
+def _anthropic_messages_rate_limit_error_chunk_with_message(label: str) -> bytes:
+    """A rate_limit_error frame carrying a distinct message so a test can tell which attempt's frame
+    reached the client. Same event shape as _anthropic_messages_rate_limit_error_chunk."""
+    return (
+        b"event: error\n"
+        b'data: {"type": "error", "error": {"type": "rate_limit_error", "message": "' + label.encode() + b'"}}\n\n'
+    )
+
+
 @pytest.mark.asyncio
 async def test_anthropic_messages_weighted_failover_passes_the_last_deployments_frame_through():
-    """Once every deployment of the group has sent a rate_limit_error frame before content, the last one's frame
-    reaches the client as the provider sent it, after its message_start, and no deployment is called twice."""
+    """Finding 10: once every deployment of the group has sent a rate_limit_error frame before
+    content, the LAST one's frame reaches the client — not the first. Distinct error messages let
+    the test tell them apart; the weak version used identical frames so returning the first error
+    after contacting both deployments would also pass."""
     router = _anthropic_messages_weighted_pool_router()
     provider = _AnthropicMessagesScriptedProvider(
-        _anthropic_messages_rate_limited_stream, _anthropic_messages_rate_limited_stream
+        lambda: _AnthropicMessagesFakeByteStream(
+            [
+                _anthropic_messages_message_start_chunk(),
+                _anthropic_messages_rate_limit_error_chunk_with_message("first deployment"),
+            ]
+        ),
+        lambda: _AnthropicMessagesFakeByteStream(
+            [
+                _anthropic_messages_message_start_chunk(),
+                _anthropic_messages_rate_limit_error_chunk_with_message("second deployment"),
+            ]
+        ),
     )
 
     stream = await _anthropic_messages_stream_through_router(router, provider)
     body = [chunk async for chunk in stream]
 
-    assert body == [_anthropic_messages_message_start_chunk(), _anthropic_messages_rate_limit_error_chunk()]
+    assert body[-1] == _anthropic_messages_rate_limit_error_chunk_with_message("second deployment")
     assert sorted(model for model, _, _ in provider.calls) == ["anthropic/glm-dep-a", "anthropic/glm-dep-b"]
+
+
+def _anthropic_messages_tagged_pool_router(peer_tags: list[str]) -> Router:
+    """Group "glm" with dep-a tagged team-a and dep-b tagged ``peer_tags``, tag filtering on."""
+    return Router(
+        model_list=[
+            {
+                "model_name": "glm",
+                "litellm_params": {"model": f"anthropic/glm-{deployment_id}", "api_key": "sk-test", "tags": tags},
+                "model_info": {"id": deployment_id},
+            }
+            for deployment_id, tags in (("dep-a", ["team-a"]), ("dep-b", peer_tags))
+        ],
+        routing_strategy="simple-shuffle",
+        enable_weighted_failover=True,
+        enable_tag_filtering=True,
+        num_retries=0,
+    )
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_frame_reaches_the_client_when_selection_rejects_the_only_peer():
+    """The fallback check counts dep-b, but selection rejects it for the request's tags, so no replacement
+    opens. The provider's frame then reaches the client as it was sent, instead of a router error."""
+    router = _anthropic_messages_tagged_pool_router(peer_tags=["team-b"])
+    provider = _AnthropicMessagesScriptedProvider(_anthropic_messages_rate_limited_stream)
+
+    stream = await _anthropic_messages_stream_through_router(router, provider, litellm_metadata={"tags": ["team-a"]})
+    body = [chunk async for chunk in stream]
+
+    assert body == [_anthropic_messages_message_start_chunk(), _anthropic_messages_rate_limit_error_chunk()]
+    assert [model for model, _, _ in provider.calls] == ["anthropic/glm-dep-a"]
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_tag_eligible_peer_takes_over_a_rate_limited_stream():
+    router = _anthropic_messages_tagged_pool_router(peer_tags=["team-a"])
+    provider = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_rate_limited_stream,
+        lambda: _AnthropicMessagesFakeByteStream(
+            [_anthropic_messages_message_start_chunk(), _anthropic_messages_content_chunk("from the peer")]
+        ),
+    )
+
+    stream = await _anthropic_messages_stream_through_router(router, provider, litellm_metadata={"tags": ["team-a"]})
+    body = [chunk async for chunk in stream]
+
+    assert body == [_anthropic_messages_message_start_chunk(), _anthropic_messages_content_chunk("from the peer")]
+    assert sorted(model for model, _, _ in provider.calls) == ["anthropic/glm-dep-a", "anthropic/glm-dep-b"]
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_replacement_failing_after_content_ends_with_its_own_error():
+    """Once a replacement opened and streamed content, its own failure is what the client sees: the first
+    deployment's held frame must not be appended after the replacement's bytes."""
+    router = _anthropic_messages_weighted_pool_router()
+    provider = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_rate_limited_stream,
+        lambda: _AnthropicMessagesRaisingByteStream(
+            [_anthropic_messages_message_start_chunk(), _anthropic_messages_content_chunk("from the peer")],
+            litellm.APIConnectionError(message="peer dropped", llm_provider="anthropic", model="glm"),
+        ),
+    )
+
+    stream = await _anthropic_messages_stream_through_router(router, provider)
+    received: list[bytes] = []
+    with pytest.raises(litellm.APIConnectionError, match="peer dropped"):
+        async for chunk in stream:
+            received.append(chunk)
+
+    assert received == [_anthropic_messages_message_start_chunk(), _anthropic_messages_content_chunk("from the peer")]
 
 
 def _weighted_failover_selector_input_kwargs(router: Router, exception: Exception) -> dict[str, object]:
@@ -15625,6 +15756,258 @@ async def test_weighted_failover_readers_ignore_malformed_excluded_ids(monkeypat
     assert await router._anthropic_messages_weighted_failover_can_take_over("glm", kwargs) is True
     assert await _run_weighted_failover_selector(router, kwargs, "dep-a") == "re-picked"
     assert dispatched == [["dep-a"]]
+
+
+@pytest.mark.asyncio
+async def test_weighted_failover_remaining_skips_cooldown_read_when_no_candidates(monkeypatch):
+    """Finding 8: with every configured id already excluded there is nothing to re-pick, so the
+    helper returns at once without paying for a cooldown read (fleet-wide on f7bd407d)."""
+    router = _anthropic_messages_weighted_pool_router(("dep-a",))
+    all_deployments = router.get_model_list(model_name="glm")
+    cooldown_reads: list = []
+    original = router.cooldown_cache.async_get_active_cooldowns
+
+    async def spy(*args, **kwargs):
+        cooldown_reads.append(kwargs.get("model_ids"))
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(router.cooldown_cache, "async_get_active_cooldowns", spy)
+    remaining = await router._weighted_failover_remaining_ids(all_deployments, {"dep-a"})
+    assert remaining == frozenset()
+    assert cooldown_reads == []
+
+
+@pytest.mark.asyncio
+async def test_weighted_failover_remaining_queries_only_remaining_candidates(monkeypatch):
+    """Finding 8: the cooldown read is scoped to the candidates left after exclusion, not to every
+    router model id."""
+    router = _anthropic_messages_weighted_pool_router(("dep-a", "dep-b"))
+    all_deployments = router.get_model_list(model_name="glm")
+    cooldown_reads: list = []
+    original = router.cooldown_cache.async_get_active_cooldowns
+
+    async def spy(*args, **kwargs):
+        cooldown_reads.append(set(kwargs.get("model_ids") or []))
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(router.cooldown_cache, "async_get_active_cooldowns", spy)
+    remaining = await router._weighted_failover_remaining_ids(all_deployments, {"dep-a"})
+    assert remaining == frozenset({"dep-b"})
+    assert cooldown_reads == [{"dep-b"}]
+
+
+@pytest.mark.asyncio
+async def test_weighted_failover_remaining_excludes_blocked_deployment():
+    """Finding 2: a paused (blocked) deployment is removed at selection, so it is not a
+    request-eligible replacement and must not count as a deployment left to re-pick."""
+    router = _anthropic_messages_weighted_pool_router(("dep-a",))
+    all_deployments = [
+        {"model_info": {"id": "dep-a"}},
+        {"model_info": {"id": "dep-b", "blocked": True}},
+    ]
+    remaining = await router._weighted_failover_remaining_ids(all_deployments, {"dep-a"})
+    assert remaining == frozenset()
+
+
+@pytest.mark.asyncio
+async def test_weighted_failover_remaining_rejects_empty_configured_id():
+    """Finding 9: an empty id cannot be stamped or dispatched, so it is not a weighted-failover
+    candidate — only the nonempty peer remains."""
+    router = _anthropic_messages_weighted_pool_router(("dep-a",))
+    all_deployments = [
+        {"model_info": {"id": ""}},
+        {"model_info": {"id": "dep-b"}},
+    ]
+    remaining = await router._weighted_failover_remaining_ids(all_deployments, set())
+    assert remaining == frozenset({"dep-b"})
+
+
+def _team_scoped_weighted_pool_router() -> Router:
+    """A group exposed to callers only under team "team-T"'s public model name "glm"."""
+    return Router(
+        model_list=[
+            {
+                "model_name": "glm-internal-a",
+                "litellm_params": {"model": "anthropic/glm-a", "api_key": "sk-test"},
+                "model_info": {"id": "dep-a", "team_id": "team-T", "team_public_model_name": "glm"},
+            },
+            {
+                "model_name": "glm-internal-b",
+                "litellm_params": {"model": "anthropic/glm-b", "api_key": "sk-test"},
+                "model_info": {"id": "dep-b", "team_id": "team-T", "team_public_model_name": "glm"},
+            },
+        ],
+        routing_strategy="simple-shuffle",
+        enable_weighted_failover=True,
+        num_retries=0,
+    )
+
+
+def test_anthropic_messages_group_deployments_reads_team_from_litellm_metadata():
+    """Finding 3: the /v1/messages surface carries the authenticated team in
+    litellm_metadata.user_api_key_team_id, not metadata. The shared fallback deployment lookup must
+    read it from there so a team-scoped peer is found, or the predicate and dispatcher both miss the
+    healthy team peer and pass the frame through."""
+    router = _team_scoped_weighted_pool_router()
+    kwargs = {"model": "glm", "litellm_metadata": {"user_api_key_team_id": "team-T"}}
+    ids = sorted(
+        (d.get("model_info") or {}).get("id") for d in router._anthropic_messages_group_deployments("glm", kwargs)
+    )
+    assert ids == ["dep-a", "dep-b"]
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_stream_cannot_fall_back_when_fallback_budget_exhausted():
+    """Finding 4: with max_fallbacks=0 run_async_fallback raises at its base case before selecting any
+    deployment, so no fallback can take over. The predicate must agree and decline rather than hold
+    lifecycle frames for a re-pick the dispatcher re-raises immediately."""
+    router = _anthropic_messages_weighted_pool_router()  # two healthy peers, simple-shuffle
+    router.max_fallbacks = 0
+    kwargs = _anthropic_messages_attempt_on("dep-a")
+    assert await router._anthropic_messages_stream_can_fall_back("glm", kwargs) is False
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_stream_cannot_fall_back_when_nested_hop_at_depth_limit():
+    """Finding 4: a nested stream hop already at the fallback depth limit likewise cannot take over —
+    the dispatcher would raise before selecting."""
+    router = _anthropic_messages_weighted_pool_router()
+    router.max_fallbacks = 2
+    kwargs = {**_anthropic_messages_attempt_on("dep-a"), "fallback_depth": 2, "max_fallbacks": 2}
+    assert await router._anthropic_messages_stream_can_fall_back("glm", kwargs) is False
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_stream_can_fall_back_when_budget_remains():
+    """Finding 4 control: with budget left the predicate still reports the free peer can take over."""
+    router = _anthropic_messages_weighted_pool_router()
+    router.max_fallbacks = 2
+    kwargs = {**_anthropic_messages_attempt_on("dep-a"), "fallback_depth": 0, "max_fallbacks": 2}
+    assert await router._anthropic_messages_stream_can_fall_back("glm", kwargs) is True
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_stream_with_max_fallbacks_none_returns_its_content():
+    """max_fallbacks=None, which GenericLiteLLMParams allows, means no explicit budget: a healthy stream returns
+    its content instead of failing the depth check."""
+    router = _anthropic_messages_weighted_pool_router()
+    provider = _AnthropicMessagesScriptedProvider(
+        lambda: _AnthropicMessagesFakeByteStream(
+            [_anthropic_messages_message_start_chunk(), _anthropic_messages_content_chunk("healthy")]
+        )
+    )
+
+    stream = await _anthropic_messages_stream_through_router(router, provider, max_fallbacks=None)
+    body = [chunk async for chunk in stream]
+
+    assert body == [_anthropic_messages_message_start_chunk(), _anthropic_messages_content_chunk("healthy")]
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_stream_with_max_fallbacks_none_still_moves_to_the_other_deployment():
+    """With max_fallbacks=None the predicate and the dispatcher both use the router's default budget, so a
+    rate-limited stream is converted and the dispatcher reaches the other deployment."""
+    router = _anthropic_messages_weighted_pool_router()
+    provider = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_rate_limited_stream,
+        lambda: _AnthropicMessagesFakeByteStream(
+            [_anthropic_messages_message_start_chunk(), _anthropic_messages_content_chunk("from the other")]
+        ),
+    )
+
+    stream = await _anthropic_messages_stream_through_router(router, provider, max_fallbacks=None)
+    body = [chunk async for chunk in stream]
+
+    assert body == [_anthropic_messages_message_start_chunk(), _anthropic_messages_content_chunk("from the other")]
+    assert sorted(model for model, _, _ in provider.calls) == ["anthropic/glm-dep-a", "anthropic/glm-dep-b"]
+
+
+@pytest.mark.asyncio
+async def test_passthrough_on_no_deployment_clears_stale_routed_model_info():
+    """Finding 6: with no selection, passthrough_on_no_deployment must not let a caller-supplied
+    litellm_metadata.model_info.id survive routing as the just-routed deployment. That stale id would
+    be stamped on a recoverable frame despite no deployment being picked, and could exclude the wrong
+    peer from weighted recovery."""
+    router = _anthropic_messages_weighted_pool_router(("dep-a",))
+    captured: dict = {}
+
+    async def fake_original(**kwargs):
+        captured["metadata"] = dict(kwargs.get("litellm_metadata") or {})
+        return "ok"
+
+    kwargs = {
+        "litellm_metadata": {"model_info": {"id": "not-a-real-selection"}, "user_api_key_team_id": "team-T"},
+        "passthrough_on_no_deployment": True,
+    }
+    result = await router._ageneric_api_call_with_fallbacks_helper(
+        model="never-matches", original_generic_function=fake_original, **kwargs
+    )
+    assert result == "ok"
+    assert "model_info" not in captured["metadata"]
+    assert captured["metadata"]["user_api_key_team_id"] == "team-T"
+
+
+async def _native_anthropic_messages_source(chunk: bytes):
+    """A provider stream exactly as the native /v1/messages handler returns it, with an observable transport."""
+    from tests.unit.llms.custom_httpx.test_llm_http_handler import (
+        ObservableUpstreamStream,
+        open_native_anthropic_messages_stream,
+    )
+
+    upstream = ObservableUpstreamStream(chunk)
+    return upstream, await open_native_anthropic_messages_stream(upstream)
+
+
+@pytest.mark.asyncio
+async def test_anthropic_stream_cancelled_during_the_fallback_check_closes_the_provider_response():
+    """The provider response is open before the stream's first fallback check awaits a cooldown read. A
+    cancellation there closes the provider's HTTP response, not just the relay generator that never ran."""
+    router = _anthropic_messages_make_router()
+    upstream, source = await _native_anthropic_messages_source(_anthropic_messages_content_chunk())
+    entered = asyncio.Event()
+
+    async def pending_can_fall_back(*args, **kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+        return False
+
+    with patch.object(router, "_anthropic_messages_stream_can_fall_back", new=pending_can_fall_back):
+        pending = asyncio.create_task(
+            router._aanthropic_messages_streaming_iterator(response=source, initial_kwargs={"model": "primary"})
+        )
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+
+    assert upstream.close_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_anthropic_stream_whose_fallback_check_raises_closes_the_provider_response():
+    router = _anthropic_messages_make_router()
+    upstream, source = await _native_anthropic_messages_source(_anthropic_messages_content_chunk())
+
+    with patch.object(
+        router, "_anthropic_messages_stream_can_fall_back", new=AsyncMock(side_effect=RuntimeError("cooldown lookup"))
+    ):
+        with pytest.raises(RuntimeError, match="cooldown lookup"):
+            await router._aanthropic_messages_streaming_iterator(response=source, initial_kwargs={"model": "primary"})
+
+    assert upstream.close_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_anthropic_stream_closed_before_its_first_chunk_closes_the_provider_response():
+    """A client that goes away before the first byte closes the router's stream before its relay starts,
+    which must still release the provider's HTTP response."""
+    router = _anthropic_messages_make_router()
+    upstream, source = await _native_anthropic_messages_source(_anthropic_messages_content_chunk())
+    stream = await router._aanthropic_messages_streaming_iterator(response=source, initial_kwargs={"model": "primary"})
+
+    await stream.aclose()
+
+    assert upstream.close_calls == 1
 
 
 def test_anthropic_messages_order_levels_direct_call():
@@ -17592,7 +17975,7 @@ async def test_aanthropic_messages_recover_stream_error_flushes_buffered_frames_
 
     with patch.object(router, "_aanthropic_messages_fallback_attempt") as mock_attempt:
         recovery = router._aanthropic_messages_recover_stream_error(
-            declined, True, buffered, "primary", {"model": "primary"}, _anthropic_messages_make_wrapper()
+            declined, True, buffered, None, "primary", {"model": "primary"}, _anthropic_messages_make_wrapper()
         )
         with pytest.raises(BedrockError) as exc_info:
             await drain(recovery)
@@ -17607,19 +17990,20 @@ async def test_aanthropic_messages_recover_stream_error_hands_converted_raise_to
     raised = BedrockError(status_code=503, message="unavailable")
     handed_over = []
 
-    async def fake_attempt(fallback_error, initial_kwargs, wrapper):
-        handed_over.append(fallback_error)
+    async def fake_attempt(fallback_error, initial_kwargs, wrapper, frames_if_nothing_opens):
+        handed_over.append((fallback_error, frames_if_nothing_opens))
         yield b"fallback"
 
     with patch.object(router, "_aanthropic_messages_fallback_attempt", new=fake_attempt):
         recovery = router._aanthropic_messages_recover_stream_error(
-            raised, False, (), "primary", {"model": "primary"}, _anthropic_messages_make_wrapper()
+            raised, False, (), None, "primary", {"model": "primary"}, _anthropic_messages_make_wrapper()
         )
         collected = [chunk async for chunk in recovery]
     assert collected == [b"fallback"]
     assert len(handed_over) == 1
-    assert isinstance(handed_over[0], MidStreamFallbackError)
-    assert handed_over[0].original_exception is raised
+    assert isinstance(handed_over[0][0], MidStreamFallbackError)
+    assert handed_over[0][0].original_exception is raised
+    assert handed_over[0][1] is None, "a raised error has no provider frame to forward"
 
 
 @pytest.mark.asyncio
@@ -17764,30 +18148,25 @@ async def test_anthropic_messages_raised_error_without_original_exception_rerais
     assert exc_info.value is raised_error
 
 
-@pytest.mark.asyncio
-async def test_anthropic_messages_fallback_also_failing_raises_original_exception():
-    """If the fallback attempt itself fails with a MidStreamFallbackError
-    wrapping a real provider exception, the client must see that real
-    exception, not the internal MidStreamFallbackError."""
-    router = _anthropic_messages_make_router()
-    source = _AnthropicMessagesFakeByteStream([_anthropic_messages_overloaded_error_chunk()])
+def _anthropic_messages_fallback_chain_failure() -> tuple[litellm.APIError, MidStreamFallbackError]:
     original_exception = litellm.APIError(
-        status_code=503,
-        message="fallback also overloaded",
-        llm_provider="bedrock",
-        model="fallback",
+        status_code=503, message="fallback also overloaded", llm_provider="bedrock", model="fallback"
     )
-    fallback_failure = MidStreamFallbackError(
-        message="fallback failed",
-        model="fallback",
-        llm_provider="bedrock",
-        original_exception=original_exception,
+    return original_exception, MidStreamFallbackError(
+        message="fallback failed", model="fallback", llm_provider="bedrock", original_exception=original_exception
     )
 
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_fallback_also_failing_raises_original_exception():
+    """A stream that raised before content holds no provider frame, so when the fallback chain also fails
+    with a MidStreamFallbackError the client sees the real provider exception it wraps."""
+    router = _anthropic_messages_make_router()
+    source = _AnthropicMessagesRaisingByteStream([], _anthropic_messages_transport_drop())
+    original_exception, fallback_failure = _anthropic_messages_fallback_chain_failure()
+
     with patch.object(
-        router,
-        "async_function_with_fallbacks_common_utils",
-        new=AsyncMock(side_effect=fallback_failure),
+        router, "async_function_with_fallbacks_common_utils", new=AsyncMock(side_effect=fallback_failure)
     ):
         wrapped = await router._aanthropic_messages_streaming_iterator(
             response=source,
@@ -17798,6 +18177,28 @@ async def test_anthropic_messages_fallback_also_failing_raises_original_exceptio
                 pass
 
     assert exc_info.value is original_exception
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_fallback_chain_failing_forwards_the_held_provider_frame():
+    """A provider error frame is held back only for a replacement; when the fallback chain fails before one
+    opens, the frame reaches the client as the provider sent it."""
+    router = _anthropic_messages_make_router()
+    source = _AnthropicMessagesFakeByteStream(
+        [_anthropic_messages_message_start_chunk(), _anthropic_messages_overloaded_error_chunk()]
+    )
+    _, fallback_failure = _anthropic_messages_fallback_chain_failure()
+
+    with patch.object(
+        router, "async_function_with_fallbacks_common_utils", new=AsyncMock(side_effect=fallback_failure)
+    ):
+        wrapped = await router._aanthropic_messages_streaming_iterator(
+            response=source,
+            initial_kwargs={"model": "primary"},
+        )
+        collected = [chunk async for chunk in wrapped]
+
+    assert collected == [_anthropic_messages_message_start_chunk(), _anthropic_messages_overloaded_error_chunk()]
 
 
 # -------- _dispatch_generic_call_type --------
