@@ -688,6 +688,45 @@ async def test_order_tiers_are_walked_without_any_configured_fallbacks(make_core
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("constructor", "failing", "expected", "model_group"),
+    [
+        ({}, ["a2"], ["a1", "a2", "a2-spare"], "a"),
+        ({"fallbacks": [{"a": ["b"]}]}, ["a2"], ["a1", "a2", "a2-spare"], "a"),
+        ({"fallbacks": [{"a": ["b"]}]}, ["a2", "a2-spare"], ["a1", "a2", "a2-spare", "b"], "b"),
+    ],
+    ids=["without-fallbacks", "with-fallbacks", "with-fallbacks-after-a-failing-spare"],
+)
+async def test_weighted_failover_in_the_last_order_tier_runs_before_the_external_fallbacks(
+    make_core: MakeCore,
+    host: ScriptedHost,
+    constructor: dict[str, object],
+    failing: list[str],
+    expected: list[str],
+    model_group: str,
+) -> None:
+    core: Final = build(
+        make_core,
+        model_list=[
+            deployment("a", "a1", order=1),
+            deployment("a", "a2", order=2, weight=1),
+            deployment("a", "a2-spare", order=2, weight=0),
+            deployment("b", "b"),
+        ],
+        enable_weighted_failover=True,
+        **constructor,
+    )
+    host.answer("openai/a1", rate_limit())
+    for deployment_id in failing:
+        host.answer(f"openai/{deployment_id}", server_error())
+
+    response: Final = await complete(core)
+
+    assert host.deployments_called("acompletion") == expected
+    assert headers(response)["x-litellm-model-group"] == model_group
+
+
+@pytest.mark.asyncio
 @ERROR_SPECIFIC_LISTS
 async def test_an_error_specific_chain_skips_the_order_tiers(
     make_core: MakeCore, host: ScriptedHost, error: Callable[[], Exception], field: str, raised: type[Exception]

@@ -5225,6 +5225,79 @@ async fn weighted_failover_swallows_only_api_and_rate_limit_errors(
     assert_eq!(host.selected().len(), 2);
 }
 
+/// `primary` at order 1 and order 2, where order 2 picks `p2` first and only weighted failover
+/// reaches `p2-spare`, beside `backup`.
+fn tiers_with_a_spare() -> RouterConfig {
+    serde_json::from_value(json!({
+        "model_list": [
+            {"model_name": "primary", "litellm_params": {"model": "openai/p1", "order": 1}, "model_info": {"id": "p1"}},
+            {"model_name": "primary", "litellm_params": {"model": "openai/p2", "order": 2, "weight": 1}, "model_info": {"id": "p2"}},
+            {"model_name": "primary", "litellm_params": {"model": "openai/p2-spare", "order": 2, "weight": 0}, "model_info": {"id": "p2-spare"}},
+            {"model_name": "backup", "litellm_params": {"model": "anthropic/b1"}, "model_info": {"id": "b1"}},
+        ],
+        "enable_weighted_failover": true,
+    }))
+    .unwrap()
+}
+
+#[rstest]
+#[case::without_fallbacks(json!({"num_retries": 0}), 2, &["p1", "p2", "p2-spare"], "primary")]
+#[case::with_fallbacks(
+    json!({"num_retries": 0, "fallbacks": [{"primary": ["backup"]}]}),
+    2,
+    &["p1", "p2", "p2-spare"],
+    "primary"
+)]
+#[case::with_fallbacks_after_a_failing_spare(
+    json!({"num_retries": 0, "fallbacks": [{"primary": ["backup"]}]}),
+    3,
+    &["p1", "p2", "p2-spare", "b1"],
+    "backup"
+)]
+#[tokio::test]
+async fn weighted_failover_in_the_last_order_tier_runs_before_the_regular_fallbacks(
+    #[case] dynamic: Value,
+    #[case] primary_failures: usize,
+    #[case] expected: &[&str],
+    #[case] model_group: &str,
+) {
+    let failures = [rate_limited(), server_error(), server_error()];
+    let host = Arc::new(ScriptedHost::failing(
+        "primary",
+        failures[..primary_failures].to_vec(),
+    ));
+    let response = router(tiers_with_a_spare(), dynamic, host.clone())
+        .call(Op::from("acompletion"), request())
+        .await
+        .unwrap();
+    assert_eq!(host.selected(), expected);
+    assert_eq!(response.model_group, model_group);
+}
+
+#[rstest]
+#[tokio::test]
+async fn the_last_order_tier_raises_what_its_last_fallback_raised() {
+    let host = Arc::new(ScriptedHost::scripted(vec![
+        (
+            "primary",
+            vec![rate_limited(), server_error(), server_error()],
+        ),
+        ("backup", vec![failure(FailureKind::Authentication, 401)]),
+    ]));
+    let raised = router(
+        tiers_with_a_spare(),
+        json!({"num_retries": 0, "fallbacks": [{"primary": ["backup"]}]}),
+        host.clone(),
+    )
+    .call(Op::from("acompletion"), request())
+    .await;
+    assert!(
+        matches!(&raised, Err(Error::Attempt { failure, .. }) if failure.is_a("AuthenticationError")),
+        "{raised:?} after {:?}",
+        host.selected()
+    );
+}
+
 fn wildcard_tiers() -> RouterConfig {
     serde_json::from_value(json!({
         "model_list": [

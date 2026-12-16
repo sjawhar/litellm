@@ -539,7 +539,11 @@ impl<H: RouterHost> Call<'_, H> {
         }
         level.target.routed = routed;
         // `_maybe_run_weighted_failover`: its own `run_async_fallback`, before the regular one.
-        let failover = if order_path {
+        let walks_a_higher_order = targets
+            .iter()
+            .flatten()
+            .any(|next| matches!(next, Next::Order(..)));
+        let failover = if walks_a_higher_order {
             None
         } else {
             match self
@@ -555,6 +559,7 @@ impl<H: RouterHost> Call<'_, H> {
                 }
             }
         };
+        let mut failover_error = None;
         if let Some(failover) = failover {
             let excluded = match &failover {
                 Next::Failover(_, excluded) => excluded.clone(),
@@ -566,7 +571,10 @@ impl<H: RouterHost> Call<'_, H> {
                 Err(Some(raised)) if ends_call(&raised) => return Err(raised),
                 Err(raised)
                     if !raised.as_ref().is_some_and(may_have_created)
-                        && defers_to_regular_fallbacks(raised.as_ref().unwrap_or(&error)) => {}
+                        && defers_to_regular_fallbacks(raised.as_ref().unwrap_or(&error)) =>
+                {
+                    failover_error = raised;
+                }
                 // Outside the `try` around the regular fallbacks: the level raises it as it is.
                 Err(raised) => {
                     self.host.observe(&RouterEvent::OrderChainFailed {
@@ -614,7 +622,9 @@ impl<H: RouterHost> Call<'_, H> {
             failure.is_a("ContextWindowExceededError")
                 || failure.is_a("ContentPolicyViolationError")
         });
-        let raised = last_hop_error.filter(|_| !keeps_original);
+        let raised = last_hop_error
+            .or(failover_error)
+            .filter(|_| !keeps_original);
         self.host.observe(&RouterEvent::OrderChainFailed {
             level: at.level,
             last_hop: raised.is_some(),
