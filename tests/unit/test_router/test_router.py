@@ -26407,13 +26407,13 @@ async def test_failover_within_one_wildcard_group_never_returns_to_a_deployment_
     """Within one group the exclusions accumulate: after a and b each answer 429, the failover reaches c, though
     a carries the group's only weight and would win every pick it is offered."""
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    router: Final = _wildcard_account_router(
-        ("a", _HDO_WIRE, 0), ("b", _HDO_V2_WIRE, 1), ("c", _THIRD_ACCOUNT_WIRE, 0)
-    )
+    router: Final = _wildcard_account_router(("a", _HDO_WIRE, 0), ("b", _HDO_V2_WIRE, 1), ("c", _THIRD_ACCOUNT_WIRE, 0))
     calls: list[tuple[str, str]] = []
     with respx.mock(assert_all_called=True) as respx_mock:
         _answer_accounts(
-            respx_mock, {_HDO_WIRE: {"opus": 429}, _HDO_V2_WIRE: {"opus": 429}, _THIRD_ACCOUNT_WIRE: {"opus": 200}}, calls
+            respx_mock,
+            {_HDO_WIRE: {"opus": 429}, _HDO_V2_WIRE: {"opus": 429}, _THIRD_ACCOUNT_WIRE: {"opus": 200}},
+            calls,
         )
         response = await router.acompletion(
             model="openai/opus", messages=[{"role": "user", "content": "hi"}], _router_weights={"openai/opus": {"a": 1}}
