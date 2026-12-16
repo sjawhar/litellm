@@ -134,18 +134,30 @@ class ResponsesIDSecurity(CustomLogger):
         addressed_id_field: Final = _ADDRESSED_RESPONSE_ID_FIELD_BY_CALL_TYPE.get(call_type)
         if addressed_id_field is None:
             return None
+        addressed: Final = self.authorize_addressed_response_id(data, addressed_id_field, user_api_key_dict)  # pyright: ignore[reportUnknownArgumentType]  # CustomLogger types the request data as a bare dict
+        if addressed is None:
+            return data
+        addressed_id, authorized_id = addressed
+        data[addressed_id_field] = authorized_id
+        data[ADDRESSED_RESPONSE_ID_FIELD] = addressed_id
+        return data
+
+    def authorize_addressed_response_id(
+        self,
+        data: Mapping[str, object],
+        addressed_id_field: str,
+        user_api_key_dict: "UserAPIKeyAuth",
+    ) -> tuple[str, str] | None:
+        """(the response id the request addresses, that id authorized), None when it addresses none"""
         retained_id: Final = data.get(ADDRESSED_RESPONSE_ID_FIELD)
         addressed_id: Final = (
             retained_id if isinstance(retained_id, str) and retained_id else data.get(addressed_id_field)
         )
         if not isinstance(addressed_id, str) or not addressed_id:
-            return data
-        authorized_id: Final = self._authorize_response_id(addressed_id, user_api_key_dict)
-        data[addressed_id_field] = authorized_id
-        data[ADDRESSED_RESPONSE_ID_FIELD] = addressed_id
-        return data
+            return None
+        return addressed_id, self.authorize_response_id(addressed_id, user_api_key_dict)
 
-    def _authorize_response_id(
+    def authorize_response_id(
         self,
         response_id: str,
         user_api_key_dict: "UserAPIKeyAuth",

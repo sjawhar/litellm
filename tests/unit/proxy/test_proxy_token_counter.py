@@ -4,18 +4,22 @@
 
 import asyncio
 import base64
+import copy
 import hashlib
 import itertools
 import json
 import logging
+import re
 import threading
 import time
 import traceback
-from collections.abc import Callable, Coroutine, Iterator, Mapping
+from collections.abc import Callable, Coroutine, ItemsView, Iterator, KeysView, Mapping, ValuesView
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone, tzinfo
 from functools import partial
 from pathlib import Path
 from types import MappingProxyType
-from typing import Final, NoReturn
+from typing import Final, NoReturn, get_args
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import anyio
@@ -35,13 +39,15 @@ load_dotenv()
 # this file is to test litellm/proxy
 
 
-from fastapi import Request
+from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
+from fastapi.testclient import TestClient
 
 import litellm
 from litellm import Router
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.llm_caching_handler import LLMClientCache
+from litellm.integrations.custom_logger import CustomLogger, Span
 from litellm.llms.anthropic.count_tokens import handler as anthropic_count_tokens_handler
 from litellm.llms.base_llm.base_utils import BaseTokenCounter
 from litellm.llms.bedrock.common_utils import BedrockError
@@ -58,16 +64,27 @@ from litellm.llms.bedrock.count_tokens.kimi_k3 import (
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.gemini.count_tokens import handler as gemini_count_tokens_handler
 from litellm.llms.vertex_ai.vertex_ai_partner_models.count_tokens.handler import VertexAIPartnerModelsTokenCounter
-from litellm.proxy._types import ProxyException, TokenCountRequest
+from litellm.proxy import litellm_pre_call_utils
+from litellm.proxy._types import (
+    LiteLLM_TeamTableCachedObj,
+    LitellmUserRoles,
+    ProxyException,
+    TokenCountRequest,
+    UserAPIKeyAuth,
+)
 from litellm.proxy.anthropic_endpoints.endpoints import (
     count_tokens as anthropic_count_tokens,
 )
+from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.token_count_settings import (
     ProviderCountFailure,
     TokenCountModel,
     TokenCountSettings,
     cost_map_entry,
 )
+from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.hooks.responses_id_security import ResponsesIDSecurity
 from litellm.proxy.google_endpoints.endpoints import _google_count_tokens_request
 from litellm.proxy.proxy_server import (
     _estimate_or_provider_error,
@@ -76,9 +93,21 @@ from litellm.proxy.proxy_server import (
     count_request_tokens,
     token_counter,
 )
+from litellm.proxy.proxy_server import app as proxy_app
+from litellm.router_utils.common_utils import get_request_team_id, is_proxy_admin_request
+from litellm.router_utils.pre_call_checks.deployment_affinity_check import DeploymentAffinityCheck
 from litellm.rust_bridge.fork_guard import ForkedAfterNativeRuntimeStarted
+from litellm.types.llms.openai import AllMessageValues
+from litellm.types.router import OptionalPreCallChecks, RouterRateLimitError
 from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
-from litellm.types.utils import SelectTokenizerResponse, TokenCountMessagesFormat, TokenCountResponse
+from litellm.types.utils import (
+    ADDRESSED_RESPONSE_ID_FIELD,
+    CallTypes,
+    SelectTokenizerResponse,
+    SpecialEnums,
+    TokenCountMessagesFormat,
+    TokenCountResponse,
+)
 
 
 def _hugging_face_offline() -> NoReturn:
@@ -253,7 +282,13 @@ async def test_anthropic_messages_count_tokens_endpoint():
     anthropic_endpoints.read_request_body = mock_read_request_body
 
     # Mock the internal token_counter function to return a controlled response
-    async def mock_token_counter(request, call_endpoint=False, messages_format="openai", output_format=None):
+    async def mock_token_counter(
+        request,
+        call_endpoint=False,
+        messages_format="openai",
+        output_format=None,
+        routing=None,
+    ):
         assert call_endpoint == True, "Should be called with call_endpoint=True for Anthropic endpoint"
         assert request.model == "claude-3-sonnet-20240229"
         assert request.messages == [{"role": "user", "content": "Hello Claude!"}]
@@ -325,7 +360,13 @@ async def test_anthropic_messages_count_tokens_with_non_anthropic_model():
     anthropic_endpoints.read_request_body = mock_read_request_body
 
     # Mock the internal token_counter function to return a controlled response
-    async def mock_token_counter(request, call_endpoint=True, messages_format="openai", output_format=None):
+    async def mock_token_counter(
+        request,
+        call_endpoint=True,
+        messages_format="openai",
+        output_format=None,
+        routing=None,
+    ):
         assert call_endpoint == True, "Should be called with call_endpoint=True for Anthropic endpoint"
         assert request.model == "gpt-4"
         assert request.messages == [{"role": "user", "content": "Hello GPT!"}]
@@ -433,6 +474,1245 @@ async def test_google_provider_errors_preserve_legacy_translated_message_estimat
     assert counted.total_tokens == litellm.token_counter(model="gpt-6.1-sol", messages=request.messages)
     assert counted.count_source == "local_estimate"
     assert counted.error is False
+
+
+_MESSAGES_BODY: Final = {"model": "counted", "messages": [{"role": "user", "content": "Hi"}]}
+_MESSAGES_COUNT: Final = ("/v1/messages/count_tokens", _MESSAGES_BODY)
+_RESPONSES_COUNT_BODY: Final = {"model": "counted", "input": "Hi"}
+_GOOGLE_COUNT_BODY: Final = {"contents": [{"role": "user", "parts": [{"text": "Hi"}]}]}
+_ESTIMATE_COUNT: Final = ("/utils/token_counter", _MESSAGES_BODY)
+_TOKEN_COUNTER_COUNT: Final = ("/utils/token_counter?call_endpoint=true", _MESSAGES_BODY)
+_EVERY_COUNT_ROUTE: Final = (
+    _MESSAGES_COUNT,
+    ("/v1/responses/input_tokens", _RESPONSES_COUNT_BODY),
+    ("/responses/input_tokens", _RESPONSES_COUNT_BODY),
+    ("/openai/v1/responses/input_tokens", _RESPONSES_COUNT_BODY),
+    ("/v1beta/models/counted:countTokens", _GOOGLE_COUNT_BODY),
+    ("/models/counted:countTokens", _GOOGLE_COUNT_BODY),
+    _TOKEN_COUNTER_COUNT,
+)
+_MESSAGES_AND_MODEL_CALL: Final = pytest.param(
+    _MESSAGES_COUNT, ("/v1/messages", {**_MESSAGES_BODY, "max_tokens": 8}), id="messages"
+)
+_RESPONSES_AND_MODEL_CALL: Final = pytest.param(
+    ("/v1/responses/input_tokens", _RESPONSES_COUNT_BODY), ("/v1/responses", _RESPONSES_COUNT_BODY), id="responses"
+)
+# No Google pair: a :generateContent call keeps its tags in `metadata` while the router's generic path reads the
+# `litellm_metadata` it adds, so that model call routes untagged on every request
+_COUNT_AND_MODEL_CALL: Final = (
+    _MESSAGES_AND_MODEL_CALL,
+    _RESPONSES_AND_MODEL_CALL,
+    pytest.param(_TOKEN_COUNTER_COUNT, ("/chat/completions", _MESSAGES_BODY), id="token counter"),
+)
+_DEFAULT_HOST: Final = "default.count.test"
+_SELECTED_HOST: Final = "selected.count.test"
+_REGEX_HOST: Final = "regex.count.test"
+_TEAM_ID: Final = "team-count"
+_ANTHROPIC_MESSAGE: Final = {
+    "id": "msg_count",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-sonnet-5-5",
+    "content": [{"type": "text", "text": "Hi"}],
+    "stop_reason": "end_turn",
+    "stop_sequence": None,
+    "usage": {"input_tokens": 7, "output_tokens": 1},
+}
+
+
+def _deployment(
+    host: str, model_info: Mapping[str, object] = MappingProxyType({}), **routing: object
+) -> dict[str, object]:
+    return {
+        "model_name": "counted",
+        "litellm_params": {
+            "model": "anthropic/claude-sonnet-5-5",
+            "api_key": f"{host}-key",
+            "api_base": f"https://{host}",
+            **routing,
+        },
+        "model_info": dict(model_info),
+    }
+
+
+_TAGGED_POOL: Final = (
+    _deployment(_DEFAULT_HOST, tags=["default"]),
+    _deployment(_SELECTED_HOST, tags=["account:selected"]),
+)
+_REGEX_POOL: Final = (
+    _deployment(_DEFAULT_HOST, tags=["default"]),
+    _deployment(_REGEX_HOST, tag_regex=["^User-Agent: special/"]),
+)
+_ORDERED_POOL: Final = (
+    _deployment(_DEFAULT_HOST, tags=["default"], order=2),
+    _deployment(_SELECTED_HOST, tags=["account:selected"], order=1),
+)
+_RESERVED_FOR_THE_TEAM: Final = _deployment(
+    _SELECTED_HOST,
+    {"access_windows": [{"start": "09:00:00", "end": "17:00:00", "timezone": "UTC", "team_ids": [_TEAM_ID]}]},
+    tags=["account:selected"],
+)
+_INSIDE_THE_RESERVATION: Final = datetime(2026, 1, 5, 12, 0, tzinfo=timezone.utc)
+
+
+@dataclass(frozen=True, slots=True)
+class _Routed:
+    body: Mapping[str, object] = MappingProxyType({})
+    headers: tuple[tuple[str, str], ...] = ()
+    caller: UserAPIKeyAuth = field(default_factory=lambda: UserAPIKeyAuth(api_key="sk-caller"))
+    deployments: tuple[Mapping[str, object], ...] = _TAGGED_POOL
+    tag_filtering: bool = True
+    team_router_settings: Mapping[str, object] | None = None
+    local_counting: bool = True
+    router_clock: datetime | None = None
+
+
+def _frozen_clock(at: datetime) -> type[datetime]:
+    class _Frozen(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> datetime:  # pyright: ignore[reportIncompatibleMethodOverride]  # datetime.now returns Self, the frozen instant is a plain datetime
+            return at.astimezone(tz) if tz is not None else at
+
+    return _Frozen
+
+
+def _provider_answer(request: httpx.Request) -> httpx.Response:
+    counted: Final = request.url.path.endswith("/count_tokens")
+    return httpx.Response(200, json={"input_tokens": 7} if counted else _ANTHROPIC_MESSAGE)
+
+
+def _post(
+    monkeypatch: pytest.MonkeyPatch, route: tuple[str, Mapping[str, object]], routed: _Routed
+) -> tuple[httpx.Response, tuple[str, ...]]:
+    teams: Final = UserApiKeyCache()
+    if routed.team_router_settings is not None:
+        teams.set_cache(
+            key=f"team_id:{_TEAM_ID}",
+            value=LiteLLM_TeamTableCachedObj(team_id=_TEAM_ID, router_settings=dict(routed.team_router_settings)),
+        )
+        # get_team_object reads no cache, not even this one, without a database client
+        monkeypatch.setattr(litellm.proxy.proxy_server, "prisma_client", object())
+    monkeypatch.setattr(litellm.proxy.proxy_server, "user_api_key_cache", teams)
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        Router(
+            model_list=copy.deepcopy([dict(deployment) for deployment in routed.deployments]),
+            enable_tag_filtering=routed.tag_filtering,
+        ),
+    )
+    monkeypatch.setattr(litellm, "disable_token_counter", not routed.local_counting)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    if routed.router_clock is not None:
+        monkeypatch.setattr(litellm.router, "datetime", _frozen_clock(routed.router_clock))
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.setitem(proxy_app.dependency_overrides, user_api_key_auth, lambda: routed.caller)
+    path, body = route
+    with respx.mock(assert_all_called=False) as upstream:
+        upstream.post(url__regex=rf"^https://({_DEFAULT_HOST}|{_SELECTED_HOST}|{_REGEX_HOST})/").mock(
+            side_effect=_provider_answer
+        )
+        response: Final = TestClient(proxy_app).post(path, json={**body, **routed.body}, headers=list(routed.headers))
+        hosts: Final = tuple(call.request.url.host for call in upstream.calls)
+    return response, hosts
+
+
+def _hosts_counting(
+    monkeypatch: pytest.MonkeyPatch, route: tuple[str, Mapping[str, object]], routed: _Routed
+) -> tuple[str, ...]:
+    response, hosts = _post(monkeypatch, route, routed)
+    assert response.status_code == 200, response.text
+    return hosts
+
+
+@pytest.mark.parametrize("route", _EVERY_COUNT_ROUTE)
+def test_a_count_tagged_for_an_account_is_counted_by_that_accounts_deployment_alone(
+    monkeypatch: pytest.MonkeyPatch, route: tuple[str, Mapping[str, object]]
+) -> None:
+    hosts: Final = _hosts_counting(monkeypatch, route, _Routed(headers=(("x-litellm-tags", "account:selected"),)))
+
+    assert hosts == (_SELECTED_HOST,)
+
+
+@pytest.mark.parametrize("route", _EVERY_COUNT_ROUTE)
+def test_an_untagged_count_is_counted_by_the_default_deployment(
+    monkeypatch: pytest.MonkeyPatch, route: tuple[str, Mapping[str, object]]
+) -> None:
+    assert _hosts_counting(monkeypatch, route, _Routed()) == (_DEFAULT_HOST,)
+
+
+_SAME_REQUEST: Final = (
+    pytest.param(_Routed(), _DEFAULT_HOST, id="untagged"),
+    pytest.param(_Routed(headers=(("x-litellm-tags", "account:selected"),)), _SELECTED_HOST, id="header"),
+    pytest.param(
+        _Routed(headers=(("x-litellm-tags", "account:other"), ("x-litellm-tags", "account:selected"))),
+        _SELECTED_HOST,
+        id="repeated header, the last selects",
+    ),
+    pytest.param(
+        _Routed(headers=(("x-litellm-tags", "account:selected"), ("x-litellm-tags", "account:other"))),
+        _DEFAULT_HOST,
+        id="repeated header, the first selects",
+    ),
+    pytest.param(_Routed(body={"metadata": {"tags": ["account:selected"]}}), _SELECTED_HOST, id="metadata"),
+    pytest.param(
+        _Routed(body={"litellm_metadata": {"tags": ["account:selected"]}}), _SELECTED_HOST, id="litellm_metadata"
+    ),
+    pytest.param(
+        _Routed(body={"litellm_metadata": json.dumps({"tags": ["account:selected"]})}),
+        _SELECTED_HOST,
+        id="litellm_metadata as a JSON string",
+    ),
+    pytest.param(
+        _Routed(body={"tags": ["account:selected"]}, headers=(("x-litellm-tags", "!account:selected"),)),
+        _SELECTED_HOST,
+        id="body tags over the header",
+    ),
+    pytest.param(
+        _Routed(body={"metadata": {"tags": ["account:other"]}}, headers=(("x-litellm-tags", "account:selected"),)),
+        _SELECTED_HOST,
+        id="metadata tags beside the header",
+    ),
+    pytest.param(
+        _Routed(caller=UserAPIKeyAuth(api_key="sk-caller", metadata={"tags": ["account:selected"]})),
+        _SELECTED_HOST,
+        id="key tags",
+    ),
+    pytest.param(
+        _Routed(caller=UserAPIKeyAuth(api_key="sk-caller", team_metadata={"tags": ["account:selected"]})),
+        _SELECTED_HOST,
+        id="team tags",
+    ),
+    pytest.param(
+        _Routed(caller=UserAPIKeyAuth(api_key="sk-caller", project_metadata={"tags": ["account:selected"]})),
+        _SELECTED_HOST,
+        id="project tags",
+    ),
+    pytest.param(
+        _Routed(headers=(("user-agent", "special/1"),), deployments=_REGEX_POOL),
+        _REGEX_HOST,
+        id="user agent a tag_regex matches",
+    ),
+    pytest.param(
+        _Routed(headers=(("user-agent", "special/1"), ("x-litellm-tags", "lane:unknown")), deployments=_REGEX_POOL),
+        _REGEX_HOST,
+        id="user agent a tag_regex matches beside a tag",
+    ),
+    pytest.param(
+        _Routed(
+            caller=UserAPIKeyAuth(api_key="sk-caller", router_settings={"enable_tag_filtering": True}),
+            deployments=_ORDERED_POOL,
+            tag_filtering=False,
+        ),
+        _DEFAULT_HOST,
+        id="key turns tag filtering on",
+    ),
+    pytest.param(
+        _Routed(
+            caller=UserAPIKeyAuth(api_key="sk-caller", team_id=_TEAM_ID),
+            deployments=_ORDERED_POOL,
+            tag_filtering=False,
+            team_router_settings={"enable_tag_filtering": True},
+        ),
+        _DEFAULT_HOST,
+        id="team turns tag filtering on",
+    ),
+    pytest.param(
+        _Routed(
+            caller=UserAPIKeyAuth(api_key="sk-caller", team_id=_TEAM_ID, router_settings={"num_retries": 0}),
+            deployments=_ORDERED_POOL,
+            tag_filtering=False,
+            team_router_settings={"enable_tag_filtering": True},
+        ),
+        _SELECTED_HOST,
+        id="key router settings outrank the team's",
+    ),
+    pytest.param(
+        _Routed(
+            headers=(("x-litellm-tags", "account:selected"),),
+            caller=UserAPIKeyAuth(api_key="sk-caller", team_id=_TEAM_ID),
+            deployments=(_deployment(_DEFAULT_HOST, tags=["default"]), _RESERVED_FOR_THE_TEAM),
+            router_clock=_INSIDE_THE_RESERVATION,
+        ),
+        _SELECTED_HOST,
+        id="a deployment reserved for the caller's team",
+    ),
+    pytest.param(
+        _Routed(
+            headers=(("x-litellm-tags", "account:selected"),),
+            caller=UserAPIKeyAuth(api_key="sk-caller", user_role=LitellmUserRoles.PROXY_ADMIN),
+            deployments=(_deployment(_SELECTED_HOST, {"team_id": _TEAM_ID}, tags=["account:selected"]),),
+        ),
+        _SELECTED_HOST,
+        id="a proxy admin on a team's deployment",
+    ),
+)
+
+
+@pytest.mark.parametrize(("count_route", "model_call_route"), _COUNT_AND_MODEL_CALL)
+@pytest.mark.parametrize(("routed", "picked"), _SAME_REQUEST)
+def test_a_count_reaches_the_deployment_a_model_call_with_the_same_request_reaches(
+    monkeypatch: pytest.MonkeyPatch,
+    count_route: tuple[str, Mapping[str, object]],
+    model_call_route: tuple[str, Mapping[str, object]],
+    routed: _Routed,
+    picked: str,
+) -> None:
+    _, model_call_hosts = _post(monkeypatch, model_call_route, routed)
+    _, count_hosts = _post(monkeypatch, count_route, routed)
+
+    assert (frozenset(model_call_hosts), frozenset(count_hosts)) == ({picked}, {picked})
+
+
+# No token counter pair: /chat/completions replaces a `metadata` that is not an object with {} before its pre-call,
+# while the other model calls parse a JSON-encoded one as add_litellm_data_to_request does
+@pytest.mark.parametrize(("count_route", "model_call_route"), (_MESSAGES_AND_MODEL_CALL, _RESPONSES_AND_MODEL_CALL))
+def test_a_count_reads_the_tags_of_metadata_sent_as_a_json_string_as_a_model_call_does(
+    monkeypatch: pytest.MonkeyPatch,
+    count_route: tuple[str, Mapping[str, object]],
+    model_call_route: tuple[str, Mapping[str, object]],
+) -> None:
+    routed: Final = _Routed(body={"metadata": json.dumps({"tags": ["account:selected"]})})
+    _, model_call_hosts = _post(monkeypatch, model_call_route, routed)
+    _, count_hosts = _post(monkeypatch, count_route, routed)
+
+    assert (frozenset(model_call_hosts), frozenset(count_hosts)) == ({_SELECTED_HOST}, {_SELECTED_HOST})
+
+
+def _refused_tags(response: httpx.Response) -> str | None:
+    refused: Final = re.search(r"tags=(\[[^\]]*\])", response.text)
+    return refused.group(1) if refused else None
+
+
+@pytest.mark.parametrize(("count_route", "model_call_route"), _COUNT_AND_MODEL_CALL)
+@pytest.mark.parametrize("local_counting", (True, False), ids=("local counting", "no local counting"))
+@pytest.mark.parametrize(
+    "refused",
+    (
+        _Routed(headers=(("x-litellm-tags", "&account:missing"),)),
+        _Routed(body={"metadata": {"tags": ["&account:missing"]}, "litellm_metadata": {"tags": ["account:selected"]}}),
+        _Routed(
+            body={
+                "metadata": {"tags": ["&account:missing", "&account:missing"]},
+                "litellm_metadata": {"tags": ["&account:missing", "&account:missing"]},
+            }
+        ),
+        _Routed(
+            headers=(("x-litellm-tags", "account:selected"),),
+            caller=UserAPIKeyAuth(api_key="sk-caller", models=["group-a"]),
+            deployments=(
+                _deployment(_DEFAULT_HOST, {"access_groups": ["group-a"]}, tags=["default"]),
+                _deployment(_SELECTED_HOST, {"access_groups": ["group-b"]}, tags=["account:selected"]),
+            ),
+        ),
+    ),
+    ids=("header", "both metadata buckets", "a tag repeated in a bucket", "a tag served outside the key's access group"),
+)
+def test_a_count_whose_tags_no_deployment_serves_is_refused_as_the_model_call_is(
+    monkeypatch: pytest.MonkeyPatch,
+    count_route: tuple[str, Mapping[str, object]],
+    model_call_route: tuple[str, Mapping[str, object]],
+    local_counting: bool,
+    refused: _Routed,
+) -> None:
+    routed: Final = replace(refused, local_counting=local_counting)
+    model_call, model_call_hosts = _post(monkeypatch, model_call_route, routed)
+    count, count_hosts = _post(monkeypatch, count_route, routed)
+
+    assert (model_call.is_error, model_call_hosts, _refused_tags(model_call) is not None) == (True, (), True)
+    assert (count.status_code, count_hosts, _refused_tags(count)) == (
+        model_call.status_code,
+        (),
+        _refused_tags(model_call),
+    )
+
+
+_TAG_ROUTING_FIELDS: Final = ("tags", "inherited_tags", "user_agent")
+_CALLER_ROUTING_FIELDS: Final = ("user_api_key_team_id", "user_api_key_hash", "user_api_key_user_id")
+_ROUTER_SETTING_FIELDS: Final = ("routing_strategy", "_router_weights", "previous_response_id", "enable_tag_filtering")
+
+
+def _router_pick_inputs(request_kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    routing_bucket: Final = request_kwargs.get("litellm_metadata" if "litellm_metadata" in request_kwargs else "metadata")
+    tag_fields: Final = routing_bucket if isinstance(routing_bucket, Mapping) else MappingProxyType({})
+    buckets: Final = tuple(
+        bucket
+        for bucket in (request_kwargs.get("metadata"), request_kwargs.get("litellm_metadata"))
+        if isinstance(bucket, Mapping)
+    )
+    caller_fields: Final = {
+        name: next((bucket[name] for bucket in buckets if bucket.get(name) is not None), None)
+        for name in (*_CALLER_ROUTING_FIELDS, "user_api_key_auth", "model_group")
+    }
+    auth: Final = caller_fields["user_api_key_auth"]
+    return {
+        **{name: tag_fields.get(name) for name in _TAG_ROUTING_FIELDS},
+        **{name: caller_fields[name] for name in _CALLER_ROUTING_FIELDS},
+        "access": (auth.models, auth.team_models, auth.user_role) if isinstance(auth, UserAPIKeyAuth) else None,
+        "router's team": get_request_team_id(request_kwargs),
+        "router's proxy admin": is_proxy_admin_request(request_kwargs),
+        "router's affinity key": DeploymentAffinityCheck.get_user_key_from_request_kwargs(request_kwargs),
+        "router's session": DeploymentAffinityCheck._get_session_id_from_request_kwargs(dict(request_kwargs)),  # pyright: ignore[reportPrivateUsage]  # the session id exactly as the router's affinity step reads it
+        "model group": request_kwargs.get("model") or caller_fields["model_group"],
+        **{name: request_kwargs.get(name) for name in _ROUTER_SETTING_FIELDS},
+    }
+
+
+class _PickInputs(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen: tuple[Mapping[str, object], ...] = ()
+
+    async def async_filter_deployments(
+        self,
+        model: str,
+        healthy_deployments: list,
+        messages: list[AllMessageValues] | None,
+        request_kwargs: dict | None = None,
+        parent_otel_span: Span | None = None,
+    ) -> list[dict]:
+        self.seen = (*self.seen, _router_pick_inputs(request_kwargs or {}))
+        return healthy_deployments
+
+
+_IDENTIFIED: Final = UserAPIKeyAuth(
+    api_key="sk-caller",
+    key_alias="count-key",
+    user_id="count-user",
+    team_id=_TEAM_ID,
+    org_id="count-org",
+    models=["counted"],
+    metadata={"tags": ["account:selected"]},
+)
+_TAGGED: Final = (("x-litellm-tags", "account:selected"),)
+_ANTHROPIC_SESSION: Final = "e96634a3-fa28-4083-b354-55542e2dca01"
+_ANTHROPIC_USER_ID: Final = f"user_abc_account_x_session_{_ANTHROPIC_SESSION}"
+_BAGGAGE: Final = ("baggage", "session.id=bag-session-0001")
+_SAME_PICK_INPUTS: Final = (
+    pytest.param(_Routed(headers=(("x-litellm-tags", "account:selected"),)), id="header"),
+    pytest.param(_Routed(body={"metadata": {"tags": ["account:selected"]}}), id="metadata bucket"),
+    pytest.param(_Routed(body={"litellm_metadata": {"tags": ["account:selected"]}}), id="litellm_metadata bucket"),
+    pytest.param(
+        _Routed(body={"metadata": {"tags": ["account:other"]}, "litellm_metadata": {"tags": ["account:selected"]}}),
+        id="both buckets",
+    ),
+    pytest.param(
+        _Routed(headers=(("x-litellm-tags", "account:selected"), ("x-litellm-agent-id", "agent-from-header"))),
+        id="agent id header",
+    ),
+    pytest.param(_Routed(headers=(("x-litellm-tags", "account:other"),), caller=_IDENTIFIED), id="key and team identity"),
+    pytest.param(
+        _Routed(
+            headers=(("x-litellm-tags", "account:selected"),),
+            caller=UserAPIKeyAuth(api_key="sk-caller", router_settings={"enable_tag_filtering": True}),
+            tag_filtering=False,
+        ),
+        id="key turns tag filtering on",
+    ),
+    pytest.param(
+        _Routed(headers=(("x-litellm-tags", "account:selected"), ("x-litellm-session-id", "session-from-header"))),
+        id="session id header",
+    ),
+    pytest.param(
+        _Routed(
+            headers=(("x-litellm-tags", "account:selected"),),
+            caller=UserAPIKeyAuth(
+                api_key="sk-caller",
+                router_settings={"routing_strategy": "simple-shuffle", "weights": {"counted": {"selected": 1}}},
+            ),
+        ),
+        id="key routing strategy and weights",
+    ),
+    pytest.param(_Routed(headers=_TAGGED, body={"litellm_session_id": "top-0001"}), id="body litellm_session_id"),
+    pytest.param(
+        _Routed(headers=_TAGGED, body={"litellm_session_id": "top-0001", "metadata": {"session_id": "meta-0001"}}),
+        id="litellm_session_id beside metadata.session_id",
+    ),
+    pytest.param(
+        _Routed(
+            headers=_TAGGED,
+            body={"metadata": {"session_id": "meta-0001"}, "litellm_metadata": {"session_id": "lm-0001"}},
+        ),
+        id="session ids in both buckets",
+    ),
+    pytest.param(_Routed(headers=_TAGGED, body={"metadata": {"session_id": 123456789}}), id="numeric session id"),
+    pytest.param(
+        _Routed(headers=_TAGGED, body={"metadata": {"user_id": _ANTHROPIC_USER_ID}}), id="Anthropic metadata.user_id"
+    ),
+    pytest.param(_Routed(headers=(*_TAGGED, _BAGGAGE)), id="baggage"),
+    pytest.param(
+        _Routed(headers=(*_TAGGED, _BAGGAGE), body={"litellm_session_id": "top-0001"}),
+        id="baggage beside litellm_session_id",
+    ),
+)
+
+
+def _first_picks(
+    monkeypatch: pytest.MonkeyPatch,
+    count_route: tuple[str, Mapping[str, object]],
+    model_call_route: tuple[str, Mapping[str, object]],
+    routed: _Routed,
+) -> tuple[tuple[Mapping[str, object], ...], tuple[Mapping[str, object], ...]]:
+    model_call_picks: Final = _PickInputs()
+    monkeypatch.setattr(litellm, "callbacks", [*litellm.callbacks, model_call_picks])
+    _post(monkeypatch, model_call_route, replace(routed, caller=routed.caller.model_copy(deep=True)))
+    count_picks: Final = _PickInputs()
+    monkeypatch.setattr(litellm, "callbacks", [*litellm.callbacks[:-1], count_picks])
+    _post(monkeypatch, count_route, replace(routed, caller=routed.caller.model_copy(deep=True)))
+    return model_call_picks.seen[:1], count_picks.seen[:1]
+
+
+@pytest.mark.parametrize(("count_route", "model_call_route"), _COUNT_AND_MODEL_CALL)
+@pytest.mark.parametrize("routed", _SAME_PICK_INPUTS)
+def test_a_tagged_count_hands_the_router_the_pick_inputs_a_model_call_hands_it(
+    monkeypatch: pytest.MonkeyPatch,
+    count_route: tuple[str, Mapping[str, object]],
+    model_call_route: tuple[str, Mapping[str, object]],
+    routed: _Routed,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [])
+    model_call_picks, count_picks = _first_picks(monkeypatch, count_route, model_call_route, routed)
+
+    assert model_call_picks and model_call_picks[0]["tags"]
+    assert count_picks == model_call_picks
+
+
+@pytest.mark.parametrize(("count_route", "model_call_route"), (_MESSAGES_AND_MODEL_CALL, _RESPONSES_AND_MODEL_CALL))
+@pytest.mark.parametrize(
+    "metadata",
+    ({"session_id": "json-session-0001"}, {"user_id": _ANTHROPIC_USER_ID}),
+    ids=("session_id", "Anthropic user_id"),
+)
+def test_a_tagged_count_reads_the_session_of_metadata_sent_as_a_json_string_as_a_model_call_does(
+    monkeypatch: pytest.MonkeyPatch,
+    count_route: tuple[str, Mapping[str, object]],
+    model_call_route: tuple[str, Mapping[str, object]],
+    metadata: Mapping[str, object],
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [])
+    model_call_picks, count_picks = _first_picks(
+        monkeypatch, count_route, model_call_route, _Routed(headers=_TAGGED, body={"metadata": json.dumps(metadata)})
+    )
+
+    assert model_call_picks and model_call_picks[0]["router's session"]
+    assert count_picks == model_call_picks
+
+
+@pytest.mark.parametrize(("count_route", "model_call_route"), _COUNT_AND_MODEL_CALL)
+@pytest.mark.parametrize("local_counting", (True, False), ids=("local counting", "no local counting"))
+def test_a_tagged_count_the_router_refuses_for_another_teams_reservation_gets_the_model_calls_answer(
+    monkeypatch: pytest.MonkeyPatch,
+    count_route: tuple[str, Mapping[str, object]],
+    model_call_route: tuple[str, Mapping[str, object]],
+    local_counting: bool,
+) -> None:
+    routed: Final = _Routed(
+        headers=(("x-litellm-tags", "account:selected"),),
+        caller=UserAPIKeyAuth(api_key="sk-caller", team_id="team-other"),
+        deployments=(_RESERVED_FOR_THE_TEAM,),
+        local_counting=local_counting,
+        router_clock=_INSIDE_THE_RESERVATION,
+    )
+    model_call, model_call_hosts = _post(monkeypatch, model_call_route, routed)
+    count, count_hosts = _post(monkeypatch, count_route, routed)
+
+    assert (model_call.is_error, model_call_hosts, "reserved for another team" in model_call.text) == (True, (), True)
+    assert (count.status_code, count_hosts, "reserved for another team" in count.text) == (
+        model_call.status_code,
+        (),
+        True,
+    )
+
+
+@pytest.mark.parametrize("route", _EVERY_COUNT_ROUTE)
+@pytest.mark.parametrize("tag_filtering_override", (None, False, True), ids=("no override", "off", "on"))
+def test_an_untagged_count_the_router_cannot_route_still_counts_locally(
+    monkeypatch: pytest.MonkeyPatch, route: tuple[str, Mapping[str, object]], tag_filtering_override: bool | None
+) -> None:
+    settings: Final = {} if tag_filtering_override is None else {"enable_tag_filtering": tag_filtering_override}
+    response, hosts = _post(
+        monkeypatch,
+        route,
+        _Routed(
+            caller=UserAPIKeyAuth(api_key="sk-caller", router_settings=settings),
+            deployments=({**_deployment(_DEFAULT_HOST, tags=["account:selected"]), "model_name": "other"},),
+        ),
+    )
+
+    assert (response.status_code, hosts) == (200, ()), response.text
+
+
+class _FailingPick(CustomLogger):
+    def __init__(self, error: Exception) -> None:
+        super().__init__()
+        self.error: Final = error
+
+    async def async_filter_deployments(
+        self,
+        model: str,
+        healthy_deployments: list,
+        messages: list[AllMessageValues] | None,
+        request_kwargs: dict | None = None,
+        parent_otel_span: Span | None = None,
+    ) -> list[dict]:
+        raise self.error
+
+
+@pytest.mark.parametrize("route", _EVERY_COUNT_ROUTE)
+@pytest.mark.parametrize(
+    ("refusal", "status", "text"),
+    (
+        (HTTPException(status_code=403, detail="pinned to another deployment"), 403, "pinned to another deployment"),
+        (HTTPException(status_code=401, detail="no access to this deployment"), 401, "no access to this deployment"),
+        (
+            ProxyException(message="refused by the access check", type="auth_error", param=None, code=403),
+            403,
+            "refused by the access check",
+        ),
+        (
+            litellm.PermissionDeniedError(
+                message="refused by the permission check",
+                model="counted",
+                llm_provider="",
+                response=httpx.Response(403, request=httpx.Request("POST", "https://refused.count.test")),
+            ),
+            403,
+            "refused by the permission check",
+        ),
+        (
+            litellm.BadRequestError(message="refused by the filter", model="counted", llm_provider=""),
+            400,
+            "refused by the filter",
+        ),
+        (
+            HTTPException(status_code=403, detail="pinned elsewhere. There are no healthy deployments for this model"),
+            403,
+            "pinned elsewhere",
+        ),
+    ),
+    ids=("filter 403", "filter 401", "proxy exception 403", "permission denied", "bad request", "403 naming no healthy"),
+)
+def test_an_untagged_count_whose_pick_is_refused_answers_the_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+    route: tuple[str, Mapping[str, object]],
+    refusal: Exception,
+    status: int,
+    text: str,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_FailingPick(refusal)])
+
+    response, hosts = _post(monkeypatch, route, _Routed(deployments=_IDENTIFIED_POOL))
+
+    assert (response.status_code, hosts, text in response.text) == (status, (), True), response.text
+
+
+@pytest.mark.parametrize(("count_route", "model_call_route"), _COUNT_AND_MODEL_CALL)
+def test_a_tagged_count_whose_pick_finds_nothing_available_answers_what_the_model_call_answers(
+    monkeypatch: pytest.MonkeyPatch,
+    count_route: tuple[str, Mapping[str, object]],
+    model_call_route: tuple[str, Mapping[str, object]],
+) -> None:
+    cooling: Final = RouterRateLimitError(
+        model="counted", cooldown_time=5, enable_pre_call_checks=False, cooldown_list=["d"]
+    )
+    monkeypatch.setattr(litellm, "callbacks", [_FailingPick(cooling)])
+    routed: Final = _Routed(headers=_TAGGED, deployments=_IDENTIFIED_POOL)
+
+    model_call, model_call_hosts = _post(monkeypatch, model_call_route, routed)
+    count, count_hosts = _post(monkeypatch, count_route, routed)
+
+    assert (model_call.status_code, model_call_hosts) == (429, ()), model_call.text
+    assert (count.status_code, count_hosts) == (429, ()), count.text
+
+
+@pytest.mark.parametrize("route", _EVERY_COUNT_ROUTE)
+@pytest.mark.parametrize(
+    "unavailable",
+    (
+        RouterRateLimitError(model="counted", cooldown_time=5, enable_pre_call_checks=False, cooldown_list=["d"]),
+        HTTPException(status_code=429, detail="the group is drained"),
+    ),
+    ids=("cooling down", "drained 429"),
+)
+def test_an_untagged_count_whose_pick_finds_nothing_available_still_counts_locally(
+    monkeypatch: pytest.MonkeyPatch, route: tuple[str, Mapping[str, object]], unavailable: Exception
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_FailingPick(unavailable)])
+
+    response, hosts = _post(monkeypatch, route, _Routed(deployments=_IDENTIFIED_POOL))
+
+    assert (response.status_code, hosts) == (200, ()), response.text
+
+
+@pytest.mark.parametrize("route", _EVERY_COUNT_ROUTE)
+@pytest.mark.parametrize(
+    ("failure", "status", "text"),
+    (
+        (RuntimeError("the deployment filter broke"), 500, "the deployment filter broke"),
+        (HTTPException(status_code=503, detail="the filter's store is down"), 503, "the filter's store is down"),
+        (ValueError("the filter read a malformed pin"), 500, "the filter read a malformed pin"),
+    ),
+    ids=("runtime error", "filter 503", "value error"),
+)
+def test_an_untagged_count_whose_pick_fails_unexpectedly_answers_the_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    route: tuple[str, Mapping[str, object]],
+    failure: Exception,
+    status: int,
+    text: str,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_FailingPick(failure)])
+
+    response, hosts = _post(monkeypatch, route, _Routed(deployments=_IDENTIFIED_POOL))
+
+    assert (response.status_code, hosts, text in response.text) == (status, (), True), response.text
+
+
+_ALIASED_POOL: Final = (
+    _deployment(_DEFAULT_HOST, tags=["default"]),
+    {**_deployment(_SELECTED_HOST, tags=["default"]), "model_name": "aliased"},
+)
+
+
+@pytest.mark.parametrize(("count_route", "model_call_route"), _COUNT_AND_MODEL_CALL)
+@pytest.mark.parametrize(
+    "caller",
+    (
+        UserAPIKeyAuth(api_key="sk-caller", aliases={"counted": "aliased"}),
+        UserAPIKeyAuth(api_key="sk-caller", models=["aliased"], aliases={"counted": "aliased"}),
+        UserAPIKeyAuth(api_key="sk-caller", team_id=_TEAM_ID, team_model_aliases={"counted": "aliased"}),
+        UserAPIKeyAuth(api_key="sk-caller", router_settings={"model_group_alias": {"counted": "aliased"}}),
+    ),
+    ids=("key aliases", "a key allowed only the alias's target", "team model aliases", "key model_group_alias"),
+)
+@pytest.mark.parametrize("headers", ((), (("x-litellm-tags", "lane:spend"),)), ids=("untagged", "spend-tagged"))
+def test_a_count_of_an_aliased_model_reaches_only_the_group_the_model_call_reaches(
+    monkeypatch: pytest.MonkeyPatch,
+    count_route: tuple[str, Mapping[str, object]],
+    model_call_route: tuple[str, Mapping[str, object]],
+    caller: UserAPIKeyAuth,
+    headers: tuple[tuple[str, str], ...],
+) -> None:
+    routed: Final = _Routed(headers=headers, caller=caller, deployments=_ALIASED_POOL)
+    _, model_call_hosts = _post(monkeypatch, model_call_route, replace(routed, caller=caller.model_copy(deep=True)))
+    count_hosts: Final = frozenset(
+        host
+        for _ in range(4)
+        for host in _post(monkeypatch, count_route, replace(routed, caller=caller.model_copy(deep=True)))[1]
+    )
+
+    assert (frozenset(model_call_hosts), count_hosts) == ({_SELECTED_HOST}, {_SELECTED_HOST})
+
+
+_WEIGHTED_POOL: Final = (
+    _deployment(_SELECTED_HOST, {"id": "selected"}, tags=["account:selected"]),
+    _deployment(_REGEX_HOST, {"id": "other"}, tags=["account:selected"]),
+)
+
+
+_IDENTIFIED_POOL: Final = (
+    _deployment(_DEFAULT_HOST, {"id": "default-deployment"}, tags=["default"]),
+    _deployment(_SELECTED_HOST, {"id": "selected-deployment"}, tags=["account:selected"]),
+)
+
+
+class _DeploymentHook(CustomLogger):
+    def __init__(self, refusal: int | None) -> None:
+        super().__init__()
+        self.refusal: Final = refusal
+        self.seen: tuple[Mapping[str, object], ...] = ()
+        self.specific_deployments: tuple[object, ...] = ()
+        self.markers: tuple[object, ...] = ()
+
+    async def async_pre_call_deployment_hook(
+        self, kwargs: dict[str, object], call_type: CallTypes | None
+    ) -> dict | None:
+        buckets: Final = tuple(
+            bucket for bucket in (kwargs.get("metadata"), kwargs.get("litellm_metadata")) if isinstance(bucket, Mapping)
+        )
+        model_info: Final = kwargs.get("model_info")
+        self.specific_deployments = (*self.specific_deployments, kwargs.get("specific_deployment"))
+        self.markers = (*self.markers, kwargs.get(litellm_pre_call_utils.TOKEN_COUNT_HOOK_MARKER_KEY))
+        self.seen = (
+            *self.seen,
+            {
+                "call type": call_type,
+                "deployment id": model_info.get("id") if isinstance(model_info, Mapping) else None,
+                "model": kwargs.get("model"),
+                "api_base": kwargs.get("api_base"),
+                "tags": next((tuple(b["tags"]) for b in buckets if b.get("tags")), ()),
+                "caller": next((b["user_api_key_auth"].api_key for b in buckets if b.get("user_api_key_auth")), None),
+                "model group": next((b["model_group"] for b in buckets if b.get("model_group")), None),
+                "model group alias": next((b["model_group_alias"] for b in buckets if "model_group_alias" in b), None),
+            },
+        )
+        if self.refusal is not None:
+            raise HTTPException(status_code=self.refusal, detail="the deployment hook refuses this deployment")
+        return None
+
+
+@pytest.mark.parametrize(("count_route", "model_call_route"), _COUNT_AND_MODEL_CALL)
+def test_only_a_count_marks_itself_a_count_to_the_deployment_hooks(
+    monkeypatch: pytest.MonkeyPatch,
+    count_route: tuple[str, Mapping[str, object]],
+    model_call_route: tuple[str, Mapping[str, object]],
+) -> None:
+    forged: Final = _Routed(
+        body={litellm_pre_call_utils.TOKEN_COUNT_HOOK_MARKER_KEY: {"call_endpoint": True}},
+        deployments=_IDENTIFIED_POOL,
+    )
+    model_call_hook: Final = _DeploymentHook(refusal=None)
+    monkeypatch.setattr(litellm, "callbacks", [model_call_hook])
+    _post(monkeypatch, model_call_route, forged)
+    count_hook: Final = _DeploymentHook(refusal=None)
+    monkeypatch.setattr(litellm, "callbacks", [count_hook])
+    count, _ = _post(monkeypatch, count_route, forged)
+
+    marker_type: Final = litellm.proxy.proxy_server.TokenCountHookMarker
+
+    assert count.status_code == 200, count.text
+    assert count_hook.markers == (marker_type(call_endpoint=True),)
+    assert all(isinstance(marker, marker_type) for marker in count_hook.markers), count_hook.markers
+    assert model_call_hook.markers and not any(
+        isinstance(marker, marker_type) for marker in model_call_hook.markers
+    )
+
+
+
+@pytest.mark.parametrize(
+    ("mode", "call_type"),
+    (("embedding", CallTypes.aembedding), ("rerank", CallTypes.arerank), (None, CallTypes.acompletion)),
+    ids=("embedding", "rerank", "no mode"),
+)
+def test_a_count_runs_the_hooks_as_the_call_the_deployment_serves(
+    monkeypatch: pytest.MonkeyPatch, mode: str | None, call_type: CallTypes
+) -> None:
+    model_info: Final = {"id": "counted-deployment", **({"mode": mode} if mode is not None else {})}
+    hook: Final = _DeploymentHook(refusal=None)
+    monkeypatch.setattr(litellm, "callbacks", [hook])
+
+    count, _ = _post(monkeypatch, _ESTIMATE_COUNT, _Routed(deployments=(_deployment(_SELECTED_HOST, model_info),)))
+
+    assert count.status_code == 200, count.text
+    assert [seen["call type"] for seen in hook.seen] == [call_type]
+
+
+def _addressed_to(route: tuple[str, Mapping[str, object]], model: str) -> tuple[str, Mapping[str, object]]:
+    path, body = route
+    return path.replace("/counted:", f"/{model}:"), {**body, **({"model": model} if "model" in body else {})}
+
+
+_HOOK_TARGETS: Final = pytest.mark.parametrize("model", ("counted", "selected-deployment"), ids=("group", "deployment id"))
+_HOOK_TAGS: Final = pytest.mark.parametrize(
+    "headers", ((), (("x-litellm-tags", "account:selected"),)), ids=("untagged", "tagged")
+)
+
+
+@pytest.mark.parametrize(("count_route", "model_call_route"), _COUNT_AND_MODEL_CALL)
+@_HOOK_TARGETS
+@_HOOK_TAGS
+def test_a_count_runs_the_deployment_hook_the_model_call_runs_on_its_deployment(
+    monkeypatch: pytest.MonkeyPatch,
+    count_route: tuple[str, Mapping[str, object]],
+    model_call_route: tuple[str, Mapping[str, object]],
+    model: str,
+    headers: tuple[tuple[str, str], ...],
+) -> None:
+    routed: Final = _Routed(headers=headers, deployments=_IDENTIFIED_POOL)
+    model_call_hook: Final = _DeploymentHook(refusal=None)
+    monkeypatch.setattr(litellm, "callbacks", [model_call_hook])
+    _, model_call_hosts = _post(monkeypatch, _addressed_to(model_call_route, model), routed)
+    count_hook: Final = _DeploymentHook(refusal=None)
+    monkeypatch.setattr(litellm, "callbacks", [count_hook])
+    count, count_hosts = _post(monkeypatch, _addressed_to(count_route, model), routed)
+
+    assert count.status_code == 200, count.text
+    assert len(count_hook.seen) == 1 and model_call_hook.seen
+    model_call_seen, count_seen = model_call_hook.seen[0], count_hook.seen[0]
+    reached: Final = {_SELECTED_HOST: "selected-deployment", _DEFAULT_HOST: "default-deployment"}
+    assert count_seen["deployment id"] == reached[count_hosts[0]]
+    assert {**count_seen, "deployment id": None} == {**model_call_seen, "deployment id": None}
+    assert model_call_seen["deployment id"] == reached[model_call_hosts[0]]
+
+
+@pytest.mark.parametrize("route", _EVERY_COUNT_ROUTE)
+@_HOOK_TARGETS
+@_HOOK_TAGS
+@pytest.mark.parametrize("refusal", (403, None), ids=("a refusing hook", "control: a hook that admits"))
+def test_a_deployment_hooks_refusal_answers_the_count_with_its_status(
+    monkeypatch: pytest.MonkeyPatch,
+    route: tuple[str, Mapping[str, object]],
+    model: str,
+    headers: tuple[tuple[str, str], ...],
+    refusal: int | None,
+) -> None:
+    hook: Final = _DeploymentHook(refusal=refusal)
+    monkeypatch.setattr(litellm, "callbacks", [hook])
+    response, hosts = _post(
+        monkeypatch, _addressed_to(route, model), _Routed(headers=headers, deployments=_IDENTIFIED_POOL)
+    )
+
+    assert len(hook.seen) == 1
+    assert (response.status_code, bool(hosts)) == ((refusal, False) if refusal else (200, True)), response.text
+
+
+@pytest.mark.parametrize("route", (_MESSAGES_COUNT, _TOKEN_COUNTER_COUNT, _EVERY_COUNT_ROUTE[1]))
+@pytest.mark.parametrize("specific_deployment", (True, None), ids=("sent", "not sent"))
+def test_the_deployment_hook_sees_the_specific_deployment_a_count_was_sent(
+    monkeypatch: pytest.MonkeyPatch, route: tuple[str, Mapping[str, object]], specific_deployment: bool | None
+) -> None:
+    hook: Final = _DeploymentHook(refusal=None)
+    monkeypatch.setattr(litellm, "callbacks", [hook])
+    body: Final = {"specific_deployment": specific_deployment} if specific_deployment is not None else {}
+    response, _ = _post(
+        monkeypatch, _addressed_to(route, "selected-deployment"), _Routed(body=body, deployments=_IDENTIFIED_POOL)
+    )
+
+    assert response.status_code == 200, response.text
+    assert hook.specific_deployments == (specific_deployment,)
+
+
+@pytest.mark.parametrize("route", _EVERY_COUNT_ROUTE)
+def test_a_tagged_count_follows_the_keys_router_weights_as_the_model_call_does(
+    monkeypatch: pytest.MonkeyPatch, route: tuple[str, Mapping[str, object]]
+) -> None:
+    routed: Final = _Routed(
+        headers=(("x-litellm-tags", "account:selected"),),
+        caller=UserAPIKeyAuth(api_key="sk-caller", router_settings={"weights": {"counted": {"selected": 1, "other": 0}}}),
+        deployments=_WEIGHTED_POOL,
+    )
+    model_call_hosts: Final = frozenset(
+        host for _ in range(8) for host in _post(monkeypatch, _MESSAGES_AND_MODEL_CALL.values[1], routed)[1]
+    )
+    count_hosts: Final = frozenset(host for _ in range(8) for host in _post(monkeypatch, route, routed)[1])
+
+    assert (model_call_hosts, count_hosts) == ({_SELECTED_HOST}, {_SELECTED_HOST})
+
+
+def _register_responses_id_hook(monkeypatch: pytest.MonkeyPatch) -> ResponsesIDSecurity:
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-count-salt")
+    hook: Final = ResponsesIDSecurity(
+        general_settings_reader=lambda: MappingProxyType({}), signing_key_reader=lambda: "sk-count-salt"
+    )
+    monkeypatch.setitem(litellm.proxy.proxy_server.proxy_logging_obj.proxy_hook_mapping, "responses_id_security", hook)
+    monkeypatch.setattr(litellm, "callbacks", [hook])
+    return hook
+
+
+def _proxy_issued_response_id(original_id: str) -> str:
+    managed_id: Final = SpecialEnums.LITELLM_MANAGED_RESPONSE_API_RESPONSE_ID_COMPLETE_STR.value.format(original_id, "", "")
+    return f"resp_{encrypt_value_helper(value=managed_id)}"
+
+
+@pytest.mark.parametrize("responses_id_hook", (False, True), ids=("no responses id hook", "the responses id hook"))
+def test_a_tagged_responses_count_hands_the_router_the_previous_response_id_a_model_call_hands_it(
+    monkeypatch: pytest.MonkeyPatch, responses_id_hook: bool
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [])
+    if responses_id_hook:
+        _register_responses_id_hook(monkeypatch)
+    previous_response_id: Final = (
+        _proxy_issued_response_id("resp_count_continuity") if responses_id_hook else "resp_count_continuity"
+    )
+    model_call_picks, count_picks = _first_picks(
+        monkeypatch,
+        *_RESPONSES_AND_MODEL_CALL.values,
+        _Routed(headers=_TAGGED, body={"previous_response_id": previous_response_id}),
+    )
+
+    assert model_call_picks and model_call_picks[0]["previous_response_id"] == "resp_count_continuity"
+    assert count_picks == model_call_picks
+
+
+@pytest.mark.parametrize("tagged", (True, False), ids=("tagged", "untagged"))
+def test_a_responses_count_whose_previous_response_id_the_proxy_did_not_issue_is_refused_as_the_model_call_is(
+    monkeypatch: pytest.MonkeyPatch, tagged: bool
+) -> None:
+    _register_responses_id_hook(monkeypatch)
+    count_route, model_call_route = _RESPONSES_AND_MODEL_CALL.values
+    routed: Final = _Routed(headers=_TAGGED if tagged else (), body={"previous_response_id": "resp_not_from_this_proxy"})
+    model_call, model_call_hosts = _post(monkeypatch, model_call_route, routed)
+    count, count_hosts = _post(monkeypatch, count_route, routed)
+
+    assert (model_call.status_code, model_call_hosts) == (403, ())
+    assert (count.status_code, count_hosts) == (403, ()), count.text
+
+
+@pytest.mark.parametrize("tagged", (True, False), ids=("tagged", "untagged"))
+@pytest.mark.parametrize(
+    ("issued_in", "forged_in", "answered"),
+    (
+        (ADDRESSED_RESPONSE_ID_FIELD, "previous_response_id", (200, True)),
+        ("previous_response_id", ADDRESSED_RESPONSE_ID_FIELD, (403, False)),
+    ),
+    ids=("issued id in the addressed field", "issued id in previous_response_id"),
+)
+def test_a_responses_count_authorizes_the_response_id_the_model_call_authorizes(
+    monkeypatch: pytest.MonkeyPatch, tagged: bool, issued_in: str, forged_in: str, answered: tuple[int, bool]
+) -> None:
+    _register_responses_id_hook(monkeypatch)
+    count_route, model_call_route = _RESPONSES_AND_MODEL_CALL.values
+    routed: Final = _Routed(
+        headers=_TAGGED if tagged else (),
+        body={issued_in: _proxy_issued_response_id("resp_count_continuity"), forged_in: "resp_not_from_this_proxy"},
+    )
+    model_call, model_call_hosts = _post(monkeypatch, model_call_route, routed)
+    count, count_hosts = _post(monkeypatch, count_route, routed)
+
+    assert (model_call.status_code, bool(model_call_hosts)) == answered
+    assert (count.status_code, bool(count_hosts)) == answered, count.text
+
+
+class _KeysRead(dict[str, object]):
+    def __init__(self, fields: Mapping[str, object], read: set[str]) -> None:
+        super().__init__(fields)
+        self.read: Final = read
+
+    def _read_all(self) -> None:
+        self.read.update(super().keys())
+
+    def get(self, key: str, default: object = None) -> object:  # pyright: ignore[reportIncompatibleMethodOverride]  # records the read, then answers as dict.get
+        self.read.add(key)
+        return super().get(key, default)
+
+    def __getitem__(self, key: str) -> object:
+        self.read.add(key)
+        return super().__getitem__(key)
+
+    def __contains__(self, key: object) -> bool:
+        self.read.add(str(key))
+        return super().__contains__(key)
+
+    def __iter__(self) -> Iterator[str]:
+        self._read_all()
+        return super().__iter__()
+
+    def keys(self) -> KeysView[str]:  # pyright: ignore[reportIncompatibleMethodOverride]  # records the read, then answers as dict.keys
+        self._read_all()
+        return super().keys()
+
+    def values(self) -> ValuesView[object]:  # pyright: ignore[reportIncompatibleMethodOverride]  # records the read, then answers as dict.values
+        self._read_all()
+        return super().values()
+
+    def items(self) -> ItemsView[str, object]:  # pyright: ignore[reportIncompatibleMethodOverride]  # records the read, then answers as dict.items
+        self._read_all()
+        return super().items()
+
+    def copy(self) -> dict[str, object]:
+        self._read_all()
+        return dict(super().items())
+
+    def __copy__(self) -> dict[str, object]:
+        return self.copy()
+
+    def __deepcopy__(self, memo: dict[int, object]) -> dict[str, object]:
+        return copy.deepcopy(self.copy(), memo)
+
+
+class _ReadsThroughItems(CustomLogger):
+    async def async_filter_deployments(
+        self,
+        model: str,
+        healthy_deployments: list,
+        messages: list[AllMessageValues] | None,
+        request_kwargs: dict | None = None,
+        parent_otel_span: Span | None = None,
+    ) -> list[dict]:
+        metadata: Final = (request_kwargs or {}).get("metadata")
+        assert isinstance(metadata, Mapping) and tuple(metadata.items())
+        return healthy_deployments
+
+
+class _ReadsTheAuthsEndUser(CustomLogger):
+    async def async_filter_deployments(
+        self,
+        model: str,
+        healthy_deployments: list,
+        messages: list[AllMessageValues] | None,
+        request_kwargs: dict | None = None,
+        parent_otel_span: Span | None = None,
+    ) -> list[dict]:
+        metadata: Final = (request_kwargs or {}).get("metadata")
+        auth: Final = metadata.get("user_api_key_auth") if isinstance(metadata, Mapping) else None
+        assert isinstance(auth, UserAPIKeyAuth) and auth.end_user_id
+        return healthy_deployments
+
+
+def _auth_recording_reads(read: set[str], **fields: object) -> UserAPIKeyAuth:
+    class _RecordedAuth(UserAPIKeyAuth):
+        def __getattribute__(self, name: str) -> object:
+            if name == "end_user_id":
+                read.add(f"user_api_key_auth.{name}")
+            return super().__getattribute__(name)
+
+    return _RecordedAuth.model_validate(fields)
+
+
+_HEADER_ONLY_IDENTITY: Final = frozenset(("user_api_key_end_user_id", "agent_id", "user_api_key_auth.end_user_id"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("extra_pick_steps", "expected_reads"),
+    (
+        ((), frozenset()),
+        ((_ReadsThroughItems(),), frozenset(("user_api_key_end_user_id", "agent_id"))),
+        ((_ReadsTheAuthsEndUser(),), frozenset(("user_api_key_auth.end_user_id",))),
+    ),
+    ids=(
+        "the router's own pick steps",
+        "control: a pick step that reads them through items()",
+        "control: a pick step that reads the key object's end user",
+    ),
+)
+async def test_no_router_pick_step_reads_the_identity_fields_a_model_call_alone_takes_from_headers(
+    monkeypatch: pytest.MonkeyPatch,
+    extra_pick_steps: tuple[CustomLogger, ...],
+    expected_reads: frozenset[str],
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [])
+    router: Final = Router(
+        model_list=[
+            _deployment(_DEFAULT_HOST, {"access_groups": ["group-a"]}, tags=["default"]),
+            _deployment(_SELECTED_HOST, {"access_groups": ["group-a"], "team_id": _TEAM_ID}, tags=["account:selected"]),
+        ],
+        enable_tag_filtering=True,
+        optional_pre_call_checks=list(get_args(get_args(OptionalPreCallChecks)[0])),
+    )
+    monkeypatch.setattr(litellm, "callbacks", [*litellm.callbacks, *extra_pick_steps])
+    read: Final[set[str]] = set()
+    auth: Final = _auth_recording_reads(
+        read, api_key="sk-caller", team_id=_TEAM_ID, models=["group-a"], end_user_id="end-user-from-header"
+    )
+    metadata: Final = _KeysRead(
+        {
+            "tags": ["account:selected"],
+            "user_api_key_auth": auth,
+            "user_api_key_team_id": _TEAM_ID,
+            "user_api_key_hash": "a" * 64,
+            "user_api_key_user_id": "count-user",
+            "session_id": "count-session",
+            "user_api_key_end_user_id": "end-user-from-header",
+            "agent_id": "agent-from-header",
+        },
+        read,
+    )
+    read.clear()
+
+    await router.async_get_available_deployment(model="counted", request_kwargs={"metadata": metadata})
+
+    assert (
+        {"tags", "user_api_key_auth", "user_api_key_team_id", "user_api_key_hash", "session_id"} - read,
+        _HEADER_ONLY_IDENTITY & read,
+    ) == (set(), expected_reads)
+
+
+def test_a_keys_required_tag_holds_on_a_count_whose_caller_excludes_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    hosts: Final = _hosts_counting(
+        monkeypatch,
+        _MESSAGES_COUNT,
+        _Routed(
+            headers=(("x-litellm-tags", "!account:selected"),),
+            caller=UserAPIKeyAuth(api_key="sk-caller", metadata={"tags": ["&account:selected"]}),
+            deployments=(
+                _deployment(_DEFAULT_HOST, tags=["default"]),
+                _deployment(_SELECTED_HOST, {"allow_fail_open": True}, tags=["account:selected"]),
+            ),
+        ),
+    )
+
+    assert hosts == (_SELECTED_HOST,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "deployments",
+    (
+        _TAGGED_POOL,
+        (*_TAGGED_POOL, {**_deployment(_REGEX_HOST, tag_regex=["^User-Agent: special/"]), "model_name": "other"}),
+    ),
+    ids=("no tag_regex", "tag_regex in another group"),
+)
+async def test_an_untagged_count_with_no_tag_regex_or_tag_filtering_override_passes_no_routing_kwargs(
+    monkeypatch: pytest.MonkeyPatch, deployments: tuple[Mapping[str, object], ...]
+) -> None:
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server, "llm_router", Router(model_list=copy.deepcopy([dict(d) for d in deployments]))
+    )
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/messages/count_tokens",
+            "headers": [(b"user-agent", b"special/1")],
+        }
+    )
+    caller: Final = UserAPIKeyAuth(api_key="sk-caller")
+
+    assert (
+        await litellm_pre_call_utils.token_count_request_kwargs(request, _MESSAGES_BODY, caller, model="counted")
+        is None
+    )
+
+
+class _NoLookups:
+    def __getattr__(self, name: str) -> NoReturn:
+        pytest.fail(f"reading a count's tags looked up {name}")
+
+
+@pytest.mark.parametrize(
+    ("path", "tags"),
+    (
+        (
+            "/v1/messages/count_tokens",
+            ("caller:litellm", "key:tag", "team:tag", "project:tag", "account:selected", "caller:metadata"),
+        ),
+        (
+            "/utils/token_counter",
+            ("caller:metadata", "caller:litellm", "key:tag", "team:tag", "project:tag", "account:selected"),
+        ),
+    ),
+    ids=("litellm_metadata route", "metadata route"),
+)
+def test_a_counts_tags_are_read_in_the_model_calls_order_without_a_database_cache_or_team_lookup(
+    monkeypatch: pytest.MonkeyPatch, path: str, tags: tuple[str, ...]
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", Router(model_list=copy.deepcopy(list(_TAGGED_POOL))))
+    for lookup in ("prisma_client", "user_api_key_cache", "proxy_config", "proxy_logging_obj"):
+        monkeypatch.setattr(litellm.proxy.proxy_server, lookup, _NoLookups())
+    request: Final = Request(
+        {"type": "http", "method": "POST", "path": path, "headers": [(b"x-litellm-tags", b"account:selected")]}
+    )
+    caller: Final = UserAPIKeyAuth(
+        api_key="sk-caller",
+        team_id=_TEAM_ID,
+        metadata={"tags": ["key:tag"]},
+        team_metadata={"tags": ["team:tag"]},
+        project_metadata={"tags": ["project:tag"]},
+    )
+    body: Final = {
+        **_MESSAGES_BODY,
+        "metadata": {"tags": ["caller:metadata"]},
+        "litellm_metadata": {"tags": ["caller:litellm"]},
+    }
+
+    assert litellm_pre_call_utils.token_count_request_tags(request, body, caller) == (
+        tags,
+        ("key:tag", "team:tag", "project:tag"),
+    )
+
+
+@pytest.mark.parametrize("body", ([], 17), ids=("list", "number"))
+def test_the_token_counter_answers_a_body_that_is_not_an_object_with_its_validation_error(
+    monkeypatch: pytest.MonkeyPatch, body: object
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", Router(model_list=copy.deepcopy(list(_TAGGED_POOL))))
+    monkeypatch.setitem(proxy_app.dependency_overrides, user_api_key_auth, lambda: UserAPIKeyAuth(api_key="sk-caller"))
+
+    response: Final = TestClient(proxy_app, raise_server_exceptions=False).post("/utils/token_counter", json=body)
+
+    assert response.status_code == 422, response.text
 
 
 @pytest.mark.asyncio
@@ -925,8 +2205,6 @@ async def test_bedrock_handler_httpx_error_status_code_propagation():
                             assert exc_info.value.message == "Forbidden - Invalid credentials"
 
 
-
-
 @pytest.mark.asyncio
 async def test_proxy_token_counter_error_raises_exception_when_disabled():
     """
@@ -991,8 +2269,6 @@ async def test_proxy_token_counter_error_raises_exception_when_disabled():
         litellm.proxy.proxy_server._get_provider_token_counter = original_get_provider_token_counter
 
 
-
-
 @pytest.mark.asyncio
 async def test_anthropic_endpoint_returns_anthropic_error_format():
     """
@@ -1020,7 +2296,13 @@ async def test_anthropic_endpoint_returns_anthropic_error_format():
     original_token_counter = proxy_server.count_request_tokens
 
     # Mock token_counter to raise ProxyException with Bedrock-style error
-    async def mock_token_counter_error(request, call_endpoint=False, messages_format="openai", output_format=None):
+    async def mock_token_counter_error(
+        request,
+        call_endpoint=False,
+        messages_format="openai",
+        output_format=None,
+        routing=None,
+    ):
         raise ProxyException(
             message='{"detail":{"message":"Input is too long for requested model."}}',
             type="token_counting_error",
@@ -1070,7 +2352,13 @@ async def test_anthropic_endpoint_403_permission_error_format():
     original_token_counter = proxy_server.count_request_tokens
 
     # Mock token_counter to raise ProxyException with 403 error
-    async def mock_token_counter_error(request, call_endpoint=False, messages_format="openai", output_format=None):
+    async def mock_token_counter_error(
+        request,
+        call_endpoint=False,
+        messages_format="openai",
+        output_format=None,
+        routing=None,
+    ):
         raise ProxyException(
             message='{"Message":"Bearer Token has expired"}',
             type="token_counting_error",
@@ -1120,7 +2408,13 @@ async def test_anthropic_endpoint_429_rate_limit_error_format():
     original_token_counter = proxy_server.count_request_tokens
 
     # Mock token_counter to raise ProxyException with 429 error
-    async def mock_token_counter_error(request, call_endpoint=False, messages_format="openai", output_format=None):
+    async def mock_token_counter_error(
+        request,
+        call_endpoint=False,
+        messages_format="openai",
+        output_format=None,
+        routing=None,
+    ):
         raise ProxyException(
             message="Rate limit exceeded",
             type="token_counting_error",
@@ -1299,7 +2593,9 @@ async def test_token_count_model_without_a_region_preserves_its_error_for_a_fail
 
     result: Final = await _ladder(
         counter,
-        TokenCountSettings(framing=None, count_model=TokenCountModel(model="us.anthropic.claude-opus-5-5", region=None)),
+        TokenCountSettings(
+            framing=None, count_model=TokenCountModel(model="us.anthropic.claude-opus-5-5", region=None)
+        ),
     )
 
     assert isinstance(result, ProviderCountFailure)

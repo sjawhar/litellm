@@ -7,6 +7,7 @@ import sys, os
 from dotenv import load_dotenv
 
 
+from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.google_endpoints.endpoints import google_count_tokens
 from litellm.types.llms.vertex_ai import TokenCountDetailsResponse
 from starlette.requests import Request
@@ -24,6 +25,8 @@ async def test_proxy_gemini_to_openai_like_model_token_counting():
         request=Request(
             scope={
                 "type": "http",
+                "path": "/v1beta/models/volcengine/foo:countTokens",
+                "headers": [],
                 "parsed_body": (
                     ["contents"],
                     {"contents": [{"parts": [{"text": "Hello, how are you?"}]}]},
@@ -31,6 +34,7 @@ async def test_proxy_gemini_to_openai_like_model_token_counting():
             }
         ),
         model_name="volcengine/foo",
+        user_api_key_dict=UserAPIKeyAuth(),
     )
 
     assert response.get("totalTokens") > 0

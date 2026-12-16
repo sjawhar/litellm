@@ -1,7 +1,7 @@
 from collections.abc import Mapping
 from itertools import chain
 from types import MappingProxyType
-from typing import Final
+from typing import Annotated, Final
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, ORJSONResponse
@@ -22,7 +22,9 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     read_request_body,
 )
 from litellm.proxy.common_utils.token_count_settings import count_source_fields
+from litellm.proxy.litellm_pre_call_utils import token_count_routing
 from litellm.types.llms.vertex_ai import TokenCountDetailsResponse
+from litellm.types.utils import CallTypes
 
 
 class _GoogleCountTokensTextPart(BaseModel):
@@ -65,6 +67,7 @@ class _GoogleCountTokensRequest(BaseModel):
 router: Final = APIRouter(
     tags=["google genai endpoints"],
 )
+_COUNT_REQUEST_FIELDS: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
 
 
 def _input_schema(declaration: _GoogleCountTokensFunctionDeclaration) -> object:
@@ -273,7 +276,9 @@ async def google_stream_generate_content(
     dependencies=[Depends(user_api_key_auth)],
     response_model=TokenCountDetailsResponse,
 )
-async def google_count_tokens(request: Request, model_name: str):
+async def google_count_tokens(
+    request: Request, model_name: str, user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]
+):
     """
     ```json
     return {
@@ -303,7 +308,17 @@ async def google_count_tokens(request: Request, model_name: str):
         )
 
     try:
-        token_response: Final = await internal_token_counter(request=token_request, call_endpoint=True)
+        token_response: Final = await internal_token_counter(
+            request=token_request,
+            call_endpoint=True,
+            routing=await token_count_routing(
+                request,
+                _COUNT_REQUEST_FIELDS.validate_python(data),
+                user_api_key_dict,
+                model=model_name,
+                call_type=CallTypes.agenerate_content,
+            ),
+        )
     except ProxyException as error:
         return _google_error_response(request, error)
     except HTTPException as error:

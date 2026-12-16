@@ -32,6 +32,7 @@ from itertools import chain
 from types import MappingProxyType, UnionType
 from typing import (
     TYPE_CHECKING,
+    Annotated,
     Any,
     Final,
     Literal,
@@ -173,11 +174,16 @@ from litellm.router_utils.auto_router_tuning_baseline import (
     snapshot_tuning_baselines,
     tuning_limit_violation,
 )
-from litellm.router_utils.common_utils import resolve_model_group_alias
+from litellm.router_utils.common_utils import (
+    provider_for_generic_call,
+    resolve_model_group_alias,
+    without_router_only_kwargs,
+)
 from litellm.router_utils.routing_groups import parse_routing_groups
 from litellm.types.caching import RedisPipelineIncrementOperation
 from litellm.types.utils import (
     PRICING_OVERRIDES_KEY,
+    CallTypes,
     ModelResponse,
     ModelResponseStream,
     StreamingChoices,
@@ -188,7 +194,7 @@ from litellm.types.utils import (
     is_server_derived_pricing_key,
     pricing_override_fields,
 )
-from litellm.utils import cost_map_omits_token_price, load_credentials_from_list
+from litellm.utils import async_pre_call_deployment_hook, cost_map_omits_token_price, load_credentials_from_list
 
 if TYPE_CHECKING:
     from aiohttp import ClientSession
@@ -428,6 +434,7 @@ from litellm.proxy.common_request_processing import (  # noqa: F401, RUF100  # l
     is_azure_model_router_request,
     log_llm_api_exception,
     open_sse_before_first_byte,
+    proxy_exception_from_route_error,
     request_litellm_call_id,
     resolve_litellm_call_id,
     should_return_raw_model_name,
@@ -631,7 +638,15 @@ from litellm.proxy.list_api.common import (
     problem_response,
     request_validation_problem,
 )
-from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, add_litellm_data_to_request
+from litellm.proxy.litellm_pre_call_utils import (
+    TOKEN_COUNT_HOOK_MARKER_KEY,
+    LiteLLMProxyRequestSetup,
+    TokenCountHookMarker,
+    TokenCountRouting,
+    add_litellm_data_to_request,
+    count_call_type,
+    token_count_routing,
+)
 from litellm.proxy.logging_endpoints.callback_logs_endpoints import (
     rust_control_plane_router,
 )
@@ -967,6 +982,7 @@ from litellm.types.realtime import RealtimeQueryParams
 from litellm.types.router import (
     ClassifierPlugin,
     DeploymentTypedDict,
+    RouterErrors,
     RouterGeneralSettings,
     RoutingGroup,
     RoutingPlugin,
@@ -14595,13 +14611,33 @@ def _system_message(system: object) -> ChatCompletionSystemMessage | None:
     return message
 
 
+_COUNT_REQUEST_FIELDS: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+
+
+async def _token_counter_routing(
+    http_request: Request, user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]
+) -> TokenCountRouting | None:
+    try:
+        body: Final = _COUNT_REQUEST_FIELDS.validate_python(await read_request_body(request=http_request))
+    except ValidationError:
+        return None
+    model: Final = body.get("model")
+    return await token_count_routing(
+        http_request, body, user_api_key_dict, model=model if isinstance(model, str) else None
+    )
+
+
 @router.post(
     "/utils/token_counter",
     tags=["llm utils"],
     dependencies=[Depends(user_api_key_auth)],
     response_model=TokenCountResponse,
 )
-async def token_counter(request: TokenCountRequest, call_endpoint: bool = False):
+async def token_counter(
+    request: TokenCountRequest,
+    call_endpoint: bool = False,
+    routing: Annotated[TokenCountRouting | None, Depends(_token_counter_routing)] = None,
+):
     """
     Args:
         request: TokenCountRequest
@@ -14610,7 +14646,71 @@ async def token_counter(request: TokenCountRequest, call_endpoint: bool = False)
     Returns:
         TokenCountResponse
     """
-    return await count_request_tokens(request=request, call_endpoint=call_endpoint)
+    return await count_request_tokens(request=request, call_endpoint=call_endpoint, routing=routing)
+
+
+_GENERIC_ROUTER_CALL_TYPES: Final = frozenset(
+    {CallTypes.anthropic_messages, CallTypes.aresponses, CallTypes.agenerate_content}
+)
+
+
+async def _run_count_deployment_hooks(
+    router: Router,
+    deployment: Mapping[str, Any],
+    model_group: str,
+    request: TokenCountRequest,
+    routing: TokenCountRouting,
+    call_endpoint: bool,
+) -> None:
+    """The deployment hooks a model call runs on the deployment the router chose for it (the `client` wrapper awaits
+    async_pre_call_deployment_hook before its provider call), run on the count's deployment with the kwargs the router
+    builds for that deployment, so a hook's refusal answers the count as it answers the model call. The call type is
+    the model call's the count stands in for, which on /utils/token_counter is the call the deployment's mode serves.
+    TOKEN_COUNT_HOOK_MARKER_KEY carries a TokenCountHookMarker, which a JSON body cannot produce, so a hook that tests
+    its type knows a count from a model call, and its call_endpoint says whether the count asks the provider's count
+    endpoint"""
+    generic: Final = routing.call_type in _GENERIC_ROUTER_CALL_TYPES
+    metadata_variable_name: Final = "litellm_metadata" if generic else "metadata"
+    kwargs: Final[dict[str, Any]] = {  # mutable-ok: Router._update_kwargs_with_deployment writes into the kwargs it gets
+        **{key: value for key, value in (routing.request_kwargs or {}).items() if key != "metadata"},
+        metadata_variable_name: dict(routing.caller_metadata),
+        **request.model_dump(include={"messages", "tools", "system", "contents"}, exclude_none=True),
+        **({"specific_deployment": routing.specific_deployment} if routing.specific_deployment is not None else {}),
+    }
+    router._update_kwargs_before_fallbacks(  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]  # the router's own model-group step, shared rather than copied; it types kwargs as a bare dict
+        model=model_group, kwargs=kwargs, metadata_variable_name=metadata_variable_name
+    )
+    router._update_kwargs_with_deployment(  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]  # the router's own step for a chosen deployment, shared rather than copied; it types kwargs as a bare dict
+        deployment=dict(deployment), kwargs=kwargs, function_name="generic_api_call" if generic else None
+    )
+    litellm_params: Final = dict(deployment.get("litellm_params", {}))
+    provider: Final = provider_for_generic_call(litellm_params) if generic else None
+    hook_kwargs: Final = without_router_only_kwargs(
+        {
+            **litellm_params,
+            **({"custom_llm_provider": provider} if provider is not None else {}),
+            **kwargs,
+            "model": litellm_params.get("model"),
+            TOKEN_COUNT_HOOK_MARKER_KEY: TokenCountHookMarker(call_endpoint=call_endpoint),
+        }
+    )
+    try:
+        await async_pre_call_deployment_hook(hook_kwargs, count_call_type(routing.call_type, deployment).value)
+    except HTTPException:
+        raise
+    except Exception as error:
+        raise proxy_exception_from_route_error(error) from error
+
+
+def _pick_found_nothing_available(error: Exception, answer: ProxyException) -> bool:
+    """Whether the pick failed only because nothing was available: anything answered 429 (a cooldown's
+    RouterRateLimitError, a rate limit, a drained group's refusal), or a model the router has no deployment for, which
+    the router's own BadRequestError names as having no healthy deployments. Only then does an untagged count count
+    locally; a refusal or any unexpected failure answers it as it answers the model call"""
+    unknown_model: Final = isinstance(error, litellm.BadRequestError) and (
+        RouterErrors.no_healthy_deployments.value in str(error)
+    )
+    return answer.code == "429" or unknown_model
 
 
 async def count_request_tokens(
@@ -14618,12 +14718,14 @@ async def count_request_tokens(
     call_endpoint: bool = False,
     messages_format: TokenCountMessagesFormat = "openai",
     output_format: JsonValue = None,
+    routing: TokenCountRouting | None = None,
 ) -> TokenCountResponse:
     prompt: Final = request.prompt
     messages: Final = request.messages
     contents: Final = request.contents
     tools: Final = request.tools
     system: Final = request.system
+    request_kwargs: Final = routing.request_kwargs if routing is not None else None
 
     #########################################################
     # Validate request
@@ -14634,17 +14736,24 @@ async def count_request_tokens(
     deployment: dict[str, Any] | None = None
     litellm_model_name = None
     model_info: ModelMapInfo | None = None
+    model_group: Final = (routing.model if routing is not None else None) or request.model
     if llm_router is not None:
         # get 1 deployment corresponding to the model
         try:
             deployment = await llm_router.async_get_available_deployment(
-                model=request.model,
-                request_kwargs={},
+                model=model_group,
+                request_kwargs=dict(request_kwargs or {}),
             )
-        except Exception:
+        except Exception as error:
+            routed_by_tags: Final = request_kwargs is not None and "metadata" in request_kwargs
+            answer: Final = proxy_exception_from_route_error(error)
+            if routed_by_tags or not _pick_found_nothing_available(error, answer):
+                raise answer from error
             verbose_proxy_logger.exception(
                 "litellm.proxy.proxy_server.token_counter(): Exception occured while getting deployment"
             )
+    if deployment is not None and llm_router is not None and routing is not None:
+        await _run_count_deployment_hooks(llm_router, deployment, model_group, request, routing, call_endpoint)
     if deployment is not None:
         litellm_model_name = deployment.get("litellm_params", {}).get("model")
         model_info = deployment.get("model_info", {})
@@ -14654,14 +14763,14 @@ async def count_request_tokens(
             litellm_model_name = litellm_model_name.split("/", 1)[1]
 
     model_to_use: str = (
-        litellm_model_name if isinstance(litellm_model_name, str) and litellm_model_name else request.model
+        litellm_model_name if isinstance(litellm_model_name, str) and litellm_model_name else model_group
     )
     deployment_view: Final = _TOKEN_COUNT_DEPLOYMENT.validate_python(
-        deployment or _model_group_deployment(llm_router, request.model) or {}
+        deployment or _model_group_deployment(llm_router, model_group) or {}
     )
     settings: Final = await asyncify(resolve_token_count_settings)(
         configured=deployment_view.get("model_info", {}),
-        default=await asyncify(cost_map_entry)(*_token_count_settings_model(deployment_view, request.model)),
+        default=await asyncify(cost_map_entry)(*_token_count_settings_model(deployment_view, model_group)),
         deployment_region=partial(_deployment_aws_region, deployment_view),
     )
 
