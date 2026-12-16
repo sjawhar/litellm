@@ -1,14 +1,18 @@
 from __future__ import annotations
 
-from typing import Final
+import copy
+import os
+import traceback
+from collections import defaultdict
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Final, Literal
 
 import pytest
 
 import litellm
 from litellm import Router
-import os
-import traceback
-from collections import defaultdict
+from litellm.types.router import RouterErrors, RouterRateLimitError
 
 
 @pytest.mark.asyncio
@@ -108,9 +112,7 @@ def test_get_available_deployment_for_pass_through():
         )
 
         # Test that only pass-through deployment is returned
-        selected_model = router.get_available_deployment_for_pass_through(
-            "gpt-3.5-turbo"
-        )
+        selected_model = router.get_available_deployment_for_pass_through("gpt-3.5-turbo")
         assert selected_model["litellm_params"]["model"] == "gpt-3.5-turbo"
         assert selected_model["litellm_params"]["use_in_pass_through"] is True
 
@@ -257,9 +259,7 @@ def test_filter_pass_through_deployments():
         healthy_deployments = router.get_model_list()
 
         # Filter pass-through deployments
-        pass_through_deployments = router._filter_pass_through_deployments(
-            healthy_deployments
-        )
+        pass_through_deployments = router._filter_pass_through_deployments(healthy_deployments)
 
         # Should only have 2 deployments with use_in_pass_through=True
         assert len(pass_through_deployments) == 2
@@ -272,3 +272,106 @@ def test_filter_pass_through_deployments():
     except Exception as e:
         traceback.print_exc()
         pytest.fail(f"Error occurred: {e}")
+
+
+_Selector = Literal["sync", "sync_pass_through", "async", "async_pass_through"]
+
+
+def _group_copy(
+    deployment_id: str, *, weight: int, tags: tuple[str, ...] = (), model_info: Mapping[str, object] | None = None
+) -> Mapping[str, object]:
+    return {
+        "model_name": "group",
+        "litellm_params": {
+            "model": "openai/gpt-4o",
+            "api_key": "fake-key",
+            "use_in_pass_through": True,
+            "weight": weight,
+            **({"tags": list(tags)} if tags else {}),
+        },
+        "model_info": {"id": deployment_id, **(model_info or {})},
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class _RequestFilterCase:
+    excluded: Mapping[str, object]
+    kept: Mapping[str, object]
+    request_kwargs: Mapping[str, object]
+    enable_tag_filtering: bool = False
+
+    def router(self, *copies: Mapping[str, object]) -> Router:
+        return Router(model_list=copy.deepcopy(list(copies)), enable_tag_filtering=self.enable_tag_filtering)
+
+    def fresh_request_kwargs(self) -> dict[str, object]:  # mutable-ok: the selectors pop keys from the kwargs they get
+        return copy.deepcopy(dict(self.request_kwargs))
+
+
+_REQUEST_FILTER_CASES: Final = {
+    "tags": _RequestFilterCase(
+        excluded=_group_copy("tag-b", weight=1, tags=("b",)),
+        kept=_group_copy("tag-a", weight=0, tags=("a",)),
+        request_kwargs={"metadata": {"tags": ["a"]}},
+        enable_tag_filtering=True,
+    ),
+    "web search": _RequestFilterCase(
+        excluded=_group_copy("no-web-search", weight=1, model_info={"supports_web_search": False}),
+        kept=_group_copy("web-search", weight=0),
+        request_kwargs={"tools": [{"type": "web_search"}]},
+    ),
+    "team": _RequestFilterCase(
+        excluded=_group_copy("team-owned", weight=1, model_info={"team_id": "team-1"}),
+        kept=_group_copy("global", weight=0),
+        request_kwargs={"metadata": {}},
+    ),
+}
+
+
+async def _select(router: Router, selector: _Selector, request_kwargs: dict[str, object]) -> Mapping[str, object]:
+    match selector:
+        case "sync":
+            return router.get_available_deployment(model="group", request_kwargs=request_kwargs)
+        case "sync_pass_through":
+            return router.get_available_deployment_for_pass_through(model="group", request_kwargs=request_kwargs)
+        case "async":
+            return await router.async_get_available_deployment(model="group", request_kwargs=request_kwargs)
+        case "async_pass_through":
+            return await router.async_get_available_deployment_for_pass_through(
+                model="group", request_kwargs=request_kwargs
+            )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case_name", tuple(_REQUEST_FILTER_CASES))
+@pytest.mark.parametrize("selector", ("sync", "sync_pass_through", "async", "async_pass_through"))
+async def test_every_selector_skips_the_copy_the_request_filters_exclude(case_name: str, selector: _Selector):
+    """The excluded copy carries all the weight, so a selector that skips the tag, web-search or team filter picks it
+    on every call, and one that applies the filter picks the other copy on every call."""
+    case: Final = _REQUEST_FILTER_CASES[case_name]
+    router: Final = case.router(case.excluded, case.kept)
+
+    picked: Final = await _select(router, selector, case.fresh_request_kwargs())
+
+    assert picked["model_info"]["id"] == case.kept["model_info"]["id"], f"{selector} picked {picked['model_info']}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case_name", "selector", "refusal", "message"),
+    (
+        ("tags", "sync", ValueError, RouterErrors.no_deployments_with_tag_routing.value),
+        ("tags", "sync_pass_through", ValueError, RouterErrors.no_deployments_with_tag_routing.value),
+        ("web search", "sync", RouterRateLimitError, RouterErrors.no_deployments_available.value),
+        ("web search", "sync_pass_through", litellm.BadRequestError, "use_in_pass_through=True"),
+        ("team", "sync", RouterRateLimitError, RouterErrors.no_deployments_available.value),
+        ("team", "sync_pass_through", litellm.BadRequestError, "use_in_pass_through=True"),
+    ),
+)
+async def test_sync_selection_refuses_when_the_request_filters_exclude_every_copy(
+    case_name: str, selector: _Selector, refusal: type[Exception], message: str
+):
+    case: Final = _REQUEST_FILTER_CASES[case_name]
+    router: Final = case.router(case.excluded)
+
+    with pytest.raises(refusal, match=message):
+        await _select(router, selector, case.fresh_request_kwargs())
