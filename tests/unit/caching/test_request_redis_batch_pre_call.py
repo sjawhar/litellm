@@ -28,7 +28,7 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     PROXY_MaxParallelRequestsHandler_v3,
 )
 from litellm.proxy.utils import InternalUsageCache
-from litellm.router_utils.cooldown_cache import ROUTER_COOLDOWNS_TARGET, CooldownCache
+from litellm.router_utils.cooldown_cache import ROUTER_COOLDOWNS_TARGET, CooldownCache, ModelCooldownId
 from litellm.router_utils.routing_read_batch import (
     ROUTER_COOLDOWNS_USAGE_TARGET,
     ROUTER_USAGE_TARGET,
@@ -695,6 +695,56 @@ async def test_simple_shuffle_prefetches_only_its_cooldown_read_into_the_admissi
         armed = request.prefetched["routing_read"]
         assert isinstance(armed, RoutingPrefetch)
         assert armed.keys == {CooldownCache.get_cooldown_cache_key("dep-a")}  # no usage counters for shuffle
+
+
+@pytest.mark.asyncio
+async def test_a_wildcard_group_prefetches_the_cooldown_of_the_requested_model_at_each_deployment():
+    cooling_for_claude_x: Final = CooldownCache.get_cooldown_cache_key(ModelCooldownId("dep-a", "anthropic/claude-x"))
+    active: Final = {"exception_received": "429", "status_code": "429", "timestamp": _FAR_FUTURE, "cooldown_time": 60}
+
+    def replies(command: tuple[Any, ...]) -> Any:
+        if command[0] == "MGET":
+            return [json.dumps(active) if key == cooling_for_claude_x else None for key in command[1:]]
+        return _lua_ok_replies(command)
+
+    client: Final = FakeClient(replies)
+    redis_cache: Final = FakeRedisCache(client)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "anthropic/*",
+                "litellm_params": {"model": "anthropic/*", "api_key": "test", "mock_response": "pong"},
+                "model_info": {"id": deployment_id},
+            }
+            for deployment_id in ("dep-a", "dep-b")
+        ],
+        routing_strategy="simple-shuffle",
+    )
+    router.update_redis_cache(cache=redis_cache)
+
+    with request_redis_batch_scope():
+        router.arm_routing_read_prefetch("anthropic/claude-x", {})
+        deployment: Final = await router.async_get_available_deployment(
+            model="anthropic/claude-x", messages=[{"role": "user", "content": "ping"}], request_kwargs={}
+        )
+
+    read_from_redis: Final = frozenset(
+        chain.from_iterable(
+            command[1:]
+            for command in chain.from_iterable(pipeline.commands for pipeline in client.pipelines)
+            if command[0] == "MGET"
+        )
+    )
+    assert {
+        CooldownCache.get_cooldown_cache_key(cooldown_id)
+        for cooldown_id in (
+            "dep-a",
+            "dep-b",
+            ModelCooldownId("dep-a", "anthropic/claude-x"),
+            ModelCooldownId("dep-b", "anthropic/claude-x"),
+        )
+    } <= read_from_redis
+    assert (deployment["model_info"]["id"], redis_cache.alone) == ("dep-b", [])
 
 
 @pytest.mark.asyncio

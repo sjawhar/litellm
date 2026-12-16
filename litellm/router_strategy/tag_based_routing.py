@@ -7,10 +7,11 @@ Use this to route requests between Teams
 - A "!tag" excludes deployments carrying that tag; a "&tag" requires it
 """
 
+import copy
 import re
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, overload
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast, overload
 
 from litellm._logging import verbose_logger
 from litellm.constants import CONSUMED_REQUEST_TAGS_METADATA_KEY, ROUTING_REQUEST_TAGS_METADATA_KEY
@@ -645,6 +646,37 @@ async def get_deployments_for_tag(
         healthy_deployments,
     )
     return healthy_deployments
+
+
+async def deployments_the_tags_allow(
+    llm_router_instance: LitellmRouter,
+    model: str,
+    deployments: Sequence[Mapping[str, object]],
+    request_kwargs: Mapping[str, object],
+) -> Sequence[Mapping[str, object]]:
+    """The deployments among `deployments` that `get_deployments_for_tag` keeps for this request, decided on a copy of
+    the request's metadata, so a caller that only asks (a refusal counting the copies a request could use) records no
+    tag match on the request."""
+    metadata_name: Final = get_metadata_variable_name_from_kwargs(request_kwargs)
+    detached: Final = (
+        {**request_kwargs, metadata_name: copy.copy(request_kwargs[metadata_name])}
+        if metadata_name in request_kwargs
+        else request_kwargs
+    )
+    return cast(  # cast-ok: get_deployments_for_tag returns a subset of the deployments it was given
+        Sequence[Mapping[str, object]],
+        await get_deployments_for_tag(
+            llm_router_instance=llm_router_instance,
+            model=model,
+            healthy_deployments=cast(  # cast-ok: router deployments carry the fields _DeploymentLike reads
+                _DeploymentPool, deployments
+            ),
+            request_kwargs=cast(  # cast-ok: request kwargs carry the fields _RequestKwargsLike reads
+                _RequestKwargsLike, detached
+            ),
+            metadata_variable_name=metadata_name,
+        ),
+    )
 
 
 def _tags_in_metadata(metadata: object, key: str = "tags") -> list[str]:

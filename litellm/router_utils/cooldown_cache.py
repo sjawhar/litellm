@@ -4,7 +4,8 @@ Wrapper around router cache. Meant to handle model cooldown logic
 
 import functools
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 
 from typing_extensions import TypedDict
@@ -29,6 +30,38 @@ class CooldownCacheValue(TypedDict):
     status_code: str
     timestamp: float
     cooldown_time: float
+
+
+@dataclass(frozen=True, slots=True)
+class ModelCooldownId:
+    """A wildcard deployment/model pair; cache keys use a namespace separate from deployment IDs."""
+
+    deployment_id: str
+    model: str
+
+    def encoded(self) -> str:
+        # Surrogatepass distinguishes scalar characters from explicit surrogate pairs;
+        # hex keeps every key safe for Redis's strict UTF-8 encoder.
+        return f"{self.deployment_id.encode('utf-8', 'surrogatepass').hex()}:{self.model.encode('utf-8', 'surrogatepass').hex()}"
+
+
+CooldownId = str | ModelCooldownId
+
+
+def cooldown_owner(cooldown_id: CooldownId) -> str:
+    """The deployment a cooldown benches: its own id, or the wildcard deployment a per-model cooldown belongs to."""
+    return cooldown_id.deployment_id if isinstance(cooldown_id, ModelCooldownId) else cooldown_id
+
+
+def soonest_retry(active_cooldowns: Iterable[tuple[CooldownId, CooldownCacheValue]], default: float) -> float:
+    """When any deployment among `active_cooldowns`' owners is routable again. A deployment is routable again only once
+    every cooldown it carries has cleared, so it waits the longest of them, and the group waits for its soonest
+    deployment. `default` when nothing is cooling."""
+    waits: Final = tuple(
+        (cooldown_owner(cooldown_id), value["cooldown_time"]) for cooldown_id, value in active_cooldowns
+    )
+    owners: Final = frozenset(owner for owner, _ in waits)
+    return min((max(wait for owner_of, wait in waits if owner_of == owner) for owner in owners), default=default)
 
 
 # Cap on the corrected in-memory TTL set in `_corrected_active_cooldown`: re-checks the
@@ -76,7 +109,7 @@ class CooldownCache:
         return self._cooldown_store
 
     def _common_add_cooldown_logic(
-        self, model_id: str, original_exception, exception_status, cooldown_time: float
+        self, model_id: CooldownId, original_exception, exception_status, cooldown_time: float
     ) -> tuple[str, CooldownCacheValue]:
         try:
             current_time: Final = time.time()
@@ -97,7 +130,7 @@ class CooldownCache:
 
     def add_deployment_to_cooldown(
         self,
-        model_id: str,
+        model_id: CooldownId,
         original_exception: Exception,
         exception_status: int,
         cooldown_time: float | None,
@@ -132,7 +165,9 @@ class CooldownCache:
 
     @staticmethod
     @functools.lru_cache(maxsize=1024)
-    def get_cooldown_cache_key(model_id: str) -> str:
+    def get_cooldown_cache_key(model_id: CooldownId) -> str:
+        if isinstance(model_id, ModelCooldownId):
+            return "model-cooldown:" + model_id.encoded()
         return "deployment:" + model_id + ":cooldown"
 
     def _corrected_active_cooldown(
@@ -160,8 +195,8 @@ class CooldownCache:
         return cooldown_cache_value
 
     async def async_get_active_cooldowns(
-        self, model_ids: list[str], parent_otel_span: Span | None
-    ) -> list[tuple[str, CooldownCacheValue]]:
+        self, model_ids: Sequence[CooldownId], parent_otel_span: Span | None
+    ) -> list[tuple[CooldownId, CooldownCacheValue]]:
         # Generate the keys for the deployments
         keys: Final = [CooldownCache.get_cooldown_cache_key(model_id) for model_id in model_ids]
 
@@ -172,10 +207,10 @@ class CooldownCache:
         return self.active_cooldowns_from_results(model_ids, results)
 
     def active_cooldowns_from_results(
-        self, model_ids: list[str], results: Sequence[object] | None
-    ) -> list[tuple[str, CooldownCacheValue]]:
+        self, model_ids: Sequence[CooldownId], results: Sequence[object] | None
+    ) -> list[tuple[CooldownId, CooldownCacheValue]]:
         """The cooldowns still active in a `cooldown_store` batch read of `get_cooldown_cache_key(model_id)` per id."""
-        active_cooldowns: Final[list[tuple[str, CooldownCacheValue]]] = []
+        active_cooldowns: Final[list[tuple[CooldownId, CooldownCacheValue]]] = []
 
         if results is None or all(v is None for v in results):
             return active_cooldowns
@@ -191,8 +226,8 @@ class CooldownCache:
         return active_cooldowns
 
     def get_active_cooldowns(
-        self, model_ids: list[str], parent_otel_span: Span | None
-    ) -> list[tuple[str, CooldownCacheValue]]:
+        self, model_ids: Sequence[CooldownId], parent_otel_span: Span | None
+    ) -> list[tuple[CooldownId, CooldownCacheValue]]:
         # Generate the keys for the deployments
         keys: Final = [CooldownCache.get_cooldown_cache_key(model_id) for model_id in model_ids]
         # Retrieve the values for the keys using mget
@@ -210,25 +245,9 @@ class CooldownCache:
 
         return active_cooldowns
 
-    def get_min_cooldown(self, model_ids: list[str], parent_otel_span: Span | None) -> float:
-        """Return min cooldown time required for a group of model id's."""
-
-        # Generate the keys for the deployments
-        keys: Final = [f"deployment:{model_id}:cooldown" for model_id in model_ids]
-
-        # Retrieve the values for the keys using mget
-        with service_target(ROUTER_COOLDOWNS_TARGET):
-            results: Final = self.cooldown_store.batch_get_cache(keys=keys, parent_otel_span=parent_otel_span) or []
-
-        min_cooldown_time: float | None = None
-        # Process the results
-        for model_id, result in zip(model_ids, results):
-            if result and isinstance(result, dict):
-                cooldown_cache_value = CooldownCacheValue(**result)
-                if min_cooldown_time is None or cooldown_cache_value["cooldown_time"] < min_cooldown_time:
-                    min_cooldown_time = cooldown_cache_value["cooldown_time"]
-
-        return min_cooldown_time or self.default_cooldown_time
+    def get_min_cooldown(self, model_ids: Sequence[CooldownId], parent_otel_span: Span | None) -> float:
+        """When any deployment of `model_ids` is routable again: see `soonest_retry`."""
+        return soonest_retry(self.get_active_cooldowns(model_ids, parent_otel_span), self.default_cooldown_time)
 
 
 # Usage example:

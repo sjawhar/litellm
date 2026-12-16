@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final
 
 from litellm.constants import ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY
+from litellm.router_utils.cooldown_cache import CooldownId, ModelCooldownId
 
 if TYPE_CHECKING:
     from litellm.router import Router as _Router
@@ -44,12 +45,16 @@ def get_counted_usage_tokens(litellm_params: Mapping[str, object]) -> int | None
 
 def increment_deployment_successes_for_current_minute(
     litellm_router_instance: LitellmRouter,
-    deployment_id: str,
+    deployment_id: CooldownId,
 ) -> str:
     """
     In-Memory: Increments the number of successes for the current minute for a deployment_id
     """
-    key: Final = f"{deployment_id}:successes"
+    key: Final = (
+        f"model-outcome:{deployment_id.encoded()}:success"
+        if isinstance(deployment_id, ModelCooldownId)
+        else f"{deployment_id}:successes"
+    )
     litellm_router_instance.cache.increment_cache(
         local_only=True,
         key=key,
@@ -61,12 +66,16 @@ def increment_deployment_successes_for_current_minute(
 
 def increment_deployment_failures_for_current_minute(
     litellm_router_instance: LitellmRouter,
-    deployment_id: str,
+    deployment_id: CooldownId,
 ):
     """
     In-Memory: Increments the number of failures for the current minute for a deployment_id
     """
-    key: Final = f"{deployment_id}:fails"
+    key: Final = (
+        f"model-outcome:{deployment_id.encoded()}:failure"
+        if isinstance(deployment_id, ModelCooldownId)
+        else f"{deployment_id}:fails"
+    )
     litellm_router_instance.cache.increment_cache(
         local_only=True,
         key=key,
@@ -77,14 +86,18 @@ def increment_deployment_failures_for_current_minute(
 
 def get_deployment_successes_for_current_minute(
     litellm_router_instance: LitellmRouter,
-    deployment_id: str,
+    deployment_id: CooldownId,
 ) -> int:
     """
     Returns the number of successes for the current minute for a deployment_id
 
     Returns 0 if no value found
     """
-    key: Final = f"{deployment_id}:successes"
+    key: Final = (
+        f"model-outcome:{deployment_id.encoded()}:success"
+        if isinstance(deployment_id, ModelCooldownId)
+        else f"{deployment_id}:successes"
+    )
     return (
         litellm_router_instance.cache.get_cache(
             local_only=True,
@@ -96,14 +109,18 @@ def get_deployment_successes_for_current_minute(
 
 def get_deployment_failures_for_current_minute(
     litellm_router_instance: LitellmRouter,
-    deployment_id: str,
+    deployment_id: CooldownId,
 ) -> int:
     """
     Returns the number of fails for the current minute for a deployment_id
 
     Returns 0 if no value found
     """
-    key: Final = f"{deployment_id}:fails"
+    key: Final = (
+        f"model-outcome:{deployment_id.encoded()}:failure"
+        if isinstance(deployment_id, ModelCooldownId)
+        else f"{deployment_id}:fails"
+    )
     return (
         litellm_router_instance.cache.get_cache(
             local_only=True,

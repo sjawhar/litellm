@@ -23,11 +23,13 @@ async def router_cooldown_event_callback(
     deployment_id: str,
     exception_status: str | int,
     cooldown_time: float | None,
+    deployment_down: bool = True,
 ):
     """
     Callback triggered when a deployment is put into cooldown by litellm
 
-    - Updates deployment state on Prometheus
+    - Updates deployment state on Prometheus, unless the cooldown covers one model of a wildcard deployment
+      (`deployment_down` False), which leaves the deployment serving its other models
     - Increments cooldown metric for deployment on Prometheus
     """
     verbose_logger.debug("In router_cooldown_event_callback - updating prometheus")
@@ -60,12 +62,13 @@ async def router_cooldown_event_callback(
     prometheusLogger: Final[PrometheusLogger | None] = get_prometheus_logger_from_callbacks()
 
     if prometheusLogger is not None:
-        prometheusLogger.set_deployment_complete_outage(
-            litellm_model_name=_model_name,
-            model_id=model_id,
-            api_base=_api_base,
-            api_provider=llm_provider,
-        )
+        if deployment_down:
+            prometheusLogger.set_deployment_complete_outage(
+                litellm_model_name=_model_name,
+                model_id=model_id,
+                api_base=_api_base,
+                api_provider=llm_provider,
+            )
 
         prometheusLogger.increment_deployment_cooled_down(
             litellm_model_name=_model_name,

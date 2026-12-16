@@ -12,7 +12,7 @@ from litellm._internal_context import current_service_target
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
-from litellm.router_utils.cooldown_cache import CooldownCache, CooldownCacheValue
+from litellm.router_utils.cooldown_cache import CooldownCache, CooldownCacheValue, ModelCooldownId
 
 
 class TestCooldownCacheExceptionMasking:
@@ -627,3 +627,18 @@ class TestCooldownStoreCallsDeclareTheirKeyFamily:
         assert cc.get_min_cooldown(["dep-1"], parent_otel_span=None) == 60.0
 
         assert seen == [("mget", "router_cooldowns"), ("mget", "router_cooldowns")]
+
+
+def test_min_cooldown_waits_for_every_cooldown_a_deployment_carries():
+    """A wildcard deployment cooling whole for 60s and for one model for 5s serves that model again only after 60s,
+    while a group waits for its soonest deployment."""
+    cc = CooldownCache(cache=DualCache(in_memory_cache=InMemoryCache()), default_cooldown_time=73.0)
+    model_scoped = ModelCooldownId("wild", "anthropic/claude-a")
+    for cooldown_id, seconds in (("wild", 60.0), (model_scoped, 5.0), ("named", 30.0)):
+        cc.add_deployment_to_cooldown(cooldown_id, Exception("limit"), 429, seconds)
+
+    assert (
+        cc.get_min_cooldown(["wild", model_scoped], parent_otel_span=None),
+        cc.get_min_cooldown(["wild", model_scoped, "named"], parent_otel_span=None),
+        cc.get_min_cooldown(["idle"], parent_otel_span=None),
+    ) == (60.0, 30.0, 73.0)

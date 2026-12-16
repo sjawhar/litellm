@@ -2,17 +2,24 @@ import asyncio
 import importlib
 import random
 import time
-from typing import Final
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime
+from types import MappingProxyType
+from typing import Final, Literal
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 
 import litellm
-from litellm import Router
+from litellm import CustomLLM, Router
 from litellm._internal_context import current_service_target
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
-from litellm.router_utils.cooldown_cache import CooldownCache, CooldownCacheValue
+from litellm.constants import DEFAULT_FAILURE_THRESHOLD_MINIMUM_REQUESTS
+from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.router_utils.cooldown_cache import CooldownCache, CooldownCacheValue, ModelCooldownId
 from litellm.router_utils.cooldown_callbacks import router_cooldown_event_callback
 from litellm.router_utils.cooldown_handlers import (
     _get_deployment_cooldown_policy,
@@ -26,12 +33,17 @@ from litellm.router_utils.cooldown_handlers import (
     async_get_cooldown_deployments,
     cast_exception_status_to_int,
     mark_advisor_orchestration_failure,
+    outcome_counter_id,
+    served_model_of_attempt,
+    set_cooldown_deployments,
     should_cooldown_based_on_allowed_fails_policy,
 )
 from litellm.router_utils.fallback_event_handlers import (
     _trigger_cooldown_for_failed_deployment,
 )
 from litellm.router_utils.router_callbacks.track_deployment_metrics import (
+    get_deployment_failures_for_current_minute,
+    get_deployment_successes_for_current_minute,
     increment_deployment_failures_for_current_minute,
     increment_deployment_successes_for_current_minute,
 )
@@ -39,7 +51,9 @@ from litellm.types.router import (
     AllowedFailsPolicy,
     DeploymentTypedDict,
     LiteLLMParamsTypedDict,
+    RouterRateLimitError,
 )
+from litellm.types.utils import ModelResponse
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
 
@@ -573,6 +587,7 @@ def _vcr_outcome_gate(request, vcr):
     yield
     record_vcr_outcome(request, vcr)
 
+
 @pytest.fixture(scope="function")
 def setup_and_teardown():
     """
@@ -593,8 +608,10 @@ def setup_and_teardown():
     loop.close()
     asyncio.set_event_loop(None)
 
+
 def _make_router(model_list: list, **kwargs) -> Router:
     return Router(model_list=model_list, **kwargs)
+
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 class TestDeploymentLevelAllowedFails:
@@ -667,6 +684,7 @@ class TestDeploymentLevelAllowedFails:
         assert should_cooldown is False, (
             "secondary has no deployment-level policy; with allowed_fails=10 it should not cool down on first failure"
         )
+
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 class TestDeploymentLevelAllowedFailsPolicyByExceptionType:
@@ -742,6 +760,7 @@ class TestDeploymentLevelAllowedFailsPolicyByExceptionType:
         )
         assert should_cooldown is True, "Should cooldown after exceeding InternalServerErrorAllowedFails=5"
 
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 class TestExceptionTypeCountersTrackedIndependently:
     def test_cache_key_suffix_separates_exception_type_counters(self):
@@ -791,6 +810,7 @@ class TestExceptionTypeCountersTrackedIndependently:
 
         assert generic_counter_after == 1, "generic counter should now be 1"
         assert rl_counter_after == 3, "RateLimitError counter must remain unchanged after InternalServerError"
+
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 class TestCooldownCacheTTLCorrection:
@@ -892,6 +912,7 @@ class TestCooldownCacheTTLCorrection:
 
         assert active == [], "Expired entry must not appear in async active cooldowns"
         assert cc.in_memory_cache.get_cache(key) is None
+
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 class TestFallbackDeploymentCooldown:
@@ -1083,6 +1104,7 @@ class TestFallbackDeploymentCooldown:
             call_kwargs = mock_set_cooldown.call_args[1]
             assert call_kwargs["time_to_cooldown"] == 15.0, "model_info.cooldown_time must take priority"
 
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 class TestSingleDeploymentModelGroupProtection:
     def test_generic_allowed_fails_does_not_bypass_single_deployment_protection(self):
@@ -1142,6 +1164,7 @@ class TestSingleDeploymentModelGroupProtection:
         )
         assert should_cooldown is True, "explicit per-exception-type policy must still cool down a solo deployment"
 
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 class TestShouldCooldownBasedOnAllowedFailsPolicyFalsyZero:
     def test_router_level_policy_of_zero_is_not_swallowed_by_allowed_fails(self):
@@ -1170,6 +1193,7 @@ class TestShouldCooldownBasedOnAllowedFailsPolicyFalsyZero:
         )
         assert should_cooldown is True, "RateLimitErrorAllowedFails=0 must cool down after the first failure"
 
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 class TestResolveAllowedFailsFromPolicyFallsThrough:
     def test_none_value_on_first_match_falls_through_to_next_type(self):
@@ -1186,6 +1210,7 @@ class TestResolveAllowedFailsFromPolicyFallsThrough:
         exc = litellm.ContentPolicyViolationError("flagged", "openai", "gpt-4")
         result = _resolve_allowed_fails_from_policy(policy=policy, exception=exc)
         assert result == 3, "must fall through to BadRequestErrorAllowedFails when the more specific field is unset"
+
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 class TestDeploymentCallbackOnFailureCooldownTimePrecedence:
@@ -1260,6 +1285,7 @@ class TestDeploymentCallbackOnFailureCooldownTimePrecedence:
             call_kwargs = mock_set_cooldown.call_args[1]
             assert call_kwargs["time_to_cooldown"] == 20.0, "litellm_params.cooldown_time must still be honored"
 
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 class TestNewAllowedFailsPolicyFields:
     def test_service_unavailable_error_matched_by_policy(self):
@@ -1311,6 +1337,7 @@ class TestNewAllowedFailsPolicyFields:
         assert policy.BadGatewayErrorAllowedFails == 2
         assert policy.NotFoundErrorAllowedFails == 1
 
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 class TestRouterLevelGetAllowedFailsFromPolicy:
     """Router.get_allowed_fails_from_policy must handle all AllowedFailsPolicy fields."""
@@ -1346,6 +1373,7 @@ class TestRouterLevelGetAllowedFailsFromPolicy:
         exc = litellm.RateLimitError("429", "openai", "gpt-4")
         assert router.get_allowed_fails_from_policy(exc) is None
 
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 @pytest.mark.asyncio
 async def test_router_cooldown_event_callback_no_deployment():
@@ -1370,6 +1398,7 @@ async def test_router_cooldown_event_callback_no_deployment():
     # Assert that the router's get_deployment method was called
     mock_router.get_deployment.assert_called_once_with(model_id="test-deployment")
 
+
 @pytest.fixture
 def testing_litellm_router():
     return Router(
@@ -1392,6 +1421,7 @@ def testing_litellm_router():
         ]
     )
 
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 def test_should_run_cooldown_logic(testing_litellm_router):
     testing_litellm_router.disable_cooldowns = True
@@ -1405,6 +1435,7 @@ def test_should_run_cooldown_logic(testing_litellm_router):
     # don't cooldown if it's a provider default deployment
     testing_litellm_router.provider_default_deployment_ids = ["test_deployment"]
     assert _should_run_cooldown_logic(testing_litellm_router, "test_deployment", 500, Exception("Test")) is False
+
 
 @pytest.fixture
 def single_deployment_router():
@@ -1422,6 +1453,7 @@ def single_deployment_router():
         ]
     )
 
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 def test_should_run_cooldown_logic_generic_bad_request_excluded_by_default(
     single_deployment_router,
@@ -1432,6 +1464,7 @@ def test_should_run_cooldown_logic_generic_bad_request_excluded_by_default(
     default: a client error is usually not the deployment's fault."""
     exc = litellm.BadRequestError("bad request", "openai", "gpt-5-mini")
     assert _should_run_cooldown_logic(single_deployment_router, "dep-1", 400, exc) is False
+
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 def test_should_run_cooldown_logic_router_level_policy_does_not_override_bad_request_exclusion(
@@ -1446,6 +1479,7 @@ def test_should_run_cooldown_logic_router_level_policy_does_not_override_bad_req
     single_deployment_router.allowed_fails_policy = AllowedFailsPolicy(BadRequestErrorAllowedFails=5)
     assert _should_run_cooldown_logic(single_deployment_router, "dep-1", 400, exc) is False
 
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 def test_should_run_cooldown_logic_explicit_deployment_level_policy_overrides_content_policy_exclusion(
     single_deployment_router,
@@ -1456,6 +1490,7 @@ def test_should_run_cooldown_logic_explicit_deployment_level_policy_overrides_co
     deployment_dict = single_deployment_router.get_model_info(id="dep-1")
     deployment_dict["model_info"]["allowed_fails_policy"] = {"ContentPolicyViolationErrorAllowedFails": 0}
     assert _should_run_cooldown_logic(single_deployment_router, "dep-1", 400, exc) is True
+
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 class TestHasExplicitAllowedFailsPolicyForException:
@@ -1487,6 +1522,7 @@ class TestHasExplicitAllowedFailsPolicyForException:
         single_deployment_router.allowed_fails_policy = AllowedFailsPolicy(RateLimitErrorAllowedFails=3)
         assert _has_explicit_allowed_fails_policy_for_exception(single_deployment_router, None, exc) is False
 
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 def test_should_cooldown_deployment_rate_limit_error(testing_litellm_router):
     """
@@ -1496,6 +1532,7 @@ def test_should_cooldown_deployment_rate_limit_error(testing_litellm_router):
     _exception = litellm.exceptions.RateLimitError("Rate limit", "openai", "gpt-5-mini")
     assert _should_cooldown_deployment(testing_litellm_router, "test_deployment", 429, _exception) is True
 
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 def test_should_cooldown_deployment_auth_limit_error(testing_litellm_router):
     """
@@ -1504,6 +1541,7 @@ def test_should_cooldown_deployment_auth_limit_error(testing_litellm_router):
     # Test 401 error (auth limit) -> always cooldown a deployment returning 401s
     _exception = litellm.exceptions.AuthenticationError("Unauthorized", "openai", "gpt-5-mini")
     assert _should_cooldown_deployment(testing_litellm_router, "test_deployment", 401, _exception) is True
+
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 @pytest.mark.parametrize("exception_status", (401, 402))
@@ -1516,6 +1554,7 @@ def test_is_cooldown_required_for_account_errors(testing_litellm_router, excepti
         )
         is True
     )
+
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 @pytest.mark.parametrize("allowed_fails", (None, 0))
@@ -1545,6 +1584,7 @@ def test_single_deployment_402_does_not_cooldown(
         is False
     )
 
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 def test_single_deployment_402_respects_router_allowed_fails_policy() -> None:
     assert (
@@ -1569,6 +1609,7 @@ def test_single_deployment_402_respects_router_allowed_fails_policy() -> None:
         )
         is True
     )
+
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 def test_single_deployment_402_respects_deployment_allowed_fails_policy() -> None:
@@ -1597,6 +1638,7 @@ def test_single_deployment_402_respects_deployment_allowed_fails_policy() -> Non
         is True
     )
 
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 def test_multi_deployment_402_cools_down(testing_litellm_router: Router) -> None:
     assert (
@@ -1612,6 +1654,7 @@ def test_multi_deployment_402_cools_down(testing_litellm_router: Router) -> None
         )
         is True
     )
+
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 @pytest.mark.asyncio
@@ -1663,6 +1706,7 @@ async def test_should_cooldown_deployment(testing_litellm_router):
     # expect this to fail since it's now 51% of requests are failing
     assert _should_cooldown_deployment(testing_litellm_router, deployment_id, 500, Exception("Test")) is True
 
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 @pytest.mark.asyncio
 async def test_should_cooldown_deployment_allowed_fails_set_on_router():
@@ -1688,6 +1732,7 @@ async def test_should_cooldown_deployment_allowed_fails_set_on_router():
         assert _should_cooldown_deployment(router, "test_deployment", 500, Exception("Test")) is False
 
     assert _should_cooldown_deployment(router, "test_deployment", 500, Exception("Test")) is True
+
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 def test_increment_deployment_successes_for_current_minute_does_not_write_to_redis(
@@ -1730,11 +1775,13 @@ def test_increment_deployment_successes_for_current_minute_does_not_write_to_red
     )
     assert testing_litellm_router.cache.in_memory_cache.get_cache("test_deployment:successes") is not None
 
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 def test_cast_exception_status_to_int():
     assert cast_exception_status_to_int(200) == 200
     assert cast_exception_status_to_int("404") == 404
     assert cast_exception_status_to_int("invalid") == 500
+
 
 @pytest.fixture
 def router():
@@ -1749,6 +1796,7 @@ def router():
             }
         ]
     )
+
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 @patch("litellm.router_utils.cooldown_handlers.get_deployment_successes_for_current_minute")
@@ -1769,6 +1817,7 @@ def test_should_cooldown_high_traffic_all_fails(mock_failures, mock_successes, r
 
     assert should_cooldown is True, "Should cooldown when all requests fail with sufficient traffic"
 
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 @patch("litellm.router_utils.cooldown_handlers.get_deployment_successes_for_current_minute")
 @patch("litellm.router_utils.cooldown_handlers.get_deployment_failures_for_current_minute")
@@ -1785,6 +1834,7 @@ def test_no_cooldown_low_traffic(mock_failures, mock_successes, router):
     )
 
     assert should_cooldown is False, "Should not cooldown when traffic is below threshold"
+
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 @patch("litellm.router_utils.cooldown_handlers.get_deployment_successes_for_current_minute")
@@ -1805,6 +1855,7 @@ def test_cooldown_rate_limit(mock_failures, mock_successes, router):
 
     assert should_cooldown is False, "Should not cooldown on rate limit error for single deployment models"
 
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 @patch("litellm.router_utils.cooldown_handlers.get_deployment_successes_for_current_minute")
 @patch("litellm.router_utils.cooldown_handlers.get_deployment_failures_for_current_minute")
@@ -1822,6 +1873,7 @@ def test_mixed_success_failure(mock_failures, mock_successes, router):
 
     assert should_cooldown is False, "Should not cooldown when failure rate is below threshold"
 
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 def test_is_cooldown_required_empty_string_exception_status(testing_litellm_router):
     """
@@ -1834,6 +1886,7 @@ def test_is_cooldown_required_empty_string_exception_status(testing_litellm_rout
     )
 
     assert result is False, "Should not require cooldown when exception_status is empty string"
+
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 def test_should_cooldown_deployment_minimum_request_threshold(testing_litellm_router):
@@ -1882,6 +1935,7 @@ def test_should_cooldown_deployment_minimum_request_threshold(testing_litellm_ro
         f"Should cooldown when we have {DEFAULT_FAILURE_THRESHOLD_MINIMUM_REQUESTS} failed requests (100% failure rate)"
     )
 
+
 @pytest.mark.asyncio
 async def test_dynamic_cooldowns():
     """
@@ -1922,6 +1976,7 @@ async def test_dynamic_cooldowns():
 
     assert "cooldown_time" in tmp_mock.call_args[0][0]["litellm_params"]
     assert tmp_mock.call_args[0][0]["litellm_params"]["cooldown_time"] == 0
+
 
 @pytest.mark.asyncio
 async def test_cooldown_time_zero_uses_zero_not_default():
@@ -1966,6 +2021,7 @@ async def test_cooldown_time_zero_uses_zero_not_default():
 
     healthy_deployments, _ = await router._async_get_healthy_deployments(model="gpt-3.5-turbo", parent_otel_span=None)
     assert len(healthy_deployments) == 1
+
 
 def test_should_run_cooldown_logic_early_exit_on_zero_cooldown():
     """
@@ -2021,6 +2077,7 @@ def test_should_run_cooldown_logic_early_exit_on_zero_cooldown():
         time_to_cooldown=60.0,
     )
     assert result is True, "Should run cooldown logic when time_to_cooldown is positive"
+
 
 @pytest.mark.parametrize("num_deployments", [1, 2])
 def test_single_deployment_no_cooldowns(num_deployments: int):
@@ -2087,9 +2144,7 @@ async def test_single_deployment_no_cooldowns_test_prod():
         num_retries=0,
     )
 
-    with patch.object(
-        router.cooldown_cache, "add_deployment_to_cooldown", new=MagicMock()
-    ) as mock_client:
+    with patch.object(router.cooldown_cache, "add_deployment_to_cooldown", new=MagicMock()) as mock_client:
         try:
             await router.acompletion(
                 model="gpt-3.5-turbo",
@@ -2190,10 +2245,9 @@ async def test_high_traffic_cooldowns_all_healthy_deployments():
             raise e
     print("model_stats: ", model_stats)
 
-    cooldown_list = await async_get_cooldown_deployments(
-        litellm_router_instance=router, parent_otel_span=None
-    )
+    cooldown_list = await async_get_cooldown_deployments(litellm_router_instance=router, parent_otel_span=None)
     assert len(cooldown_list) == 0
+
 
 @pytest.mark.asyncio()
 async def test_high_traffic_cooldowns_one_bad_deployment():
@@ -2258,7 +2312,6 @@ async def test_high_traffic_cooldowns_one_bad_deployment():
                 mock_response = "hi"
             elif bad_deployment_id == model_id:
                 if num_failures / total_requests <= 0.6:
-
                     mock_response = "litellm.InternalServerError"
 
             elif num_failures / total_requests <= 0.25:
@@ -2286,10 +2339,9 @@ async def test_high_traffic_cooldowns_one_bad_deployment():
             raise e
     print("model_stats: ", model_stats)
 
-    cooldown_list = await async_get_cooldown_deployments(
-        litellm_router_instance=router, parent_otel_span=None
-    )
+    cooldown_list = await async_get_cooldown_deployments(litellm_router_instance=router, parent_otel_span=None)
     assert len(cooldown_list) == 1
+
 
 @pytest.mark.asyncio()
 async def test_high_traffic_cooldowns_one_rate_limited_deployment():
@@ -2354,7 +2406,6 @@ async def test_high_traffic_cooldowns_one_rate_limited_deployment():
                 mock_response = "hi"
             elif bad_deployment_id == model_id:
                 if num_failures / total_requests <= 0.6:
-
                     mock_response = "litellm.RateLimitError"
 
             elif num_failures / total_requests <= 0.25:
@@ -2385,10 +2436,9 @@ async def test_high_traffic_cooldowns_one_rate_limited_deployment():
             raise e
     print("model_stats: ", model_stats)
 
-    cooldown_list = await async_get_cooldown_deployments(
-        litellm_router_instance=router, parent_otel_span=None
-    )
+    cooldown_list = await async_get_cooldown_deployments(litellm_router_instance=router, parent_otel_span=None)
     assert len(cooldown_list) == 1
+
 
 def test_router_fallbacks_with_cooldowns_and_model_id():
     """
@@ -2424,6 +2474,7 @@ def test_router_fallbacks_with_cooldowns_and_model_id():
         mock_response="hello",
     )
     assert response is not None
+
 
 @pytest.mark.asyncio()
 async def test_router_fallbacks_with_cooldowns_and_dynamic_credentials():
@@ -2463,3 +2514,864 @@ async def test_router_fallbacks_with_cooldowns_and_dynamic_credentials():
     await asyncio.sleep(1)
     cooled_down = await async_get_cooldown_deployments(litellm_router_instance=router, parent_otel_span=None)
     assert len(cooled_down) == 1 and cooled_down[0] in {"123", "456"}
+
+
+def _pair_of_deployments(model: str, **model_info: object) -> list[DeploymentTypedDict]:
+    return [
+        {
+            "model_name": model,
+            "litellm_params": {"model": model, "api_key": "fake", "weight": weight, "use_in_pass_through": True},
+            "model_info": {"id": deployment_id, **model_info},
+        }
+        for deployment_id, weight in (("dep-1", 1), ("dep-2", 0))
+    ]
+
+
+_Offers = tuple[str, str, str, tuple[str, ...], tuple[str, ...]]
+
+
+async def _offers(router: Router, model: str) -> _Offers:
+    """The async, sync and pass-through picks, then the async and sync healthy lists the retry paths read."""
+    async_pick: Final = await router.async_get_available_deployment(model=model, request_kwargs={})
+    sync_pick: Final = router.get_available_deployment(model=model)
+    pass_through_pick: Final = router.get_available_deployment_for_pass_through(model=model)
+    async_healthy, _ = await router._async_get_healthy_deployments(model=model, parent_otel_span=None)  # pyright: ignore[reportPrivateUsage]  # the retry paths' read under test
+    sync_healthy, _ = router._get_healthy_deployments(model=model, parent_otel_span=None)  # pyright: ignore[reportPrivateUsage]  # the retry paths' read under test
+    return (
+        async_pick["model_info"]["id"],
+        sync_pick["model_info"]["id"],
+        pass_through_pick["model_info"]["id"],
+        tuple(sorted(deployment["model_info"]["id"] for deployment in async_healthy)),
+        tuple(sorted(deployment["model_info"]["id"] for deployment in sync_healthy)),
+    )
+
+
+_OFFERS_AFTER_CLAUDE_A_FAILS_ON_DEP_1: Final = (
+    ("dep-1", "dep-1", "dep-1", ("dep-1", "dep-2"), ("dep-1", "dep-2")),
+    ("dep-2", "dep-2", "dep-2", ("dep-2",), ("dep-2",)),
+)
+
+
+async def _offers_for_claude_b_then_claude_a(router: Router) -> tuple[_Offers, _Offers]:
+    """dep-1 wins every pick it is offered (weight 1 against 0), so each pick names whether dep-1 is cooling."""
+    await asyncio.sleep(1)
+    return await _offers(router, "anthropic/claude-b"), await _offers(router, "anthropic/claude-a")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    (
+        litellm.RateLimitError(message="limit", llm_provider="anthropic", model="claude-a"),
+        litellm.NotFoundError(message="no such model", llm_provider="anthropic", model="claude-a"),
+        litellm.AuthenticationError(message="bad key", llm_provider="anthropic", model="claude-a"),
+    ),
+)
+@pytest.mark.parametrize("caller_metadata", ({}, {"litellm_metadata": {"trace_note": "from the caller"}}))
+async def test_a_wildcard_deployment_cools_only_the_model_that_failed(
+    failure: Exception, caller_metadata: dict[str, dict[str, str]]
+):
+    router: Final = Router(model_list=_pair_of_deployments("anthropic/*"), num_retries=0)
+
+    with pytest.raises(type(failure)):
+        await router.acompletion(
+            model="anthropic/claude-a",
+            messages=[{"role": "user", "content": "hi"}],
+            mock_response=failure,
+            **caller_metadata,
+        )
+
+    assert await _offers_for_claude_b_then_claude_a(router) == _OFFERS_AFTER_CLAUDE_A_FAILS_ON_DEP_1
+
+
+async def _call_dep_1(router: Router, model: str, outcome: str | Exception, times: int) -> None:
+    for _ in range(times):
+        try:
+            await router.acompletion(model=model, messages=[{"role": "user", "content": "hi"}], mock_response=outcome)
+        except litellm.InternalServerError:
+            pass
+    await asyncio.sleep(1)
+
+
+def _server_error() -> litellm.InternalServerError:
+    return litellm.InternalServerError(message="overloaded", llm_provider="anthropic", model="claude")
+
+
+@pytest.mark.asyncio
+async def test_a_wildcard_models_failure_rate_counts_its_own_calls_alone():
+    """Five failures of claude-a cool it at dep-1 although claude-b succeeded there twelve times."""
+    router: Final = Router(model_list=_pair_of_deployments("anthropic/*"), num_retries=0)
+
+    await _call_dep_1(router, "anthropic/claude-b", "served", times=12)
+    await _call_dep_1(router, "anthropic/claude-a", _server_error(), times=DEFAULT_FAILURE_THRESHOLD_MINIMUM_REQUESTS)
+
+    assert await _offers_for_claude_b_then_claude_a(router) == _OFFERS_AFTER_CLAUDE_A_FAILS_ON_DEP_1
+
+
+@pytest.mark.asyncio
+async def test_a_wildcard_model_is_not_cooled_by_the_failures_of_another_model():
+    """claude-b's one failure at dep-1 cools nothing although claude-a failed there five times before it."""
+    router: Final = Router(model_list=_pair_of_deployments("anthropic/*"), num_retries=0)
+
+    await _call_dep_1(router, "anthropic/claude-a", _server_error(), times=DEFAULT_FAILURE_THRESHOLD_MINIMUM_REQUESTS)
+    await _call_dep_1(router, "anthropic/claude-b", _server_error(), times=1)
+
+    assert await _offers_for_claude_b_then_claude_a(router) == _OFFERS_AFTER_CLAUDE_A_FAILS_ON_DEP_1
+
+
+_OFFERS_WITH_NOTHING_COOLING: Final = (("dep-1", "dep-1", "dep-1", ("dep-1", "dep-2"), ("dep-1", "dep-2")),) * 2
+
+
+@pytest.mark.asyncio
+async def test_a_wildcard_models_failure_rate_counts_its_own_successes():
+    """Five failures of claude-a after twelve of its successes stay under the failure rate that cools it."""
+    router: Final = Router(model_list=_pair_of_deployments("anthropic/*"), num_retries=0)
+
+    await _call_dep_1(router, "anthropic/claude-a", "served", times=12)
+    await _call_dep_1(router, "anthropic/claude-a", _server_error(), times=DEFAULT_FAILURE_THRESHOLD_MINIMUM_REQUESTS)
+
+    assert await _offers_for_claude_b_then_claude_a(router) == _OFFERS_WITH_NOTHING_COOLING
+
+
+@pytest.mark.asyncio
+async def test_a_wildcard_deployments_allowed_fails_are_counted_per_model():
+    """One 429 each for claude-a and claude-b stays within a deployment policy that allows one 429."""
+    router: Final = Router(
+        model_list=_pair_of_deployments("anthropic/*", allowed_fails_policy={"RateLimitErrorAllowedFails": 1}),
+        num_retries=0,
+    )
+    for model in ("anthropic/claude-a", "anthropic/claude-b"):
+        with pytest.raises(litellm.RateLimitError):
+            await router.acompletion(
+                model=model, messages=[{"role": "user", "content": "hi"}], mock_response="litellm.RateLimitError"
+            )
+
+    assert await _offers_for_claude_b_then_claude_a(router) == _OFFERS_WITH_NOTHING_COOLING
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("colliding", (False, True))
+async def test_wildcard_cooldown_does_not_cool_an_unrelated_named_deployment(colliding: bool):
+    model = "anthropic/claude-a"
+    primary = f"w:model:{model}" if colliding else "unrelated-primary"
+    rows = [
+        {
+            "model_name": "anthropic/*",
+            "litellm_params": {"model": "anthropic/*", "api_key": "fake", "weight": weight},
+            "model_info": {"id": deployment_id},
+        }
+        for deployment_id, weight in (("w", 1), ("w2", 0))
+    ] + [
+        {
+            "model_name": "unrelated",
+            "litellm_params": {"model": "anthropic/claude-b", "api_key": "fake", "weight": weight},
+            "model_info": {"id": deployment_id},
+        }
+        for deployment_id, weight in ((primary, 1), ("backup", 0))
+    ]
+    router = Router(
+        model_list=rows, num_retries=0, allowed_fails_policy=AllowedFailsPolicy(RateLimitErrorAllowedFails=0)
+    )
+    try:
+        assert (await router.async_get_available_deployment(model="unrelated", request_kwargs={}))["model_info"][
+            "id"
+        ] == primary
+        scoped_id = outcome_counter_id(router, "w", model)
+        increment_deployment_failures_for_current_minute(router, scoped_id)
+        increment_deployment_successes_for_current_minute(router, scoped_id)
+        assert get_deployment_failures_for_current_minute(router, primary) == 0
+        assert get_deployment_successes_for_current_minute(router, primary) == 0
+        error = litellm.RateLimitError(message="limit", llm_provider="anthropic", model=model)
+        assert not should_cooldown_based_on_allowed_fails_policy(router, scoped_id, error, allowed_fails_override=1)
+        assert not should_cooldown_based_on_allowed_fails_policy(router, primary, error, allowed_fails_override=1)
+        assert set_cooldown_deployments(
+            router,
+            litellm.RateLimitError(message="limit", llm_provider="anthropic", model=model),
+            429,
+            deployment="w",
+            time_to_cooldown=120,
+            deployment_model=model,
+        )
+        assert (await router.async_get_available_deployment(model=model, request_kwargs={}))["model_info"]["id"] == "w2"
+        assert (await router.async_get_available_deployment(model="anthropic/claude-c", request_kwargs={}))[
+            "model_info"
+        ]["id"] == "w"
+        assert (await router.async_get_available_deployment(model="unrelated", request_kwargs={}))["model_info"][
+            "id"
+        ] == primary
+    finally:
+        await asyncio.sleep(0)
+        router.reset()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("team_only", (False, True))
+async def test_all_cooled_wildcard_reports_the_resolved_candidates(team_only: bool):
+    model = "anthropic/claude-a"
+    rows = [
+        {
+            "model_name": f"private-{deployment_id}" if team_only else "anthropic/*",
+            "litellm_params": {"model": "anthropic/*", "api_key": "fake", "weight": weight},
+            "model_info": {
+                "id": deployment_id,
+                **({"team_id": "team", "team_public_model_name": "anthropic/*"} if team_only else {}),
+            },
+        }
+        for deployment_id, weight in (("w", 1), ("w2", 0))
+    ]
+    router = Router(
+        model_list=rows,
+        num_retries=0,
+        cooldown_time=5,
+        allowed_fails_policy=AllowedFailsPolicy(RateLimitErrorAllowedFails=0),
+    )
+    request = {"metadata": {"user_api_key_team_id": "team"}} if team_only else {}
+    try:
+        assert (await router.async_get_available_deployment(model=model, request_kwargs=request))["model_info"][
+            "id"
+        ] == "w"
+        for deployment_id in ("w", "w2"):
+            assert set_cooldown_deployments(
+                router,
+                litellm.RateLimitError(message="limit", llm_provider="anthropic", model=model),
+                429,
+                deployment=deployment_id,
+                time_to_cooldown=120,
+                deployment_model=model,
+            )
+            if deployment_id == "w":
+                assert (await router.async_get_available_deployment(model=model, request_kwargs=request))["model_info"][
+                    "id"
+                ] == "w2"
+        with pytest.raises(RouterRateLimitError) as refusal:
+            await router.async_get_available_deployment(model=model, request_kwargs=request)
+        assert (
+            refusal.value.cooldown_time,
+            sorted(refusal.value.cooldown_list),
+            refusal.value.all_deployments_in_cooldown,
+        ) == (120.0, ["w", "w2"], True)
+    finally:
+        await asyncio.sleep(0)
+        router.reset()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("configured_model", ("anthropic/*", "anthropic/claude-a"))
+async def test_every_deployment_cooling_for_a_model_reports_the_providers_retry_after(configured_model: str):
+    router: Final = Router(model_list=_pair_of_deployments(configured_model), num_retries=0, cooldown_time=5)
+    for _ in ("dep-1", "dep-2"):
+        with pytest.raises(litellm.RateLimitError):
+            await router.acompletion(
+                model="anthropic/claude-a",
+                messages=[{"role": "user", "content": "hi"}],
+                mock_response=litellm.RateLimitError(
+                    message="limit",
+                    llm_provider="anthropic",
+                    model="claude-a",
+                    response=httpx.Response(429, headers={"retry-after": "120"}),
+                ),
+            )
+        await asyncio.sleep(1)
+
+    with pytest.raises(RouterRateLimitError) as sync_refusal:
+        router.get_available_deployment(model="anthropic/claude-a")
+    with pytest.raises(RouterRateLimitError) as async_refusal:
+        await router.async_get_available_deployment(model="anthropic/claude-a", request_kwargs={})
+
+    assert [
+        (refusal.value.cooldown_time, sorted(refusal.value.cooldown_list), refusal.value.all_deployments_in_cooldown)
+        for refusal in (sync_refusal, async_refusal)
+    ] == [(120.0, ["dep-1", "dep-2"], True)] * 2
+
+
+@pytest.mark.asyncio
+async def test_a_wildcard_fallback_attempts_cooldown_covers_its_failed_model_alone():
+    router: Final = Router(model_list=_pair_of_deployments("anthropic/*"), num_retries=0)
+    failure: Final = litellm.RateLimitError(message="limit", llm_provider="anthropic", model="claude-a")
+    failure.failed_deployment_id = "dep-1"
+    failure.failed_deployment_model = "anthropic/claude-a"
+
+    _trigger_cooldown_for_failed_deployment(litellm_router=router, kwargs={}, exception=failure)
+
+    assert await _offers_for_claude_b_then_claude_a(router) == _OFFERS_AFTER_CLAUDE_A_FAILS_ON_DEP_1
+
+
+@pytest.mark.asyncio
+async def test_a_named_deployment_still_cools_for_its_whole_group():
+    router: Final = Router(model_list=_pair_of_deployments("anthropic/claude-a"), num_retries=0)
+
+    with pytest.raises(litellm.RateLimitError):
+        await router.acompletion(
+            model="anthropic/claude-a",
+            messages=[{"role": "user", "content": "hi"}],
+            mock_response="litellm.RateLimitError",
+        )
+    await asyncio.sleep(1)
+
+    pick: Final = await router.async_get_available_deployment(model="anthropic/claude-a", request_kwargs={})
+    assert (pick["model_info"]["id"], await async_get_cooldown_deployments(router, None)) == ("dep-2", ["dep-1"])
+
+
+def _router_falling_back_to_claude_a() -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "primary",
+                "litellm_params": {"model": "openai/gpt-x", "api_key": "fake"},
+                "model_info": {"id": "prim-1"},
+            },
+            *_pair_of_deployments("anthropic/*"),
+        ],
+        num_retries=0,
+        fallbacks=[{"primary": ["anthropic/claude-a"]}],
+    )
+
+
+async def _fall_back_to_claude_a(router: Router, mock_response: str) -> None:
+    """Both attempts share one Logging object, as the proxy's do, so the fallback attempt logs no failure."""
+    messages: Final = [{"role": "user", "content": "hi"}]
+    await router.acompletion(
+        model="primary",
+        messages=messages,
+        mock_response=mock_response,
+        litellm_logging_obj=Logging(
+            model="primary",
+            messages=messages,
+            stream=False,
+            call_type="acompletion",
+            start_time=datetime.now(),
+            litellm_call_id="call-1",
+            function_id="call-1",
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_failed_wildcard_fallback_attempt_cools_its_model_alone():
+    router: Final = _router_falling_back_to_claude_a()
+
+    with pytest.raises(litellm.RateLimitError):
+        await _fall_back_to_claude_a(router, "litellm.RateLimitError")
+
+    assert await _offers_for_claude_b_then_claude_a(router) == _OFFERS_AFTER_CLAUDE_A_FAILS_ON_DEP_1
+
+
+@pytest.mark.asyncio
+async def test_a_failed_wildcard_fallback_attempt_counts_toward_its_models_failure_rate():
+    """Four failures of claude-a at dep-1 and a fifth on a fallback attempt reach the failure rate that cools it."""
+    router: Final = _router_falling_back_to_claude_a()
+
+    await _call_dep_1(
+        router, "anthropic/claude-a", _server_error(), times=DEFAULT_FAILURE_THRESHOLD_MINIMUM_REQUESTS - 1
+    )
+    with pytest.raises(litellm.InternalServerError):
+        await _fall_back_to_claude_a(router, "litellm.InternalServerError")
+
+    assert await _offers_for_claude_b_then_claude_a(router) == _OFFERS_AFTER_CLAUDE_A_FAILS_ON_DEP_1
+
+
+@pytest.mark.asyncio
+async def test_a_wildcard_deployments_router_wide_allowed_fails_are_counted_per_model():
+    router: Final = Router(
+        model_list=_pair_of_deployments("anthropic/*"),
+        num_retries=0,
+        allowed_fails_policy=AllowedFailsPolicy(RateLimitErrorAllowedFails=1),
+    )
+    for model in ("anthropic/claude-a", "anthropic/claude-b"):
+        with pytest.raises(litellm.RateLimitError):
+            await router.acompletion(
+                model=model, messages=[{"role": "user", "content": "hi"}], mock_response="litellm.RateLimitError"
+            )
+
+    assert await _offers_for_claude_b_then_claude_a(router) == _OFFERS_WITH_NOTHING_COOLING
+
+
+async def _call_dep_1_with_completion(router: Router, model: str, outcome: str | Exception, times: int) -> None:
+    for _ in range(times):
+        try:
+            router.completion(model=model, messages=[{"role": "user", "content": "hi"}], mock_response=outcome)
+        except litellm.InternalServerError:
+            pass
+    await asyncio.sleep(1)
+
+
+@pytest.mark.asyncio
+async def test_a_wildcard_models_failure_rate_counts_its_own_sync_successes():
+    """Twelve successes of claude-a keep its five failures under the failure rate that cools it."""
+    router: Final = Router(model_list=_pair_of_deployments("anthropic/*"), num_retries=0)
+
+    await _call_dep_1_with_completion(router, "anthropic/claude-a", "served", times=12)
+    await _call_dep_1_with_completion(
+        router, "anthropic/claude-a", _server_error(), times=DEFAULT_FAILURE_THRESHOLD_MINIMUM_REQUESTS
+    )
+
+    assert await _offers_for_claude_b_then_claude_a(router) == _OFFERS_WITH_NOTHING_COOLING
+
+
+@pytest.mark.asyncio
+async def test_a_callers_metadata_cannot_name_the_model_a_wildcard_deployment_cools():
+    """An /v1/messages call takes the router's stamp from `litellm_metadata`, leaving `metadata` the caller's."""
+    router: Final = Router(model_list=_pair_of_deployments("anthropic/*"), num_retries=0)
+
+    with pytest.raises(litellm.RateLimitError):
+        await router.aanthropic_messages(
+            model="anthropic/claude-a",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=16,
+            mock_response="litellm.RateLimitError",
+            metadata={"deployment": "anthropic/claude-victim"},
+        )
+
+    assert await _offers_for_claude_b_then_claude_a(router) == _OFFERS_AFTER_CLAUDE_A_FAILS_ON_DEP_1
+
+
+def test_model_cooldown_id_encoding_is_injective():
+    """An astral character and its surrogate-pair spelling are distinct models and must not share a key."""
+    astral = ModelCooldownId("w", "\U00010000")
+    surrogate_pair = ModelCooldownId("w", "\ud800\udc00")
+    assert astral != surrogate_pair
+    assert astral.encoded() != surrogate_pair.encoded()
+    # A colon in either field cannot shift the boundary between id and model.
+    assert ModelCooldownId("a:b", "c").encoded() != ModelCooldownId("a", "b:c").encoded()
+
+
+def test_served_model_of_attempt_reads_only_the_router_stamp():
+    """The served model is the router's attempt stamp, independent of any caller metadata bucket."""
+    stamp = {
+        "id": "dep-1",
+        "_router_cooldown_model": "anthropic/claude-a",
+        "_router_cooldown_channel": "litellm_metadata",
+    }
+    assert served_model_of_attempt(stamp) == "anthropic/claude-a"
+    assert served_model_of_attempt({"id": "dep-1"}) is None
+    assert served_model_of_attempt(None) is None
+
+
+@pytest.mark.asyncio
+async def test_a_native_messages_success_counts_for_its_wildcard_model():
+    """A /v1/messages success stamps `litellm_metadata`; its success must still reach the per-model counter."""
+    router: Final = Router(model_list=_pair_of_deployments("anthropic/*"), num_retries=0)
+    await router.deployment_callback_on_success(
+        {
+            "call_type": "anthropic_messages",
+            "standard_logging_object": {"total_tokens": 0},
+            "litellm_params": {
+                "model_info": {
+                    "id": "dep-1",
+                    "_router_cooldown_model": "anthropic/claude-a",
+                    "_router_cooldown_channel": "litellm_metadata",
+                },
+                "litellm_metadata": {
+                    "model_group": "anthropic/*",
+                    "deployment": "anthropic/claude-a",
+                    "model_info": {"id": "dep-1"},
+                },
+            },
+        },
+        None,
+        0,
+        0,
+    )
+    assert get_deployment_successes_for_current_minute(router, ModelCooldownId("dep-1", "anthropic/claude-a")) == 1
+
+
+@pytest.mark.asyncio
+async def test_native_messages_successes_keep_wildcard_failure_rate_below_threshold():
+    router = Router(model_list=_pair_of_deployments("anthropic/*"), num_retries=0)
+    for _ in range(12):
+        await router.aanthropic_messages(
+            model="anthropic/claude-a",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=16,
+            mock_response="served",
+            metadata={"user_id": "user-1"},
+        )
+    await asyncio.sleep(1)
+    assert get_deployment_successes_for_current_minute(router, ModelCooldownId("dep-1", "anthropic/claude-a")) == 12
+    for _ in range(DEFAULT_FAILURE_THRESHOLD_MINIMUM_REQUESTS):
+        with pytest.raises(litellm.InternalServerError):
+            await router.aanthropic_messages(
+                model="anthropic/claude-a",
+                messages=[{"role": "user", "content": "hi"}],
+                max_tokens=16,
+                mock_response="litellm.InternalServerError",
+                metadata={"user_id": "user-1"},
+            )
+    assert await _offers_for_claude_b_then_claude_a(router) == _OFFERS_WITH_NOTHING_COOLING
+
+
+def _pass_through_rows() -> list[DeploymentTypedDict]:
+    eligible: Final = [
+        {
+            "model_name": "anthropic/*",
+            "litellm_params": {
+                "model": "anthropic/*",
+                "api_key": "fake",
+                "weight": weight,
+                "use_in_pass_through": True,
+            },
+            "model_info": {"id": deployment_id},
+        }
+        for deployment_id, weight in (("pt-1", 1), ("pt-2", 0))
+    ]
+    ineligible: Final = {
+        "model_name": "anthropic/*",
+        "litellm_params": {"model": "anthropic/*", "api_key": "fake", "weight": 0},
+        "model_info": {"id": "no-pt"},
+    }
+    unrelated: Final = {
+        "model_name": "unrelated",
+        "litellm_params": {"model": "anthropic/claude-b", "api_key": "fake"},
+        "model_info": {"id": "unrelated"},
+    }
+    return [*eligible, ineligible, unrelated]
+
+
+@pytest.mark.asyncio
+async def test_pass_through_all_eligible_cooled_refuses_the_same_way_on_both_paths():
+    """When every pass-through-eligible copy cools, sync and async both report the rate-limit refusal."""
+    router: Final = Router(
+        model_list=_pass_through_rows(),
+        num_retries=0,
+        cooldown_time=5,
+        allowed_fails_policy=AllowedFailsPolicy(RateLimitErrorAllowedFails=0),
+    )
+    for deployment_id in ("pt-1", "pt-2"):
+        assert set_cooldown_deployments(
+            router,
+            litellm.RateLimitError(message="limit", llm_provider="anthropic", model="anthropic/claude-a"),
+            429,
+            deployment=deployment_id,
+            time_to_cooldown=120,
+            deployment_model="anthropic/claude-a",
+        )
+    router.cooldown_cache.add_deployment_to_cooldown("unrelated", Exception("limit"), 429, 120)
+    with pytest.raises(RouterRateLimitError):
+        router.get_available_deployment_for_pass_through(model="anthropic/claude-a", request_kwargs={})
+    with pytest.raises(RouterRateLimitError) as refusal:
+        await router.async_get_available_deployment_for_pass_through(model="anthropic/claude-a", request_kwargs={})
+    assert sorted(refusal.value.cooldown_list) == ["pt-1", "pt-2"]
+
+
+_PARITY_PROVIDER: Final = "parity-stub"
+
+
+class _ParityUpstream(CustomLLM):
+    """The upstream every parity deployment calls; counts the calls the requests made."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls = 0
+
+    def completion(self, *args: object, **kwargs: object) -> ModelResponse:  # kwargs-ok: CustomLLM's call contract
+        self.calls += 1
+        return ModelResponse()
+
+    async def acompletion(self, *args: object, **kwargs: object) -> ModelResponse:  # kwargs-ok: as completion
+        return self.completion(*args, **kwargs)
+
+
+class _SelectorDeclinesRouter(Router):
+    """A router whose strategy declines every healthy candidate, as an rpm- or budget-capped strategy can."""
+
+    def _select_deployment_sync(self, **kwargs: object) -> None:  # kwargs-ok: ignores the selector's arguments
+        return None
+
+    async def _select_deployment_async(self, **kwargs: object) -> None:  # kwargs-ok: ignores the selector's arguments
+        return None
+
+
+def _parity_row(
+    group: str,
+    deployment_id: str,
+    *,
+    model: str = "gpt-4o",
+    pass_through: bool = False,
+    paused: bool = False,
+    tags: tuple[str, ...] = (),
+    team_id: str | None = None,
+    team_public_model_name: str | None = None,
+) -> Mapping[str, object]:
+    return {
+        "model_name": group,
+        "litellm_params": {
+            "model": f"{_PARITY_PROVIDER}/{model}",
+            "use_in_pass_through": pass_through,
+            **({"tags": list(tags)} if tags else {}),
+        },
+        "model_info": {
+            "id": deployment_id,
+            "blocked": paused,
+            **({"team_id": team_id, "team_public_model_name": team_public_model_name} if team_id else {}),
+        },
+    }
+
+
+_ParityOutcome = tuple[str, tuple[str, ...], bool | None, float | None, int]
+_SERVED_ONCE: Final[_ParityOutcome] = ("served", (), None, None, 1)
+_NO_PASS_THROUGH_COPY: Final[_ParityOutcome] = ("BadRequestError", (), None, None, 0)
+_WILDCARD_MODEL: Final = f"{_PARITY_PROVIDER}/claude-a"
+_MIXED_GROUP: Final = (_parity_row("group", "pt", pass_through=True), _parity_row("group", "plain"))
+_SELECTION_MEMBER_LANDED: Final = (
+    "sync and async now agree on a pinned divergence row: sync selection applies the request's tag or web-search "
+    "filter now, so drop sync_expected and make this row a sync == async parity row"
+)
+
+
+def _refused(cooled: tuple[str, ...], all_cooled: bool, retry_after: float) -> _ParityOutcome:
+    return ("RouterRateLimitError", cooled, all_cooled, retry_after, 0)
+
+
+@dataclass(frozen=True, slots=True)
+class _ParityCase:
+    rows: tuple[Mapping[str, object], ...]
+    cooled: tuple[tuple[str | ModelCooldownId, float], ...]
+    expected: _ParityOutcome
+    # Set only on a row where sync selection skips a filter async selection applies: the row asserts the two paths
+    # differ, so it fails once sync selection applies the filter and must then become a parity row.
+    sync_expected: _ParityOutcome | None = None
+    model: str = "group"
+    pass_through: bool = False
+    metadata: Mapping[str, object] = MappingProxyType({})
+    routing_group_members: tuple[str, ...] = ()
+    routing_strategy: Literal["simple-shuffle", "least-busy"] = "simple-shuffle"
+    enable_tag_filtering: bool = False
+    selector_declines: bool = False
+
+
+_PARITY_CASES: Final = (
+    pytest.param(
+        _ParityCase(_MIXED_GROUP, (("pt", 41), ("plain", 11)), _refused(("pt",), True, 41), pass_through=True),
+        id="pass-through copy cooled 41s beside an ordinary copy cooled 11s",
+    ),
+    pytest.param(
+        _ParityCase(
+            (_parity_row("member-pt", "pt", pass_through=True), _parity_row("member-plain", "plain")),
+            (("pt", 41), ("plain", 11)),
+            _refused(("pt",), True, 41),
+            model="the-group",
+            pass_through=True,
+            routing_group_members=("member-pt", "member-plain"),
+        ),
+        id="pass-through copy and ordinary copy of a routing group cooled",
+    ),
+    pytest.param(
+        _ParityCase(
+            (*_MIXED_GROUP, _parity_row("other", "unrelated")),
+            (("pt", 41), ("plain", 42), ("unrelated", 11)),
+            _refused(("plain", "pt"), True, 41),
+        ),
+        id="named group cooled beside an unrelated cooled copy",
+    ),
+    pytest.param(
+        _ParityCase(
+            (
+                _parity_row("private-one", "team-1", team_id="T", team_public_model_name="group"),
+                _parity_row("private-two", "team-2", team_id="T", team_public_model_name="group"),
+            ),
+            (("team-1", 41),),
+            _refused(("team-1",), False, 41),
+            metadata=MappingProxyType({"user_api_key_team_id": "T"}),
+            routing_strategy="least-busy",
+            selector_declines=True,
+        ),
+        id="team public name whose strategy declines a cooled and a healthy copy",
+    ),
+    pytest.param(
+        _ParityCase(
+            (
+                _parity_row("group", "global"),
+                _parity_row("private", "team", team_id="T", team_public_model_name="group"),
+            ),
+            (("team", 41),),
+            _refused(("team",), True, 41),
+            metadata=MappingProxyType({"user_api_key_team_id": "T"}),
+        ),
+        id="team public name shadowing a healthy global group",
+    ),
+    pytest.param(
+        _ParityCase(
+            (_parity_row(f"{_PARITY_PROVIDER}/*", "wild", model="*"), _parity_row("other", "unrelated")),
+            (("wild", 60), ("unrelated", 11)),
+            _refused(("wild",), True, 60),
+            model=_WILDCARD_MODEL,
+        ),
+        id="wildcard copy cooled beside an unrelated cooled copy",
+    ),
+    pytest.param(
+        _ParityCase(
+            (
+                _parity_row(
+                    "private-team-wild",
+                    "wild",
+                    model="*",
+                    team_id="T",
+                    team_public_model_name=f"{_PARITY_PROVIDER}/*",
+                ),
+            ),
+            (("wild", 60), (ModelCooldownId("wild", _WILDCARD_MODEL), 5)),
+            _refused(("wild",), True, 60),
+            model=_WILDCARD_MODEL,
+            metadata=MappingProxyType({"user_api_key_team_id": "T"}),
+        ),
+        id="team wildcard copy cooling 60s whole and 5s for the requested model",
+    ),
+    pytest.param(
+        _ParityCase(
+            (
+                _parity_row("group", "pt", pass_through=True, tags=("b",)),
+                _parity_row("group", "plain", tags=("a",)),
+            ),
+            (("pt", 41),),
+            _NO_PASS_THROUGH_COPY,
+            # Sync selection does not apply tag filtering, so its candidates keep the tag-b copy.
+            sync_expected=_refused(("pt",), True, 41),
+            pass_through=True,
+            metadata=MappingProxyType({"tags": ["a"]}),
+            enable_tag_filtering=True,
+        ),
+        id="divergent until sync selection applies tags: cooled pass-through copy the request's tags exclude",
+    ),
+    pytest.param(
+        _ParityCase(
+            (_parity_row("group", "pt", pass_through=True), _parity_row("group", "plain", paused=True)),
+            (("pt", 41),),
+            _refused(("pt",), True, 41),
+            pass_through=True,
+        ),
+        id="pass-through copy cooled beside a paused ordinary copy",
+    ),
+    pytest.param(
+        _ParityCase((_parity_row("group", "plain"),), (("plain", 11),), _NO_PASS_THROUGH_COPY, pass_through=True),
+        id="no pass-through copy and the ordinary copy cooled",
+    ),
+    pytest.param(
+        _ParityCase(_MIXED_GROUP, (("pt", 41),), _refused(("pt",), True, 41), pass_through=True),
+        id="pass-through copy cooled beside a healthy ordinary copy",
+    ),
+    pytest.param(
+        _ParityCase(
+            (
+                _parity_row(f"{_PARITY_PROVIDER}/*", "pt-1", model="*", pass_through=True),
+                _parity_row(f"{_PARITY_PROVIDER}/*", "pt-2", model="*", pass_through=True),
+                _parity_row(f"{_PARITY_PROVIDER}/*", "no-pt", model="*"),
+                _parity_row("unrelated", "unrelated"),
+            ),
+            (
+                (ModelCooldownId("pt-1", _WILDCARD_MODEL), 120),
+                (ModelCooldownId("pt-2", _WILDCARD_MODEL), 120),
+                ("unrelated", 120),
+            ),
+            _refused(("pt-1", "pt-2"), True, 120),
+            model=_WILDCARD_MODEL,
+            pass_through=True,
+        ),
+        id="every pass-through wildcard copy cooling for the model",
+    ),
+    pytest.param(
+        _ParityCase(
+            (
+                _parity_row(f"{_PARITY_PROVIDER}/*", "w-0", model="*", paused=True),
+                _parity_row(f"{_PARITY_PROVIDER}/*", "w-1", model="*"),
+            ),
+            ((ModelCooldownId("w-1", _WILDCARD_MODEL), 60),),
+            _refused(("w-1",), False, 60),
+            model=_WILDCARD_MODEL,
+        ),
+        id="wildcard copy cooling for the model beside a paused copy",
+    ),
+    pytest.param(
+        _ParityCase(
+            (
+                _parity_row(f"{_PARITY_PROVIDER}/*", "w", model="*"),
+                _parity_row(f"{_PARITY_PROVIDER}/*", "w2", model="*"),
+            ),
+            ((ModelCooldownId("w", _WILDCARD_MODEL), 120), (ModelCooldownId("w2", _WILDCARD_MODEL), 120)),
+            _refused(("w", "w2"), True, 120),
+            model=_WILDCARD_MODEL,
+        ),
+        id="every wildcard copy cooling for the model",
+    ),
+    pytest.param(
+        _ParityCase(_MIXED_GROUP, (("pt", 41),), _SERVED_ONCE),
+        id="control: the healthy copy serves",
+    ),
+)
+
+
+@pytest.fixture
+def parity_upstream(monkeypatch: pytest.MonkeyPatch) -> _ParityUpstream:
+    upstream: Final = _ParityUpstream()
+    monkeypatch.setattr(litellm, "custom_provider_map", [{"provider": _PARITY_PROVIDER, "custom_handler": upstream}])
+    monkeypatch.setattr(litellm, "provider_list", list(litellm.provider_list))
+    monkeypatch.setattr(litellm, "_custom_providers", list(litellm._custom_providers))
+    return upstream
+
+
+async def _parity_request(router: Router, case: _ParityCase, use_async: bool) -> None:
+    metadata: Final = dict(case.metadata)
+    if case.pass_through and use_async:
+        await router.async_get_available_deployment_for_pass_through(
+            model=case.model, request_kwargs={"metadata": metadata}
+        )
+    elif case.pass_through:
+        router.get_available_deployment_for_pass_through(model=case.model, request_kwargs={"metadata": metadata})
+    elif use_async:
+        await router.acompletion(model=case.model, messages=[{"role": "user", "content": "hi"}], metadata=metadata)
+    else:
+        router.completion(model=case.model, messages=[{"role": "user", "content": "hi"}], metadata=metadata)
+
+
+async def _parity_outcome(case: _ParityCase, use_async: bool, upstream: _ParityUpstream) -> _ParityOutcome:
+    router: Final = (_SelectorDeclinesRouter if case.selector_declines else Router)(
+        model_list=[dict(row) for row in case.rows],
+        cooldown_time=73,
+        num_retries=0,
+        routing_strategy=case.routing_strategy,
+        enable_tag_filtering=case.enable_tag_filtering,
+        routing_groups=[
+            {"group_name": case.model, "models": list(case.routing_group_members), "routing_strategy": "simple-shuffle"}
+        ]
+        if case.routing_group_members
+        else None,
+    )
+    for cooldown_id, seconds in case.cooled:
+        router.cooldown_cache.add_deployment_to_cooldown(
+            model_id=cooldown_id,
+            original_exception=litellm.RateLimitError(message="limit", llm_provider="openai", model="gpt-4o"),
+            exception_status=429,
+            cooldown_time=seconds,
+        )
+    calls_before: Final = upstream.calls
+    try:
+        await _parity_request(router, case, use_async)
+    except RouterRateLimitError as refusal:
+        return (
+            type(refusal).__name__,
+            tuple(sorted(refusal.cooldown_list)),
+            refusal.all_deployments_in_cooldown,
+            refusal.cooldown_time,
+            upstream.calls - calls_before,
+        )
+    except litellm.BadRequestError as refusal:
+        return (type(refusal).__name__, (), None, None, upstream.calls - calls_before)
+    finally:
+        await asyncio.sleep(0)
+        router.reset()
+    return ("served", (), None, None, upstream.calls - calls_before)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", _PARITY_CASES)
+async def test_sync_and_async_paths_give_one_answer_when_no_deployment_can_serve(
+    case: _ParityCase, parity_upstream: _ParityUpstream
+):
+    """The sync and async routing paths answer a request no deployment can serve from the same candidates and
+    cooldowns with the same refusal: the cooling copies, whether every copy is cooling, the retry delay, the upstream
+    calls made and the error class."""
+    outcomes: Final = (
+        await _parity_outcome(case, use_async=False, upstream=parity_upstream),
+        await _parity_outcome(case, use_async=True, upstream=parity_upstream),
+    )
+    assert case.sync_expected is None or outcomes[0] != outcomes[1], _SELECTION_MEMBER_LANDED
+    assert outcomes == (case.sync_expected or case.expected, case.expected)
