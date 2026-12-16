@@ -151,7 +151,7 @@ from litellm.router_strategy.lowest_tpm_rpm import LowestTPMLoggingHandler
 from litellm.router_strategy.lowest_tpm_rpm_v2 import LowestTPMLoggingHandler_v2, PrefetchedUsage
 from litellm.router_strategy.simple_shuffle import simple_shuffle
 from litellm.router_strategy.tag_based_routing import (
-    get_deployments_for_tag,
+    deployments_for_tag,
     get_tags_from_request_kwargs,
     is_valid_deployment_tag,
 )
@@ -13585,7 +13585,7 @@ class Router:
                 skip_inline_token_count=True,
             )
         # check if user wants to do tag based routing
-        healthy_deployments = await get_deployments_for_tag(
+        healthy_deployments = deployments_for_tag(
             llm_router_instance=self,
             model=model,
             request_kwargs=request_kwargs,
@@ -14732,6 +14732,14 @@ class Router:
             specific_deployment=specific_deployment,
             request_kwargs=request_kwargs,
         )
+        healthy_deployments = (  # rebind-ok: narrowing step  # pyright: ignore[reportUnknownVariableType]  # untyped dicts
+            filter_web_search_deployments(
+                healthy_deployments=filter_team_based_models(
+                    healthy_deployments=healthy_deployments, request_kwargs=request_kwargs
+                ),
+                request_kwargs=request_kwargs,
+            )
+        )
         strategy, strategy_selector = self._get_routing_context(model, request_kwargs)
         pick_attributes: Final = _deployment_pick_attributes(
             model, _ROUTING_KWARGS_ADAPTER.validate_python(request_kwargs)
@@ -14781,11 +14789,23 @@ class Router:
                 input=input,
                 request_kwargs=request_kwargs,
             )
+        tag_routed_deployments: Final = cast(  # cast-ok: the tag filter returns a subset of its input
+            list[dict[str, object]],
+            deployments_for_tag(
+                llm_router_instance=self,
+                model=model,
+                healthy_deployments=healthy_deployments,
+                request_kwargs=request_kwargs,  # pyright: ignore[reportUnknownArgumentType]  # untyped kwargs
+                metadata_variable_name=self._get_metadata_variable_name_from_kwargs(  # pyright: ignore[reportUnknownMemberType]  # untyped kwargs
+                    request_kwargs or {}
+                ),
+            ),
+        )
 
         ## ORDER FILTERING ## -> if user set 'order' in deployments, return deployments with lowest order (e.g. order=1 > order=2)
         _target_order: Final = (request_kwargs or {}).pop("_target_order", None)
         healthy_deployments = litellm.utils.get_order_filtered_deployments(
-            healthy_deployments, target_order=_target_order
+            tag_routed_deployments, target_order=_target_order
         )
 
         ## WEIGHTED FAILOVER EXCLUSION ## -> drop deployments already tried in
@@ -14902,6 +14922,14 @@ class Router:
             specific_deployment=specific_deployment,
             request_kwargs=request_kwargs,
         )
+        healthy_deployments = (  # rebind-ok: narrowing step  # pyright: ignore[reportUnknownVariableType]  # untyped dicts
+            filter_web_search_deployments(
+                healthy_deployments=filter_team_based_models(
+                    healthy_deployments=healthy_deployments, request_kwargs=request_kwargs
+                ),
+                request_kwargs=request_kwargs,
+            )
+        )
 
         strategy, strategy_selector = self._get_routing_context(model, request_kwargs)
 
@@ -14925,8 +14953,20 @@ class Router:
                     llm_provider="",
                 )
 
-        # 3. Filter deployments that support pass-through
-        pass_through_deployments = self._filter_pass_through_deployments(healthy_deployments=healthy_deployments)
+        # 3. Keep the pass-through deployments that the request's tags allow
+        request_scoped_deployments: Final = cast(  # cast-ok: the tag filter returns a subset of its input
+            list[dict[str, object]],
+            deployments_for_tag(
+                llm_router_instance=self,
+                model=model,
+                healthy_deployments=healthy_deployments,  # pyright: ignore[reportUnknownArgumentType]  # untyped dicts
+                request_kwargs=request_kwargs,  # pyright: ignore[reportUnknownArgumentType]  # untyped kwargs
+                metadata_variable_name=self._get_metadata_variable_name_from_kwargs(  # pyright: ignore[reportUnknownMemberType]  # untyped kwargs
+                    request_kwargs or {}
+                ),
+            ),
+        )
+        pass_through_deployments = self._filter_pass_through_deployments(healthy_deployments=request_scoped_deployments)
 
         if len(pass_through_deployments) == 0:
             # No deployments support pass-through

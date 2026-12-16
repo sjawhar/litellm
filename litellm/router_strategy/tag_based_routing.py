@@ -395,7 +395,7 @@ def _chain_tag_filtering_override(
 ) -> bool | None:
     # Resolved from every deployment configured for this model group, not just the
     # ones that survived cooldown/health filtering (async_get_healthy_deployments
-    # filters cooldowns before calling get_deployments_for_tag) -- otherwise the
+    # filters cooldowns before calling deployments_for_tag) -- otherwise the
     # sole deployment carrying this group's only explicit override loses its effect
     # the moment it's transiently unhealthy, silently falling back to the
     # router-wide default and letting an attacker disable a chain's tag policy by
@@ -474,7 +474,7 @@ def _request_tags_after_router_consumption(metadata: object, model: str) -> Sequ
     return tuple(dict.fromkeys((*leftover, *(tag for tag in typed_inherited_tags if isinstance(tag, str)))))
 
 
-async def get_deployments_for_tag(
+def deployments_for_tag(
     llm_router_instance: LitellmRouter,
     model: str,  # used to raise the correct error
     healthy_deployments: _DeploymentPool,
@@ -495,7 +495,7 @@ async def get_deployments_for_tag(
     """
     if request_kwargs is None or not healthy_deployments:
         verbose_logger.debug(
-            "get_deployments_for_tag: skipping tag filter (request_kwargs=%s, healthy_deployments=%s)",
+            "deployments_for_tag: skipping tag filter (request_kwargs=%s, healthy_deployments=%s)",
             request_kwargs,
             healthy_deployments,
         )
@@ -560,7 +560,7 @@ async def get_deployments_for_tag(
 
         if has_positive_filter:
             verbose_logger.debug(
-                "get_deployments_for_tag routing: request_tags=%s user_agent=%s",
+                "deployments_for_tag routing: request_tags=%s user_agent=%s",
                 request_tags,
                 user_agent,
             )
@@ -645,6 +645,24 @@ async def get_deployments_for_tag(
         healthy_deployments,
     )
     return healthy_deployments
+
+
+async def get_deployments_for_tag(
+    llm_router_instance: LitellmRouter,
+    model: str,
+    healthy_deployments: _DeploymentPool,
+    request_kwargs: _RequestKwargsLike | None = None,
+    metadata_variable_name: Literal["metadata", "litellm_metadata"] = "metadata",
+) -> _DeploymentPool:
+    """`deployments_for_tag` for callers that await it. The filter does no I/O, so the router's sync and async
+    selection both call `deployments_for_tag` directly."""
+    return deployments_for_tag(
+        llm_router_instance=llm_router_instance,
+        model=model,
+        healthy_deployments=healthy_deployments,
+        request_kwargs=request_kwargs,
+        metadata_variable_name=metadata_variable_name,
+    )
 
 
 def _tags_in_metadata(metadata: object, key: str = "tags") -> list[str]:
