@@ -3,7 +3,7 @@ import json
 from collections.abc import AsyncGenerator, Callable, Generator, Mapping, Sequence
 from contextlib import suppress
 from contextvars import ContextVar, Token
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from types import MappingProxyType, TracebackType
@@ -449,15 +449,17 @@ class RoutedDeployment(NamedTuple):
 @dataclass(slots=True)
 class RequestRoutingState:
     """
-    The router's own routing state for one request: the deployment its current attempt picked and the
-    deployments weighted failover already excluded. It lives only in a context variable that the request's
-    fallback wrapper scopes (fallback_entry_routing_scope), never in kwargs, so nothing a caller sends, and no
-    hook, strategy or callback handed the router's kwargs, can see or steer it. The request's retries, fallback
-    hops and mid-stream re-entries share it.
+    The router's own routing state for one request: the deployment its current attempt picked and, per model group,
+    the deployments weighted failover already excluded there. A deployment id names a deployment, not a model group:
+    a wildcard deployment keeps its one id for every model it serves, so a fallback into another group starts with
+    none of the first group's exclusions. It lives only in a context variable that the request's fallback wrapper
+    scopes (fallback_entry_routing_scope), never in kwargs, so nothing a caller sends, and no hook, strategy or
+    callback handed the router's kwargs, can see or steer it. The request's retries, fallback hops and mid-stream
+    re-entries share it.
     """
 
     routed: RoutedDeployment | None = None
-    failover_excluded: frozenset[str] = frozenset()
+    failover_excluded: Mapping[str, frozenset[str]] = field(default_factory=lambda: MappingProxyType({}))
 
     def record_pick(self, configured_id: object, effective_id: object) -> None:
         self.routed = (
@@ -469,8 +471,13 @@ class RequestRoutingState:
     def clear_pick(self) -> None:
         self.routed = None
 
-    def exclude(self, deployment_ids: frozenset[str]) -> None:
-        self.failover_excluded = self.failover_excluded | deployment_ids
+    def failover_excluded_in(self, model_group: str) -> frozenset[str]:
+        return self.failover_excluded.get(model_group, frozenset())
+
+    def exclude(self, model_group: str, deployment_ids: frozenset[str]) -> None:
+        self.failover_excluded = MappingProxyType(
+            {**self.failover_excluded, model_group: self.failover_excluded_in(model_group) | deployment_ids}
+        )
 
 
 _REQUEST_ROUTING_STATE: Final = ContextVar[RequestRoutingState | None](

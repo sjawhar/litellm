@@ -1610,16 +1610,20 @@ def test_record_routed_deployment_records_nothing_outside_a_request():
     assert routed_deployment_id() is None
 
 
-def test_routing_state_exclusions_accumulate():
-    state = RequestRoutingState(failover_excluded=frozenset({"dep-a"}))
+def test_routing_state_exclusions_accumulate_within_their_model_group_only():
+    state = RequestRoutingState(failover_excluded={"opus": frozenset({"dep-a"})})
 
-    state.exclude(frozenset({"dep-b"}))
+    state.exclude("opus", frozenset({"dep-b"}))
+    state.exclude("sonnet", frozenset({"dep-c"}))
 
-    assert state.failover_excluded == frozenset({"dep-a", "dep-b"})
+    assert state.failover_excluded == {"opus": frozenset({"dep-a", "dep-b"}), "sonnet": frozenset({"dep-c"})}
+    assert state.failover_excluded_in("haiku") == frozenset()
 
 
 def test_fallback_entry_routing_scope_gives_a_new_request_its_own_state_and_restores_the_enclosing_one():
-    enclosing = RequestRoutingState(routed=RoutedDeployment("dep-a", "dep-a"), failover_excluded=frozenset({"dep-a"}))
+    enclosing = RequestRoutingState(
+        routed=RoutedDeployment("dep-a", "dep-a"), failover_excluded={"glm": frozenset({"dep-a"})}
+    )
 
     with request_routing_scope(enclosing):
         with fallback_entry_routing_scope():
@@ -1633,7 +1637,7 @@ def test_fallback_entry_routing_scope_gives_a_new_request_its_own_state_and_rest
 
 
 def test_fallback_entry_routing_scope_continues_the_state_a_hop_handed_over_and_consumes_the_hand_over():
-    request = RequestRoutingState(failover_excluded=frozenset({"dep-a"}))
+    request = RequestRoutingState(failover_excluded={"glm": frozenset({"dep-a"})})
 
     with request_routing_scope(request), hand_over_request_routing_state():
         with fallback_entry_routing_scope():
@@ -1647,7 +1651,7 @@ def test_fallback_entry_routing_scope_continues_the_state_a_hop_handed_over_and_
 
 
 def test_hand_over_does_not_outlive_its_block_when_no_entry_consumes_it():
-    handed = RequestRoutingState(failover_excluded=frozenset({"dep-a"}))
+    handed = RequestRoutingState(failover_excluded={"glm": frozenset({"dep-a"})})
     with request_routing_scope(handed), hand_over_request_routing_state():
         pass
 
@@ -1701,8 +1705,8 @@ def test_a_suspended_routing_scope_closed_from_another_context_does_not_raise():
 async def test_stream_in_request_routing_scope_runs_each_step_and_the_close_in_the_bound_request():
     """The steps see the request the stream was bound to, never its consumer's, and the consumer's own state is
     back in place between steps."""
-    bound = RequestRoutingState(failover_excluded=frozenset({"bound"}))
-    consumer = RequestRoutingState(failover_excluded=frozenset({"consumer"}))
+    bound = RequestRoutingState(failover_excluded={"glm": frozenset({"bound"})})
+    consumer = RequestRoutingState(failover_excluded={"glm": frozenset({"consumer"})})
     seen: list[RequestRoutingState | None] = []
 
     async def steps():
@@ -1727,8 +1731,8 @@ async def test_stream_in_request_routing_scope_runs_each_step_and_the_close_in_t
 
 
 def test_sync_stream_in_request_routing_scope_runs_each_step_and_the_close_in_the_bound_request():
-    bound = RequestRoutingState(failover_excluded=frozenset({"bound"}))
-    consumer = RequestRoutingState(failover_excluded=frozenset({"consumer"}))
+    bound = RequestRoutingState(failover_excluded={"glm": frozenset({"bound"})})
+    consumer = RequestRoutingState(failover_excluded={"glm": frozenset({"consumer"})})
     seen: list[RequestRoutingState | None] = []
 
     def steps():

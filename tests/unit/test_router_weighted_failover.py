@@ -18,6 +18,7 @@ from litellm import Router
 from litellm.router_utils.fallback_event_handlers import (
     RequestRoutingState,
     current_request_routing_state,
+    record_pre_routing_selection,
     request_routing_scope,
 )
 from litellm.utils import get_excluded_filtered_deployments
@@ -318,8 +319,8 @@ async def test_maybe_run_weighted_failover_returns_none_without_failed_id():
 @pytest.mark.asyncio
 async def test_maybe_run_weighted_failover_hands_its_exclusions_to_the_hop(monkeypatch):
     """The hop a weighted failover opens runs with the request's routing state, which run_async_fallback hands on,
-    so that hop, and every later failover of the request, sees the deployment this one excluded. Nothing goes into
-    the caller's metadata.
+    so that hop, and every later failover of the request in the same model group, sees the deployment this one
+    excluded. Nothing goes into the caller's metadata.
     """
     router = Router(
         model_list=[
@@ -361,8 +362,112 @@ async def test_maybe_run_weighted_failover_hands_its_exclusions_to_the_hop(monke
         )
     assert hops == [routing_state]
     assert hops[0] is routing_state
-    assert routing_state.failover_excluded == frozenset({"A"})
+    assert routing_state.failover_excluded == {"test-model": frozenset({"A"})}
     assert kwargs["metadata"] == {}
+
+
+@pytest.mark.asyncio
+async def test_maybe_run_weighted_failover_shares_exclusions_between_an_alias_and_its_group_only(monkeypatch):
+    """An alias routes to its group's deployments, so a failover of the alias and one of the group exclude from one
+    history. Another group served by the same wildcard deployments starts from none of it."""
+    router = Router(
+        model_list=[
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_key": "k"},
+                "model_info": {"id": deployment_id},
+            }
+            for deployment_id in ("A", "B")
+        ],
+        routing_strategy="simple-shuffle",
+        enable_weighted_failover=True,
+        model_group_alias={"front": "openai/opus"},
+    )
+    hops: list[list[str]] = []
+
+    async def _stub_run_async_fallback(*args, **kwargs):
+        hops.append(sorted(kwargs["fallback_model_group"][0]["_excluded_deployment_ids"]))
+        return "ok"
+
+    monkeypatch.setattr("litellm.router.run_async_fallback", _stub_run_async_fallback)
+
+    async def _fail_over(model_group: str, failed_id: str) -> object:
+        exc = Exception("fail")
+        exc.failed_deployment_id = failed_id
+        return await router._maybe_run_weighted_failover(
+            exception=exc,
+            original_model_group=model_group,
+            all_deployments=[_make_dep("A"), _make_dep("B")],
+            args=(),
+            kwargs={"metadata": {}},
+            input_kwargs={},
+        )
+
+    with request_routing_scope(RequestRoutingState()):
+        alias_result = await _fail_over("front", "A")
+        group_result = await _fail_over("openai/opus", "B")
+        other_group_result = await _fail_over("openai/sonnet", "B")
+
+    assert (alias_result, group_result, other_group_result) == ("ok", None, "ok")
+    assert hops == [["A"], ["B"]]
+
+
+@pytest.mark.asyncio
+async def test_weighted_failover_keys_its_exclusions_by_the_group_a_pre_routing_hook_selected(monkeypatch):
+    """A pre-routing hook picks the model group behind a router name, and the failover re-picks that group's
+    deployments. So a failover of the pick shares its history with a hop that names the group directly, as an order
+    level does, and another group picked behind the same router name starts from none of it, for the re-pick and for
+    the /v1/messages stream check alike."""
+    router = Router(
+        model_list=[
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_key": "k"},
+                "model_info": {"id": deployment_id},
+            }
+            for deployment_id in ("A", "B")
+        ],
+        routing_strategy="simple-shuffle",
+        enable_weighted_failover=True,
+    )
+
+    async def _stub_run_async_fallback(*args, **kwargs):
+        return "ok"
+
+    monkeypatch.setattr("litellm.router.run_async_fallback", _stub_run_async_fallback)
+
+    def _picked(model_group: str) -> dict:
+        kwargs: dict = {"metadata": {}}
+        record_pre_routing_selection(kwargs, model_group)
+        return kwargs
+
+    async def _fail_over(model_group: str, kwargs: dict, failed_id: str) -> object:
+        exc = Exception("fail")
+        exc.failed_deployment_id = failed_id
+        return await router._maybe_run_weighted_failover(
+            exception=exc,
+            original_model_group=model_group,
+            all_deployments=[_make_dep("A"), _make_dep("B")],
+            args=(),
+            kwargs=kwargs,
+            input_kwargs={},
+        )
+
+    state = RequestRoutingState()
+    with request_routing_scope(state):
+        picked_result = await _fail_over("smart-router", _picked("openai/opus"), "A")
+        direct_result = await _fail_over("openai/opus", {"metadata": {}}, "B")
+        other_pick_result = await _fail_over("smart-router", _picked("openai/sonnet"), "B")
+        state.record_pick("B", "B")
+        picked_stream = await router._anthropic_messages_weighted_failover_can_take_over(
+            "smart-router", _picked("openai/opus")
+        )
+        other_pick_stream = await router._anthropic_messages_weighted_failover_can_take_over(
+            "smart-router", _picked("openai/sonnet")
+        )
+
+    assert (picked_result, direct_result, other_pick_result) == ("ok", None, "ok")
+    assert (picked_stream, other_pick_stream) == (False, True)
 
 
 # ---------------------------------------------------------------------------

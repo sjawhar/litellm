@@ -15115,7 +15115,9 @@ def _anthropic_messages_attempt_on(
     """An attempt once the router picked ``deployment_id`` and weighted failover excluded ``tried``."""
     return _RoutedAttempt(
         {"model": "glm", "litellm_metadata": {"model_info": {"id": deployment_id}, **metadata}},
-        RequestRoutingState(routed=RoutedDeployment(deployment_id, deployment_id), failover_excluded=frozenset(tried)),
+        RequestRoutingState(
+            routed=RoutedDeployment(deployment_id, deployment_id), failover_excluded={"glm": frozenset(tried)}
+        ),
     )
 
 
@@ -15422,7 +15424,7 @@ async def test_weighted_failover_ignores_caller_supplied_exclusions(monkeypatch,
     forged: Final = (
         {"_failover_excluded_ids": ["dep-b"]}
         if caller_value == "list"
-        else {"_router_request_state": RequestRoutingState(failover_excluded=frozenset({"dep-b"}))}
+        else {"_router_request_state": RequestRoutingState(failover_excluded={"glm": frozenset({"dep-b"})})}
     )
     kwargs: dict[str, object] = {"model": "glm", "litellm_metadata": dict(forged)}
     with request_routing_scope(RequestRoutingState()):
@@ -15457,7 +15459,7 @@ async def test_entries_outside_the_shared_preamble_start_a_fresh_routing_state(m
     _update_kwargs_before_fallbacks. Called from inside another request, as a hook of it would, their attempt still
     runs in a fresh routing state of its own, never the enclosing request's."""
     router = _anthropic_messages_weighted_pool_router()
-    enclosing: Final = RequestRoutingState(failover_excluded=frozenset({"dep-b"}))
+    enclosing: Final = RequestRoutingState(failover_excluded={"glm": frozenset({"dep-b"})})
     seen: list[RequestRoutingState | None] = []
 
     def capture(*args, **kwargs):
@@ -15528,7 +15530,7 @@ async def test_stream_fallback_reentry_keeps_the_requests_routing_state(surface)
     with that request's routing state, and so the exclusions it built up."""
     router = _make_router_with_fallback()
     bucket_name: Final = "litellm_metadata" if surface == "responses" else "metadata"
-    routing_state: Final = RequestRoutingState(failover_excluded=frozenset({"dep-x"}))
+    routing_state: Final = RequestRoutingState(failover_excluded={"gpt-4": frozenset({"dep-x"})})
     initial_kwargs: dict[str, object] = {"model": "gpt-4", "stream": True, "input": "Hello", bucket_name: {}}
     fallback_response = MagicMock()
     fallback_response.__iter__ = MagicMock(return_value=iter([]))
@@ -15559,7 +15561,7 @@ async def test_stream_fallback_reentry_keeps_the_requests_routing_state(surface)
     assert current_request_routing_state() is None
     assert dispatched_states == [routing_state]
     assert dispatched_states[0] is routing_state
-    assert routing_state.failover_excluded == frozenset({"dep-x"})
+    assert routing_state.failover_excluded == {"gpt-4": frozenset({"dep-x"})}
 
 
 
@@ -15705,7 +15707,9 @@ def _reached_the_healthy_peer(body: list[bytes]) -> bool:
 
 
 def _forged_routing_state(peer_ids: tuple[str, ...]) -> RequestRoutingState:
-    return RequestRoutingState(routed=RoutedDeployment(peer_ids[-1], peer_ids[-1]), failover_excluded=frozenset(peer_ids))
+    return RequestRoutingState(
+        routed=RoutedDeployment(peer_ids[-1], peer_ids[-1]), failover_excluded={"glm": frozenset(peer_ids)}
+    )
 
 
 def _forged_metadata(peer_ids: tuple[str, ...]) -> dict[str, object]:
@@ -26315,6 +26319,144 @@ async def test_silent_experiment_runs_with_its_own_routing_state():
     assert response.choices[0].message.content == "pong"
     assert [model for model in calls if model != "openai/shadow-x"] == ["openai/glm-dep-a", "openai/glm-dep-b"]
     assert "openai/shadow-x" in calls
+
+
+_HDO_WIRE: Final = "http://hdo.wire.test/v1"
+_HDO_V2_WIRE: Final = "http://hdo-v2.wire.test/v1"
+_THIRD_ACCOUNT_WIRE: Final = "http://third-account.wire.test/v1"
+
+
+def _wildcard_account_router(
+    *accounts: tuple[str, str, int],
+    fallbacks: list[dict[str, list[str]]] | None = None,
+    router_class: type[Router] = Router,
+) -> Router:
+    """One `openai/*` deployment per (id, wire, weight), so every model group the wildcard serves shares their ids;
+    weighted failover on, simple-shuffle, no retries or cooldowns."""
+    return router_class(
+        model_list=[
+            {
+                "model_name": "openai/*",
+                "litellm_params": {
+                    "model": "openai/*",
+                    "api_key": "sk-test",
+                    "api_base": api_base,
+                    "max_retries": 0,
+                    "weight": weight,
+                },
+                "model_info": {"id": deployment_id},
+            }
+            for deployment_id, api_base, weight in accounts
+        ],
+        routing_strategy="simple-shuffle",
+        enable_weighted_failover=True,
+        num_retries=0,
+        disable_cooldowns=True,
+        fallbacks=fallbacks or [],
+    )
+
+
+def _account_reply(
+    api_base: str, statuses: Mapping[str, int], calls: list[tuple[str, str]], request: httpx.Request
+) -> httpx.Response:
+    model: Final = json.loads(request.content)["model"]
+    calls.append((api_base, model))
+    status: Final = statuses[model]
+    if status == 200:
+        return httpx.Response(200, json=_FALLBACK_WIRE_BACKUP_REPLY)
+    return httpx.Response(status, json={"error": {"message": f"answered {status}", "type": "error"}})
+
+
+def _answer_accounts(
+    respx_mock: respx.MockRouter, statuses: Mapping[str, Mapping[str, int]], calls: list[tuple[str, str]]
+) -> None:
+    """Answer each wire with its status for the model asked, recording every call's wire and model in order."""
+    for api_base, by_model in statuses.items():
+        respx_mock.post(f"{api_base}/chat/completions").mock(
+            side_effect=functools.partial(_account_reply, api_base, by_model, calls)
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_fallback_into_another_group_starts_without_the_failover_exclusions_of_the_first(monkeypatch):
+    """Wildcard deployments keep one id across every model they serve. Opus fails over from hdo's 429 to hdo-v2,
+    whose 404 sends the request to its fallback, sonnet. Sonnet's own pick fails on hdo-v2, and its failover must
+    still reach hdo, which no sonnet attempt has tried."""
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = _wildcard_account_router(
+        ("hdo", _HDO_WIRE, 0), ("hdo-v2", _HDO_V2_WIRE, 0), fallbacks=[{"openai/opus": ["openai/sonnet"]}]
+    )
+    calls: list[tuple[str, str]] = []
+    with respx.mock(assert_all_called=True) as respx_mock:
+        _answer_accounts(
+            respx_mock, {_HDO_WIRE: {"opus": 429, "sonnet": 200}, _HDO_V2_WIRE: {"opus": 404, "sonnet": 429}}, calls
+        )
+        response = await router.acompletion(
+            model="openai/opus",
+            messages=[{"role": "user", "content": "hi"}],
+            _router_weights={"openai/opus": {"hdo": 1}, "openai/sonnet": {"hdo-v2": 1}},
+        )
+
+    assert calls == [(_HDO_WIRE, "opus"), (_HDO_V2_WIRE, "opus"), (_HDO_V2_WIRE, "sonnet"), (_HDO_WIRE, "sonnet")]
+    assert response._hidden_params["model_id"] == "hdo"
+    assert response.choices[0].message.content == "pong"
+
+
+@pytest.mark.asyncio
+async def test_failover_within_one_wildcard_group_never_returns_to_a_deployment_it_excluded(monkeypatch):
+    """Within one group the exclusions accumulate: after a and b each answer 429, the failover reaches c, though
+    a carries the group's only weight and would win every pick it is offered."""
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = _wildcard_account_router(
+        ("a", _HDO_WIRE, 0), ("b", _HDO_V2_WIRE, 1), ("c", _THIRD_ACCOUNT_WIRE, 0)
+    )
+    calls: list[tuple[str, str]] = []
+    with respx.mock(assert_all_called=True) as respx_mock:
+        _answer_accounts(
+            respx_mock, {_HDO_WIRE: {"opus": 429}, _HDO_V2_WIRE: {"opus": 429}, _THIRD_ACCOUNT_WIRE: {"opus": 200}}, calls
+        )
+        response = await router.acompletion(
+            model="openai/opus", messages=[{"role": "user", "content": "hi"}], _router_weights={"openai/opus": {"a": 1}}
+        )
+
+    assert calls == [(_HDO_WIRE, "opus"), (_HDO_V2_WIRE, "opus"), (_THIRD_ACCOUNT_WIRE, "opus")]
+    assert response._hidden_params["model_id"] == "c"
+
+
+class _PicksAnotherGroupEachCall(Router):
+    """A router whose pre-routing hook sends "smart-router" to openai/opus on its first call and openai/sonnet after."""
+
+    picks: int = 0
+
+    async def async_pre_routing_hook(self, model, request_kwargs, messages=None, input=None, specific_deployment=False):
+        if model != "smart-router":
+            return None
+        self.picks += 1
+        return PreRoutingHookResponse(model="openai/opus" if self.picks == 1 else "openai/sonnet", messages=messages)
+
+
+@pytest.mark.asyncio
+async def test_a_weighted_failover_retries_the_group_the_pre_routing_hook_selected(monkeypatch):
+    """The failover re-picks within the group the hook selected, so its hop names that group. Naming the router again
+    would let a hook that picks per call send the hop to sonnet with opus's exclusions, where hdo, which serves sonnet,
+    is left out and hdo-v2, which opus serves, answers 404."""
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = _wildcard_account_router(
+        ("hdo", _HDO_WIRE, 0), ("hdo-v2", _HDO_V2_WIRE, 0), router_class=_PicksAnotherGroupEachCall
+    )
+    calls: list[tuple[str, str]] = []
+    with respx.mock(assert_all_called=False) as respx_mock:
+        _answer_accounts(
+            respx_mock, {_HDO_WIRE: {"opus": 429, "sonnet": 200}, _HDO_V2_WIRE: {"opus": 200, "sonnet": 404}}, calls
+        )
+        response = await router.acompletion(
+            model="smart-router",
+            messages=[{"role": "user", "content": "hi"}],
+            _router_weights={"openai/opus": {"hdo": 1}, "openai/sonnet": {"hdo": 1}},
+        )
+
+    assert calls == [(_HDO_WIRE, "opus"), (_HDO_V2_WIRE, "opus")]
+    assert response._hidden_params["model_id"] == "hdo-v2"
 
 
 @pytest.mark.asyncio

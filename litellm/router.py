@@ -562,10 +562,10 @@ def _as_retry_skipped_deployment_ids(value: object) -> tuple[str, ...]:
     return tuple(item for item in value if isinstance(item, str)) if isinstance(value, tuple) else ()
 
 
-def _weighted_failover_tried_ids() -> frozenset[str]:
-    """The deployments Router._maybe_run_weighted_failover already excluded for the current request."""
+def _weighted_failover_tried_ids(model_group: str) -> frozenset[str]:
+    """The deployments Router._maybe_run_weighted_failover already excluded in model_group for the current request."""
     state: Final = current_request_routing_state()
-    return state.failover_excluded if state is not None else frozenset()
+    return state.failover_excluded_in(model_group) if state is not None else frozenset()
 
 
 def _silent_experiment_targets(silent_model: object) -> tuple[str, ...]:
@@ -7632,7 +7632,9 @@ class Router:
         # client-credential failure whose dynamic id differs from the configured id must still keep the
         # re-pick off the just-failed configured deployment.
         configured_id: Final = routed_configured_deployment_id() or effective_id
-        excluded: Final = _weighted_failover_tried_ids() | {configured_id}
+        selected_group: Final = get_pre_routing_selection(kwargs) or original_model_group  # pyright: ignore[reportUnknownArgumentType]  # **kwargs is untyped at this boundary
+        failover_group: Final = self.routable_model_group(selected_group)
+        excluded: Final = _weighted_failover_tried_ids(failover_group) | {configured_id}
 
         remaining: Final = await self._weighted_failover_remaining_ids(all_deployments, excluded)
         if not remaining:
@@ -7647,10 +7649,10 @@ class Router:
 
         routing_state: Final = current_request_routing_state()
         if routing_state is not None:
-            routing_state.exclude(excluded)
+            routing_state.exclude(failover_group, excluded)
 
         entry: Final = {
-            "model": original_model_group,
+            "model": selected_group,
             "_excluded_deployment_ids": list(excluded),
         }
         # Build a local copy so the weighted-failover keys do not leak back to
@@ -8984,7 +8986,9 @@ class Router:
         failed_id: Final = routed_configured_deployment_id()
         if failed_id is None:
             return False
-        tried: Final = _weighted_failover_tried_ids()
+        tried: Final = _weighted_failover_tried_ids(
+            self.routable_model_group(get_pre_routing_selection(kwargs) or model_group)
+        )
         remaining: Final = await self._weighted_failover_remaining_ids(
             self._anthropic_messages_group_deployments(model_group, kwargs), tried | {failed_id}
         )
