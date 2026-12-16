@@ -7,7 +7,7 @@ regardless of the routing strategy being used.
 
 import asyncio
 from datetime import timedelta
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -15,6 +15,11 @@ import litellm
 from litellm import Router
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.redis_cache import RedisCircuitBreakerOpenError
+from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
+    ITPM_CACHE_KEY,
+    ITPM_RESERVED_KEY,
+    set_io_token_rate_limit_request_kwargs,
+)
 from litellm.router_utils.pre_call_checks.model_rate_limit_check import (
     ModelRateLimitingCheck,
 )
@@ -466,3 +471,208 @@ class TestModelRateLimitConcurrency:
 
         assert len(successes) == 2, f"Expected 2 successes, got {len(successes)}"
         assert len(failures) == 2, f"Expected 2 rate limit errors, got {len(failures)}"
+
+
+class TestModelRateLimitingCheckPreCallRelease:
+    """A charge this check made for an attempt that a later hook refuses comes back."""
+
+    RPM_DEPLOYMENT = {
+        "rpm": 1,
+        "litellm_params": {"model": "gpt-4"},
+        "model_info": {"id": "release-test-id"},
+        "model_name": "test-model",
+    }
+
+    @staticmethod
+    async def _attempt(check: ModelRateLimitingCheck, deployment: dict, release: bool) -> None:
+        """One request: the check admits it, and a later hook's refusal releases the charge, or nothing does."""
+        await check.async_pre_call_check(deployment)
+        if release:
+            await check.async_pre_call_release(deployment, None)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("released", [True, False])
+    async def test_the_next_request_gets_the_slot_only_once_the_refused_one_releases_it(self, released: bool):
+        """Each request runs as its own task, as the router runs it. The slot the first request charged frees up
+        for the second only when a refusal released it; otherwise it stays taken for the minute."""
+        check = ModelRateLimitingCheck(dual_cache=DualCache())
+
+        await asyncio.create_task(self._attempt(check, self.RPM_DEPLOYMENT, release=released))
+        second = asyncio.create_task(check.async_pre_call_check(self.RPM_DEPLOYMENT))
+
+        if not released:
+            with pytest.raises(litellm.RateLimitError):
+                await second
+        else:
+            assert await second == self.RPM_DEPLOYMENT
+
+    @pytest.mark.asyncio
+    async def test_release_gives_the_charge_back_to_the_minute_it_was_made_in(self):
+        """A release that lands after the minute rolls must not take a request off the new minute's budget."""
+        dual_cache = DualCache()
+        check = ModelRateLimitingCheck(dual_cache=dual_cache)
+        charged_minute = litellm.utils.get_utc_datetime()
+        _, charged_key = check._get_cache_keys(self.RPM_DEPLOYMENT, charged_minute.strftime("%H-%M"))
+        next_minute = charged_minute + timedelta(minutes=1)
+        _, next_key = check._get_cache_keys(self.RPM_DEPLOYMENT, next_minute.strftime("%H-%M"))
+
+        await check.async_pre_call_check(self.RPM_DEPLOYMENT)
+        with patch(
+            "litellm.router_utils.pre_call_checks.model_rate_limit_check.get_utc_datetime", return_value=next_minute
+        ):
+            await check.async_pre_call_release(self.RPM_DEPLOYMENT, None)
+
+        assert (await dual_cache.async_get_cache(key=charged_key), await dual_cache.async_get_cache(key=next_key)) == (
+            0,
+            None,
+        )
+
+    @pytest.mark.asyncio
+    async def test_release_changes_nothing_when_this_check_charged_nothing(self):
+        """A deployment with no limits is never charged, so a refusal elsewhere must not credit it one."""
+        dual_cache = MagicMock()
+        dual_cache.async_increment_cache = AsyncMock()
+        check = ModelRateLimitingCheck(dual_cache=dual_cache)
+        unlimited = {"litellm_params": {"model": "gpt-4"}, "model_info": {"id": "no-limits"}}
+
+        await check.async_pre_call_check(unlimited)
+        await check.async_pre_call_release(unlimited, None)
+
+        dual_cache.async_increment_cache.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_release_refunds_the_io_token_reservation_it_made(self):
+        dual_cache = DualCache()
+        check = ModelRateLimitingCheck(dual_cache=dual_cache)
+        io_deployment = {
+            "litellm_params": {"model": "gpt-4", "itpm": 1000},
+            "model_info": {"id": "io-release-id"},
+            "model_name": "test-model",
+        }
+        request_kwargs = {"messages": [{"role": "user", "content": "ping"}], "metadata": {}}
+        set_io_token_rate_limit_request_kwargs(request_kwargs, store_in_context=True)
+        itpm_key = f"global_router:io-release-id:gpt-4:itpm:{litellm.utils.get_utc_datetime().strftime('%H-%M')}"
+
+        await check.async_pre_call_check(io_deployment)
+        reserved_during_the_attempt = await dual_cache.async_get_cache(key=itpm_key)
+        await check.async_pre_call_release(io_deployment, None)
+
+        assert (reserved_during_the_attempt, await dual_cache.async_get_cache(key=itpm_key)) == (
+            request_kwargs["metadata"].get(ITPM_RESERVED_KEY, reserved_during_the_attempt),
+            0,
+        )
+
+    @pytest.mark.asyncio
+    async def test_an_in_flight_admission_still_counts_and_a_release_gives_back_exactly_one(self):
+        """The charge is taken before the call and held for as long as the request runs, so a concurrent request
+        is refused while two are in flight. A release returns one request's worth of quota, no more."""
+        dual_cache = DualCache()
+        check = ModelRateLimitingCheck(dual_cache=dual_cache)
+        deployment = {**self.RPM_DEPLOYMENT, "rpm": 2}
+        _, rpm_key = check._get_cache_keys(deployment, litellm.utils.get_utc_datetime().strftime("%H-%M"))
+        admitted = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def _in_flight(release: bool) -> None:
+            await check.async_pre_call_check(deployment)
+            admitted.set()
+            await finish.wait()
+            if release:
+                await check.async_pre_call_release(deployment, None)
+
+        first = asyncio.create_task(_in_flight(release=True))
+        await admitted.wait()
+        admitted.clear()
+        second = asyncio.create_task(_in_flight(release=False))
+        await admitted.wait()
+
+        with pytest.raises(litellm.RateLimitError):
+            await check.async_pre_call_check(deployment)
+        charged_while_in_flight = await dual_cache.async_get_cache(key=rpm_key)
+
+        finish.set()
+        await asyncio.gather(first, second)
+
+        assert (charged_while_in_flight, await dual_cache.async_get_cache(key=rpm_key)) == (3, 2)
+
+    @pytest.mark.asyncio
+    async def test_release_refunds_no_reservation_this_check_never_made(self):
+        """A request that gets re-routed can attempt an io-limited deployment and then one with no io limits. The
+        second attempt reserved no tokens, so its release must leave the first attempt's reservation alone."""
+        dual_cache = DualCache()
+        check = ModelRateLimitingCheck(dual_cache=dual_cache)
+        io_deployment = {
+            "litellm_params": {"model": "gpt-4", "itpm": 1000},
+            "model_info": {"id": "io-held-id"},
+            "model_name": "test-model",
+        }
+        itpm_key = f"global_router:io-held-id:gpt-4:itpm:{litellm.utils.get_utc_datetime().strftime('%H-%M')}"
+        set_io_token_rate_limit_request_kwargs(
+            {"messages": [{"role": "user", "content": "ping"}], "metadata": {}}, store_in_context=True
+        )
+
+        await check.async_pre_call_check(io_deployment)
+        reserved_by_the_io_attempt = await dual_cache.async_get_cache(key=itpm_key)
+        await check.async_pre_call_check(self.RPM_DEPLOYMENT)
+        await check.async_pre_call_release(self.RPM_DEPLOYMENT, None)
+
+        assert (bool(reserved_by_the_io_attempt), await dual_cache.async_get_cache(key=itpm_key)) == (
+            True,
+            reserved_by_the_io_attempt,
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_second_release_gives_nothing_further_back(self):
+        """One attempt, one charge: a release that runs twice must not credit the deployment a request it never
+        made, which would let the minute's budget grow past its limit."""
+        dual_cache = DualCache()
+        check = ModelRateLimitingCheck(dual_cache=dual_cache)
+        _, rpm_key = check._get_cache_keys(self.RPM_DEPLOYMENT, litellm.utils.get_utc_datetime().strftime("%H-%M"))
+
+        await check.async_pre_call_check(self.RPM_DEPLOYMENT)
+        await check.async_pre_call_release(self.RPM_DEPLOYMENT, None)
+        await check.async_pre_call_release(self.RPM_DEPLOYMENT, None)
+
+        assert await dual_cache.async_get_cache(key=rpm_key) == 0
+
+    @pytest.mark.asyncio
+    async def test_an_attempt_that_charged_nothing_releases_an_earlier_attempts_charge_to_no_one(self):
+        """A request re-routed from a limited deployment to one with no limits must not, when it is refused
+        there, hand back the quota the first attempt is still holding."""
+        dual_cache = DualCache()
+        check = ModelRateLimitingCheck(dual_cache=dual_cache)
+        _, rpm_key = check._get_cache_keys(self.RPM_DEPLOYMENT, litellm.utils.get_utc_datetime().strftime("%H-%M"))
+        unlimited = {"litellm_params": {"model": "gpt-4"}, "model_info": {"id": "no-limits"}}
+
+        await check.async_pre_call_check(self.RPM_DEPLOYMENT)
+        await check.async_pre_call_check(unlimited)
+        await check.async_pre_call_release(unlimited, None)
+
+        assert await dual_cache.async_get_cache(key=rpm_key) == 1
+
+    @pytest.mark.asyncio
+    async def test_an_attempt_admitted_through_a_cache_failure_releases_an_earlier_attempts_charge_to_no_one(self):
+        """This check admits a request whose limit lookup failed, rather than failing it. That attempt charged
+        nothing, so a refusal on it must leave the quota an earlier attempt still holds exactly where it is."""
+
+        class _CacheThatFailsForOneDeployment(DualCache):
+            def __init__(self, failing_model_id: str) -> None:
+                super().__init__()
+                self.failing_model_id = failing_model_id
+
+            async def async_increment_cache(self, key, value, **kwargs):
+                if key.startswith(self.failing_model_id):
+                    raise RuntimeError("the rate limit store is unreachable for this deployment")
+                return await super().async_increment_cache(key, value, **kwargs)
+
+        dual_cache = _CacheThatFailsForOneDeployment("flaky-id")
+        check = ModelRateLimitingCheck(dual_cache=dual_cache)
+        flaky = {**self.RPM_DEPLOYMENT, "model_info": {"id": "flaky-id"}}
+        minute = litellm.utils.get_utc_datetime().strftime("%H-%M")
+        _, held_key = check._get_cache_keys(self.RPM_DEPLOYMENT, minute)
+
+        await check.async_pre_call_check(self.RPM_DEPLOYMENT)
+        admitted_despite_the_failure = await check.async_pre_call_check(flaky)
+        await check.async_pre_call_release(flaky, None)
+
+        assert (admitted_despite_the_failure, await dual_cache.async_get_cache(key=held_key)) == (flaky, 1)

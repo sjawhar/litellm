@@ -290,6 +290,11 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
     def pre_call_check(self, deployment: dict) -> dict | None:
         pass
 
+    async def async_pre_call_release(self, deployment: Mapping[str, object], parent_otel_span: Span | None) -> None:
+        """Give back whatever `async_pre_call_check` charged this deployment, because a later hook refused the
+        request before it reached the provider. Only an admission refusal releases: an ordinary rejection leaves
+        the charge standing, since the request did take a slot of that deployment's quota."""
+
     async def async_post_call_success_deployment_hook(
         self,
         request_data: dict,

@@ -11,6 +11,9 @@ is logged the first time such a deployment is seen.
 """
 
 import contextlib
+import contextvars
+from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 
 import httpx
@@ -47,6 +50,21 @@ else:
 
 class RoutingArgs:
     ttl: int = 60  # 1min (RPM/TPM expire key)
+
+
+@dataclass(frozen=True, slots=True)
+class _PreCallCharge:
+    """What this check charged for the attempt running in the current context, so a release gives back exactly
+    that, in the minute it was charged in."""
+
+    rpm_key: str | None
+    io_reserved: bool
+
+
+_pre_call_charge: Final[contextvars.ContextVar[_PreCallCharge | None]] = contextvars.ContextVar(
+    "model_rate_limit_pre_call_charge",
+    default=None,
+)
 
 
 class ModelRateLimitingCheck(CustomLogger):
@@ -249,20 +267,21 @@ class ModelRateLimitingCheck(CustomLogger):
         Raises RateLimitError if deployment exceeds TPM/RPM or ITPM/OTPM limits.
         """
         try:
-            io_reservation_made = False
-            if deployment_has_io_token_limits(deployment):
+            _pre_call_charge.set(None)
+            io_reservation_made: Final = deployment_has_io_token_limits(deployment)
+            if io_reservation_made:
                 self._warn_io_token_and_tpm_rpm_coexist_once(deployment)
                 await async_io_token_pre_call_check(
                     self.dual_cache,
                     deployment,
                     parent_otel_span=parent_otel_span,
                 )
-                io_reservation_made = True
 
             tpm_limit, rpm_limit = self._get_deployment_limits(deployment)
 
             # If no limits are set, allow the request
             if tpm_limit is None and rpm_limit is None:
+                _pre_call_charge.set(_PreCallCharge(rpm_key=None, io_reserved=io_reservation_made))
                 return deployment
 
             dt: Final = get_utc_datetime()
@@ -318,6 +337,9 @@ class ModelRateLimitingCheck(CustomLogger):
                         num_retries=0,  # Don't retry - return 429 immediately
                     )
 
+            _pre_call_charge.set(
+                _PreCallCharge(rpm_key=rpm_key if rpm_limit is not None else None, io_reserved=io_reservation_made)
+            )
             return deployment
 
         except litellm.RateLimitError:
@@ -328,6 +350,25 @@ class ModelRateLimitingCheck(CustomLogger):
             verbose_router_logger.debug("Error in ModelRateLimitingCheck.async_pre_call_check: %s", e)
             # Don't fail the request if rate limit check fails
             return deployment
+
+    @with_service_target(ROUTER_USAGE_TARGET)
+    async def async_pre_call_release(
+        self, deployment: Mapping[str, object], parent_otel_span: Span | None = None
+    ) -> None:
+        """Give back the rpm slot and the io-token reservation this check took for the attempt in this context."""
+        charge: Final = _pre_call_charge.get()
+        if charge is None:
+            return
+        _pre_call_charge.set(None)
+        if charge.rpm_key is not None:
+            await self.dual_cache.async_increment_cache(
+                key=charge.rpm_key,
+                value=-1,
+                ttl=RoutingArgs.ttl,
+                parent_otel_span=parent_otel_span,
+            )
+        if charge.io_reserved:
+            await self._async_refund_io_token_reservation_if_any(parent_otel_span=parent_otel_span)
 
     @with_service_target(ROUTER_USAGE_TARGET)
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):

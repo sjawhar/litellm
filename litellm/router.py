@@ -9,6 +9,7 @@
 
 import asyncio
 import contextlib
+import contextvars
 import copy
 import enum
 import hashlib
@@ -511,6 +512,11 @@ _RESOLVED_RETRY_POLICY_ADAPTER: Final = TypeAdapter(RetryPolicy | None)
 _ROUTING_KWARGS_ADAPTER: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(Mapping[str, object] | None)
 _FALLBACK_HOP_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 _DEPLOYMENT_SELECTED_EVENT: Final = "litellm.request.deployment_selected"
+# The name the attempt in flight on this task counted itself under, so a refusal of that attempt takes the
+# count off the same name: the surfaces do not all report a call under the deployment's own model.
+_TALLIED_MODEL_NAME: Final[contextvars.ContextVar[str | None]] = contextvars.ContextVar(
+    "router_tallied_model_name", default=None
+)
 
 
 def _is_fallback_hop(request_kwargs: Mapping[str, object]) -> bool:
@@ -3941,7 +3947,7 @@ class Router:
                 deployment=deployment,
                 kwargs=kwargs,
             )
-            self.total_calls[model_name] += 1
+            self._tally_call(model_name)
 
             input_kwargs: Final = without_router_only_kwargs(
                 {
@@ -3968,6 +3974,7 @@ class Router:
                     deployment=deployment,
                     logging_obj=logging_obj,
                     parent_otel_span=parent_otel_span,
+                    usage_tracked=True,
                 )
                 response = await litellm.acompletion(**compacted_input)
 
@@ -4794,7 +4801,7 @@ class Router:
                 kwargs=kwargs,
             )
 
-            self.total_calls[model_name] += 1
+            self._tally_call(model_name)
 
             ### DEPLOYMENT-SPECIFIC PRE-CALL CHECKS ### (e.g. update rpm pre-call. Raise error, if deployment over limit)
             self.routing_strategy_pre_call_checks(deployment=deployment)
@@ -4859,7 +4866,7 @@ class Router:
                 kwargs=kwargs,
             )
 
-            self.total_calls[model_name] += 1
+            self._tally_call(model_name)
             async with self._deployment_slot(deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span):
                 response = await litellm.aimage_generation(
                     **{
@@ -4942,7 +4949,7 @@ class Router:
                 kwargs=kwargs,
             )
 
-            self.total_calls[model_name] += 1
+            self._tally_call(model_name)
             async with self._deployment_slot(deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span):
                 response = await litellm.atranscription(
                     **{
@@ -5035,7 +5042,7 @@ class Router:
                 kwargs=kwargs,
             )
 
-            self.total_calls[model_name] += 1
+            self._tally_call(model_name)
             async with self._deployment_slot(deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span):
                 response = await litellm.aspeech(
                     **{
@@ -5095,7 +5102,7 @@ class Router:
                 deployment=deployment,
                 kwargs=kwargs,
             )
-            self.total_calls[model_name] += 1
+            self._tally_call(model_name)
 
             response: Final = await litellm.arerank(
                 **{
@@ -5208,7 +5215,7 @@ class Router:
                 deployment=deployment,
                 kwargs=kwargs,
             )
-            self.total_calls[model_name] += 1
+            self._tally_call(model_name)
 
             async with self._deployment_slot(deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span):
                 response = await litellm.atext_completion(
@@ -5278,7 +5285,7 @@ class Router:
                 deployment=deployment,
                 kwargs=kwargs,
             )
-            self.total_calls[model_name] += 1
+            self._tally_call(model_name)
 
             async with self._deployment_slot(deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span):
                 response = await litellm.aadapter_completion(
@@ -5506,7 +5513,7 @@ class Router:
 
             data: Final = deployment["litellm_params"].copy()
             model_name: Final = data["model"]
-            self.total_calls[model_name] += 1
+            self._tally_call(model_name)
 
             self._add_deployment_model_to_endpoint_for_llm_passthrough_route(
                 kwargs=kwargs, model=model, model_name=model_name
@@ -6189,7 +6196,7 @@ class Router:
             data: Final = deployment["litellm_params"].copy()
             model_name: Final = data["model"]
 
-            self.total_calls[model_name] += 1
+            self._tally_call(model_name)
 
             # For passthrough routes, use the actual model from deployment
             # and swap model name in endpoint if present
@@ -6263,7 +6270,7 @@ class Router:
             else:
                 model_client = potential_model_client
 
-            self.total_calls[model_name] += 1
+            self._tally_call(model_name)
 
             ### DEPLOYMENT-SPECIFIC PRE-CALL CHECKS ### (e.g. update rpm pre-call. Raise error, if deployment over limit)
             self.routing_strategy_pre_call_checks(deployment=deployment)
@@ -6331,7 +6338,7 @@ class Router:
                 kwargs=kwargs,
             )
 
-            self.total_calls[model_name] += 1
+            self._tally_call(model_name)
             async with self._deployment_slot(deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span):
                 response = await litellm.aembedding(
                     **{
@@ -6411,7 +6418,7 @@ class Router:
                     deployment=deployment,
                     kwargs=kwargs_copy,
                 )
-                self.total_calls[model_name] += 1
+                self._tally_call(model_name)
 
                 ## REPLACE MODEL IN FILE WITH SELECTED DEPLOYMENT ##
                 # For DB/config deployments, use provider from deployment params
@@ -6544,7 +6551,7 @@ class Router:
                 deployment=deployment,
                 kwargs=kwargs,
             )
-            self.total_calls[model_name] += 1
+            self._tally_call(model_name)
 
             # Get custom provider from deployment params
             custom_llm_provider = data.get("custom_llm_provider")
@@ -6639,7 +6646,7 @@ class Router:
                 deployment=deployment,
                 kwargs=kwargs,
             )
-            self.total_calls[model_name] += 1
+            self._tally_call(model_name)
 
             ## SET CUSTOM PROVIDER TO SELECTED DEPLOYMENT ##
             custom_llm_provider = data.get("custom_llm_provider")
@@ -6844,7 +6851,7 @@ class Router:
                 deployment=deployment,
                 kwargs=kwargs,
             )
-            self.total_calls[model_name] += 1
+            self._tally_call(model_name)
 
             ## SET CUSTOM PROVIDER TO SELECTED DEPLOYMENT ##
             custom_llm_provider = data.get("custom_llm_provider")
@@ -8844,6 +8851,14 @@ class Router:
 
         return request_count
 
+    def _release_usage(self, deployment_id: str, parent_otel_span: Span | None) -> None:
+        """Take back the request `_update_usage` counted for an attempt that never reached the deployment."""
+        request_count: Final = self.cache.get_cache(
+            key=deployment_id, parent_otel_span=parent_otel_span, local_only=True
+        )
+        if request_count is not None:
+            self.cache.set_cache(key=deployment_id, value=request_count - 1, local_only=True)
+
     def _has_default_fallbacks(self) -> bool:
         if self.fallbacks is None:
             return False
@@ -9055,11 +9070,15 @@ class Router:
         deployment: dict,
         parent_otel_span: Span | None,
         logging_obj: LiteLLMLogging | None = None,
+        usage_tracked: bool = False,
     ):
         """
         For usage-based-routing-v2, enables running rpm checks before the call is made, inside the semaphore.
 
         -> makes the calls concurrency-safe, when rpm limits are set for a deployment
+
+        ``usage_tracked`` says the caller already counted this attempt against the deployment's local usage, so a
+        refusal has that to give back too.
 
         Returns:
         - None
@@ -9067,31 +9086,55 @@ class Router:
         Raises:
         - Rate Limit Exception - If the deployment is over it's tpm/rpm limits
         """
-        for _callback in litellm.callbacks:
-            if isinstance(_callback, CustomLogger):
-                try:
-                    await _callback.async_pre_call_check(deployment, parent_otel_span)
-                except Exception as e:
-                    if is_admission_refusal(e):
-                        raise
-                    ## LOG FAILURE EVENT
-                    if logging_obj is not None:
-                        asyncio.create_task(
-                            logging_obj.dispatch_failure_handlers(
-                                exception=e,
-                                traceback_exception=traceback.format_exc(),
-                                prefer_async_handlers=True,
-                            )
-                        )
-                    if isinstance(e, litellm.RateLimitError):
-                        set_cooldown_deployments(
-                            litellm_router_instance=self,
-                            exception_status=e.status_code,
-                            original_exception=e,
-                            deployment=deployment["model_info"]["id"],
-                            time_to_cooldown=self.cooldown_time,
-                        )
+        hooks: Final = tuple(callback for callback in litellm.callbacks if isinstance(callback, CustomLogger))
+        for admitted_count, _callback in enumerate(hooks):
+            try:
+                await _callback.async_pre_call_check(deployment, parent_otel_span)
+            except Exception as e:
+                if is_admission_refusal(e):
+                    for admitted in reversed(hooks[:admitted_count]):
+                        await admitted.async_pre_call_release(deployment=deployment, parent_otel_span=parent_otel_span)
+                    self._release_router_charges(
+                        deployment_id=deployment["model_info"]["id"],
+                        usage_tracked=usage_tracked,
+                        parent_otel_span=parent_otel_span,
+                    )
                     raise
+                ## LOG FAILURE EVENT
+                if logging_obj is not None:
+                    asyncio.create_task(
+                        logging_obj.dispatch_failure_handlers(
+                            exception=e,
+                            traceback_exception=traceback.format_exc(),
+                            prefer_async_handlers=True,
+                        )
+                    )
+                if isinstance(e, litellm.RateLimitError):
+                    set_cooldown_deployments(
+                        litellm_router_instance=self,
+                        exception_status=e.status_code,
+                        original_exception=e,
+                        deployment=deployment["model_info"]["id"],
+                        time_to_cooldown=self.cooldown_time,
+                    )
+                raise
+
+    def _tally_call(self, model_name: str) -> None:
+        """Count this attempt against the model, under the name the surface calling it reports on, and remember
+        that name so a refusal gives the tally back under the same one."""
+        self.total_calls[model_name] += 1
+        _TALLIED_MODEL_NAME.set(model_name)
+
+    def _release_router_charges(self, deployment_id: str, usage_tracked: bool, parent_otel_span: Span | None) -> None:
+        """A refusal says this request may not use the deployment, not that it used any of it, so the two charges
+        the router itself makes before the provider call go back: the model's call tally, and the deployment's
+        local usage count, which only the chat path takes."""
+        tallied_model_name: Final = _TALLIED_MODEL_NAME.get()
+        if tallied_model_name is not None:
+            _TALLIED_MODEL_NAME.set(None)
+            self.total_calls[tallied_model_name] -= 1
+        if usage_tracked:
+            self._release_usage(deployment_id, parent_otel_span)
 
     @contextlib.asynccontextmanager
     async def _deployment_slot(

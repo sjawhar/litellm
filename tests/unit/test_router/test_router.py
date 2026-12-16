@@ -58,6 +58,7 @@ from litellm.router import (
 )
 from litellm.router_strategy import simple_shuffle
 from litellm.router_utils.client_initalization_utils import MaxParallelRequestsLimit
+from litellm.router_utils.admission_refusal import mark_admission_refusal
 from litellm.router_utils.cooldown_handlers import (
     _async_get_cooldown_deployments,
     async_get_cooldown_deployments,
@@ -25105,3 +25106,180 @@ async def test_responses_fallback_wrapper_disconnect_billing_keeps_the_primary_s
     wrapped.adopt_fallback_headers(fallback)
 
     assert wrapped.partial_response_on_disconnect().response.usage.output_tokens == primary_tokens + fallback_tokens
+
+
+# ============================================================================
+# A pre-call hook that charged a deployment gets its charge back when a later
+# hook refuses the request.
+# ============================================================================
+
+
+class _ChargesThenReleases(CustomLogger):
+    """A pre-call hook that holds a charge of its own, so the router's release order is observable."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.charges: int = 0
+        self.release_order: list[str] = []
+
+    async def async_pre_call_check(self, deployment, parent_otel_span):
+        self.charges += 1
+        return deployment
+
+    async def async_pre_call_release(self, deployment, parent_otel_span=None) -> None:
+        self.charges -= 1
+        self.release_order.append(self.__class__.__name__)
+
+
+class _RejectsAfterTheCharge(CustomLogger):
+    """The later hook. Marked, it is an admission refusal; unmarked, it is an ordinary rejection."""
+
+    def __init__(self, marked: bool) -> None:
+        super().__init__()
+        self.marked: Final = marked
+
+    async def async_pre_call_check(self, deployment, parent_otel_span):
+        rejection: Final = litellm.RateLimitError(
+            message="no room for this request", llm_provider="openai", model="glm", num_retries=0
+        )
+        if self.marked:
+            mark_admission_refusal(rejection)
+        raise rejection
+
+
+def _release_router() -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "glm",
+                "litellm_params": {"model": "openai/glm", "api_key": "sk-fake"},
+                "model_info": {"id": "pool-a"},
+            }
+        ],
+        num_retries=0,
+    )
+
+
+def _router_charges(router: Router) -> tuple[int, int]:
+    """The two charges the router itself makes before the pre-call stage: the model's call tally, and the
+    deployment's local usage count that usage-based routing reads."""
+    return (
+        router.total_calls["openai/glm"],
+        router.cache.get_cache(key="pool-a", local_only=True) or 0,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["acompletion", "aembedding"])
+@pytest.mark.parametrize("marked", [True, False])
+async def test_a_marked_refusal_returns_every_pre_call_charge(surface: str, marked: bool):
+    """A hook that admitted gets its charge back, and so do the router's own two, but only for a marked refusal:
+    an ordinary rejection keeps every count, because the request did use a slot of that deployment's quota."""
+    router: Final = _release_router()
+    charging: Final = _ChargesThenReleases()
+    call: Final = (
+        router.acompletion(model="glm", messages=[{"role": "user", "content": "ping"}])
+        if surface == "acompletion"
+        else router.aembedding(model="glm", input=["ping"])
+    )
+
+    with patch.object(  # test-quality-ok: router reads this global
+        litellm, "callbacks", [charging, _RejectsAfterTheCharge(marked)]
+    ):
+        with pytest.raises(litellm.RateLimitError):
+            await call
+
+    usage_charged: Final = 1 if surface == "acompletion" else 0
+    assert (charging.charges, _router_charges(router)) == ((0, (0, 0)) if marked else (1, (1, usage_charged)))
+
+
+@pytest.mark.asyncio
+async def test_an_admitted_request_keeps_every_pre_call_charge():
+    """The control: nothing refuses, so no charge comes back and no release runs."""
+    router: Final = _release_router()
+    charging: Final = _ChargesThenReleases()
+
+    with patch.object(litellm, "callbacks", [charging]):  # test-quality-ok: router reads this global
+        await router.acompletion(model="glm", messages=[{"role": "user", "content": "ping"}], mock_response="pong")
+
+    assert (charging.charges, charging.release_order, _router_charges(router)) == (1, [], (1, 1))
+
+
+@pytest.mark.asyncio
+async def test_the_hooks_that_admitted_are_released_newest_first():
+    """Releasing runs in reverse admission order, so a hook never gives back a charge a later hook still holds."""
+    router: Final = _release_router()
+    released: list[str] = []
+
+    class _Recording(_ChargesThenReleases):
+        def __init__(self, name: str) -> None:
+            super().__init__()
+            self.name: Final = name
+
+        async def async_pre_call_release(self, deployment, parent_otel_span=None) -> None:
+            released.append(self.name)
+
+    with patch.object(  # test-quality-ok: router reads this global
+        litellm, "callbacks", [_Recording("first"), _Recording("second"), _RejectsAfterTheCharge(marked=True)]
+    ):
+        with pytest.raises(litellm.RateLimitError):
+            await router.acompletion(model="glm", messages=[{"role": "user", "content": "ping"}])
+
+    assert released == ["second", "first"]
+
+
+@pytest.mark.asyncio
+async def test_a_refusing_hook_is_not_asked_to_release_its_own_charge():
+    """The hook that raised never admitted, so the router does not call its release: its own except block owns it."""
+    router: Final = _release_router()
+
+    class _RefusesAndRecords(_RejectsAfterTheCharge):
+        def __init__(self) -> None:
+            super().__init__(marked=True)
+            self.releases: int = 0
+
+        async def async_pre_call_release(self, deployment, parent_otel_span=None) -> None:
+            self.releases += 1
+
+    refusing: Final = _RefusesAndRecords()
+
+    with patch.object(litellm, "callbacks", [refusing]):  # test-quality-ok: router reads this global
+        with pytest.raises(litellm.RateLimitError):
+            await router.acompletion(model="glm", messages=[{"role": "user", "content": "ping"}])
+
+    assert (refusing.releases, _router_charges(router)) == (0, (0, 0))
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_on_a_surface_that_counted_no_usage_leaves_the_usage_count_alone():
+    """Only the chat path counts a request against the deployment's local usage before the call. A refusal on a
+    path that counted none must not take one off another request's count, or usage-based routing under-reads it."""
+    router: Final = _release_router()
+
+    with patch.object(litellm, "callbacks", []):  # test-quality-ok: router reads this global
+        await router.acompletion(model="glm", messages=[{"role": "user", "content": "ping"}], mock_response="pong")
+    counted_by_the_chat_request: Final = router.cache.get_cache(key="pool-a", local_only=True)
+
+    with patch.object(  # test-quality-ok: router reads this global
+        litellm, "callbacks", [_RejectsAfterTheCharge(marked=True)]
+    ):
+        with pytest.raises(litellm.RateLimitError):
+            await router.aembedding(model="glm", input=["ping"])
+
+    assert (counted_by_the_chat_request, router.cache.get_cache(key="pool-a", local_only=True)) == (1, 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marked", [True, False])
+async def test_the_tally_comes_back_under_the_name_the_surface_counted_it_under(marked: bool):
+    """`atranscription` counts a call under the requested model group, where its siblings use the deployment's
+    own model. A refusal has to take the count off the name that got it, leaving no second name behind."""
+    router: Final = _release_router()
+
+    with patch.object(  # test-quality-ok: router reads this global
+        litellm, "callbacks", [_RejectsAfterTheCharge(marked)]
+    ):
+        with pytest.raises(litellm.RateLimitError):
+            await router.atranscription(model="glm", file=b"audio")
+
+    assert sorted(router.total_calls.values()) == ([0] if marked else [1])
