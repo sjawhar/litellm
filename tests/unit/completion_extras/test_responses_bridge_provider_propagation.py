@@ -1,3 +1,4 @@
+import asyncio
 import itertools
 from datetime import datetime
 from typing import Final
@@ -9,6 +10,7 @@ import respx
 
 import litellm
 from litellm.caching.caching import Cache
+from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.completion_extras.litellm_responses_transformation.handler import (
     ResponsesToCompletionBridgeHandler,
 )
@@ -189,6 +191,7 @@ async def test_acompletion_no_cache_reaches_provider_each_time(_bridged_cache_ed
 @pytest.mark.asyncio
 async def test_acompletion_without_cache_field_is_served_from_cache(_bridged_cache_edge):
     first = await litellm.acompletion(**_GPT_6_REQUEST)
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
     second = await litellm.acompletion(**_GPT_6_REQUEST)
 
     assert len(_bridged_cache_edge.calls) == 1

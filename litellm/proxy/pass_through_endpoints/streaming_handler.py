@@ -135,6 +135,7 @@ class PassThroughStreamingHandler:
         litellm_logging_obj.record_partial_usage_for_failure(
             usage=usage,
             response_cost=float(response_cost) if isinstance(response_cost, (int, float)) else 0.0,
+            recovered_response=partial_response,
         )
 
     @staticmethod

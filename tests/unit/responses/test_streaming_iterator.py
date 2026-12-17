@@ -5,8 +5,11 @@ completion_start_time = end_time."""
 
 import asyncio, importlib
 import json
-from collections.abc import Callable
+import threading
+import time
+from collections.abc import Callable, Mapping
 from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Final, Optional
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -15,6 +18,7 @@ import pytest
 from pydantic_core import PydanticSerializationError
 
 import litellm
+from litellm.caching.caching_handler import LLMCachingHandler
 from litellm.exceptions import MidStreamFallbackError
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -789,6 +793,141 @@ def _responses_api_response_with_usage() -> ResponsesAPIResponse:
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("completed_response", "expected_usage_source"),
+    [(_responses_api_response_without_usage, "estimated"), (_responses_api_response_with_usage, "provider")],
+    ids=["usage_null", "usage_reported"],
+)
+async def test_completed_event_logs_where_its_usage_came_from(
+    completed_response: Callable[[], ResponsesAPIResponse], expected_usage_source: str
+) -> None:
+    """The logged copy of the terminal event keeps whether its usage is LiteLLM's estimate, so the
+    spend row of a stream billed from that estimate says so, and the event the caller iterates carries no mark"""
+    logging_obj: Final = _logging_obj_stub()
+    iterator: Final = _make_iterator(
+        sse_events=[
+            _sse_event({"type": "response.output_text.delta", "delta": "hello world"}),
+            _sse_event({"type": "response.completed", "response": {}}),
+        ],
+        logging_obj=logging_obj,
+        config=_mock_config_with_completed_response(completed_response()),
+        request_data={"input": "count these input tokens please"},
+    )
+    async for _ in iterator:
+        pass
+
+    assert _usage_source_logged_for(logging_obj.dispatch_success_handlers.call_args.args[0]) == expected_usage_source
+    assert "usage_source" not in iterator.completed_response.response._hidden_params
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("completed_response", "expected_usage_source"),
+    [(_responses_api_response_without_usage, "estimated"), (_responses_api_response_with_usage, "provider")],
+    ids=["usage_null", "usage_reported"],
+)
+async def test_cache_hit_logs_the_stored_stream_answers_usage_source(
+    completed_response: Callable[[], ResponsesAPIResponse], expected_usage_source: str
+) -> None:
+    """A cache hit replays the stored answer of a stream, and its row keeps where that answer's usage came from"""
+    answered: Final = completed_response().model_copy(
+        update={
+            "output": [
+                {
+                    "id": "msg_usage_source",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "hello world", "annotations": []}],
+                }
+            ]
+        }
+    )
+    logging_obj: Final = _logging_obj_stub()
+    iterator: Final = _make_iterator(
+        sse_events=[
+            _sse_event({"type": "response.output_text.delta", "delta": "hello world"}),
+            _sse_event({"type": "response.completed", "response": {}}),
+        ],
+        logging_obj=logging_obj,
+        config=_mock_config_with_completed_response(answered),
+        request_data={"input": "count these input tokens please"},
+    )
+    async for _ in iterator:
+        pass
+    logging_obj.llm_caching_handler = Mock(
+        request_kwargs={"stream": True}, preset_cache_key=None, original_function=None
+    )
+    logging_obj.llm_caching_handler._should_store_result_in_cache = lambda **_: True
+
+    cache: Final = Mock()
+    with patch.object(litellm, "cache", cache):
+        iterator._persist_completed_response_to_cache(is_async=False)
+
+    cache.add_cache.assert_called_once()
+    written: Final = cache.add_cache.call_args.kwargs.get("result", next(iter(cache.add_cache.call_args.args), None))
+    hit_logging_obj: Final = _payload_logging_obj()
+    hit: Final = LLMCachingHandler(
+        original_function=litellm.aresponses, request_kwargs={}, start_time=datetime.now()
+    )._convert_cached_result_to_model_response(
+        cached_result=json.loads(written),
+        call_type=CallTypes.aresponses.value,
+        kwargs={},
+        logging_obj=hit_logging_obj,
+        model="gpt-4o-mini",
+        args=(),
+    )
+    assert _usage_source_logged_for(hit, hit_logging_obj) == expected_usage_source
+    assert "_litellm_usage_source" not in json.loads(hit.model_dump_json())
+
+
+def test_disconnect_bill_says_its_usage_is_estimated():
+    """The partial answer billed when the client leaves is LiteLLM's count of what it relayed, and its row says so"""
+    iterator: Final = _make_iterator(
+        sse_events=[], logging_obj=_logging_obj_stub(), config=_mock_config_with_completed_response(Mock())
+    )
+    iterator._created_response = _responses_api_response_without_usage()
+    iterator._generated_content = "hello world"
+
+    partial: Final = iterator.partial_response_on_disconnect()
+
+    assert partial is not None
+    assert partial.response.usage is not None
+    assert _usage_source_logged_for(partial) == "estimated"
+
+
+def _payload_logging_obj() -> LiteLLMLoggingObj:
+    return LiteLLMLoggingObj(
+        model="gpt-4o-mini",
+        messages=[],
+        stream=True,
+        call_type=CallTypes.aresponses.value,
+        start_time=datetime.now(),
+        litellm_call_id="9143cafe-0000-4000-8000-000000000002",
+        function_id="1234",
+    )
+
+
+def _usage_source_logged_for(result: object, payload_logging_obj: LiteLLMLoggingObj | None = None) -> str:
+    from litellm.litellm_core_utils.litellm_logging import get_standard_logging_object_payload
+
+    logging_obj: Final = payload_logging_obj or _payload_logging_obj()
+    logged_response: Final = logging_obj._get_assembled_streaming_response(
+        result=result, start_time=datetime.now(), end_time=datetime.now(), is_async=True, streaming_chunks=[]
+    )
+    payload: Final = get_standard_logging_object_payload(
+        kwargs=logging_obj.model_call_details,
+        init_response_obj=logged_response if logged_response is not None else result,
+        start_time=datetime.now(),
+        end_time=datetime.now(),
+        logging_obj=logging_obj,
+        status="success",
+    )
+    assert payload is not None
+    return payload["metadata"]["usage_source"]
+
+
 def test_stamp_responses_usage_cost_stamps_computed_cost():
     from litellm.responses.streaming_iterator import stamp_responses_usage_cost
 
@@ -1253,6 +1392,256 @@ async def test_completed_event_with_a_dict_response_is_typed_and_billed():
     assert usage.output_tokens > 0
     assert usage.cost == pytest.approx(0.000704)
     logging_obj.response_cost_calculator.assert_any_call(result=completed_response)
+
+
+_STREAMED_PROMPT: Final = "count these input tokens please"
+_STREAMED_TEXT: Final = "epsilon"
+
+
+class _LoggedRowCapture(CustomLogger):
+    """The (prompt tokens, completion tokens, usage_source) of each call's logging payload, and its spend row's total"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.rows: Final[dict[object, tuple[int, int, object]]] = {}
+        self.totals: Final[dict[object, object]] = {}
+
+    def _record(self, kwargs: dict[str, object], response_obj: object, start: object, end: object) -> None:
+        from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+
+        payload: Final = kwargs["standard_logging_object"]
+        assert isinstance(payload, dict)
+        self.totals[payload["litellm_call_id"]] = get_logging_payload(kwargs, response_obj, start, end)["total_tokens"]
+        self.rows[payload["litellm_call_id"]] = (
+            payload["prompt_tokens"],
+            payload["completion_tokens"],
+            payload["metadata"]["usage_source"],
+        )
+
+    def log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self._record(kwargs, response_obj, start_time, end_time)
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self._record(kwargs, response_obj, start_time, end_time)
+
+
+def _openai_responses_stream_server(usage: Mapping[str, object]) -> ThreadingHTTPServer:
+    """A local server that answers every POST with an OpenAI Responses stream whose terminal event carries the usage"""
+    created: Final = {
+        "id": "resp_one_side",
+        "object": "response",
+        "created_at": 1,
+        "status": "in_progress",
+        "model": "gpt-4o-mini",
+        "output": [],
+        "usage": None,
+    }
+    message: Final = {
+        "type": "message",
+        "id": "msg_one_side",
+        "status": "completed",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": _STREAMED_TEXT, "annotations": []}],
+    }
+    events: Final = (
+        {"type": "response.created", "response": created, "sequence_number": 0},
+        {
+            "type": "response.output_text.delta",
+            "item_id": "msg_one_side",
+            "output_index": 0,
+            "content_index": 0,
+            "delta": _STREAMED_TEXT,
+            "sequence_number": 1,
+        },
+        {
+            "type": "response.completed",
+            "response": {**created, "status": "completed", "output": [message], "usage": dict(usage)},
+            "sequence_number": 2,
+        },
+    )
+    body: Final = b"".join(_sse_event(event) for event in events)
+
+    class StreamingProvider(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("content-length", "0")))
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server: Final = ThreadingHTTPServer(("127.0.0.1", 0), StreamingProvider)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+@pytest.mark.parametrize(
+    "usage",
+    [
+        pytest.param(
+            {
+                "input_tokens": 2478,
+                "output_tokens": None,
+                "total_tokens": 1317,
+                "input_tokens_details": {"cached_tokens": 1009},
+                "output_tokens_details": {},
+            },
+            id="output-null",
+        ),
+        pytest.param({"input_tokens": 2478, "total_tokens": 2478}, id="output-absent"),
+        pytest.param({"input_tokens": None, "output_tokens": 41, "total_tokens": 41}, id="input-null"),
+        pytest.param({"output_tokens": 41}, id="input-absent"),
+        pytest.param(
+            {
+                "input_tokens": None,
+                "total_tokens": None,
+                "input_tokens_details": {"cached_tokens": 1250},
+                "output_tokens_details": {"reasoning_tokens": 0},
+            },
+            id="both-unreported-cache-read",
+        ),
+        pytest.param({"input_tokens": 2478, "output_tokens": 0, "total_tokens": 2478}, id="output-zero"),
+        pytest.param(
+            {"input_tokens": 2478, "output_tokens": None, "output_tokens_details": {"reasoning_tokens": 443}},
+            id="output-null-reasoning-reported",
+        ),
+        pytest.param(
+            {"input_tokens": 2478, "output_tokens_details": {"reasoning_tokens": 443}},
+            id="output-absent-reasoning-reported",
+        ),
+        pytest.param(
+            {
+                "input_tokens": 2478,
+                "output_tokens": 500,
+                "total_tokens": 2978,
+                "output_tokens_details": {"reasoning_tokens": 443},
+            },
+            id="output-and-reasoning-reported",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_an_openai_responses_stream_counts_a_side_its_usage_left_out(
+    usage: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A native Responses stream whose terminal usage leaves a side out, with no key or a null, is billed for that side
+    with LiteLLM's count and its row says estimated, sync and async alike. A side it reported keeps its count, an
+    explicit 0 included, a counted input holds at least the cache reads the provider reported, and a counted output
+    is LiteLLM's count of the streamed text plus the reasoning the provider reported
+    """
+    server: Final = _openai_responses_stream_server(usage)
+    capture: Final = _LoggedRowCapture()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+
+    def request(call_id: str) -> dict[str, object]:
+        return {
+            "model": "openai/gpt-4o-mini",
+            "api_base": f"http://127.0.0.1:{server.server_port}/v1",
+            "api_key": "test",
+            "input": _STREAMED_PROMPT,
+            "stream": True,
+            "litellm_call_id": call_id,
+        }
+
+    async def logged(call_id: str) -> tuple[int, int, object] | None:
+        deadline: Final = time.monotonic() + 10
+        while call_id not in capture.rows and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        return capture.rows.get(call_id)
+
+
+    try:
+        for _ in litellm.responses(**request("sync")):
+            pass
+        sync_row: Final = await logged("sync")
+        async for _ in await litellm.aresponses(**request("async")):
+            pass
+        async_row: Final = await logged("async")
+    finally:
+        server.shutdown()
+
+    assert sync_row is not None
+    assert async_row == sync_row
+    counted: Final = _estimate_usage_from_text(
+        "gpt-4o-mini", _STREAMED_PROMPT, {"input": _STREAMED_PROMPT}, _STREAMED_TEXT
+    )
+    details: Final = usage.get("input_tokens_details")
+    cache_read: Final = details.get("cached_tokens", 0) if isinstance(details, Mapping) else 0
+    output_details: Final = usage.get("output_tokens_details")
+    reasoning: Final = output_details.get("reasoning_tokens") if isinstance(output_details, Mapping) else None
+    reported_input: Final = usage.get("input_tokens")
+    reported_output: Final = usage.get("output_tokens")
+    assert sync_row[:2] == (
+        reported_input if isinstance(reported_input, int) else max(counted.input_tokens, cache_read),
+        reported_output
+        if isinstance(reported_output, int)
+        else counted.output_tokens + (reasoning if isinstance(reasoning, int) else 0),
+    )
+    both_reported: Final = isinstance(reported_input, int) and isinstance(reported_output, int)
+    assert sync_row[2] == ("provider" if both_reported else "estimated")
+
+
+@pytest.mark.parametrize(
+    "usage",
+    [
+        pytest.param(
+            {"input_tokens": 162, "output_tokens": 2556, "total_tokens": None, "output_tokens_details": {}},
+            id="total-null",
+        ),
+        pytest.param({"input_tokens": 162, "output_tokens": 2556}, id="total-absent"),
+        pytest.param({"input_tokens": 162, "output_tokens": 2556, "total_tokens": 2718}, id="total-sent"),
+        pytest.param({"input_tokens": 162, "output_tokens": None}, id="output-counted"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_an_openai_responses_stream_logs_a_total_for_the_counts_it_bills(
+    usage: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A stream's row totals the counts it bills: the provider's sides, or a side LiteLLM counted. A total the terminal
+    usage left out or nulled never reaches the row as nothing, sync and async alike
+    """
+    server: Final = _openai_responses_stream_server(usage)
+    capture: Final = _LoggedRowCapture()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+
+    def request(call_id: str) -> dict[str, object]:
+        return {
+            "model": "openai/gpt-4o-mini",
+            "api_base": f"http://127.0.0.1:{server.server_port}/v1",
+            "api_key": "test",
+            "input": _STREAMED_PROMPT,
+            "stream": True,
+            "litellm_call_id": call_id,
+        }
+
+    async def logged(call_id: str) -> tuple[int, int, object] | None:
+        deadline: Final = time.monotonic() + 10
+        while call_id not in capture.rows and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        return capture.rows.get(call_id)
+
+    try:
+        for _ in litellm.responses(**request("total-sync")):
+            pass
+        sync_row: Final = await logged("total-sync")
+        async for _ in await litellm.aresponses(**request("total-async")):
+            pass
+        async_row: Final = await logged("total-async")
+    finally:
+        server.shutdown()
+
+    assert sync_row is not None
+    assert async_row == sync_row
+    assert capture.totals["total-async"] == capture.totals["total-sync"]
+    assert capture.totals["total-sync"] == sync_row[0] + sync_row[1]
 
 
 def test_billed_terminal_response_keeps_a_response_that_already_has_usage():

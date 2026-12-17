@@ -5,7 +5,7 @@ from itertools import filterfalse
 from typing import Any, Final, cast
 
 import litellm
-from litellm.litellm_core_utils.hidden_params import get_or_create_hidden_params
+from litellm.litellm_core_utils.hidden_params import get_hidden_params, get_or_create_hidden_params, set_hidden_params
 from litellm.main import stream_chunk_builder
 from litellm.responses.litellm_completion_transformation.custom_tools import (
     build_tool_call_item_kwargs,
@@ -1362,6 +1362,15 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                     chat_completion_response=litellm_model_response,
                     responses_api_request=self.responses_api_request,
                 )
+            )
+            # the stream's own logging reads the chat completion it assembles; this event goes to the caller
+            set_hidden_params(
+                responses_api_response,
+                {
+                    key: value
+                    for key, value in (get_hidden_params(responses_api_response) or {}).items()
+                    if key != "usage_source"
+                },
             )
 
             # Use the cached response ID to ensure consistency across all events

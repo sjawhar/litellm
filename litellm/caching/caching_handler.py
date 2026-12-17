@@ -27,7 +27,13 @@ import litellm
 from litellm._internal_context import post_response_phase
 from litellm._logging import print_verbose, verbose_logger
 from litellm.caching import InMemoryCache
-from litellm.caching.caching import S3Cache, response_cache_phase
+from litellm.caching.caching import (
+    CACHED_USAGE_SOURCE_KEY,
+    S3Cache,
+    pop_cached_usage_source,
+    response_cache_phase,
+    serialize_for_cache,
+)
 from litellm.constants import CACHE_WRITE_SHUTDOWN_FLUSH_TIMEOUT_SECONDS
 from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.llm_response_utils.response_metadata import (
@@ -151,6 +157,14 @@ def _assembled_stream_without_output(response: ModelResponse | TextCompletionRes
     """The stream wrapper closes a stream whose chunks carried no choice with an empty choice of its own, so the
     assembled response has choices and the no-output check on it alone would store that empty answer."""
     return not any(_choice_carries_output(choice) for choice in response.choices)
+
+
+def _without_cached_usage_source(cached_result: object) -> object:
+    """The cache value as the logger should see it, without LiteLLM's internal usage-source marker."""
+    if isinstance(cached_result, dict) and CACHED_USAGE_SOURCE_KEY in cached_result:
+        cached_fields: Final[Mapping[object, object]] = cached_result
+        return {key: value for key, value in cached_fields.items() if key != CACHED_USAGE_SOURCE_KEY}
+    return cached_result  # pyright: ignore[reportUnknownVariableType]  # dict narrowing leaves its contents unknown
 
 
 def _stream_replay_requested(kwargs: Mapping[str, object]) -> bool:
@@ -945,7 +959,14 @@ class LLMCachingHandler:
         Returns:
             Optional[Any]:
         """
+        from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
         from litellm.utils import convert_to_model_response_object
+
+        cached_usage_source: Final = pop_cached_usage_source(cached_result)
+        if cached_usage_source is not None:
+            logging_obj.cached_usage_source = (  # rebind-ok: a cache hit's row reads the stored answer's source here
+                StandardLoggingPayloadSetup.parse_usage_source(cached_usage_source)
+            )
 
         if (call_type == CallTypes.acompletion.value or call_type == CallTypes.completion.value) and isinstance(
             cached_result, dict
@@ -1157,7 +1178,7 @@ class LLMCachingHandler:
                         )
                     )
                 else:
-                    result_json: Final = result.model_dump_json()
+                    result_json: Final = serialize_for_cache(result)
                     create_cache_write_task(
                         lambda: cache.async_add_cache(
                             result_json,
@@ -1355,7 +1376,7 @@ class LLMCachingHandler:
             litellm_params=litellm_params,
             input=(kwargs.get("messages", "") if not is_embedding else kwargs.get("input", "")),
             api_key=kwargs.get("api_key", None),
-            original_response=str(cached_result),
+            original_response=str(_without_cached_usage_source(cached_result)),
             additional_args=None,
             stream=kwargs.get("stream", False),
             custom_llm_provider=custom_llm_provider,

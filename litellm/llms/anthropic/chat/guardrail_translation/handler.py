@@ -13,9 +13,10 @@ Pattern Overview:
 """
 
 import json
-from collections.abc import Mapping, MutableSequence, Sequence
+from collections.abc import Callable, Mapping, MutableSequence, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
+from functools import reduce
 from itertools import chain, repeat
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Protocol, cast, overload, runtime_checkable
@@ -24,6 +25,8 @@ from pydantic import TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict, assert_never
 
 from litellm._logging import verbose_proxy_logger
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
+from litellm.llms.anthropic.chat.handler import merged_usage_counts, reported_split
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.anthropic.pass_through.adapters.transformation import (
     LiteLLMAnthropicMessagesAdapter,
@@ -64,7 +67,9 @@ from litellm.types.utils import (
     ChatCompletionMessageToolCall,
     Choices,
     GenericGuardrailAPIInputs,
+    Message,
     ModelResponse,
+    TextCompletionResponse,
 )
 
 if TYPE_CHECKING:
@@ -294,6 +299,36 @@ class _AnthropicSSEEvent(TypedDict, total=False):
     delta: ReadOnly[_AnthropicSSEDelta]
 
 
+def _relayed_delta_text(event: Mapping[str, object] | None) -> str:
+    """The text, thinking or tool arguments a stream event relayed, which LiteLLM counts as the reply"""
+    delta: Final = event.get("delta") if event is not None and event.get("type") == "content_block_delta" else None
+    if not isinstance(delta, Mapping):
+        return ""
+    fields: Final = cast("Mapping[str, object]", delta)  # cast-ok: an event's delta is a JSON object
+    return next((text for key in ("text", "thinking", "partial_json") if isinstance(text := fields.get(key), str)), "")
+
+
+_NO_EVENT_USAGE: Final[Mapping[str, object]] = MappingProxyType({})
+
+
+def _event_usage(event: Mapping[str, object]) -> Mapping[str, object]:
+    """
+    The usage one stream event reported, empty where it reported none. message_start's output count is a cursor,
+    never a report, so it is left out
+    """
+    if event.get("type") == "message_start":
+        message: Final = event.get("message")
+        start_usage: Final = message.get("usage") if isinstance(message, Mapping) else None
+        if not isinstance(start_usage, Mapping):
+            return _NO_EVENT_USAGE
+        fields: Final = cast("Mapping[str, object]", start_usage)  # cast-ok: an event's usage is a JSON object
+        return {field: count for field, count in fields.items() if field != "output_tokens"}
+    usage: Final = event.get("usage")
+    if not isinstance(usage, Mapping):
+        return _NO_EVENT_USAGE
+    return cast("Mapping[str, object]", usage)  # cast-ok: an event's usage is a JSON object
+
+
 class AnthropicMessagesHandler(BaseTranslation):
     """Process Anthropic messages with guardrails.
 
@@ -317,17 +352,118 @@ class AnthropicMessagesHandler(BaseTranslation):
     def _build_streaming_usage_response(
         responses_so_far: Sequence[object],
         request_data: dict | None,
-    ) -> ModelResponse | None:
+    ) -> ModelResponse:
+        """
+        The bill a blocked stream carries: the usage its raw events give, or, where they give none or the recovery
+        raises, LiteLLM's count of the request's prompt and of the reply the stream relayed
+        """
         chunks: Final = tuple(response for response in responses_so_far if isinstance(response, (str, bytes)))
-        if not chunks:
-            return None
+        request: Final = cast("Mapping[str, object]", request_data or {})  # cast-ok: a request body is keyed by name
+        recovered: Final = AnthropicMessagesHandler._recovered_usage_response(chunks, request)
+        return recovered if recovered is not None else AnthropicMessagesHandler._counted_usage_response(chunks, request)
+
+    @staticmethod
+    def _recovered_usage_response(chunks: Sequence[str | bytes], request: Mapping[str, object]) -> ModelResponse | None:
         try:
             return AnthropicPassthroughLoggingHandler.build_usage_only_response_from_chunks(
                 all_chunks=chunks,
-                model=str((request_data or {}).get("model") or ""),
+                model=str(request.get("model") or ""),
+                count_prompt_tokens=AnthropicMessagesHandler._request_prompt_counter(request),
             )
-        except (AttributeError, TypeError, ValueError):
+        except Exception as e:  # noqa: BLE001  # a usage recovery error must never replace the guardrail's block
+            verbose_proxy_logger.warning("Anthropic guardrail: usage recovery for a blocked stream failed: %s", e)
             return None
+
+    @staticmethod
+    def _counted_usage_response(chunks: Sequence[str | bytes], request: Mapping[str, object]) -> ModelResponse:
+        """
+        The bill of a stream whose usage recovery gave none: every count its own events reported, merged as the stream
+        parser merges them, and LiteLLM's count of the request's prompt and of the relayed reply for the sides they
+        left out. It says `estimated` only where it counted a side
+        """
+        from litellm import token_counter
+
+        model: Final = str(request.get("model") or "")
+        raw_chunks: Final = (chunk.encode() if isinstance(chunk, str) else chunk for chunk in chunks)
+        events: Final = tuple(chain.from_iterable(map(AnthropicMessagesHandler._iter_sse_events, raw_chunks)))
+        relayed: Final = "".join(map(_relayed_delta_text, events))
+        event_usages: Final = tuple(map(_event_usage, events))
+        merged: Final = reduce(merged_usage_counts, event_usages, _NO_EVENT_USAGE)
+        # message_delta restates the cache-write total without its split, so the latest split prices that total where
+        # its parts sum to it, as the stream builder does
+        latest_split: Final = next(filter(None, map(reported_split, reversed(event_usages))), None)
+        reported: Final = (
+            merged
+            if latest_split is None or "cache_creation" in merged
+            else MappingProxyType({**merged, "cache_creation": latest_split})
+        )
+        input_reported: Final = reported.get("input_tokens") is not None
+        output_reported: Final = reported.get("output_tokens") is not None
+        usage: Final = AnthropicConfig().calculate_usage(usage_object=reported, reasoning_content=None)
+        details: Final = usage.prompt_tokens_details
+        cached: Final = (details.cached_tokens or 0) + (details.cache_creation_tokens or 0) if details else 0
+        prompt_tokens: Final = (
+            usage.prompt_tokens
+            if input_reported
+            else max(AnthropicPassthroughLoggingHandler.count_request_prompt_tokens(model, request), cached)
+        )
+        completion_tokens: Final = (
+            usage.completion_tokens
+            if output_reported
+            else (token_counter(model=model, text=relayed, count_response_tokens=True) if relayed else 0)
+        )
+        counted: Final = ModelResponse(
+            model=model,
+            choices=[Choices(finish_reason="stop", index=0, message=Message(role="assistant", content=""))],
+            usage=usage.model_copy(
+                update={
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": prompt_tokens + completion_tokens,
+                }
+            ),
+        )
+        set_hidden_param(counted, "usage_source", "provider" if input_reported and output_reported else "estimated")
+        return counted
+
+    @staticmethod
+    def _request_prompt_counter(request: Mapping[str, object]) -> Callable[[], int]:
+        """LiteLLM's count of the request's prompt, which a blocked stream that reported no input tokens is billed"""
+        model: Final = str(request.get("model") or "")
+        return lambda: AnthropicPassthroughLoggingHandler.count_request_prompt_tokens(model, request)
+
+    @staticmethod
+    def _assembled_ended_stream(
+        responses_so_far: Sequence[object],
+        litellm_logging_obj: "LiteLLMLoggingObj | None",
+        request_data: dict | None,
+        guardrail_name: str | None,
+    ) -> ModelResponse | TextCompletionResponse | None:
+        """
+        The ended stream's assembled response. A stream LiteLLM cannot assemble is blocked, since the guardrail cannot
+        see its content, and the block carries the usage its raw events give
+        """
+        from litellm.integrations.custom_guardrail import ModifyResponseException
+
+        request: Final[Mapping[str, object]] = request_data or {}
+        try:
+            return AnthropicPassthroughLoggingHandler.build_complete_streaming_response(
+                all_chunks=cast("Sequence[str | bytes]", responses_so_far),  # cast-ok: an ended stream is its SSE bytes
+                litellm_logging_obj=cast("LiteLLMLoggingObj", litellm_logging_obj),
+                model="",
+                count_prompt_tokens=AnthropicMessagesHandler._request_prompt_counter(request),
+            )
+        except Exception as e:  # noqa: BLE001  # a stream the guardrail cannot check is blocked, never returned
+            verbose_proxy_logger.warning("Anthropic guardrail: ended stream assembly failed, blocking it: %s", e)
+            raise ModifyResponseException(
+                message="The response could not be checked by the guardrail.",
+                model=str(request.get("model") or ""),
+                request_data=request_data or {},
+                guardrail_name=guardrail_name,
+                original_response=AnthropicMessagesHandler._build_streaming_usage_response(
+                    responses_so_far, request_data
+                ),
+            ) from e
 
     def build_block_sse_chunks(
         self,
@@ -1225,13 +1361,9 @@ class AnthropicMessagesHandler(BaseTranslation):
 
         has_ended: Final = self._check_streaming_has_ended(responses_so_far)
         if has_ended:
-            # build the model response from the responses_so_far
-            built_response: Final = AnthropicPassthroughLoggingHandler.build_complete_streaming_response(
-                all_chunks=responses_so_far,
-                litellm_logging_obj=cast("LiteLLMLoggingObj", litellm_logging_obj),
-                model="",
+            built_response: Final = self._assembled_ended_stream(
+                responses_so_far, litellm_logging_obj, request_data, guardrail_to_apply.guardrail_name
             )
-
             # Check if model_response is valid and has choices before accessing
             if built_response is not None and hasattr(built_response, "choices") and built_response.choices:
                 model_response: Final = cast(ModelResponse, built_response)

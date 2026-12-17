@@ -1893,6 +1893,9 @@ class ServerToolUse(LiteLLMBaseModel):
         return getattr(self, key)
 
 
+UsageTokenCount: TypeAlias = Literal["prompt_tokens", "completion_tokens"]
+
+
 class Usage(SafeAttributeModel, CompletionUsage):
     _cache_creation_input_tokens: int = PrivateAttr(
         0
@@ -1900,6 +1903,9 @@ class Usage(SafeAttributeModel, CompletionUsage):
     _cache_read_input_tokens: int = PrivateAttr(
         0
     )  # hidden param for prompt caching. Might change, once openai introduces their equivalent.
+    _unreported_counts: frozenset[UsageTokenCount] = PrivateAttr(frozenset())
+    _cumulative_counts: frozenset[UsageTokenCount] = PrivateAttr(frozenset())
+    _cursor_counts: frozenset[UsageTokenCount] = PrivateAttr(frozenset())
 
     server_tool_use: ServerToolUse | None = None
     cost: float | None = None
@@ -2024,6 +2030,33 @@ class Usage(SafeAttributeModel, CompletionUsage):
 
         for k, v in params.items():
             setattr(self, k, v)
+
+    @property
+    def unreported_counts(self) -> frozenset[UsageTokenCount]:
+        """The token counts the provider left out of this usage, so their 0 is a placeholder for a count."""
+        return self._unreported_counts
+
+    @unreported_counts.setter
+    def unreported_counts(self, counts: frozenset[UsageTokenCount]) -> None:
+        self._unreported_counts = counts
+
+    @property
+    def cumulative_counts(self) -> frozenset[UsageTokenCount]:
+        """The token counts the provider reported here as the stream's total so far, so their 0 is a count."""
+        return self._cumulative_counts
+
+    @cumulative_counts.setter
+    def cumulative_counts(self, counts: frozenset[UsageTokenCount]) -> None:
+        self._cumulative_counts = counts
+
+    @property
+    def cursor_counts(self) -> frozenset[UsageTokenCount]:
+        """The token counts the provider reported here only as a cursor its terminal event replaces."""
+        return self._cursor_counts
+
+    @cursor_counts.setter
+    def cursor_counts(self, counts: frozenset[UsageTokenCount]) -> None:
+        self._cursor_counts = counts
 
     def __contains__(self, key) -> bool:
         # Define custom behavior for the 'in' operator
@@ -2193,6 +2226,10 @@ class ModelResponseStream(ModelResponseBase):
                     kwargs["usage"].model_dump() if hasattr(kwargs["usage"], "model_dump") else kwargs["usage"].dict()
                 )
                 usage_to_set = Usage(**dump)
+                if isinstance(kwargs["usage"], Usage):
+                    usage_to_set.unreported_counts = kwargs["usage"].unreported_counts
+                    usage_to_set.cumulative_counts = kwargs["usage"].cumulative_counts
+                    usage_to_set.cursor_counts = kwargs["usage"].cursor_counts
                 kwargs["usage"] = usage_to_set
 
         kwargs["id"] = id
@@ -2477,6 +2514,22 @@ class TextChoices(OpenAIObject):
             return self.dict()
 
 
+def _unreported_usage() -> Usage:
+    """A zero Usage standing in for counts the provider did not report."""
+    usage: Final = Usage()
+    usage.unreported_counts = frozenset(("prompt_tokens", "completion_tokens"))
+    return usage
+
+
+def reported_usage(usage: Mapping[str, object]) -> Usage:
+    """The Usage of a provider's usage mapping, a side the mapping leaves out unreported, not a provider 0"""
+    reported: Final = Usage(**usage)  # pyright: ignore[reportArgumentType]  # a provider's usage JSON is untyped
+    reported.unreported_counts = frozenset(
+        side for side in ("prompt_tokens", "completion_tokens") if usage.get(side) is None
+    )
+    return reported
+
+
 class TextCompletionResponse(OpenAIObject):
     """
     {
@@ -2554,10 +2607,9 @@ class TextCompletionResponse(OpenAIObject):
             created = created
 
         model = model
-        if usage:
-            usage = usage
-        else:
-            usage = Usage()
+        logged_usage: Final = (
+            reported_usage(usage) if isinstance(usage, Mapping) else usage if usage else _unreported_usage()
+        )
 
         super().__init__(
             id=id,
@@ -2565,7 +2617,7 @@ class TextCompletionResponse(OpenAIObject):
             created=created,
             model=model,
             choices=choices,
-            usage=usage,
+            usage=logged_usage,
             **params,
         )
 
@@ -3279,6 +3331,11 @@ DERIVED_ROUTING_DECISION_FIELDS: Final[frozenset[str]] = frozenset(
 )
 
 
+UsageSource: TypeAlias = Literal["provider", "estimated", "none"]
+"""Where a call's logged token counts came from: the provider's answer, LiteLLM's own count of a stream that
+carried none, or nowhere (an answer with no usage, logged with 0 tokens)."""
+
+
 class StandardLoggingMetadata(StandardLoggingUserAPIKeyMetadata):
     """
     Specific metadata k,v pairs logged to integration for easier cost tracking and prompt management
@@ -3295,6 +3352,7 @@ class StandardLoggingMetadata(StandardLoggingUserAPIKeyMetadata):
     routing_decision: StandardLoggingRoutingDecision | None
     applied_guardrails: list[str] | None
     usage_object: dict | None
+    usage_source: ReadOnly[UsageSource | None]
     cold_storage_object_key: str | None  # S3/GCS object key for cold storage retrieval
     team_alias: str | None
     team_id: str | None

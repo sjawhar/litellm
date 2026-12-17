@@ -20,6 +20,7 @@ from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     get_async_httpx_client,
 )
+from litellm.llms.openai.completion.transformation import OpenAITextCompletionConfig
 from litellm.types.utils import TextChoices
 from litellm.utils import CustomStreamWrapper, TextCompletionResponse
 
@@ -231,7 +232,7 @@ class CodestralTextCompletion:
             stream=False,
             object=completion_response.get("object"),
         )
-        return _response
+        return OpenAITextCompletionConfig.mark_unreported_usage(_response, completion_response.get("usage"))
 
     def completion(
         self,

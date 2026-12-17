@@ -1,5 +1,7 @@
-from collections.abc import Iterator, MutableMapping
+from collections.abc import Iterator, Mapping, MutableMapping, Sequence
 from typing import Final, Protocol, cast
+
+from pydantic import BaseModel
 
 from litellm.types.llms.base import HiddenParams
 
@@ -112,3 +114,21 @@ def get_or_create_hidden_params(obj: object) -> MutableMapping[str, object]:
     if hidden_params_mapping is not None:
         return hidden_params_mapping
     raise TypeError(f"unsupported hidden params storage: {type(hidden_params).__name__}")
+
+
+def reports_no_usage_count(usage: object) -> bool:
+    """
+    Whether a usage the provider sent reports no count: it is missing or null, or holds no number at any depth, so the
+    row of its answer says the provider sent none
+    """
+    if isinstance(usage, bool) or usage is None or isinstance(usage, str):
+        return True
+    if isinstance(usage, (int, float)):
+        return False
+    if isinstance(usage, BaseModel):
+        return reports_no_usage_count(usage.model_dump())
+    if isinstance(usage, Mapping):
+        return all(map(reports_no_usage_count, cast("Mapping[object, object]", usage).values()))  # cast-ok: any JSON
+    if isinstance(usage, Sequence):
+        return all(map(reports_no_usage_count, cast("Sequence[object]", usage)))  # cast-ok: any JSON array
+    return True

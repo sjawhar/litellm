@@ -3746,9 +3746,12 @@ class TestSpendLogsPayload:
                 }
             )
 
-            differences = _compare_nested_dicts(payload, expected_payload, ignore_keys=ignored_keys)
+            differences = _compare_nested_dicts(
+                payload, expected_payload, ignore_keys=[*ignored_keys, "metadata.usage_source"]
+            )
             if differences:
                 pytest.fail(f"Dictionary mismatch: {differences}")
+            assert json.loads(payload["metadata"])["usage_source"] == "provider"
 
     def mock_anthropic_response(*args, **kwargs):
         mock_response = MagicMock()

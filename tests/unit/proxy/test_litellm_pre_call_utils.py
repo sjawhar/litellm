@@ -1148,6 +1148,30 @@ async def test_add_litellm_data_to_request_strips_forged_fallback_hop_state(
 
 
 @pytest.mark.asyncio
+async def test_add_litellm_data_to_request_strips_client_usage_source() -> None:
+    request_mock: Final = MagicMock(spec=Request)
+    request_mock.url = MagicMock()
+    request_mock.url.path = "/v1/responses"
+    request_mock.url.__str__.return_value = "http://localhost/v1/responses"
+    request_mock.method = "POST"
+    request_mock.query_params = {}
+    request_mock.headers = {"Content-Type": "application/json"}
+    request_mock.client = MagicMock()
+    request_mock.client.host = "127.0.0.1"
+
+    updated: Final = await add_litellm_data_to_request(
+        data={"model": "hop", "input": "hello", "combined_usage_source": "estimated"},
+        request=request_mock,
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+    assert "combined_usage_source" not in updated
+    assert "combined_usage_source" not in updated["proxy_server_request"]["body"]
+
+
+@pytest.mark.asyncio
 async def test_add_litellm_data_to_request_keeps_the_request_max_fallbacks_cap() -> None:
     request_mock = MagicMock(spec=Request)
     request_mock.url = MagicMock()

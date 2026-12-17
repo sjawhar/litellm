@@ -6,6 +6,7 @@ import httpx
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import (
     get_standard_logging_object_payload,  # pyright: ignore[reportUnknownVariableType]  # legacy helper has an untyped signature
@@ -98,12 +99,17 @@ class TypeSafePassthroughLoggingHandler:
             completion_tokens=output_tokens,
             total_tokens=input_tokens + output_tokens,
         )
+        provider_sent_usage: Final = response.usage is not None
+        logged_response: Final = ModelResponse(model=model_name, usage=usage_object)
+        if not provider_sent_usage:
+            # the zero Usage is LiteLLM's own, so the row must not read it as counts the provider reported
+            set_hidden_param(logged_response, "usage_source", "none")
         updated_kwargs: Final = {
             **kwargs,
             "model": model_name,
             "custom_llm_provider": custom_llm_provider,
             "response_cost": response_cost,
-            "combined_usage_object": usage_object,
+            **({"combined_usage_object": usage_object} if provider_sent_usage else {}),
         }
         logging_obj.model_call_details.update(
             model=model_name,
@@ -112,7 +118,7 @@ class TypeSafePassthroughLoggingHandler:
         )
         standard_logging_object: Final = get_standard_logging_object_payload(
             kwargs=updated_kwargs,
-            init_response_obj=ModelResponse(model=model_name, usage=usage_object),
+            init_response_obj=logged_response,
             start_time=start_time,
             end_time=end_time,
             logging_obj=logging_obj,

@@ -1,6 +1,11 @@
 import asyncio
 import json
+import threading
 import time
+from collections.abc import Mapping, Sequence
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import product
+from types import MappingProxyType
 from typing import Final, NoReturn, Optional
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -9,6 +14,7 @@ import pytest
 import litellm
 from litellm import verbose_logger
 from litellm._logging import session_id_var, trace_id_var
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.streaming_handler import (
     CustomStreamWrapper,
@@ -1583,6 +1589,947 @@ def test_calculate_total_usage_preserves_anthropic_cache_creation_ttl_breakdown(
     assert ttl_breakdown is not None
     assert ttl_breakdown.ephemeral_5m_input_tokens == 20
     assert ttl_breakdown.ephemeral_1h_input_tokens == 80
+
+
+def test_calculate_total_usage_reads_an_output_cursor_as_unreported():
+    """An output count the parser marked as message_start's cursor is no report, so the total leaves it to be counted"""
+    from litellm.litellm_core_utils.streaming_handler import calculate_total_usage
+
+    cursor_usage: Final = Usage(prompt_tokens=1234, completion_tokens=999, total_tokens=2233)
+    cursor_usage.cursor_counts = frozenset({"completion_tokens"})
+    chunk: Final = ModelResponseStream(
+        id="chatcmpl-cursor",
+        created=1745513206,
+        model="claude-haiku-4-5",
+        choices=[StreamingChoices(finish_reason="stop", index=0, delta=Delta(content=""))],
+        usage=cursor_usage,
+    )
+
+    usage: Final = calculate_total_usage([chunk])
+
+    assert usage.prompt_tokens == 1234
+    assert "completion_tokens" in usage.unreported_counts
+    assert "prompt_tokens" not in usage.unreported_counts
+
+
+
+class _LoggedUsageCapture(CustomLogger):
+    """The (prompt tokens, completion tokens, usage_source) of each call's standard logging payload, by call id"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.rows: Final[dict[object, tuple[int, int, object]]] = {}
+        self.costs: Final[dict[object, object]] = {}
+
+    def _record(self, kwargs: dict[str, object]) -> None:
+        payload: Final = kwargs["standard_logging_object"]
+        assert isinstance(payload, dict)
+        self.costs[payload["litellm_call_id"]] = payload["response_cost"]
+        self.rows[payload["litellm_call_id"]] = (
+            payload["prompt_tokens"],
+            payload["completion_tokens"],
+            payload["metadata"]["usage_source"],
+        )
+
+    def log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self._record(kwargs)
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self._record(kwargs)
+
+
+def _sse_server(body: bytes) -> ThreadingHTTPServer:
+    """A local server that answers every POST with the given server-sent events"""
+
+    class StreamingProvider(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("content-length", "0")))
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server: Final = ThreadingHTTPServer(("127.0.0.1", 0), StreamingProvider)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def _anthropic_sse_server(start_usage: dict[str, object], delta_usage: dict[str, object]) -> ThreadingHTTPServer:
+    events: Final = [
+        {
+            "type": "message_start",
+            "message": {"id": "msg_1", "type": "message", "role": "assistant", "content": [], **start_usage},
+        },
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "epsilon"}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, **delta_usage},
+        {"type": "message_stop"},
+    ]
+    return _sse_server("".join(f"data: {json.dumps(event)}\n\n" for event in events).encode("utf-8"))
+
+
+@pytest.mark.parametrize(
+    "stream_options", [{}, {"stream_options": {"include_usage": True}}], ids=["default", "include_usage"]
+)
+@pytest.mark.asyncio
+async def test_a_usage_event_after_the_one_that_ended_the_reply_is_billed(
+    stream_options: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    An Anthropic stream is read to its end, asked for its usage or not, so the cumulative count of a usage event
+    that follows the one carrying the stop reason is the count billed, whatever lines separate them
+    """
+    terminal_output: Final = 2702
+    events: Final = (
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "content": [],
+                "usage": {"input_tokens": 1234, "output_tokens": 1},
+            },
+        },
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "epsilon"}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 10}},
+        {"type": "message_delta", "delta": {}, "usage": {"output_tokens": terminal_output}},
+        {"type": "message_stop"},
+    )
+    body: Final = "".join(
+        f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events
+    ).encode("utf-8")
+    server: Final = _sse_server(body)
+    capture: Final = _LoggedUsageCapture()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+
+    try:
+        row: Final = await _logged_chat_stream_row(
+            server, capture, "later-usage-event", False, stream_options
+        )
+    finally:
+        server.shutdown()
+
+    assert row == (1234, terminal_output, "provider")
+
+
+_CHAT_STREAM_CONTENTS: Final = MappingProxyType(
+    {
+        "text": (({"role": "assistant", "content": "epsilon"},), "stop"),
+        "tool_call": (
+            (
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "id": "call_usage",
+                            "type": "function",
+                            "function": {"name": "get_weather_forecast", "arguments": ""},
+                        }
+                    ],
+                },
+                {"tool_calls": [{"index": 0, "function": {"arguments": '{"city": "Paris, France", "days": 5}'}}]},
+            ),
+            "tool_calls",
+        ),
+        "reasoning": (
+            (
+                {"role": "assistant", "content": "", "reasoning_content": "Paris is in France, so answer in celsius."},
+                {"content": "Let me check."},
+            ),
+            "stop",
+        ),
+    }
+)
+_CHAT_USAGE_MODES: Final = ("none", "final_chunk", "every_chunk")
+
+
+def _openai_chat_chunk(
+    delta: Mapping[str, object] | None, finish_reason: str | None, usage: Mapping[str, int] | None
+) -> dict[str, object]:
+    return {
+        "id": "chatcmpl-usage",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "gpt-4o-mini",
+        "choices": [{"index": 0, "delta": dict(delta), "finish_reason": finish_reason}] if delta is not None else [],
+        **({"usage": dict(usage)} if usage is not None else {}),
+    }
+
+
+def _openai_sse_server(content: str, usage_mode: str) -> ThreadingHTTPServer:
+    """An OpenAI-compatible stream of the content, carrying usage on no chunk, on a final chunk, or on every chunk"""
+    deltas, finish_reason = _CHAT_STREAM_CONTENTS[content]
+    streamed: Final = (*deltas, {})
+    chunks: Final = (
+        *(
+            _openai_chat_chunk(
+                delta,
+                finish_reason if index == len(streamed) - 1 else None,
+                {"prompt_tokens": 13, "completion_tokens": index + 1, "total_tokens": 14 + index}
+                if usage_mode == "every_chunk"
+                else None,
+            )
+            for index, delta in enumerate(streamed)
+        ),
+        *(
+            (_openai_chat_chunk(None, None, {"prompt_tokens": 13, "completion_tokens": 7, "total_tokens": 20}),)
+            if usage_mode == "final_chunk"
+            else ()
+        ),
+    )
+    events: Final = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
+    return _sse_server(f"{events}data: [DONE]\n\n".encode("utf-8"))
+
+
+async def _logged_chat_stream_row(
+    server: ThreadingHTTPServer,
+    capture: _LoggedUsageCapture,
+    call_id: str,
+    sync_mode: bool,
+    stream_options: Mapping[str, object],
+    model: str = "anthropic/claude-haiku-4-5",
+    api_base_path: str = "",
+) -> tuple[int, int, object] | None:
+    """The row a chat stream from the local server logs, or None when it logs none"""
+    request: Final = {
+        "model": model,
+        "api_base": f"http://127.0.0.1:{server.server_port}{api_base_path}",
+        "api_key": "test",
+        "messages": [{"role": "user", "content": "count these input tokens please"}],
+        "max_tokens": 64,
+        "stream": True,
+        "litellm_call_id": call_id,
+        **stream_options,
+    }
+    if sync_mode:
+        for _ in litellm.completion(**request):
+            pass
+    else:
+        async for _ in await litellm.acompletion(**request):
+            pass
+    deadline: Final = time.monotonic() + 10
+    while call_id not in capture.rows and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+    return capture.rows.get(call_id)
+
+
+_CURSOR: Final = 999
+_CURSOR_START: Final = MappingProxyType({"usage": {"input_tokens": 1234, "output_tokens": _CURSOR}})
+_ANTHROPIC_STREAM_USAGES: Final = (
+    pytest.param({}, {}, id="no-usage"),
+    pytest.param({"usage": {"input_tokens": 1234}}, {"usage": None}, id="input-only"),
+    pytest.param(
+        {"usage": {"input_tokens": 1234, "output_tokens": 1}}, {"usage": {"output_tokens": 56}}, id="full-usage"
+    ),
+    pytest.param(dict(_CURSOR_START), {}, id="cursor-then-usage-absent"),
+    pytest.param(dict(_CURSOR_START), {"usage": {}}, id="cursor-then-usage-empty"),
+    pytest.param(dict(_CURSOR_START), {"usage": {"input_tokens": 1234}}, id="cursor-then-input-only"),
+    pytest.param(dict(_CURSOR_START), {"usage": {"cache_read_input_tokens": 5}}, id="cursor-then-cache-only"),
+    pytest.param(dict(_CURSOR_START), {"usage": {"output_tokens": None}}, id="cursor-then-output-null"),
+)
+
+
+def _reports(event: Mapping[str, object], count: str) -> bool:
+    usage: Final = event.get("usage")
+    return isinstance(usage, Mapping) and usage.get(count) is not None
+
+
+def _expected_usage_source(start_usage: Mapping[str, object], delta_usage: Mapping[str, object]) -> str:
+    """`provider` only when the stream reported its input and a message_delta reported its output"""
+    reported_input: Final = _reports(start_usage, "input_tokens") or _reports(delta_usage, "input_tokens")
+    return "provider" if reported_input and _reports(delta_usage, "output_tokens") else "estimated"
+
+
+@pytest.mark.parametrize(("start_usage", "delta_usage"), _ANTHROPIC_STREAM_USAGES)
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["completion", "acompletion"])
+@pytest.mark.asyncio
+async def test_stream_without_stream_options_logs_the_usage_an_include_usage_stream_logs(
+    sync_mode: bool,
+    start_usage: dict[str, object],
+    delta_usage: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """
+    A stream sent without stream_options, the OpenAI SDK default, gets a usage total on its last chunk. LiteLLM's zero
+    for a side no event reported, or message_start's output cursor, must not read as the provider's count there, so
+    the stream logs what it logs when the caller asked for usage
+    """
+    server: Final = _anthropic_sse_server(start_usage, delta_usage)
+    capture: Final = _LoggedUsageCapture()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+
+    try:
+        asked_for_usage: Final = await _logged_chat_stream_row(
+            server, capture, "asked-for-usage", sync_mode, {"stream_options": {"include_usage": True}}
+        )
+        default: Final = await _logged_chat_stream_row(server, capture, "default", sync_mode, {})
+    finally:
+        server.shutdown()
+
+    assert asked_for_usage is not None
+    assert asked_for_usage[2] == _expected_usage_source(start_usage, delta_usage)
+    assert min(asked_for_usage[:2]) > 0
+    assert asked_for_usage[1] != _CURSOR
+    assert default == asked_for_usage
+
+
+def _raise_assembly_error(*args: object, **kwargs: object) -> NoReturn:
+    raise litellm.APIError(status_code=500, message="stream assembly failed", llm_provider="anthropic", model="")
+
+
+@pytest.mark.parametrize(("start_usage", "delta_usage"), _ANTHROPIC_STREAM_USAGES)
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["completion", "acompletion"])
+@pytest.mark.asyncio
+async def test_a_stream_litellm_could_not_assemble_logs_the_usage_the_assembled_stream_logs(
+    sync_mode: bool,
+    start_usage: dict[str, object],
+    delta_usage: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A served stream whose assembly raises at its end still writes its row, with the provider's counts where the stream
+    reported them and LiteLLM's count of a side it did not, as the assembled stream logs them
+    """
+    server: Final = _anthropic_sse_server(start_usage, delta_usage)
+    capture: Final = _LoggedUsageCapture()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+
+    try:
+        assembled: Final = await _logged_chat_stream_row(server, capture, "assembled", sync_mode, {})
+        monkeypatch.setattr(litellm, "stream_chunk_builder", _raise_assembly_error)
+        unassembled: Final = await _logged_chat_stream_row(server, capture, "unassembled", sync_mode, {})
+    finally:
+        server.shutdown()
+
+    assert assembled is not None
+    assert unassembled == assembled
+    assert assembled[2] == _expected_usage_source(start_usage, delta_usage)
+    assert assembled[1] != _CURSOR
+
+
+async def _logged_responses_stream_row(
+    server: ThreadingHTTPServer, capture: _LoggedUsageCapture, call_id: str, sync_mode: bool
+) -> tuple[int, int, object] | None:
+    """The row a Responses API stream to the local Anthropic server logs, or None when it logs none"""
+    request: Final = {
+        "model": "anthropic/claude-haiku-4-5",
+        "api_base": f"http://127.0.0.1:{server.server_port}",
+        "api_key": "test",
+        "input": "count these input tokens please",
+        "max_output_tokens": 64,
+        "stream": True,
+        "litellm_call_id": call_id,
+    }
+    if sync_mode:
+        for _ in litellm.responses(**request):
+            pass
+    else:
+        async for _ in await litellm.aresponses(**request):
+            pass
+    deadline: Final = time.monotonic() + 10
+    while call_id not in capture.rows and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+    return capture.rows.get(call_id)
+
+
+@pytest.mark.parametrize(
+    ("start_usage", "delta_usage"),
+    [usage for usage in _ANTHROPIC_STREAM_USAGES if str(usage.id).startswith(("cursor", "full"))],
+)
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["responses", "aresponses"])
+@pytest.mark.asyncio
+async def test_a_responses_stream_logs_the_usage_the_chat_stream_logs(
+    sync_mode: bool,
+    start_usage: dict[str, object],
+    delta_usage: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Responses API stream to Anthropic logs the row the chat stream logs, message_start's cursor included"""
+    server: Final = _anthropic_sse_server(start_usage, delta_usage)
+    capture: Final = _LoggedUsageCapture()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+
+    try:
+        chat: Final = await _logged_chat_stream_row(
+            server, capture, "chat", sync_mode, {"stream_options": {"include_usage": True}}
+        )
+        responses: Final = await _logged_responses_stream_row(server, capture, "responses", sync_mode)
+    finally:
+        server.shutdown()
+
+    assert chat is not None
+    assert responses == chat
+    assert chat[2] == _expected_usage_source(start_usage, delta_usage)
+    assert chat[1] != _CURSOR
+
+
+def _raise_tool_call_assembly_error(*args: object, **kwargs: object) -> NoReturn:
+    raise RuntimeError("tool-call assembly failed")
+
+
+def _chat_provider_usage(content: str, usage_mode: str) -> tuple[int, int] | None:
+    """The (prompt, completion) counts the local server's stream reports, or None when it reports none"""
+    deltas, _ = _CHAT_STREAM_CONTENTS[content]
+    match usage_mode:
+        case "final_chunk":
+            return (13, 7)
+        case "every_chunk":
+            return (13, len(deltas) + 1)
+        case _:
+            return None
+
+
+def _chat_visible_text(content: str) -> str:
+    deltas, _ = _CHAT_STREAM_CONTENTS[content]
+    return "".join(text for delta in deltas if isinstance(text := delta.get("content"), str))
+
+
+@pytest.mark.parametrize(
+    ("content", "usage_mode"),
+    [
+        pytest.param(content, usage_mode, id=f"{content}-{usage_mode}")
+        for content, usage_mode in product(_CHAT_STREAM_CONTENTS, _CHAT_USAGE_MODES)
+    ],
+)
+@pytest.mark.parametrize("fault", ["stream_chunk_builder", "tool_call_combiner"])
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["completion", "acompletion"])
+@pytest.mark.asyncio
+async def test_unassembled_chat_stream_logs_the_assembled_row_for_every_content_and_usage(
+    sync_mode: bool, fault: str, content: str, usage_mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A chat stream whose assembly raises at its end, in stream_chunk_builder or in its tool-call assembly, logs the row
+    the assembled stream logs, tokens, usage_source and cost, for text, tool calls and reasoning, with usage on no
+    chunk, on a final chunk or on every chunk. The provider's counts are kept, and a stream without them is billed
+    for its calls and reasoning, not only its text.
+    """
+    from litellm.litellm_core_utils.streaming_chunk_builder_utils import ChunkProcessor
+
+    server: Final = _openai_sse_server(content, usage_mode)
+    capture: Final = _LoggedUsageCapture()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+
+    async def logged(call_id: str) -> tuple[tuple[int, int, object] | None, object]:
+        row: Final = await _logged_chat_stream_row(
+            server, capture, call_id, sync_mode, {}, model="openai/gpt-4o-mini", api_base_path="/v1"
+        )
+        return row, capture.costs.get(call_id)
+
+    try:
+        assembled: Final = await logged("assembled")
+        if fault == "stream_chunk_builder":
+            monkeypatch.setattr(litellm, "stream_chunk_builder", _raise_assembly_error)
+        else:
+            monkeypatch.setattr(ChunkProcessor, "get_combined_tool_content", _raise_tool_call_assembly_error)
+        unassembled: Final = await logged("unassembled")
+    finally:
+        server.shutdown()
+
+    assert assembled[0] is not None
+    assert unassembled == assembled
+    provider_usage: Final = _chat_provider_usage(content, usage_mode)
+    if provider_usage is not None:
+        assert assembled[0][:2] == provider_usage
+    elif content != "text":
+        visible: Final = litellm.token_counter(
+            model="gpt-4o-mini", text=_chat_visible_text(content), count_response_tokens=True
+        )
+        assert assembled[0][1] > visible
+
+
+def _chat_sse_body(chunks: Sequence[Mapping[str, object]]) -> bytes:
+    events: Final = "".join(f"data: {json.dumps(dict(chunk))}\n\n" for chunk in chunks)
+    return f"{events}data: [DONE]\n\n".encode("utf-8")
+
+
+async def _assembled_and_unassembled_rows(
+    label: str, body: bytes, sync_mode: bool, request_options: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> tuple[tuple[tuple[int, int, object] | None, object], tuple[tuple[int, int, object] | None, object]]:
+    """The (row, cost) a chat stream logs when assembled, then when stream_chunk_builder raises at its end"""
+    server: Final = _sse_server(body)
+    capture: Final = _LoggedUsageCapture()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+
+    async def logged(call_id: str) -> tuple[tuple[int, int, object] | None, object]:
+        row: Final = await _logged_chat_stream_row(
+            server, capture, call_id, sync_mode, request_options, model="openai/gpt-4o-mini", api_base_path="/v1"
+        )
+        return row, capture.costs.get(call_id)
+
+    try:
+        assembled: Final = await logged(f"{label}-assembled")
+        with pytest.MonkeyPatch.context() as fault:
+            fault.setattr(litellm, "stream_chunk_builder", _raise_assembly_error)
+            unassembled: Final = await logged(f"{label}-unassembled")
+    finally:
+        server.shutdown()
+    return assembled, unassembled
+
+
+_SECOND_CHOICE_TEXT: Final = " Second choice was also served." * 20
+
+
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["completion", "acompletion"])
+@pytest.mark.asyncio
+async def test_a_stream_whose_chunks_carry_both_choices_bills_its_first_choice_assembled_or_not(
+    sync_mode: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A stream with n=2 and no usage whose every chunk carries both choices is billed for the first choice, the one its
+    assembled reply holds, whether it was assembled or recovered
+    """
+    texts: Final = ("Hello!", _SECOND_CHOICE_TEXT)
+    body: Final = _chat_sse_body(
+        (
+            {
+                **_openai_chat_chunk(None, None, None),
+                "choices": [
+                    {"index": index, "delta": {"role": "assistant", "content": text}, "finish_reason": None}
+                    for index, text in enumerate(texts)
+                ],
+            },
+            {
+                **_openai_chat_chunk(None, None, None),
+                "choices": [{"index": index, "delta": {}, "finish_reason": "stop"} for index in range(len(texts))],
+            },
+        )
+    )
+
+    assembled, unassembled = await _assembled_and_unassembled_rows(
+        "two-choices", body, sync_mode, {"n": 2}, monkeypatch
+    )
+
+    assert assembled[0] is not None
+    assert unassembled == assembled
+    first_choice: Final = litellm.token_counter(model="gpt-4o-mini", text=texts[0], count_response_tokens=True)
+    assert assembled[0][1] == first_choice
+    assert assembled[0][2] == "estimated"
+
+
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["completion", "acompletion"])
+@pytest.mark.asyncio
+async def test_a_null_prompt_count_in_streamed_usage_is_counted(
+    sync_mode: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A streamed usage chunk whose prompt count is null reported only its completion, so the prompt is counted as for a
+    stream with no usage, assembled or not, and the completion stays the provider's
+    """
+    null_prompt: Final = _chat_sse_body(
+        (
+            _openai_chat_chunk({"role": "assistant", "content": "epsilon"}, None, None),
+            _openai_chat_chunk({}, "stop", None),
+            {
+                **_openai_chat_chunk(None, None, None),
+                "usage": {"prompt_tokens": None, "completion_tokens": 99, "total_tokens": 99},
+            },
+        )
+    )
+    counted_prompt: Final = litellm.token_counter(
+        model="gpt-4o-mini", messages=[{"role": "user", "content": "count these input tokens please"}]
+    )
+
+    assembled, unassembled = await _assembled_and_unassembled_rows(
+        "null-prompt", null_prompt, sync_mode, {}, monkeypatch
+    )
+
+    assert assembled[0] is not None
+    assert unassembled == assembled
+    assert assembled[0] == (counted_prompt, 99, "estimated")
+    assert counted_prompt > 0
+
+
+_STREAMED_PROMPT: Final = "count these input tokens please"
+_STREAMED_TEXT: Final = "epsilon"
+_REPORTED_REASONING: Final = MappingProxyType({"reasoning_tokens": 443})
+_ONE_SIDE_USAGES: Final = (
+    pytest.param(MappingProxyType({"prompt_tokens": 1923}), id="completion-absent"),
+    pytest.param(MappingProxyType({"prompt_tokens": 1923, "completion_tokens": None}), id="completion-null"),
+    pytest.param(MappingProxyType({"completion_tokens": 41}), id="prompt-absent"),
+    pytest.param(MappingProxyType({"prompt_tokens": None, "completion_tokens": 41}), id="prompt-null"),
+    pytest.param(MappingProxyType({"prompt_tokens": None}), id="both-unreported"),
+    pytest.param(MappingProxyType({"prompt_tokens": 1923, "completion_tokens": 0}), id="completion-zero"),
+    pytest.param(
+        MappingProxyType({"prompt_tokens": 1923, "completion_tokens_details": dict(_REPORTED_REASONING)}),
+        id="completion-absent-reasoning-reported",
+    ),
+    pytest.param(
+        MappingProxyType(
+            {"prompt_tokens": 1923, "completion_tokens": None, "completion_tokens_details": dict(_REPORTED_REASONING)}
+        ),
+        id="completion-null-reasoning-reported",
+    ),
+    pytest.param(
+        MappingProxyType(
+            {"prompt_tokens": 1923, "completion_tokens": 500, "completion_tokens_details": dict(_REPORTED_REASONING)}
+        ),
+        id="completion-and-reasoning-reported",
+    ),
+)
+_USAGE_PLACEMENTS: Final = ("content_chunks", "usage_chunk")
+
+
+def _with_usage(chunk: Mapping[str, object], usage: Mapping[str, object] | None) -> dict[str, object]:
+    return {**chunk, "usage": dict(usage)} if usage is not None else dict(chunk)
+
+
+def _one_side_usage_chunks(
+    text_chunk: Mapping[str, object],
+    stop_chunk: Mapping[str, object],
+    usage_only_chunk: Mapping[str, object],
+    usage: Mapping[str, object],
+    placement: str,
+) -> tuple[dict[str, object], ...]:
+    """The stream's chunks, its usage on every content chunk or on a usage-only chunk after them"""
+    on_content: Final = usage if placement == "content_chunks" else None
+    return (
+        _with_usage(text_chunk, on_content),
+        _with_usage(stop_chunk, on_content),
+        *((_with_usage(usage_only_chunk, usage),) if placement == "usage_chunk" else ()),
+    )
+
+
+def _reported_reasoning(usage: Mapping[str, object]) -> int:
+    details: Final = usage.get("completion_tokens_details")
+    reasoning: Final = details.get("reasoning_tokens") if isinstance(details, Mapping) else None
+    return reasoning if isinstance(reasoning, int) else 0
+
+
+def _assert_reported_sides_kept_and_the_rest_counted(
+    row: tuple[int, int, object], usage: Mapping[str, object], counted_prompt: int, counted_text: int
+) -> None:
+    """
+    A side the usage reported keeps its count; a prompt it left out is LiteLLM's count, and a completion it left out
+    is LiteLLM's count of the visible text plus the reasoning the usage reported
+    """
+    logged: Final = dict(zip(("prompt_tokens", "completion_tokens"), row[:2]))
+    reported: Final = {side: usage[side] for side in logged if isinstance(usage.get(side), int)}
+    counted: Final = {"prompt_tokens": counted_prompt, "completion_tokens": counted_text + _reported_reasoning(usage)}
+    assert logged == {**counted, **reported}
+    assert row[2] == ("provider" if reported.keys() == logged.keys() else "estimated")
+
+
+async def _chat_rows_assembled_and_recovered(
+    chunks: Sequence[Mapping[str, object]], request_options: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> list[tuple[tuple[int, int, object] | None, object]]:
+    """(row, cost) of an OpenAI chat stream of these chunks: sync and async, assembled, then with assembly raising"""
+    server: Final = _sse_server(_chat_sse_body(chunks))
+    capture: Final = _LoggedUsageCapture()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+
+    async def logged(call_id: str, sync_mode: bool) -> tuple[tuple[int, int, object] | None, object]:
+        row: Final = await _logged_chat_stream_row(
+            server, capture, call_id, sync_mode, request_options, model="openai/gpt-4o-mini", api_base_path="/v1"
+        )
+        return row, capture.costs.get(call_id)
+
+    try:
+        assembled: Final = [await logged(f"chat-{sync_mode}", sync_mode) for sync_mode in (True, False)]
+        with pytest.MonkeyPatch.context() as fault:
+            fault.setattr(litellm, "stream_chunk_builder", _raise_assembly_error)
+            unassembled: Final = [
+                await logged(f"chat-unassembled-{sync_mode}", sync_mode) for sync_mode in (True, False)
+            ]
+    finally:
+        server.shutdown()
+    return [*assembled, *unassembled]
+
+
+def _counted_chat_prompt() -> int:
+    return litellm.token_counter(model="gpt-4o-mini", messages=[{"role": "user", "content": _STREAMED_PROMPT}])
+
+
+def _counted_chat_text() -> int:
+    return litellm.token_counter(model="gpt-4o-mini", text=_STREAMED_TEXT, count_response_tokens=True)
+
+
+@pytest.mark.parametrize("placement", _USAGE_PLACEMENTS)
+@pytest.mark.parametrize("usage", _ONE_SIDE_USAGES)
+@pytest.mark.parametrize(
+    "request_options", [{}, {"stream_options": {"include_usage": True}}], ids=["default", "include_usage"]
+)
+@pytest.mark.asyncio
+async def test_an_openai_chat_stream_counts_a_side_its_usage_left_out(
+    request_options: Mapping[str, object],
+    usage: Mapping[str, object],
+    placement: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    An OpenAI chat stream whose usage leaves a side out, with no key or a null, is billed for that side with LiteLLM's
+    count and its row says estimated, whether the usage rides on the content chunks or on a usage-only chunk, sync or
+    async, assembled or not. A completion it left out holds the reasoning it reported. A side it reported keeps its
+    count, an explicit 0 included
+    """
+    rows: Final = await _chat_rows_assembled_and_recovered(
+        _one_side_usage_chunks(
+            _openai_chat_chunk({"role": "assistant", "content": _STREAMED_TEXT}, None, None),
+            _openai_chat_chunk({}, "stop", None),
+            _openai_chat_chunk(None, None, None),
+            usage,
+            placement,
+        ),
+        request_options,
+        monkeypatch,
+    )
+
+    assert rows[0][0] is not None
+    assert rows == [rows[0]] * 4
+    _assert_reported_sides_kept_and_the_rest_counted(rows[0][0], usage, _counted_chat_prompt(), _counted_chat_text())
+
+
+@pytest.mark.asyncio
+async def test_a_reasoning_count_a_later_usage_chunk_leaves_out_stays_in_the_counted_completion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A stream that reported its reasoning on its content chunks and then sent a usage chunk whose details leave the
+    reasoning out still reported it, so its counted completion holds it, assembled or not
+    """
+    rows: Final = await _chat_rows_assembled_and_recovered(
+        (
+            _with_usage(
+                _openai_chat_chunk({"role": "assistant", "content": _STREAMED_TEXT}, None, None),
+                {"prompt_tokens": 1923, "completion_tokens_details": dict(_REPORTED_REASONING)},
+            ),
+            _openai_chat_chunk({}, "stop", None),
+            _with_usage(_openai_chat_chunk(None, None, None), {"prompt_tokens": 1923, "completion_tokens_details": {}}),
+        ),
+        {},
+        monkeypatch,
+    )
+
+    assert rows[0][0] is not None
+    assert rows == [rows[0]] * 4
+    assert rows[0][0] == (1923, _counted_chat_text() + _REPORTED_REASONING["reasoning_tokens"], "estimated")
+
+
+_STREAMED_THINKING: Final = "Paris is in France, so answer in celsius."
+
+
+def _anthropic_stream_without_output_count(
+    thinking: str | None, start_output: int | None = None, delta_usage: Mapping[str, object] | None = None
+) -> ThreadingHTTPServer:
+    """
+    An Anthropic stream that reports its input and never its output, with a thinking block before its text,
+    message_start's output cursor when one is given, and the usage its message_delta carries
+    """
+    thinking_events: Final = (
+        (
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": thinking}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "sig"}},
+            {"type": "content_block_stop", "index": 0},
+        )
+        if thinking is not None
+        else ()
+    )
+    text_index: Final = 1 if thinking is not None else 0
+    start_usage: Final = {"input_tokens": 1234} | ({} if start_output is None else {"output_tokens": start_output})
+    events: Final = (
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "content": [],
+                "usage": start_usage,
+            },
+        },
+        *thinking_events,
+        {"type": "content_block_start", "index": text_index, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": text_index, "delta": {"type": "text_delta", "text": _STREAMED_TEXT}},
+        {"type": "content_block_stop", "index": text_index},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": delta_usage},
+        {"type": "message_stop"},
+    )
+    return _sse_server("".join(f"data: {json.dumps(event)}\n\n" for event in events).encode("utf-8"))
+
+
+async def _anthropic_rows_assembled_and_recovered(
+    capture: _LoggedUsageCapture,
+    label: str,
+    thinking: str | None,
+    start_output: int | None = None,
+    delta_usage: Mapping[str, object] | None = None,
+) -> list[tuple[int, int, object] | None]:
+    """The rows the stream logs: sync and async, assembled, then with assembly raising"""
+    server: Final = _anthropic_stream_without_output_count(thinking, start_output, delta_usage)
+    try:
+        assembled: Final = [
+            await _logged_chat_stream_row(server, capture, f"{label}-{sync_mode}", sync_mode, {})
+            for sync_mode in (True, False)
+        ]
+        with pytest.MonkeyPatch.context() as fault:
+            fault.setattr(litellm, "stream_chunk_builder", _raise_assembly_error)
+            unassembled: Final = [
+                await _logged_chat_stream_row(server, capture, f"{label}-unassembled-{sync_mode}", sync_mode, {})
+                for sync_mode in (True, False)
+            ]
+    finally:
+        server.shutdown()
+    return [*assembled, *unassembled]
+
+
+@pytest.mark.asyncio
+async def test_an_anthropic_stream_without_an_output_count_bills_the_thinking_litellm_counts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    An Anthropic stream that reports no output count reports no reasoning count either: its parser splits a
+    placeholder output, so the counted completion holds LiteLLM's count of the streamed thinking, sync or async,
+    assembled or not
+    """
+    capture: Final = _LoggedUsageCapture()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+
+    async def rows(label: str, thinking: str | None) -> list[tuple[int, int, object] | None]:
+        return await _anthropic_rows_assembled_and_recovered(
+            capture, label, thinking, delta_usage={"input_tokens": 1234}
+        )
+
+    thinking_rows: Final = await rows("thinking", _STREAMED_THINKING)
+    text_rows: Final = await rows("text", None)
+
+    assert thinking_rows[0] is not None
+    assert text_rows[0] is not None
+    assert thinking_rows == [thinking_rows[0]] * 4
+    assert text_rows == [text_rows[0]] * 4
+    assert thinking_rows[0][1] - text_rows[0][1] == litellm.token_counter(
+        text=_STREAMED_THINKING, count_response_tokens=True
+    )
+    assert thinking_rows[0][2] == "estimated"
+
+
+@pytest.mark.parametrize(
+    "delta_usage", [None, {"input_tokens": 1234}], ids=["delta-without-usage", "delta-with-input"]
+)
+@pytest.mark.parametrize("cursor", [1, 5], ids=["cursor-1", "cursor-5"])
+@pytest.mark.asyncio
+async def test_an_anthropic_stream_bills_the_same_whether_message_start_sent_an_output_cursor(
+    cursor: int, delta_usage: Mapping[str, object] | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    message_start's output count is a cursor the stream never confirms, so removing it changes no row: a stream whose
+    output no message_delta reported is billed for the thinking and text LiteLLM counts either way
+    """
+    capture: Final = _LoggedUsageCapture()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+
+    with_cursor: Final = await _anthropic_rows_assembled_and_recovered(
+        capture, "cursor", _STREAMED_THINKING, start_output=cursor, delta_usage=delta_usage
+    )
+    without_cursor: Final = await _anthropic_rows_assembled_and_recovered(
+        capture, "cursorless", _STREAMED_THINKING, delta_usage=delta_usage
+    )
+
+    assert with_cursor[0] is not None
+    assert with_cursor == [with_cursor[0]] * 4
+    assert without_cursor == with_cursor
+    assert with_cursor[0][1] > litellm.token_counter(text=_STREAMED_TEXT, count_response_tokens=True)
+
+
+def _text_completion_chunk(text: str | None, finish_reason: str | None) -> dict[str, object]:
+    return {
+        "id": "cmpl-usage",
+        "object": "text_completion",
+        "created": 1,
+        "model": "gpt-3.5-turbo-instruct",
+        "choices": (
+            [{"text": text, "index": 0, "logprobs": None, "finish_reason": finish_reason}] if text is not None else []
+        ),
+    }
+
+
+async def _logged_text_stream_row(
+    server: ThreadingHTTPServer, capture: _LoggedUsageCapture, call_id: str, sync_mode: bool
+) -> tuple[tuple[int, int, object] | None, object]:
+    """The (row, cost) a text completion stream from the local server logs, row None when it logs none"""
+    request: Final = {
+        "model": "openai/gpt-3.5-turbo-instruct",
+        "api_base": f"http://127.0.0.1:{server.server_port}/v1",
+        "api_key": "test",
+        "prompt": _STREAMED_PROMPT,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "litellm_call_id": call_id,
+    }
+    if sync_mode:
+        for _ in litellm.text_completion(**request):
+            pass
+    else:
+        async for _ in await litellm.atext_completion(**request):
+            pass
+    deadline: Final = time.monotonic() + 10
+    while call_id not in capture.rows and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+    return capture.rows.get(call_id), capture.costs.get(call_id)
+
+
+@pytest.mark.parametrize("placement", _USAGE_PLACEMENTS)
+@pytest.mark.parametrize("usage", _ONE_SIDE_USAGES)
+@pytest.mark.asyncio
+async def test_an_openai_text_completion_stream_counts_a_side_its_usage_left_out(
+    usage: Mapping[str, object], placement: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A text completion stream whose usage leaves a side out is billed for that side with LiteLLM's count and says
+    estimated, sync or async, assembled or not. A completion it left out holds the reasoning it reported. A side it
+    reported keeps its count, an explicit 0 included
+    """
+    server: Final = _sse_server(
+        _chat_sse_body(
+            _one_side_usage_chunks(
+                _text_completion_chunk(_STREAMED_TEXT, None),
+                _text_completion_chunk("", "stop"),
+                _text_completion_chunk(None, None),
+                usage,
+                placement,
+            )
+        )
+    )
+    capture: Final = _LoggedUsageCapture()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+
+    try:
+        assembled: Final = [
+            await _logged_text_stream_row(server, capture, f"text-{sync_mode}", sync_mode)
+            for sync_mode in (True, False)
+        ]
+        with pytest.MonkeyPatch.context() as fault:
+            fault.setattr(litellm, "stream_chunk_builder", _raise_assembly_error)
+            unassembled: Final = [
+                await _logged_text_stream_row(server, capture, f"text-unassembled-{sync_mode}", sync_mode)
+                for sync_mode in (True, False)
+            ]
+    finally:
+        server.shutdown()
+
+    rows: Final = [*assembled, *unassembled]
+    assert rows[0][0] is not None
+    assert rows == [rows[0]] * 4
+    _assert_reported_sides_kept_and_the_rest_counted(
+        rows[0][0],
+        usage,
+        litellm.token_counter(
+            model="gpt-3.5-turbo-instruct", messages=[{"role": "user", "content": _STREAMED_PROMPT}]
+        ),
+        litellm.token_counter(model="gpt-3.5-turbo-instruct", text=_STREAMED_TEXT, count_response_tokens=True),
+    )
 
 
 @pytest.mark.asyncio

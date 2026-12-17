@@ -695,6 +695,99 @@ class TestPostCallFailureHookLiftsStandardLoggingObject:
         assert "standard_logging_object" not in request_data_with_obj
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("caller_source", ["estimated", "none", "invalid"])
+    async def test_passthrough_failure_ignores_caller_usage_source(self, caller_source: str) -> None:
+        import json
+
+        from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+            _build_passthrough_failure_request_payload,
+        )
+        from litellm.proxy.pass_through_endpoints.upstream_usage_headers import UpstreamReportedUsage
+        from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+
+        logging_obj: Final = MagicMock()
+        logging_obj.model_call_details = {}
+        request_data: Final = _build_passthrough_failure_request_payload(
+            parsed_body={"model": "gpt-4o", "combined_usage_source": caller_source},
+            kwargs={},
+            logging_obj=logging_obj,
+            custom_llm_provider="openai",
+            upstream_usage=UpstreamReportedUsage(response_cost=0.25, total_tokens=123),
+        )
+        await self._run(request_data)
+        now: Final = real_datetime.datetime.now()
+        row: Final = get_logging_payload(request_data, {}, now, now)
+        assert row["total_tokens"] == 123
+        assert json.loads(row["metadata"])["usage_source"] == "provider"
+
+    @pytest.mark.asyncio
+    async def test_failure_hook_keeps_trusted_recovered_usage_source(self):
+        import json
+
+        from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+
+        logging_obj: Final = MagicMock()
+        logging_obj.model_call_details = {
+            "combined_usage_object": litellm.Usage(prompt_tokens=12, completion_tokens=1, total_tokens=13),
+            "combined_usage_source": "estimated",
+        }
+        request_data: Final = {"litellm_logging_obj": logging_obj, "combined_usage_source": "provider", "metadata": {}}
+        await self._run(request_data)
+        now: Final = real_datetime.datetime.now()
+        row: Final = get_logging_payload(request_data, {}, now, now)
+        assert (row["prompt_tokens"], row["completion_tokens"]) == (12, 1)
+        assert json.loads(row["metadata"])["usage_source"] == "estimated"
+
+    @pytest.mark.asyncio
+    async def test_proxy_only_failure_keeps_trusted_partial_source(self):
+        import json
+
+        from fastapi import HTTPException
+
+        from litellm.litellm_core_utils.hidden_params import set_hidden_param
+        from litellm.litellm_core_utils.litellm_logging import Logging
+        from litellm.proxy._types import UserAPIKeyAuth
+        from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+
+        now: Final = real_datetime.datetime.now()
+        logging_obj: Final = Logging(
+            model="gpt-4o",
+            messages=[{"role": "user", "content": "hi"}],
+            stream=True,
+            call_type="acompletion",
+            start_time=now,
+            litellm_call_id="test-partial",
+            function_id="test",
+        )
+        partial: Final = litellm.ModelResponse()
+        set_hidden_param(partial, "usage_source", "estimated")
+        logging_obj.record_partial_usage_for_failure(
+            litellm.Usage(prompt_tokens=12, completion_tokens=1, total_tokens=13), 0.01, partial
+        )
+        request_data: Final = {
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "hi"}],
+            "litellm_logging_obj": logging_obj,
+            "combined_usage_source": "provider",
+            "metadata": {},
+        }
+        proxy: Final = ProxyLogging(user_api_key_cache=DualCache())
+        proxy.alert_types = []
+        with (
+            patch.object(proxy, "update_request_status", new=AsyncMock()),
+            patch.object(proxy, "_dispatch_proxy_only_failure_handlers", new=AsyncMock()),
+        ):
+            await proxy.post_call_failure_hook(
+                request_data=request_data,
+                original_exception=HTTPException(status_code=401, detail="unauthorized"),
+                user_api_key_dict=UserAPIKeyAuth(request_route="/v1/chat/completions"),
+                route="/v1/chat/completions",
+            )
+        row: Final = get_logging_payload(request_data, {}, now, now)
+        assert (row["prompt_tokens"], row["completion_tokens"]) == (12, 1)
+        assert json.loads(row["metadata"])["usage_source"] == "estimated"
+
+    @pytest.mark.asyncio
     async def test_pass_through_failure_never_relifts_client_supplied_key(self):
         from datetime import datetime
         from unittest.mock import AsyncMock, patch
@@ -2842,6 +2935,7 @@ def test_a_dispatched_failure_lifts_the_fields_the_spend_log_needs():
         "first_api_call_start_time",
         "call_type",
         "combined_usage_object",
+        "combined_usage_source",
         "response_cost",
         "standard_logging_object",
     }
@@ -2850,6 +2944,7 @@ def test_a_dispatched_failure_lifts_the_fields_the_spend_log_needs():
     assert lifted["call_type"] == "acompletion"
     assert lifted["response_cost"] == 0.0
     assert lifted["combined_usage_object"].prompt_tokens > 0
+    assert lifted["combined_usage_source"] == "estimated"
     assert lifted["standard_logging_object"] == {"id": "log-1"}
 
 

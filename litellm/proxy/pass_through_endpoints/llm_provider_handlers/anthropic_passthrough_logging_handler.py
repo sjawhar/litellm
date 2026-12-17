@@ -1,26 +1,25 @@
 import asyncio
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
+from itertools import chain
 from typing import TYPE_CHECKING, Any, Final, cast
 
 import httpx
-from pydantic import ConfigDict, TypeAdapter
 
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import ANTHROPIC_BATCHES_ROUTE
-from litellm.litellm_core_utils.core_helpers import map_finish_reason
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import use_custom_pricing_for_model
-from litellm.litellm_core_utils.prompt_templates.common_utils import (
-    get_content_from_model_response,
+from litellm.litellm_core_utils.token_counter import (
+    token_counter,  # pyright: ignore[reportUnknownVariableType]  # upstream token_counter has untyped parameters
 )
 from litellm.llms.anthropic import get_anthropic_config
 from litellm.llms.anthropic.chat.handler import (
     ModelResponseIterator as AnthropicModelResponseIterator,
 )
-from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.proxy._types import PassThroughEndpointLoggingTypedDict
 from litellm.proxy.auth.auth_utils import get_end_user_id_from_request_body
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.batch_attribution import (
@@ -29,6 +28,7 @@ from litellm.proxy.pass_through_endpoints.llm_provider_handlers.batch_attributio
     optional_str,
     request_tags_from_metadata,
 )
+from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolParam
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     PassthroughStandardLoggingPayload,
 )
@@ -37,6 +37,7 @@ from litellm.types.utils import (
     LiteLLMBatch,
     Message,
     ModelResponse,
+    ModelResponseStream,
     TextCompletionResponse,
     Usage,
 )
@@ -49,7 +50,46 @@ else:
     PassThroughEndpointLogging = Any
     EndpointType = Any
 
-_JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
+
+def _without_binary_payloads(value: object) -> object:
+    """Omit base64 source data from the text counted by the fallback."""
+    if isinstance(value, Mapping):
+        mapping: Final = cast("Mapping[str, object]", value)  # cast-ok: a JSON object is keyed by name
+        source: Final = mapping.get("source")
+        if mapping.get("type") in ("image", "document") and isinstance(source, Mapping):
+            source_mapping: Final = cast("Mapping[str, object]", source)  # cast-ok: a JSON object
+            if source_mapping.get("type") == "base64":
+                return {
+                    key: (
+                        {k: _without_binary_payloads(v) for k, v in source_mapping.items() if k != "data"}
+                        if key == "source"
+                        else _without_binary_payloads(payload)
+                    )
+                    for key, payload in mapping.items()
+                }
+        return {
+            key: payload
+            if key == "input" and mapping.get("type") in ("tool_use", "server_tool_use", "mcp_tool_use")
+            else _without_binary_payloads(payload)
+            for key, payload in mapping.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_without_binary_payloads(item) for item in cast("Sequence[object]", value)]  # cast-ok: a JSON array
+    return value
+
+
+def _parsed_event(parser: AnthropicModelResponseIterator, event: str) -> ModelResponseStream | None:
+    try:
+        return parser.convert_str_chunk_to_generic_chunk(chunk=event)
+    except Exception:  # noqa: BLE001  # an event the parser cannot read, such as an error event, carries no usage
+        return None
+
+
+def _last_finish_reason(chunks: Sequence[ModelResponseStream]) -> str:
+    """The reason the stream's last event to give one says it stopped for"""
+    choices: Final = chain.from_iterable(chunk.choices for chunk in chunks)
+    reasons: Final = tuple(choice.finish_reason for choice in choices if choice.finish_reason)
+    return reasons[-1] if reasons else "stop"
 
 
 class AnthropicPassthroughLoggingHandler:
@@ -170,15 +210,64 @@ class AnthropicPassthroughLoggingHandler:
 
     @staticmethod
     def _usage_only_response_or_none(
-        all_chunks: Sequence[str | bytes], model: str, speed: str | None
+        all_chunks: Sequence[str | bytes], model: str, speed: str | None, count_prompt_tokens: Callable[[], int] | None
     ) -> ModelResponse | None:
         try:
             return AnthropicPassthroughLoggingHandler.build_usage_only_response_from_chunks(
-                all_chunks=all_chunks, model=model, speed=speed
+                all_chunks=all_chunks, model=model, speed=speed, count_prompt_tokens=count_prompt_tokens
             )
         except Exception as e:  # noqa: BLE001  # the usage-only fallback must never raise out of failure logging
             verbose_proxy_logger.warning("Anthropic passthrough: usage-only fallback failed (model=%s): %s", model, e)
             return None
+
+    @staticmethod
+    def count_request_prompt_tokens(model: str, request_body: Mapping[str, object]) -> int:
+        """
+        LiteLLM's own count of a Messages request's system prompt, messages and tool definitions. A message whose
+        blocks the counter cannot read, such as a server tool's result, counts as its JSON text instead of zeroing the
+        whole prompt.
+        """
+        system: Final = request_body.get("system")
+        messages: Final = request_body.get("messages")
+        tools: Final = request_body.get("tools")
+        prompt: Final = cast(  # cast-ok: Messages turns have the role/content shape the chat token counter reads
+            "list[AllMessageValues]",
+            [
+                *(({"role": "system", "content": system},) if system else ()),
+                *(cast("list[object]", messages) if isinstance(messages, list) else ()),  # cast-ok: a JSON array
+            ],
+        )
+        definitions: Final = cast("Sequence[object]", tools) if isinstance(tools, list) else ()  # cast-ok: JSON array
+        tool_tokens: Final = (
+            AnthropicPassthroughLoggingHandler._count_tool_tokens(model, definitions) if definitions else 0
+        )
+        try:
+            return token_counter(model=model, messages=prompt) + tool_tokens
+        except ValueError:
+            return (
+                sum(AnthropicPassthroughLoggingHandler._count_message_tokens(model, message) for message in prompt)
+                + tool_tokens
+            )
+
+    @staticmethod
+    def _count_message_tokens(model: str, message: AllMessageValues) -> int:
+        try:
+            return token_counter(model=model, messages=[message])
+        except ValueError:
+            return token_counter(model=model, text=json.dumps(_without_binary_payloads(message), default=str))
+
+    @staticmethod
+    def _count_tool_tokens(model: str, tools: Sequence[object]) -> int:
+        """
+        What the tool definitions add to a prompt. A schema the definition formatter cannot read, such as an array
+        without `items`, counts as its JSON text.
+        """
+        counted_tools: Final = cast("list[ChatCompletionToolParam]", tools)  # cast-ok: token_counter formats any tool
+        try:
+            empty_prompt: Final = token_counter(model=model, messages=[])
+            return token_counter(model=model, messages=[], tools=counted_tools) - empty_prompt
+        except (KeyError, AttributeError, TypeError):
+            return token_counter(model=model, text=json.dumps(tools, default=str))
 
     @staticmethod
     def _assemble_streaming_response(
@@ -186,6 +275,7 @@ class AnthropicPassthroughLoggingHandler:
         litellm_logging_obj: LiteLLMLoggingObj,
         model: str,
         speed: str | None,
+        count_prompt_tokens: Callable[[], int] | None = None,
     ) -> ModelResponse | TextCompletionResponse | None:
         try:
             assembled: Final = AnthropicPassthroughLoggingHandler.build_complete_streaming_response(
@@ -193,6 +283,7 @@ class AnthropicPassthroughLoggingHandler:
                 litellm_logging_obj=litellm_logging_obj,
                 model=model,
                 speed=speed,
+                count_prompt_tokens=count_prompt_tokens,
             )
         except Exception as e:  # noqa: BLE001  # any assembly error falls back to usage-only cost
             verbose_proxy_logger.warning(
@@ -201,10 +292,14 @@ class AnthropicPassthroughLoggingHandler:
                 model,
                 e,
             )
-            return AnthropicPassthroughLoggingHandler._usage_only_response_or_none(all_chunks, model, speed)
+            return AnthropicPassthroughLoggingHandler._usage_only_response_or_none(
+                all_chunks, model, speed, count_prompt_tokens
+            )
         if assembled is not None:
             return assembled
-        return AnthropicPassthroughLoggingHandler._usage_only_response_or_none(all_chunks, model, speed)
+        return AnthropicPassthroughLoggingHandler._usage_only_response_or_none(
+            all_chunks, model, speed, count_prompt_tokens
+        )
 
     @staticmethod
     def _build_streaming_response_for_logging(
@@ -213,21 +308,15 @@ class AnthropicPassthroughLoggingHandler:
         all_chunks: Sequence[str | bytes],
         model: str,
     ) -> ModelResponse | TextCompletionResponse | None:
-        response: Final = AnthropicPassthroughLoggingHandler._assemble_streaming_response(
+        return AnthropicPassthroughLoggingHandler._assemble_streaming_response(
             all_chunks=all_chunks,
             litellm_logging_obj=litellm_logging_obj,
             model=model,
             speed=AnthropicPassthroughLoggingHandler._cost_relevant_speed(request_body),
+            count_prompt_tokens=lambda: AnthropicPassthroughLoggingHandler.count_request_prompt_tokens(
+                model, request_body
+            ),
         )
-        if not isinstance(response, ModelResponse):
-            return response
-        recovered_usage: Final = AnthropicPassthroughLoggingHandler._recover_interrupted_stream_output_tokens(
-            response=response, all_chunks=all_chunks, model=model
-        )
-        if recovered_usage is None:
-            return response
-        AnthropicPassthroughLoggingHandler._clear_placeholder_cost(response=response, usage=recovered_usage)
-        return response
 
     @staticmethod
     def record_partial_usage_for_failure(
@@ -251,6 +340,7 @@ class AnthropicPassthroughLoggingHandler:
             response_cost=AnthropicPassthroughLoggingHandler._cost_partial_stream_or_zero(
                 partial_response=partial_response, model=model, logging_obj=litellm_logging_obj
             ),
+            recovered_response=partial_response,
         )
 
     @staticmethod
@@ -328,85 +418,6 @@ class AnthropicPassthroughLoggingHandler:
         all_chunks: Sequence[str | bytes],
     ) -> str | None:
         return AnthropicPassthroughLoggingHandler._extract_message_start_field(all_chunks, "id")
-
-    @staticmethod
-    def _stream_was_interrupted(
-        all_chunks: Sequence[str | bytes],
-    ) -> bool:
-        """
-        Anthropic ends a stream with ``content_block_stop`` -> ``message_delta``
-        -> ``message_stop``; a client disconnect leaves the last event mid
-        ``content_block_delta``. Scan from the tail and decide on the first
-        terminal-region event, so the common completed case is O(1) rather than
-        re-deserializing every line of the stream.
-        """
-        for raw in reversed(all_chunks):
-            text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
-            for line in reversed(text.splitlines()):
-                if not line.startswith("data:"):
-                    continue
-                try:
-                    data = _JSON_OBJECT.validate_python(json.loads(line[len("data:") :].strip()))
-                except (json.JSONDecodeError, ValueError):
-                    continue
-                etype = data.get("type")
-                if etype == "message_delta":
-                    return False
-                if etype in (
-                    "content_block_delta",
-                    "content_block_stop",
-                    "message_start",
-                ):
-                    return True
-        return True
-
-    @staticmethod
-    def _recover_interrupted_stream_output_tokens(
-        response: ModelResponse | TextCompletionResponse,
-        all_chunks: Sequence[str | bytes],
-        model: str,
-    ) -> Usage | None:
-        """
-        An Anthropic stream interrupted before its terminal ``message_delta``
-        (client disconnect) carries only the ``message_start`` ``output_tokens``
-        placeholder (typically 1-3), so completion tokens and spend are
-        undercounted ~20x. Re-tokenize the buffered output text to recover a
-        realistic ``output_tokens`` for usage/cost. Completed streams are
-        untouched because their terminal ``message_delta`` short-circuits here.
-        """
-        if not isinstance(response, ModelResponse):
-            return None
-        if not AnthropicPassthroughLoggingHandler._stream_was_interrupted(all_chunks):
-            return None
-        usage: Final = getattr(response, "usage", None)
-        if not isinstance(usage, Usage):
-            return None
-        output_text: Final = get_content_from_model_response(response)
-        if not output_text:
-            return None
-        try:
-            recovered_output_tokens = litellm.token_counter(model=model, text=output_text, count_response_tokens=True)
-        except Exception:
-            verbose_proxy_logger.warning(
-                "Could not re-tokenize interrupted stream output; keeping placeholder completion token count."
-            )
-            return None
-        if recovered_output_tokens <= (usage.completion_tokens or 0):
-            return None
-        usage.completion_tokens = recovered_output_tokens
-        usage.total_tokens = (usage.prompt_tokens or 0) + recovered_output_tokens
-        # Anthropic costing reads completion_tokens_details.text_tokens, so the
-        # stale message_start placeholder there must be corrected too or spend
-        # stays undercounted even after completion_tokens is fixed.
-        details: Final = getattr(usage, "completion_tokens_details", None)
-        if details is not None and getattr(details, "text_tokens", None) is not None:
-            details.text_tokens = recovered_output_tokens
-        return usage
-
-    @staticmethod
-    def _clear_placeholder_cost(response: ModelResponse, usage: Usage) -> None:
-        usage.cost = None
-        response._hidden_params.pop("response_cost", None)  # pyright: ignore[reportPrivateUsage]  # no public accessor
 
     @staticmethod
     def _create_anthropic_response_logging_payload(
@@ -546,6 +557,7 @@ class AnthropicPassthroughLoggingHandler:
         litellm_logging_obj: LiteLLMLoggingObj,
         model: str,
         speed: str | None = None,
+        count_prompt_tokens: Callable[[], int] | None = None,
     ) -> ModelResponse | TextCompletionResponse | None:
         """
         Builds complete response from raw Anthropic chunks.
@@ -571,12 +583,14 @@ class AnthropicPassthroughLoggingHandler:
                 litellm_logging_obj=litellm_logging_obj,
                 model=model,
                 speed=speed,
+                count_prompt_tokens=count_prompt_tokens,
             )
         return AnthropicPassthroughLoggingHandler._build_complete_streaming_response_legacy(
             all_chunks=all_chunks,
             litellm_logging_obj=litellm_logging_obj,
             model=model,
             speed=speed,
+            count_prompt_tokens=count_prompt_tokens,
         )
 
     _build_complete_streaming_response = build_complete_streaming_response
@@ -707,6 +721,7 @@ class AnthropicPassthroughLoggingHandler:
         litellm_logging_obj: LiteLLMLoggingObj,
         model: str,
         speed: str | None = None,
+        count_prompt_tokens: Callable[[], int] | None = None,
     ) -> ModelResponse | TextCompletionResponse | None:
         """
         Original reconstruction: convert every SSE event to a generic chunk
@@ -759,6 +774,7 @@ class AnthropicPassthroughLoggingHandler:
         complete_streaming_response: Final = litellm.stream_chunk_builder(
             chunks=all_openai_chunks,
             logging_obj=litellm_logging_obj,
+            count_prompt_tokens=count_prompt_tokens,
         )
         verbose_proxy_logger.debug("Complete streaming response built: %s", complete_streaming_response)
         return complete_streaming_response
@@ -779,124 +795,65 @@ class AnthropicPassthroughLoggingHandler:
         return None
 
     @staticmethod
+    def _stream_events(all_chunks: Sequence[str | bytes]) -> tuple[str, ...]:
+        """The stream's SSE events, without the [DONE] sentinels some Anthropic-compatible providers emit"""
+        events: Final = chain.from_iterable(
+            map(AnthropicPassthroughLoggingHandler._split_sse_chunk_into_events, all_chunks)
+        )
+        return tuple(
+            event for event in events if not any(line.strip() == "data: [DONE]" for line in event.split("\n"))
+        )
+
+    @staticmethod
+    def _is_usage_event(event: str) -> bool:
+        """Whether an SSE event is one of the two that carry a Messages stream's usage"""
+        data: Final = AnthropicPassthroughLoggingHandler._extract_sse_data(event)
+        return data is not None and data.get("type") in ("message_start", "message_delta")
+
+    @staticmethod
     def build_usage_only_response_from_chunks(
         all_chunks: Sequence[str | bytes],
         model: str,
         speed: str | None = None,
+        count_prompt_tokens: Callable[[], int] | None = None,
     ) -> ModelResponse | None:
         """
-        Build a usage-bearing ModelResponse from Anthropic SSE token-usage events, for
-        cost tracking when stream_chunk_builder cannot reassemble the stream.
-
-        Anthropic emits usage in ``message_start`` (uncached input + cache tokens, and an
-        initial output_tokens) and the final ``message_delta`` (cumulative output_tokens)
-        regardless of the content/tool shape, so cost is recoverable even when full
-        content assembly fails. Returns ``None`` if no usage event is found.
+        The answer a Messages stream LiteLLM could not assemble is billed with: no content, and the usage
+        stream_chunk_builder bills the stream's events with. Each event goes through the parser the assembled path
+        uses, and an event it cannot read, such as an error event, is left out. Returns None when the stream has no
+        message_start or message_delta event.
         """
-        input_tokens = 0
-        cache_read = 0
-        cache_creation = 0
-        cache_creation_5m: int | None = None
-        cache_creation_1h: int | None = None
-        output_tokens = 0
-        web_search_requests: int | None = None
-        tool_search_requests: int | None = None
-        inference_geo: str | None = None
-        speed_from_stream: str | None = None
-        stop_reason: str | None = None
-        found_usage = False
-        resolved_model = model
-        for _chunk_str in all_chunks:
-            for event_str in AnthropicPassthroughLoggingHandler._split_sse_chunk_into_events(_chunk_str):
-                data = AnthropicPassthroughLoggingHandler._extract_sse_data(event_str)
-                if not data:
-                    continue
-                event_type = data.get("type")
-                if event_type == "message_start":
-                    message = data.get("message") or {}
-                    if not resolved_model or resolved_model == "unknown":
-                        resolved_model = message.get("model") or resolved_model
-                    usage = message.get("usage") or {}
-                    input_tokens = usage.get("input_tokens") or input_tokens
-                    cache_read = usage.get("cache_read_input_tokens") or cache_read
-                    cache_creation = usage.get("cache_creation_input_tokens") or cache_creation
-                    _cc = usage.get("cache_creation")
-                    if isinstance(_cc, dict):
-                        cache_creation_5m = _cc.get("ephemeral_5m_input_tokens")
-                        cache_creation_1h = _cc.get("ephemeral_1h_input_tokens")
-                    if usage.get("inference_geo") is not None:
-                        inference_geo = usage.get("inference_geo")
-                    if isinstance(usage.get("speed"), str):
-                        speed_from_stream = usage.get("speed")
-                    if usage.get("output_tokens") is not None:
-                        output_tokens = usage.get("output_tokens")
-                    found_usage = True
-                elif event_type == "message_delta":
-                    _delta_stop = (data.get("delta") or {}).get("stop_reason")
-                    if _delta_stop:
-                        stop_reason = _delta_stop
-                    usage = data.get("usage") or {}
-                    if usage.get("output_tokens") is not None:
-                        output_tokens = usage.get("output_tokens")
-                    _stu = usage.get("server_tool_use")
-                    if isinstance(_stu, dict):
-                        if _stu.get("web_search_requests") is not None:
-                            web_search_requests = _stu.get("web_search_requests")
-                        if _stu.get("tool_search_requests") is not None:
-                            tool_search_requests = _stu.get("tool_search_requests")
-                    if usage.get("cache_read_input_tokens") is not None:
-                        cache_read = usage.get("cache_read_input_tokens")
-                    if usage.get("inference_geo") is not None:
-                        inference_geo = usage.get("inference_geo")
-                    if isinstance(usage.get("speed"), str):
-                        speed_from_stream = usage.get("speed")
-                    found_usage = True
-        if not found_usage:
+        from litellm.litellm_core_utils.streaming_chunk_builder_utils import ChunkProcessor
+        from litellm.main import stream_usage_with_source
+
+        events: Final = AnthropicPassthroughLoggingHandler._stream_events(all_chunks)
+        if not any(AnthropicPassthroughLoggingHandler._is_usage_event(event) for event in events):
             return None
-        # If only the 5m/1h split was provided, derive the cache_creation total from it.
-        if not cache_creation and (cache_creation_5m or cache_creation_1h):
-            cache_creation = (cache_creation_5m or 0) + (cache_creation_1h or 0)
-        # build usage via the same AnthropicConfig.calculate_usage path the success
-        # cases use, so prompt_tokens are cache-inclusive and cache / server_tool_use /
-        # inference_geo tokens are priced instead of left at $0
-        usage_object: Final[dict] = {
-            "input_tokens": input_tokens,
-            "output_tokens": output_tokens,
-        }
-        if cache_read:
-            usage_object["cache_read_input_tokens"] = cache_read
-        if cache_creation:
-            usage_object["cache_creation_input_tokens"] = cache_creation
-        if cache_creation_5m is not None or cache_creation_1h is not None:
-            usage_object["cache_creation"] = {
-                "ephemeral_5m_input_tokens": cache_creation_5m or 0,
-                "ephemeral_1h_input_tokens": cache_creation_1h or 0,
-            }
-        if web_search_requests is not None or tool_search_requests is not None:
-            _server_tool_use: Final[dict] = {}
-            if web_search_requests is not None:
-                _server_tool_use["web_search_requests"] = web_search_requests
-            if tool_search_requests is not None:
-                _server_tool_use["tool_search_requests"] = tool_search_requests
-            usage_object["server_tool_use"] = _server_tool_use
-        if inference_geo is not None:
-            usage_object["inference_geo"] = inference_geo
-        if speed_from_stream is not None:
-            usage_object["speed"] = speed_from_stream
-        usage_obj: Final = AnthropicConfig().calculate_usage(
-            usage_object=usage_object, reasoning_content=None, speed=speed
+        parser: Final = AnthropicModelResponseIterator(streaming_response=None, sync_stream=False, speed=speed)
+        parsed: Final = tuple(
+            chunk for chunk in (_parsed_event(parser, event) for event in events) if chunk is not None
         )
-        return ModelResponse(
-            model=resolved_model,
+        if not parsed:
+            return None
+        usage, usage_source = stream_usage_with_source(ChunkProcessor(chunks=list(parsed)), count_prompt_tokens)
+        logged_model: Final = (
+            model
+            if model and model != "unknown"
+            else AnthropicPassthroughLoggingHandler._extract_model_from_anthropic_chunks(all_chunks) or model
+        )
+        usage_only_response: Final = ModelResponse(
+            model=logged_model,
             choices=[
                 Choices(
-                    finish_reason=(map_finish_reason(stop_reason) if stop_reason else "stop"),
+                    finish_reason=_last_finish_reason(parsed),
                     index=0,
                     message=Message(role="assistant", content=""),
                 )
             ],
-            usage=usage_obj,
+            usage=usage,
         )
+        set_hidden_param(usage_only_response, "usage_source", usage_source)
+        return usage_only_response
 
     _build_usage_only_response_from_chunks = build_usage_only_response_from_chunks
 

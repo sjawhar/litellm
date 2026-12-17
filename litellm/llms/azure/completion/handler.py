@@ -172,7 +172,9 @@ class AzureTextCompletion(BaseAzureLLM):
                     },
                 )
                 return openai_text_completion_config.convert_to_chat_model_response_object(
-                    response_object=TextCompletionResponse(**stringified_response),
+                    response_object=OpenAITextCompletionConfig.mark_unreported_usage(
+                        TextCompletionResponse(**stringified_response), stringified_response.get("usage")
+                    ),
                     model_response_object=model_response,
                 )
         except AzureOpenAIError as e:

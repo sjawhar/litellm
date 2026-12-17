@@ -298,6 +298,7 @@ _UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
     "attempted_targets",
     "proxy_server_request",
     "standard_logging_object",
+    "combined_usage_source",
     "secret_fields",
     "mock_response",
     "mock_tool_calls",

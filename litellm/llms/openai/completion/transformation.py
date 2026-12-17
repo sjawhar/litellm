@@ -5,7 +5,7 @@ Support for gpt model family
 from collections.abc import Mapping
 from typing import Final
 
-from litellm.litellm_core_utils.hidden_params import set_hidden_param
+from litellm.litellm_core_utils.hidden_params import get_hidden_params, reports_no_usage_count, set_hidden_param
 from litellm.llms.base_llm.completion.transformation import BaseTextCompletionConfig
 from litellm.types.llms.openai import AllMessageValues, OpenAITextCompletionUserMessage
 from litellm.types.utils import Choices, Message, ModelResponse, TextCompletionResponse
@@ -118,9 +118,20 @@ class OpenAITextCompletionConfig(BaseTextCompletionConfig, OpenAIGPTConfig):
                 "original_response",
                 response_object,
             )
+            response_usage_source: Final = (get_hidden_params(response_object) or {}).get("usage_source")
+            if response_usage_source is not None:
+                set_hidden_param(model_response_object, "usage_source", response_usage_source)
             return model_response_object
         except Exception as e:
             raise e
+
+    @staticmethod
+    def mark_unreported_usage(response: TextCompletionResponse, reported_usage: object) -> TextCompletionResponse:
+        """The answer, saying so where the provider sent no usage"""
+        if reports_no_usage_count(reported_usage):
+            # TextCompletionResponse fills in a zero Usage, which the row must not read as the provider's counts
+            set_hidden_param(response, "usage_source", "none")
+        return response
 
     def get_supported_openai_params(self, model: str) -> list:
         return [

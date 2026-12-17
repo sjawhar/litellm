@@ -578,18 +578,163 @@ def test_text_only_streaming_has_index_zero():
             assert parsed.choices[0].index == 0, f"Expected index=0, got {parsed.choices[0].index}"
 
 
-def test_message_delta_without_usage_returns_chunk_with_no_usage():
+@pytest.mark.parametrize(
+    "usage",
+    [{}, {"usage": None}],
+    ids=["usage_absent", "usage_null"],
+)
+def test_message_delta_without_usage_returns_chunk_with_no_usage(usage: dict[str, object]) -> None:
     iterator: Final = ModelResponseIterator(None, sync_stream=True)
 
     model_response: Final = iterator.chunk_parser(
         {
             "type": "message_delta",
             "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+            **usage,
         }
     )
 
     assert model_response.choices[0].finish_reason == "stop"
     assert model_response.usage is None
+
+
+def test_message_delta_without_a_delta_keeps_its_usage() -> None:
+    """A message_delta event that leaves out its delta still reports the stream's usage, and stops with stop"""
+    iterator: Final = ModelResponseIterator(None, sync_stream=True)
+
+    model_response: Final = iterator.chunk_parser({"type": "message_delta", "usage": {"output_tokens": 55}})
+
+    assert model_response.choices[0].finish_reason == "stop"
+    assert model_response.usage is not None
+    assert model_response.usage.completion_tokens == 55
+
+
+def test_the_iterator_reads_a_usage_event_that_follows_the_one_that_ended_the_reply() -> None:
+    """
+    An SSE line that carries nothing, such as an "event:" line, does not end the stream, so a usage event after the
+    terminal message_delta is still read and its cumulative count is the one billed
+    """
+    events: Final = (
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-haiku-4-5",
+                "content": [],
+                "usage": {"input_tokens": 1234, "output_tokens": 1},
+            },
+        },
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "epsilon"}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 10}},
+        {"type": "message_delta", "delta": {}, "usage": {"output_tokens": 2702}},
+        {"type": "message_stop"},
+    )
+    lines: Final = tuple(
+        line for event in events for line in (f"event: {event['type']}\n", f"data: {json.dumps(event)}\n", "\n")
+    )
+    iterator: Final = ModelResponseIterator(iter(lines), sync_stream=True)
+
+    counts: Final = tuple(
+        chunk.usage.completion_tokens
+        for chunk in iterator
+        if isinstance(chunk, litellm.types.utils.ModelResponseStream) and chunk.usage is not None
+    )
+
+    assert counts[-1] == 2702
+
+
+def test_message_start_with_null_usage_returns_chunk_with_no_usage():
+    iterator: Final = ModelResponseIterator(None, sync_stream=True)
+
+    model_response: Final = iterator.chunk_parser(
+        {
+            "type": "message_start",
+            "message": {"id": "msg_1", "type": "message", "role": "assistant", "content": [], "usage": None},
+        }
+    )
+
+    assert model_response.usage is None
+
+
+@pytest.mark.parametrize(
+    ("start_usage", "delta_usage", "reported"),
+    [
+        ({}, {"usage": {"output_tokens": 56}}, (None, 56)),
+        ({"usage": {"input_tokens": 1234}}, {"usage": None}, (1234, None)),
+        ({"usage": {"input_tokens": 0}}, {"usage": {"output_tokens": 56}}, (0, 56)),
+    ],
+    ids=["output-only", "input-only", "explicit-zero-input"],
+)
+def test_chat_stream_counts_the_usage_side_no_event_reported(
+    start_usage: dict[str, object], delta_usage: dict[str, object], reported: tuple[int | None, int | None]
+) -> None:
+    """
+    A chat completion streamed from Anthropic keeps the side of usage its events reported and counts the other side as
+    it counts a stream that reported nothing. A reported 0 is the provider's
+    """
+    silent_max_tokens: Final = 129
+
+    def events(start: dict[str, object], delta: dict[str, object]) -> list[dict[str, object]]:
+        return [
+            {
+                "type": "message_start",
+                "message": {"id": "msg_1", "type": "message", "role": "assistant", "content": [], **start},
+            },
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "epsilon"}},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, **delta},
+            {"type": "message_stop"},
+        ]
+
+    class StreamingAnthropic(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self) -> None:
+            payload: Final = json.loads(self.rfile.read(int(self.headers.get("content-length", "0"))))
+            silent: Final = payload.get("max_tokens") == silent_max_tokens
+            streamed: Final = events({}, {}) if silent else events(start_usage, delta_usage)
+            body: Final = "".join(f"data: {json.dumps(event)}\n\n" for event in streamed).encode("utf-8")
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server: Final = ThreadingHTTPServer(("127.0.0.1", 0), StreamingAnthropic)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def streamed_usage(max_tokens: int) -> tuple[int, int]:
+        usages: Final = [
+            chunk.usage
+            for chunk in litellm.completion(
+                model="anthropic/claude-haiku-4-5",
+                api_base=f"http://127.0.0.1:{server.server_port}",
+                api_key="test",
+                messages=[{"role": "user", "content": "count these input tokens please"}],
+                max_tokens=max_tokens,
+                stream=True,
+                stream_options={"include_usage": True},
+            )
+            if getattr(chunk, "usage", None) is not None
+        ]
+        return usages[-1].prompt_tokens, usages[-1].completion_tokens
+
+    try:
+        silent_counts: Final = streamed_usage(silent_max_tokens)
+        counts: Final = streamed_usage(128)
+    finally:
+        server.shutdown()
+
+    assert min(silent_counts) > 0
+    assert counts == tuple(
+        counted if provider_count is None else provider_count
+        for provider_count, counted in zip(reported, silent_counts, strict=True)
+    )
 
 
 def test_streaming_thinking_deltas_count_reasoning_tokens_in_usage():

@@ -1,11 +1,19 @@
 from importlib import import_module
+import asyncio
 import base64
+import json
+import threading
+import time
+from collections.abc import Mapping
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Final
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 
 import litellm
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.responses.utils import ResponseAPILoggingUtils, ResponsesAPIRequestUtils
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIOptionalRequestParams
@@ -674,6 +682,219 @@ class TestResponseAPILoggingUtils:
         assert result.prompt_tokens_details.cached_tokens_details is not None
         assert result.prompt_tokens_details.cached_tokens_details.audio_tokens == 128
         assert result.prompt_tokens_details.cached_tokens_details.text_tokens == 64
+
+
+class _LoggedRowCapture(CustomLogger):
+    """The ((prompt tokens, completion tokens, usage_source), cost) of each call's logging payload, by call id"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.rows: Final[dict[object, tuple[tuple[int, int, object], object]]] = {}
+        self.totals: Final[dict[object, int]] = {}
+
+    def _record(self, kwargs: dict[str, object]) -> None:
+        payload: Final = kwargs["standard_logging_object"]
+        assert isinstance(payload, dict)
+        self.totals[payload["litellm_call_id"]] = payload["total_tokens"]
+        self.rows[payload["litellm_call_id"]] = (
+            (payload["prompt_tokens"], payload["completion_tokens"], payload["metadata"]["usage_source"]),
+            payload["response_cost"],
+        )
+
+    def log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self._record(kwargs)
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self._record(kwargs)
+
+
+def _json_answer_server(answer: Mapping[str, object]) -> ThreadingHTTPServer:
+    """A local server that answers every POST with the given JSON body"""
+    body: Final = json.dumps(answer).encode("utf-8")
+
+    class JsonProvider(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("content-length", "0")))
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server: Final = ThreadingHTTPServer(("127.0.0.1", 0), JsonProvider)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def _whole_answer(usage: Mapping[str, object]) -> dict[str, object]:
+    return {
+        "id": "resp_whole",
+        "object": "response",
+        "created_at": 1,
+        "status": "completed",
+        "model": "gpt-4o-mini",
+        "output": [
+            {
+                "type": "message",
+                "id": "msg_whole",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "epsilon", "annotations": []}],
+            }
+        ],
+        "usage": dict(usage),
+    }
+
+
+async def _logged_whole_answer_rows(
+    usage: Mapping[str, object], label: str, capture: _LoggedRowCapture
+) -> tuple[tuple[tuple[int, int, object], object] | None, ...]:
+    """The (row, cost) a whole Responses answer with this usage logs through responses() then aresponses()"""
+    server: Final = _json_answer_server(_whole_answer(usage))
+
+    def request(call_id: str) -> dict[str, object]:
+        return {
+            "model": "openai/gpt-4o-mini",
+            "api_base": f"http://127.0.0.1:{server.server_port}/v1",
+            "api_key": "test",
+            "input": "count these input tokens please",
+            "litellm_call_id": call_id,
+        }
+
+    async def logged(call_id: str) -> tuple[tuple[int, int, object], object] | None:
+        deadline: Final = time.monotonic() + 10
+        while call_id not in capture.rows and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        return capture.rows.get(call_id)
+
+    try:
+        litellm.responses(**request(f"{label}-sync"))
+        sync_row: Final = await logged(f"{label}-sync")
+        await litellm.aresponses(**request(f"{label}-async"))
+        async_row: Final = await logged(f"{label}-async")
+    finally:
+        server.shutdown()
+    return sync_row, async_row
+
+
+@pytest.mark.parametrize(
+    ("usage", "keeps_the_sent_total"),
+    [
+        pytest.param({"output_tokens": 0, "total_tokens": 1207}, True, id="input-absent-total-sent"),
+        pytest.param({"input_tokens": None, "total_tokens": 1086}, True, id="input-null-total-sent"),
+        pytest.param({"input_tokens": 343, "total_tokens": 558}, True, id="output-absent-total-sent"),
+        pytest.param({"input_tokens": 343, "output_tokens": None}, False, id="output-null-no-total"),
+        pytest.param({"input_tokens": 343, "output_tokens": 215, "total_tokens": 0}, False, id="both-sides-total-zero"),
+        pytest.param(
+            {"input_tokens": 343, "output_tokens": 215, "total_tokens": 558}, False, id="both-sides-total-sum"
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_whole_responses_answer_keeps_the_total_it_sent_when_a_side_was_left_out(
+    usage: Mapping[str, object], keeps_the_sent_total: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A usage that reported both sides is billed for their sum, as every other surface is; one that left a side out
+    keeps the total it sent, the only count it gave for the side the row reads as 0, and falls back to the sum when
+    it sent none. Sync and async log the same total
+    """
+    capture: Final = _LoggedRowCapture()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+    rows: Final = await _logged_whole_answer_rows(usage, "total", capture)
+    totals: Final = tuple(capture.totals[f"total-{mode}"] for mode in ("sync", "async"))
+
+    assert rows[0] is not None
+    assert totals[1] == totals[0]
+    (prompt_tokens, completion_tokens, _), _ = rows[0]
+    sent_total: Final = usage.get("total_tokens")
+    assert totals[0] == (sent_total if keeps_the_sent_total else prompt_tokens + completion_tokens)
+    assert isinstance(sent_total, int) or not keeps_the_sent_total
+
+
+@pytest.mark.parametrize(
+    ("usage", "billed_like", "usage_source"),
+    [
+        pytest.param(
+            {"input_tokens": None, "output_tokens": 177, "total_tokens": 55, "input_tokens_details": {}},
+            {"input_tokens": 0, "output_tokens": 177, "total_tokens": 177},
+            "provider",
+            id="input-null",
+        ),
+        pytest.param(
+            {
+                "input_tokens": 637,
+                "output_tokens": 205,
+                "total_tokens": None,
+                "input_tokens_details": {"cached_tokens": None},
+                "output_tokens_details": None,
+            },
+            {"input_tokens": 637, "output_tokens": 205, "total_tokens": 842},
+            "provider",
+            id="cached-tokens-null",
+        ),
+        pytest.param(
+            {"output_tokens": 1340, "total_tokens": 3520, "output_tokens_details": {"reasoning_tokens": 187}},
+            {
+                "input_tokens": 0,
+                "output_tokens": 1340,
+                "total_tokens": 1340,
+                "output_tokens_details": {"reasoning_tokens": 187},
+            },
+            "provider",
+            id="input-absent",
+        ),
+        pytest.param(
+            {"input_tokens": 1648, "input_tokens_details": {"cached_tokens": 0}},
+            {
+                "input_tokens": 1648,
+                "output_tokens": 0,
+                "total_tokens": 1648,
+                "input_tokens_details": {"cached_tokens": 0},
+            },
+            "provider",
+            id="output-absent",
+        ),
+        pytest.param(
+            {"input_tokens": None, "output_tokens": None, "input_tokens_details": {}},
+            {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+            "none",
+            id="no-count",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_whole_responses_answer_logs_the_sides_its_usage_reported(
+    usage: Mapping[str, object],
+    billed_like: Mapping[str, object],
+    usage_source: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A whole Responses answer whose usage leaves a side out or nulls a count or a detail still logs a row, sync and
+    async alike: the tokens and cost of the same answer with each side it left out reported as 0, and where its
+    usage came from
+    """
+    capture: Final = _LoggedRowCapture()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+    rows: Final = await _logged_whole_answer_rows(usage, "left-out", capture)
+    control: Final = await _logged_whole_answer_rows(billed_like, "reported", capture)
+
+    assert control[0] is not None
+    assert control[1] == control[0]
+    assert rows[0] is not None
+    assert rows[1] == rows[0]
+    (prompt_tokens, completion_tokens, logged_source), cost = rows[0]
+    (control_prompt, control_completion, _), control_cost = control[0]
+    assert (prompt_tokens, completion_tokens, cost) == (control_prompt, control_completion, control_cost)
+    assert (prompt_tokens, completion_tokens) == (billed_like["input_tokens"], billed_like["output_tokens"])
+    assert logged_source == usage_source
 
 
 class TestResponsesAPIProviderSpecificParams:

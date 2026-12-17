@@ -339,6 +339,7 @@ class BaseResponsesAPIStreamingIterator:
         self._output_started = False
         self._generated_content = ""
         self._generated_tool_arguments = ""
+        self._terminal_usage_estimated = False
         self._created_response: ResponsesAPIResponse | None = None
         self._completed_response_cached = False
         self._completed_response_logged = False
@@ -515,18 +516,7 @@ class BaseResponsesAPIStreamingIterator:
                     )
                     _billed_response: Final[ResponsesAPIResponse | None] = _billed_terminal_response(
                         _response_obj,
-                        (
-                            lambda: (
-                                _estimate_usage_safely(
-                                    self.model or "",
-                                    self.request_data.get("input"),
-                                    self.request_data,
-                                    self._generated_content + self._generated_tool_arguments,
-                                )
-                                if _estimate_wanted
-                                else None
-                            )
-                        ),
+                        (lambda: self._estimate_terminal_usage() if _estimate_wanted else None),
                     )
                     _terminal_chunk: Final = (
                         openai_responses_api_chunk
@@ -600,7 +590,7 @@ class BaseResponsesAPIStreamingIterator:
         self._run_post_success_hooks(end_time=end_time)
 
     def _restore_provider_response_headers(self, logging_response: object) -> None:
-        """Re-apply the provider's response headers to the copy handed to logging callbacks.
+        """Re-apply the provider's response headers and usage_source to the copy handed to logging callbacks.
 
         ``model_validate(model_dump())`` in ``_logging_copy`` drops pydantic private attributes, so the
         ``_hidden_params`` the provider transform set on the nested response are lost. Returns early
@@ -622,12 +612,23 @@ class BaseResponsesAPIStreamingIterator:
         headers: Final[Mapping[str, object]] = processed if isinstance(processed, Mapping) else EMPTY_MAPPING
         raw_headers: Final[Mapping[str, object]] = raw if isinstance(raw, Mapping) else EMPTY_MAPPING
         # rebuild by value and let existing keys win: sharing the source dicts would alias what the proxy
-        # splats into the client's HTTP headers, and copying non-header keys would carry response_cost
+        # splats into the client's HTTP headers, and copying other keys would carry response_cost
         target.hidden_params = {
             "additional_headers": {**headers},
             "headers": {**raw_headers},
+            **({"usage_source": "estimated"} if self._terminal_usage_estimated else {}),
             **existing,
         }
+
+    def _estimate_terminal_usage(self) -> ResponseAPIUsage | None:
+        usage: Final = _estimate_usage_safely(
+            self.model or "",
+            self.request_data.get("input"),
+            self.request_data,
+            self._generated_content + self._generated_tool_arguments,
+        )
+        self._terminal_usage_estimated = usage is not None
+        return usage
 
     def _handle_logging_completed_response(self):
         """Base implementation - should be overridden by subclasses"""
@@ -715,6 +716,7 @@ class BaseResponsesAPIStreamingIterator:
         if getattr(completed_response, "type", None) != openai_types.ResponsesAPIStreamEvents.RESPONSE_COMPLETED:
             return
 
+        from litellm.caching.caching import with_cached_usage_source
         from litellm.caching.caching_handler import create_cache_write_task, is_response_without_output
 
         response_obj: Final = self._get_completed_response_object()
@@ -754,9 +756,12 @@ class BaseResponsesAPIStreamingIterator:
         if cache is None:
             return
 
-        cached_response: Final = _dump_json_safely(response_obj)
-        if cached_response is None:
+        dumped: Final = _dump_json_safely(response_obj)
+        if dumped is None:
             return
+        cached_response: Final = with_cached_usage_source(
+            dumped, "estimated" if self._terminal_usage_estimated else None
+        )
         if is_async:
             cache_write_task: Final = create_cache_write_task(
                 lambda: cache.async_add_cache(
@@ -1018,6 +1023,8 @@ class BaseResponsesAPIStreamingIterator:
                 "output": _partial_output_items(self._generated_content),
             }
         )
+        # the disconnect bill is logged, never sent to the client, so it carries the mark itself
+        partial.hidden_params = {**partial.hidden_params, "usage_source": "estimated"}
         stamp_responses_usage_cost(partial, self.logging_obj)
         return ResponseIncompleteEvent(type=ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE, response=partial)
 
@@ -1574,21 +1581,73 @@ def _partial_output_items(generated_text: str) -> Sequence[GenericResponseOutput
     ]
 
 
+_RESPONSES_USAGE_SIDES: Final = ("input_tokens", "output_tokens")
+_NO_REPORTED_USAGE: Final[Mapping[str, object]] = MappingProxyType({})
+
+
+def _reported_detail(usage: Mapping[str, object], details_field: str, count: str) -> int:
+    details: Final = usage.get(details_field)
+    reported: Final = details.get(count) if _is_json_object(details) else None
+    return reported if isinstance(reported, int) else 0
+
+
+def _counted_stream_usage(usage: object, estimate: Callable[[], ResponseAPIUsage | None]) -> object:
+    """
+    A stream's terminal usage with each side it left out, absent or null, counted by LiteLLM and the sides it reported
+    kept, and with the total of those counts where the stream reported none: the row totals what it bills. A counted
+    prompt is the whole prompt, so it holds at least the cache reads the provider reported; a counted output is the
+    streamed text LiteLLM counted plus the reasoning the provider reported
+    """
+    if isinstance(usage, ResponseAPIUsage):
+        return usage
+    reported: Final[Mapping[str, object]] = usage if _is_json_object(usage) else _NO_REPORTED_USAGE
+    sent_sides: Final = tuple(reported.get(side) for side in _RESPONSES_USAGE_SIDES)
+    if all(isinstance(side, int) for side in sent_sides):
+        if isinstance(reported.get("total_tokens"), int) or not _is_json_object(usage):
+            return usage
+        return {**reported, "total_tokens": sum(side for side in sent_sides if isinstance(side, int))}
+    counted: Final = estimate()
+    if counted is None:
+        return usage
+    if usage is None:
+        return counted
+    reported_input: Final = reported.get("input_tokens")
+    reported_output: Final = reported.get("output_tokens")
+    input_tokens: Final = (
+        reported_input
+        if isinstance(reported_input, int)
+        else max(counted.input_tokens, _reported_detail(reported, "input_tokens_details", "cached_tokens"))
+    )
+    output_tokens: Final = (
+        reported_output
+        if isinstance(reported_output, int)
+        else counted.output_tokens + _reported_detail(reported, "output_tokens_details", "reasoning_tokens")
+    )
+    return {
+        **reported,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": input_tokens + output_tokens,
+    }
+
+
 def _billed_terminal_response(
     response_obj: object, estimate: Callable[[], ResponseAPIUsage | None] | None
 ) -> ResponsesAPIResponse | None:
     if isinstance(response_obj, ResponsesAPIResponse):
+        billed_usage: Final = (
+            response_obj.usage if estimate is None else _counted_stream_usage(response_obj.usage, estimate)
+        )
         return (
             response_obj
-            if response_obj.usage is not None or estimate is None
-            else response_obj.model_copy(update={"usage": estimate()})
+            if billed_usage is response_obj.usage
+            else response_obj.model_copy(update={"usage": billed_usage})
         )
-    if not isinstance(response_obj, dict):
+    if not _is_json_object(response_obj):
         return None
-    usage: Final[object] = response_obj.get("usage")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # a model_constructed terminal event leaves response as an untyped dict
-    return ResponsesAPIResponse.model_construct(
-        **{**response_obj, "usage": usage if usage is not None or estimate is None else estimate()}  # pyright: ignore[reportArgumentType]  # same untyped dict spread
-    )
+    usage: Final = response_obj.get("usage")
+    fields: Final = {**response_obj, "usage": usage if estimate is None else _counted_stream_usage(usage, estimate)}
+    return ResponsesAPIResponse.model_construct(**fields)  # pyright: ignore[reportArgumentType]  # JSON object keys
 
 
 def _dump_json_safely(response: BaseModel) -> str | None:

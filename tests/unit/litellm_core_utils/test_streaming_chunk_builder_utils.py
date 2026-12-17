@@ -5,6 +5,7 @@ from unittest.mock import MagicMock
 import pytest
 
 
+import litellm
 from litellm import ChatCompletionUsageBlock, stream_chunk_builder
 from litellm.types.utils import GenericStreamingChunk
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import ChunkProcessor
@@ -1820,6 +1821,126 @@ def test_calculate_usage_keeps_a_reported_count_over_a_later_chunks_zero() -> No
     )
 
     assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (5, 17, 22)
+
+
+@pytest.mark.parametrize("terminal_output", [56, 0], ids=["terminal-output", "terminal-zero-output"])
+def test_calculate_usage_takes_the_terminal_output_over_the_message_start_cursor(terminal_output: int) -> None:
+    """
+    An Anthropic message_delta reports the stream's cumulative output, so its count replaces message_start's output
+    cursor, a 0 included, while a later chunk's 0 in a stream without cumulative counts stays a placeholder
+    """
+    reported_input: Final = 1234
+    parser: Final = ModelResponseIterator(streaming_response=None, sync_stream=True)
+    events: Final = (
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_terminal_output",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-haiku-4-5",
+                "content": [],
+                "usage": {"input_tokens": reported_input, "output_tokens": 1},
+            },
+        },
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "epsilon"}},
+        {"type": "content_block_stop", "index": 0},
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+            "usage": {"output_tokens": terminal_output},
+        },
+    )
+    chunks: Final = [parser.chunk_parser(chunk=event) for event in events]
+
+    usage: Final = ChunkProcessor(chunks=chunks).calculate_usage(
+        chunks=chunks,
+        model="claude-haiku-4-5",
+        completion_output="epsilon",
+        count_prompt_tokens=lambda: 999,
+    )
+
+    assert (usage.prompt_tokens, usage.completion_tokens) == (reported_input, terminal_output)
+
+
+def _anthropic_stream_response(
+    start_usage: Mapping[str, object], delta_usage: Mapping[str, object]
+) -> litellm.ModelResponse:
+    """The response stream_chunk_builder assembles from an Anthropic text stream reporting these usages"""
+    parser: Final = ModelResponseIterator(streaming_response=None, sync_stream=True)
+    events: Final = (
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_cache_split",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-haiku-4-5",
+                "content": [],
+                "usage": dict(start_usage),
+            },
+        },
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "epsilon"}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": dict(delta_usage)},
+    )
+    response: Final = stream_chunk_builder(
+        chunks=[parser.chunk_parser(chunk=event) for event in events], messages=[{"role": "user", "content": "hi"}]
+    )
+    assert isinstance(response, litellm.ModelResponse)
+    return response
+
+
+def test_a_split_from_message_start_does_not_price_a_different_later_total() -> None:
+    """
+    A 5m/1h split message_start sent prices the cache writes a later message_delta bills only where it sums to them,
+    so a stream whose split no longer sums costs what the same counts cost with an agreeing split
+    """
+    later_total: Final = 2508
+    delta_usage: Final = {"input_tokens": 1234, "output_tokens": 56, "cache_creation_input_tokens": later_total}
+    responses: Final = tuple(
+        _anthropic_stream_response({"input_tokens": 1234, "output_tokens": 1, **start_cache}, delta_usage)
+        for start_cache in (
+            {"cache_creation": {"ephemeral_1h_input_tokens": 29}},
+            {"cache_creation": {"ephemeral_5m_input_tokens": later_total}},
+        )
+    )
+
+    costs: Final = tuple(
+        litellm.completion_cost(completion_response=response, model="claude-haiku-4-5", custom_llm_provider="anthropic")
+        for response in responses
+    )
+
+    assert {response.usage.cache_creation_input_tokens for response in responses} == {later_total}
+    assert costs[0] == pytest.approx(costs[1])
+
+
+def test_calculate_usage_keeps_each_server_tool_counter_a_chunk_reported() -> None:
+    """Each server tool counter is its last report, so counters two chunks report under different keys both stay"""
+
+    def chunk(server_tool_use: ServerToolUse, finish_reason: str | None) -> ModelResponseStream:
+        return ModelResponseStream(
+            id="chatcmpl-server-tools",
+            created=1,
+            model="claude-haiku-4-5",
+            object="chat.completion.chunk",
+            choices=[StreamingChoices(finish_reason=finish_reason, index=0, delta=Delta(content="hi"))],
+            usage=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15, server_tool_use=server_tool_use),
+        )
+
+    chunks: Final = [
+        chunk(ServerToolUse(web_search_requests=2), None),
+        chunk(ServerToolUse(tool_search_requests=3), "stop"),
+    ]
+
+    usage: Final = ChunkProcessor(chunks=chunks).calculate_usage(
+        chunks=chunks, model="claude-haiku-4-5", completion_output="hihi"
+    )
+
+    assert usage.server_tool_use is not None
+    assert (usage.server_tool_use.web_search_requests, usage.server_tool_use.tool_search_requests) == (2, 3)
 
 
 def _tier_chunk(content: str, service_tier: str | None, finish_reason: str | None = None) -> ModelResponseStream:
