@@ -1,12 +1,15 @@
-from collections.abc import Mapping, Sequence
-from typing import Final
+import json
+from collections.abc import Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
+import openai
 import pytest
 from pydantic import BaseModel
 
 import litellm
+from litellm.exceptions import MidStreamFallbackError
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.responses.litellm_completion_transformation.handler import (
     LiteLLMCompletionTransformationHandler,
@@ -15,6 +18,9 @@ from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
 )
 from litellm.types.utils import ModelResponse
+
+if TYPE_CHECKING:
+    from tests.unit.conftest import AnthropicUpstream, StallAfterPing
 
 
 def test_response_api_handler_merges_metadata_and_service_tier_without_error():
@@ -299,3 +305,88 @@ async def test_previous_response_id_without_instructions_carries_the_latest_ones
         ("user", [("text", "What about Osaka?")]),
     ]
     assert [block.text for block in anthropic.request.system] == [expected_system]
+
+
+async def _anthropic_responses_stream_errors(
+    upstream: httpx.AsyncBaseTransport, **request: float
+) -> tuple[Exception, Exception]:
+    """What a consumed Responses stream of an Anthropic model raises, and the provider error inside the fallback
+    envelope."""
+    with pytest.raises(openai.APIError) as raised:
+        stream: Final = await litellm.aresponses(
+            model="anthropic/claude-sonnet-4-5",
+            input="hi",
+            stream=True,
+            api_key="sk-ant-test",
+            client=AsyncHTTPHandler(transport=upstream),
+            **request,
+        )
+        async for _ in stream:
+            pass
+    error: Final = raised.value
+    if isinstance(error, MidStreamFallbackError) and error.original_exception is not None:
+        return error, error.original_exception
+    return error, error
+
+
+def _error_data(error_type: str) -> bytes:
+    return json.dumps(
+        {"type": "error", "error": {"type": error_type, "message": "the upstream refused this request"}}
+    ).encode()
+
+
+# The status Anthropic answers each error type with before a stream opens, from
+# https://platform.claude.com/docs/en/api/errors (read 2026-12-17). An undocumented type gets 500. The public status
+# is the one LiteLLM's exception carries: it normalizes 413 to 400 and an overloaded 529 to the InternalServerError 500.
+_RESPONSES_STREAM_ERROR_FRAMES: Final = (
+    pytest.param("rate_limit_error", 429, litellm.RateLimitError, 429, True, id="rate_limit_error"),
+    pytest.param("overloaded_error", 529, litellm.InternalServerError, 500, True, id="overloaded_error"),
+    pytest.param("api_error", 500, litellm.InternalServerError, 500, True, id="api_error"),
+    pytest.param("billing_error", 402, litellm.PaymentRequiredError, 402, False, id="billing_error"),
+    pytest.param("conflict_error", 409, litellm.BadRequestError, 409, False, id="conflict_error"),
+    pytest.param("request_too_large", 413, litellm.BadRequestError, 400, False, id="request_too_large"),
+    pytest.param("never_documented_error", 500, litellm.InternalServerError, 500, True, id="unknown_type"),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error_type", "answered_status", "expected_class", "expected_status", "falls_back"),
+    _RESPONSES_STREAM_ERROR_FRAMES,
+)
+async def test_responses_stream_error_frame_raises_what_the_same_error_answered_before_the_stream_raises(
+    anthropic_upstream: Callable[..., "AnthropicUpstream"],
+    anthropic_error_event: Callable[[bytes], bytes],
+    error_type: str,
+    answered_status: int,
+    expected_class: type[Exception],
+    expected_status: int,
+    falls_back: bool,
+) -> None:
+    raised, frame_error = await _anthropic_responses_stream_errors(
+        anthropic_upstream(200, anthropic_error_event(_error_data(error_type)))
+    )
+    _, answered_error = await _anthropic_responses_stream_errors(
+        anthropic_upstream(answered_status, _error_data(error_type))
+    )
+
+    assert type(answered_error) is expected_class, answered_error
+    assert type(frame_error) is expected_class, frame_error
+    assert getattr(answered_error, "status_code", None) == expected_status
+    assert getattr(frame_error, "status_code", None) == expected_status
+    assert type(raised) is (MidStreamFallbackError if falls_back else expected_class), raised
+    assert "the upstream refused this request" in str(frame_error)
+
+
+@pytest.mark.asyncio
+async def test_responses_stream_that_stalls_after_its_ping_raises_timeout(
+    stalled_anthropic_upstream: "StallAfterPing",
+) -> None:
+    read_timeout: Final = 0.25
+
+    raised, error = await _anthropic_responses_stream_errors(stalled_anthropic_upstream, timeout=read_timeout)
+
+    assert type(raised) is MidStreamFallbackError, raised
+    assert type(error) is litellm.Timeout, error
+    assert getattr(error, "status_code", None) == 408
+    assert stalled_anthropic_upstream.read_timeouts == (read_timeout,)

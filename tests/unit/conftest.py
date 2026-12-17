@@ -1,13 +1,15 @@
 import asyncio
 import base64
 import importlib
+import json
 import os
-from collections.abc import Coroutine, Iterator
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final
 
+import aiohttp
 import boto3
 import httpx
 import pytest
@@ -54,6 +56,9 @@ from litellm.litellm_core_utils.prompt_templates import (
 )
 from litellm.litellm_core_utils.prompt_templates import (  # noqa: E402  # same import-time dependency
     image_handling as image_handling_module,
+)
+from litellm.llms.custom_httpx.aiohttp_transport import (  # noqa: E402  # same import-time dependency
+    AiohttpResponseStream,
 )
 from litellm.llms.custom_httpx.async_client_cleanup import (  # noqa: E402  # same import-time dependency
     close_litellm_async_clients,
@@ -396,3 +401,98 @@ def pytest_sessionfinish() -> None:
         _close_handler_if_needed(getattr(litellm, name, None))
     _run_coroutine_if_needed(close_litellm_async_clients())
     enable_socket()
+
+
+_ANTHROPIC_SSE_HEADERS: Final = MappingProxyType({"content-type": "text/event-stream"})
+_ANTHROPIC_MESSAGE_START: Final = {
+    "type": "message_start",
+    "message": {
+        "id": "msg_stream_error_classes",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-4-5",
+        "content": [],
+        "stop_reason": None,
+        "usage": {"input_tokens": 3, "output_tokens": 1},
+    },
+}
+_ANTHROPIC_MESSAGE_START_AND_PING: Final = (
+    f"event: message_start\ndata: {json.dumps(_ANTHROPIC_MESSAGE_START)}\n\n"
+    'event: ping\ndata: {"type": "ping"}\n\n'
+).encode()
+
+
+async def _sent_in_parts(parts: tuple[bytes, ...]) -> AsyncIterator[bytes]:
+    for part in parts:
+        yield part
+
+
+class AnthropicUpstream(httpx.AsyncBaseTransport):
+    """Answers every request with one status and the given body parts, each its own read, and counts the requests."""
+
+    def __init__(self, status_code: int, *parts: bytes) -> None:
+        self._status_code: Final = status_code
+        self._parts: Final = parts
+        self.request_count = 0
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        self.request_count += 1
+        return httpx.Response(
+            self._status_code, headers=_ANTHROPIC_SSE_HEADERS, content=_sent_in_parts(self._parts), request=request
+        )
+
+
+class _AiohttpBodyThatStalls:
+    """The two members of aiohttp's ClientResponse that AiohttpResponseStream reads: the first read returns
+    message_start and a ping, and the next one fails the way aiohttp fails a read once sock_read passes."""
+
+    @property
+    def content(self) -> "_AiohttpBodyThatStalls":
+        return self
+
+    async def iter_chunked(self, _size: int) -> AsyncIterator[bytes]:
+        yield _ANTHROPIC_MESSAGE_START_AND_PING
+        raise aiohttp.SocketTimeoutError("Timeout on reading data from socket")
+
+    def close(self) -> None:
+        return None
+
+
+class StallAfterPing(httpx.AsyncBaseTransport):
+    """An Anthropic upstream that stalls after its ping, read through LiteLLM's aiohttp stream. It records each
+    request's read timeout; a request with none would wait for ever on a real stall, so it fails."""
+
+    def __init__(self) -> None:
+        self.read_timeouts: tuple[float, ...] = ()
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        timeouts: Final[dict[str, float | None]] = request.extensions.get("timeout", {})
+        read_timeout: Final = timeouts.get("read")
+        if read_timeout is None:
+            raise AssertionError("the request carries no read timeout, so a real stall would never end")
+        self.read_timeouts = (*self.read_timeouts, read_timeout)
+        return httpx.Response(
+            200,
+            headers=_ANTHROPIC_SSE_HEADERS,
+            stream=AiohttpResponseStream(
+                _AiohttpBodyThatStalls()  # pyright: ignore[reportArgumentType]  # stands in for aiohttp's network read
+            ),
+            request=request,
+        )
+
+
+@pytest.fixture
+def anthropic_upstream() -> Callable[..., AnthropicUpstream]:
+    """An Anthropic upstream at the httpx transport: `anthropic_upstream(status_code, *body_parts)`."""
+    return AnthropicUpstream
+
+
+@pytest.fixture
+def anthropic_error_event() -> Callable[[bytes], bytes]:
+    """A stream body of message_start, a ping and one `event: error` whose data is the given bytes."""
+    return lambda data: _ANTHROPIC_MESSAGE_START_AND_PING + b"event: error\ndata: " + data + b"\n\n"
+
+
+@pytest.fixture
+def stalled_anthropic_upstream() -> StallAfterPing:
+    return StallAfterPing()

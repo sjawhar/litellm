@@ -4,6 +4,7 @@ import time
 from typing import Final, NoReturn, Optional
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
+import httpx
 import pytest
 
 import litellm
@@ -27,6 +28,7 @@ from litellm.types.utils import (
 )
 from litellm.utils import ModelResponseListIterator
 from litellm import completion
+from litellm.exceptions import MidStreamFallbackError
 from typing import Tuple
 
 
@@ -1136,6 +1138,134 @@ async def test_async_streaming_read_timeout_triggers_midstream_fallback(
 
     assert excinfo.value.is_pre_first_chunk is True
     assert isinstance(excinfo.value.original_exception, Exception)
+
+
+_TIMEOUT_REQUEST: Final = httpx.Request("POST", "https://stall.invalid/v1/chat/completions")
+
+
+def _timeout(kind: type[httpx.TimeoutException], text: str = "") -> httpx.TimeoutException:
+    return kind(text, request=_TIMEOUT_REQUEST)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("timeout", "provider", "raised_class", "provider_class", "retries"),
+    [
+        pytest.param(
+            _timeout(httpx.ConnectTimeout),
+            "anthropic",
+            MidStreamFallbackError,
+            litellm.APIConnectionError,
+            2,
+            id="connect",
+        ),
+        pytest.param(
+            _timeout(httpx.PoolTimeout), "anthropic", MidStreamFallbackError, litellm.APIConnectionError, 2, id="pool"
+        ),
+        pytest.param(
+            _timeout(httpx.WriteTimeout), "anthropic", MidStreamFallbackError, litellm.APIConnectionError, 2, id="write"
+        ),
+        pytest.param(
+            _timeout(httpx.ReadTimeout),
+            "anthropic",
+            MidStreamFallbackError,
+            litellm.Timeout,
+            0,
+            id="anthropic_read_stall",
+        ),
+        pytest.param(
+            _timeout(httpx.ReadTimeout),
+            "hosted_vllm",
+            MidStreamFallbackError,
+            litellm.APIConnectionError,
+            2,
+            id="hosted_vllm_read_stall",
+        ),
+        pytest.param(
+            _timeout(httpx.ReadTimeout),
+            "gemini",
+            MidStreamFallbackError,
+            litellm.APIConnectionError,
+            2,
+            id="gemini_read_stall",
+        ),
+        pytest.param(
+            _timeout(httpx.ReadTimeout, "Request timed out"),
+            "anthropic",
+            litellm.Timeout,
+            litellm.Timeout,
+            0,
+            id="read_already_a_timeout",
+        ),
+        pytest.param(
+            _timeout(httpx.ConnectTimeout, "Request timed out"),
+            "anthropic",
+            litellm.Timeout,
+            litellm.Timeout,
+            0,
+            id="connect_already_a_timeout",
+        ),
+    ],
+)
+async def test_only_an_anthropic_stream_read_stall_becomes_a_timeout_the_pool_policy_does_not_retry(
+    logging_obj: Logging,
+    timeout: httpx.TimeoutException,
+    provider: str,
+    raised_class: type[Exception],
+    provider_class: type[Exception],
+    retries: int,
+) -> None:
+    from litellm.router_utils.get_retry_from_policy import get_num_retries_from_retry_policy
+    from litellm.types.router import RetryPolicy
+
+    with pytest.raises(Exception) as excinfo:
+        await _stream_failing_with(timeout, provider, logging_obj).__anext__()
+
+    raised: Final = excinfo.value
+    provider_error: Final = raised.original_exception if isinstance(raised, MidStreamFallbackError) else raised
+    assert type(raised) is raised_class, raised
+    assert type(provider_error) is provider_class, provider_error
+    policy: Final = RetryPolicy(DefaultRetries=2, TimeoutErrorRetries=0)
+    assert get_num_retries_from_retry_policy(exception=provider_error, retry_policy=policy) == retries
+
+
+def _stream_failing_with(error: Exception, provider: str, logging_obj: Logging) -> CustomStreamWrapper:
+    async def _fails(**kwargs: object) -> NoReturn:
+        raise error
+
+    return CustomStreamWrapper(
+        completion_stream=None, model="glm", logging_obj=logging_obj, custom_llm_provider=provider, make_call=_fails
+    )
+
+
+_PLANTED_KEY: Final = "sk-ant-api03-" + "Ab1" * 20
+
+
+@pytest.mark.asyncio
+async def test_a_read_timeout_the_mapper_classes_keeps_that_class_and_its_redaction(logging_obj: Logging) -> None:
+    stall: Final = _timeout(httpx.ReadTimeout, f"Invalid API Key: {_PLANTED_KEY}")
+
+    with pytest.raises(Exception) as excinfo:
+        await _stream_failing_with(stall, "anthropic", logging_obj).__anext__()
+
+    assert type(excinfo.value) is litellm.AuthenticationError, excinfo.value
+    assert _PLANTED_KEY not in str(excinfo.value)
+
+
+@pytest.mark.asyncio
+async def test_an_anthropic_read_stall_timeout_hides_a_credential_and_keeps_the_stall_context(
+    logging_obj: Logging,
+) -> None:
+    stall: Final = _timeout(httpx.ReadTimeout, f"read stalled at byte 4096 after {_PLANTED_KEY}")
+
+    with pytest.raises(MidStreamFallbackError) as excinfo:
+        await _stream_failing_with(stall, "anthropic", logging_obj).__anext__()
+
+    public_error: Final = excinfo.value.original_exception
+    assert type(public_error) is litellm.Timeout, public_error
+    assert _PLANTED_KEY not in str(public_error), str(public_error)
+    assert _PLANTED_KEY not in str(excinfo.value), str(excinfo.value)
+    assert "read stalled at byte 4096" in str(public_error), str(public_error)
 
 
 def test_streaming_handler_with_created_time_propagation(

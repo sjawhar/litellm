@@ -1,15 +1,18 @@
 import json
 import threading
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Final
+from typing import TYPE_CHECKING, Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
+import openai
 import pytest
 
 import litellm
 from litellm._uuid import uuid
 from litellm.constants import RESPONSE_FORMAT_TOOL_NAME
+from litellm.exceptions import MidStreamFallbackError
 from litellm.litellm_core_utils.prompt_templates.factory import anthropic_messages_pt
 from litellm.llms.anthropic.chat.handler import ModelResponseIterator, make_call
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
@@ -18,6 +21,9 @@ from litellm.types.llms.openai import (
     ChatCompletionToolCallFunctionChunk,
 )
 from litellm.types.responses.main import OutputCodeInterpreterCall
+
+if TYPE_CHECKING:
+    from tests.unit.conftest import AnthropicUpstream, StallAfterPing
 
 
 @pytest.mark.asyncio
@@ -2367,3 +2373,236 @@ def test_served_model_reaches_assembled_stream_through_custom_stream_wrapper():
         assert chunk._hidden_params["provider_response_model"] == served_model
     assembled: Final = litellm.stream_chunk_builder(chunks=list(chunks), messages=[{"role": "user", "content": "hi"}])
     assert assembled._hidden_params["provider_response_model"] == served_model
+
+
+async def _anthropic_chat_stream_errors(
+    upstream: httpx.AsyncBaseTransport, **request: float
+) -> tuple[Exception, Exception]:
+    """What a consumed Chat stream raises, and the provider error inside the envelope that lets the router fall back."""
+    with pytest.raises(openai.APIError) as raised:
+        stream: Final = await litellm.acompletion(
+            model="anthropic/claude-sonnet-4-5",
+            messages=[{"role": "user", "content": "hi"}],
+            stream=True,
+            api_key="sk-ant-test",
+            client=AsyncHTTPHandler(transport=upstream),
+            **request,
+        )
+        async for _ in stream:
+            pass
+    error: Final = raised.value
+    if isinstance(error, MidStreamFallbackError) and error.original_exception is not None:
+        return error, error.original_exception
+    return error, error
+
+
+def _error_data(error_type: str, message: str = "the upstream refused this request") -> bytes:
+    return json.dumps({"type": "error", "error": {"type": error_type, "message": message}}).encode()
+
+
+# The status Anthropic answers each error type with before a stream opens, from
+# https://platform.claude.com/docs/en/api/errors (read 2026-12-17). An undocumented type gets 500. The public status
+# is the one LiteLLM's exception carries: it normalizes 413 to 400 and an overloaded 529 to the InternalServerError 500.
+_CHAT_STREAM_ERROR_FRAMES: Final = (
+    pytest.param("invalid_request_error", 400, litellm.BadRequestError, 400, False, id="invalid_request_error"),
+    pytest.param("authentication_error", 401, litellm.AuthenticationError, 401, False, id="authentication_error"),
+    pytest.param("billing_error", 402, litellm.PaymentRequiredError, 402, False, id="billing_error"),
+    pytest.param("permission_error", 403, litellm.PermissionDeniedError, 403, False, id="permission_error"),
+    pytest.param("not_found_error", 404, litellm.NotFoundError, 404, False, id="not_found_error"),
+    pytest.param("conflict_error", 409, litellm.BadRequestError, 409, False, id="conflict_error"),
+    pytest.param("request_too_large", 413, litellm.BadRequestError, 400, False, id="request_too_large"),
+    pytest.param("rate_limit_error", 429, litellm.RateLimitError, 429, True, id="rate_limit_error"),
+    pytest.param("api_error", 500, litellm.InternalServerError, 500, True, id="api_error"),
+    pytest.param("timeout_error", 504, litellm.Timeout, 504, True, id="timeout_error"),
+    pytest.param("overloaded_error", 529, litellm.InternalServerError, 500, True, id="overloaded_error"),
+    pytest.param("never_documented_error", 500, litellm.InternalServerError, 500, True, id="unknown_type"),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error_type", "answered_status", "expected_class", "expected_status", "falls_back"), _CHAT_STREAM_ERROR_FRAMES
+)
+async def test_chat_stream_error_frame_raises_what_the_same_error_answered_before_the_stream_raises(
+    anthropic_upstream: Callable[..., "AnthropicUpstream"],
+    anthropic_error_event: Callable[[bytes], bytes],
+    error_type: str,
+    answered_status: int,
+    expected_class: type[Exception],
+    expected_status: int,
+    falls_back: bool,
+) -> None:
+    raised, frame_error = await _anthropic_chat_stream_errors(
+        anthropic_upstream(200, anthropic_error_event(_error_data(error_type)))
+    )
+    _, answered_error = await _anthropic_chat_stream_errors(
+        anthropic_upstream(answered_status, _error_data(error_type))
+    )
+
+    assert type(answered_error) is expected_class, answered_error
+    assert type(frame_error) is expected_class, frame_error
+    assert getattr(answered_error, "status_code", None) == expected_status
+    assert getattr(frame_error, "status_code", None) == expected_status
+    assert type(raised) is (MidStreamFallbackError if falls_back else expected_class), raised
+    assert "the upstream refused this request" in str(frame_error)
+
+
+# Message texts that LiteLLM's provider-agnostic and Anthropic text heuristics react to. Only a 400's narrowing to
+# the context-window or content-policy 400 may follow the text; every other class follows the stated type.
+_HEURISTIC_MESSAGES: Final = (
+    "the upstream refused this request",
+    "Request timed out",
+    "Overloaded",
+    "Invalid API Key",
+    "prompt is too long: 210000 tokens > 200000 maximum",
+    "Output blocked by content filtering policy",
+    "Client error '400 Bad Request'",
+)
+_NARROWED_400: Final = {
+    "prompt is too long: 210000 tokens > 200000 maximum": litellm.ContextWindowExceededError,
+    "Output blocked by content filtering policy": litellm.ContentPolicyViolationError,
+}
+_STATED_ERRORS: Final = tuple(
+    pytest.param(*row.values[:4], message, id=f"{row.id}|{message[:24]}")
+    for row in _CHAT_STREAM_ERROR_FRAMES
+    for message in _HEURISTIC_MESSAGES  # comprehension-ok: the cross product of two literal tables is the test set
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("error_type", "answered_status", "type_class", "type_status", "message"), _STATED_ERRORS)
+async def test_a_stated_error_type_outranks_its_message_on_the_http_answer_and_the_frame_alike(
+    anthropic_upstream: Callable[..., "AnthropicUpstream"],
+    anthropic_error_event: Callable[[bytes], bytes],
+    error_type: str,
+    answered_status: int,
+    type_class: type[Exception],
+    type_status: int,
+    message: str,
+) -> None:
+    data: Final = _error_data(error_type, message=message)
+
+    _, frame_error = await _anthropic_chat_stream_errors(anthropic_upstream(200, anthropic_error_event(data)))
+    _, answered_error = await _anthropic_chat_stream_errors(anthropic_upstream(answered_status, data))
+
+    narrows: Final = (
+        type_class is litellm.BadRequestError and answered_status in (400, 413) and message in _NARROWED_400
+    )
+    expected_class: Final = _NARROWED_400[message] if narrows else type_class
+    expected_status: Final = 400 if narrows else type_status
+    assert type(answered_error) is expected_class, answered_error
+    assert type(frame_error) is expected_class, frame_error
+    assert getattr(answered_error, "status_code", None) == expected_status
+    assert getattr(frame_error, "status_code", None) == expected_status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("answered_status", "error_type", "expected_class"),
+    [
+        pytest.param(429, "api_error", litellm.RateLimitError, id="429_api_error"),
+        pytest.param(400, "overloaded_error", litellm.BadRequestError, id="400_overloaded_error"),
+        pytest.param(422, "invalid_request_error", litellm.BadRequestError, id="422_invalid_request_error"),
+        pytest.param(500, "timeout_error", litellm.InternalServerError, id="500_timeout_error"),
+        pytest.param(408, "timeout_error", litellm.Timeout, id="408_timeout_error"),
+    ],
+)
+async def test_an_http_answer_keeps_its_own_status_whatever_type_its_body_states(
+    anthropic_upstream: Callable[..., "AnthropicUpstream"],
+    answered_status: int,
+    error_type: str,
+    expected_class: type[Exception],
+) -> None:
+    data: Final = _error_data(error_type, message="Request timed out")
+
+    _, answered_error = await _anthropic_chat_stream_errors(anthropic_upstream(answered_status, data))
+
+    assert type(answered_error) is expected_class, answered_error
+    assert getattr(answered_error, "status_code", None) == answered_status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("data", "expected_class"),
+    [
+        pytest.param(
+            b'{"type": "error", "error": {"type": "invalid_request_error", "message": "prompt is too \\u006cong"}}',
+            litellm.ContextWindowExceededError,
+            id="escaped_wire_message",
+        ),
+        pytest.param(
+            b'{"type": "error", "error": {"type": "invalid_request_error", "message": "bad request",'
+            b' "details": "prompt is too long"}}',
+            litellm.BadRequestError,
+            id="details_name_the_window",
+        ),
+    ],
+)
+async def test_context_window_narrowing_reads_the_same_decoded_message_on_the_http_answer_and_the_frame(
+    anthropic_upstream: Callable[..., "AnthropicUpstream"],
+    anthropic_error_event: Callable[[bytes], bytes],
+    data: bytes,
+    expected_class: type[Exception],
+) -> None:
+    _, frame_error = await _anthropic_chat_stream_errors(anthropic_upstream(200, anthropic_error_event(data)))
+    _, answered_error = await _anthropic_chat_stream_errors(anthropic_upstream(400, data))
+
+    assert type(answered_error) is expected_class, answered_error
+    assert type(frame_error) is expected_class, frame_error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("data", "expected_class"),
+    [
+        pytest.param(b'{"type": "error"}', litellm.InternalServerError, id="missing_error"),
+        pytest.param(
+            b'{"type": "error", "error": {"message": "opaque"}}', litellm.InternalServerError, id="missing_inner_type"
+        ),
+        pytest.param(b'{"type": "error", "error": "opaque"}', litellm.InternalServerError, id="non_object_error"),
+        pytest.param(b'{"error": {"type": "rate_limit_error"}}', litellm.RateLimitError, id="missing_outer_type"),
+        pytest.param(
+            b'{"error": {"type": "rate_limit_error"}}junk', litellm.InternalServerError, id="valid_prefix_then_junk"
+        ),
+        pytest.param(b"not JSON", litellm.InternalServerError, id="non_json_data"),
+        pytest.param(b"Invalid API Key", litellm.InternalServerError, id="non_json_credential_text"),
+        pytest.param(b"null", litellm.InternalServerError, id="json_null"),
+        pytest.param(b"[]", litellm.InternalServerError, id="json_array"),
+    ],
+)
+async def test_chat_stream_malformed_error_event_raises_instead_of_ending_the_stream(
+    anthropic_upstream: Callable[..., "AnthropicUpstream"],
+    anthropic_error_event: Callable[[bytes], bytes],
+    data: bytes,
+    expected_class: type[Exception],
+) -> None:
+    _, frame_error = await _anthropic_chat_stream_errors(anthropic_upstream(200, anthropic_error_event(data)))
+
+    assert type(frame_error) is expected_class, frame_error
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_error_event_split_across_reads_and_data_lines_keeps_its_type(
+    anthropic_upstream: Callable[..., "AnthropicUpstream"], anthropic_error_event: Callable[[bytes], bytes]
+) -> None:
+    whole: Final = anthropic_error_event(b'{"error":\ndata: {"type": "rate_limit_error", "message": "slow down"}}')
+    split_at: Final = whole.index(b"event: error") + len(b"event: er")
+    parts: Final = (whole[:split_at], whole[split_at:-30], whole[-30:])
+
+    _, frame_error = await _anthropic_chat_stream_errors(anthropic_upstream(200, *parts))
+
+    assert type(frame_error) is litellm.RateLimitError, frame_error
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_that_stalls_after_its_ping_raises_timeout(
+    stalled_anthropic_upstream: "StallAfterPing",
+) -> None:
+    read_timeout: Final = 0.25
+
+    raised, error = await _anthropic_chat_stream_errors(stalled_anthropic_upstream, timeout=read_timeout)
+
+    assert type(raised) is MidStreamFallbackError, raised
+    assert type(error) is litellm.Timeout, error
+    assert getattr(error, "status_code", None) == 408
+    assert stalled_anthropic_upstream.read_timeouts == (read_timeout,)

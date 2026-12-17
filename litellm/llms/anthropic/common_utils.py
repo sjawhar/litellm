@@ -12,7 +12,7 @@ from typing import Any, ClassVar, Final, Literal, TypeVar
 from urllib.parse import quote
 
 import httpx
-from pydantic import ConfigDict, Field, StrictBool, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, TypeAdapter, ValidationError
 
 import litellm
 from litellm.constants import (
@@ -76,8 +76,11 @@ ANTHROPIC_ERROR_STATUS_CODE_MAP: Final = MappingProxyType(
     {
         "invalid_request_error": 400,
         "authentication_error": 401,
+        "billing_error": 402,
         "permission_error": 403,
         "not_found_error": 404,
+        "conflict_error": 409,
+        "request_too_large": 413,
         "rate_limit_error": 429,
         "api_error": 500,
         "overloaded_error": 503,
@@ -86,20 +89,56 @@ ANTHROPIC_ERROR_STATUS_CODE_MAP: Final = MappingProxyType(
 )
 
 
+class AnthropicErrorDetail(BaseModel):
+    """The `error` object of an Anthropic error body or `event: error` frame, read without trusting its shape."""
+
+    model_config = ConfigDict(frozen=True)
+
+    type: object = None
+    message: object = None
+
+
+class _AnthropicErrorEnvelope(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    error: AnthropicErrorDetail | object = None
+
+
+_ANTHROPIC_ERROR_ENVELOPE: Final = TypeAdapter(_AnthropicErrorEnvelope)
+
+
+def anthropic_error_detail(payload: object) -> AnthropicErrorDetail | None:
+    """The `error` object of a decoded Anthropic error payload, or None when the payload holds none to read."""
+    try:
+        error: Final = _ANTHROPIC_ERROR_ENVELOPE.validate_python(payload).error
+    except ValidationError:
+        return None
+    return error if isinstance(error, AnthropicErrorDetail) else None
+
+
+def anthropic_error_detail_from_json(body: str) -> AnthropicErrorDetail | None:
+    try:
+        error: Final = _ANTHROPIC_ERROR_ENVELOPE.validate_json(body).error
+    except ValidationError:
+        return None
+    return error if isinstance(error, AnthropicErrorDetail) else None
+
+
+def anthropic_error_status_code(error_type: object, unstated: int = 500) -> int:
+    """The status Anthropic answers an error type with, or `unstated` for a type it has not documented or no type."""
+    return ANTHROPIC_ERROR_STATUS_CODE_MAP.get(error_type, unstated) if isinstance(error_type, str) else unstated
+
+
 def anthropic_error_frame_exception(error_type: str, message: str, status_code: int, model: str) -> Exception:
-    """The exception the pre-stream mapping raises for an HTTP answer carrying this frame's body and status, so a
-    retry policy's per-class budget governs an `event: error` frame the way it governs the same error before the
-    stream opened: an overloaded frame is the InternalServerError a real 529 answer is, whatever status the frame
-    map gives it."""
-    from litellm.litellm_core_utils.exception_mapping_utils import exception_type
+    """The exception an `event: error` frame raises: the one an HTTP answer stating the same type and message with
+    the status of that type raises, since a frame carries no status of its own. A retry policy's per-class budget then
+    governs the frame as it governs that answer, and no text in the message moves it to another class."""
+    from litellm.litellm_core_utils.exception_mapping_utils import anthropic_error_exception
 
     frame_body: Final = json.dumps({"type": "error", "error": {"type": error_type, "message": message}})
-    frame_error: Final = AnthropicError(status_code=status_code, message=frame_body)
-    try:
-        exception_type(model=model, original_exception=frame_error, custom_llm_provider="anthropic")
-    except Exception as raised:  # noqa: BLE001  # exception_type hands the mapped error back by raising it
-        return raised
-    return frame_error
+    return anthropic_error_exception(
+        model=model, error_type=error_type, message=message, body=frame_body, status_code=status_code
+    )
 
 
 _BEDROCK_VERSION_SUFFIX_RE: Final = re.compile(r"-v\d+(?::\d+)?$")

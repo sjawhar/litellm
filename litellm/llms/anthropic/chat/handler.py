@@ -9,6 +9,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Union, cast
 
 import httpx
+from pydantic import TypeAdapter, ValidationError
 
 import litellm
 import litellm.litellm_core_utils
@@ -56,7 +57,13 @@ from litellm.types.utils import (
 )
 
 from ...base import BaseLLM
-from ..common_utils import AnthropicError, process_anthropic_headers
+from ..common_utils import (
+    AnthropicError,
+    anthropic_error_detail,
+    anthropic_error_frame_exception,
+    anthropic_error_status_code,
+    process_anthropic_headers,
+)
 from .transformation import ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY, AnthropicConfig
 
 if TYPE_CHECKING:
@@ -67,6 +74,18 @@ if TYPE_CHECKING:
 
 def _loads_stream_chunk(payload: str) -> dict[str, object]:
     return json.loads(payload)
+
+
+_JSON_VALUE: Final = TypeAdapter(object)
+
+
+def _error_event_payload(data: str) -> object:
+    """The decoded data of a whole `event: error`, or an error object carrying the raw text when it is not one JSON
+    value: a valid prefix followed by junk is not trusted."""
+    try:
+        return _JSON_VALUE.validate_json(data)
+    except ValidationError:
+        return {"type": "error", "error": {"message": data.strip()}}
 
 
 async def make_call(
@@ -116,6 +135,7 @@ async def make_call(
         json_mode=json_mode,
         speed=speed,
         tool_name_reverse_map=tool_name_reverse_map,
+        model=model,
     )
 
     # LOGGING
@@ -184,6 +204,7 @@ def make_sync_call(
         json_mode=json_mode,
         speed=speed,
         tool_name_reverse_map=tool_name_reverse_map,
+        model=model,
     )
 
     # LOGGING
@@ -550,6 +571,7 @@ class ModelResponseIterator:
         json_mode: bool | None = False,
         speed: str | None = None,
         tool_name_reverse_map: dict[str, str] | None = None,
+        model: str = "",
     ):
         self.streaming_response = streaming_response
         self.response_iterator = self.streaming_response
@@ -568,6 +590,9 @@ class ModelResponseIterator:
         # Generate response ID once per stream to match OpenAI-compatible behavior
         self.response_id = generate_id()
         self.served_model: str | None = None
+        self.model = model
+        self._sse_event: str | None = None
+        self._error_event_data: tuple[str, ...] = ()
 
         # Track if we're currently streaming a response_format tool
         self.is_response_format_tool: bool = False
@@ -1004,12 +1029,7 @@ class ModelResponseIterator:
                 """
                 {"type":"error","error":{"details":null,"type":"api_error","message":"Internal server error"}      }
                 """
-                _error_dict: Final = chunk.get("error", {}) or {}
-                message: Final = _error_dict.get("message", None) or str(chunk)
-                raise AnthropicError(
-                    message=message,
-                    status_code=500,  # it looks like Anthropic API does not return a status code in the chunk error - default to 500
-                )
+                raise self._error_frame_exception(chunk)
 
             text, tool_use = self._handle_json_mode_chunk(text=text, tool_use=tool_use)
 
@@ -1105,6 +1125,30 @@ class ModelResponseIterator:
         container: Final = message_delta["delta"].get("container")
         return finish_reason, usage, container
 
+    def _error_frame_exception(self, frame: object) -> Exception:
+        detail: Final = anthropic_error_detail(frame)
+        error_type: Final = detail.type if detail is not None else None
+        message: Final = detail.message if detail is not None else None
+        return anthropic_error_frame_exception(
+            error_type if isinstance(error_type, str) else "",
+            message if isinstance(message, str) else json.dumps(frame),
+            anthropic_error_status_code(error_type),
+            self.model,
+        )
+
+    def _track_sse_line(self, line: str) -> None:
+        """Remembers the event a data line belongs to, so a completed `event: error` never ends the stream quietly."""
+        if line.startswith("event:"):
+            self._sse_event = line[len("event:") :].strip()
+        elif not line.strip():
+            self._end_sse_event()
+
+    def _end_sse_event(self) -> None:
+        if self._sse_event != "error":
+            self._sse_event = None
+            return
+        raise self._error_frame_exception(_error_event_payload("\n".join(self._error_event_data)))
+
     def _handle_accumulated_json_chunk(self, data_str: str, is_final: bool = False) -> ModelResponseStream | None:
         """
         Handle partial JSON chunks by accumulating them until valid JSON is received.
@@ -1150,6 +1194,10 @@ class ModelResponseIterator:
         """
         data_str: Final = str_line[5:]  # Remove "data:" prefix
 
+        if self._sse_event == "error":
+            self._error_event_data = (*self._error_event_data, data_str)
+            return None
+
         if self.chunk_type == "accumulated_json":
             # Already in accumulation mode, keep accumulating
             return self._handle_accumulated_json_chunk(data_str)
@@ -1177,6 +1225,7 @@ class ModelResponseIterator:
                     result = self._handle_accumulated_json_chunk(data_str="", is_final=True)
                     if result is not None:
                         return result
+                self._end_sse_event()
                 raise StopIteration
             except ValueError as e:
                 raise RuntimeError(f"Error receiving chunk from stream: {e}")
@@ -1186,9 +1235,13 @@ class ModelResponseIterator:
                 if isinstance(chunk, bytes):  # Handle binary data
                     str_line = chunk.decode("utf-8")  # Convert bytes to string
                     index = str_line.find("data:")
-                    if index != -1:
+                    if index > 0:
+                        if event_prefix := str_line[:index].strip():
+                            self._track_sse_line(event_prefix)
                         str_line = str_line[index:]
 
+                if isinstance(str_line, str):
+                    self._track_sse_line(str_line)
                 if str_line.startswith("data:"):
                     result = self._parse_sse_data(str_line)
                     if result is not None:
@@ -1223,6 +1276,7 @@ class ModelResponseIterator:
                     result = self._handle_accumulated_json_chunk(data_str="", is_final=True)
                     if result is not None:
                         return result
+                self._end_sse_event()
                 raise StopAsyncIteration
             except ValueError as e:
                 raise RuntimeError(f"Error receiving chunk from stream: {e}")
@@ -1232,9 +1286,13 @@ class ModelResponseIterator:
                 if isinstance(chunk, bytes):  # Handle binary data
                     str_line = chunk.decode("utf-8")  # Convert bytes to string
                     index = str_line.find("data:")
-                    if index != -1:
+                    if index > 0:
+                        if event_prefix := str_line[:index].strip():
+                            self._track_sse_line(event_prefix)
                         str_line = str_line[index:]
 
+                if isinstance(str_line, str):
+                    self._track_sse_line(str_line)
                 if str_line.startswith("data:"):
                     result = self._parse_sse_data(str_line)
                     if result is not None:

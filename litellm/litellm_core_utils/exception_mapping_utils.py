@@ -535,11 +535,7 @@ def _map_anthropic_exception(
     exception_provider: str,
     extra_information: str,
 ) -> None:
-    if (
-        "prompt is too long" in error_str
-        or "prompt: length" in error_str
-        or ExceptionCheckers.is_error_str_context_window_exceeded(error_str)
-    ):
+    if _anthropic_context_window_text(error_str):
         raise ContextWindowExceededError(
             message=f"AnthropicError - {error_str}",
             model=model,
@@ -569,6 +565,18 @@ def _map_anthropic_exception(
             model=model,
             llm_provider="anthropic",
         )
+    _map_anthropic_status(model=model, original_exception=original_exception, error_str=error_str)
+
+
+def _anthropic_context_window_text(error_str: str) -> bool:
+    return (
+        "prompt is too long" in error_str
+        or "prompt: length" in error_str
+        or ExceptionCheckers.is_error_str_context_window_exceeded(error_str)
+    )
+
+
+def _map_anthropic_status(*, model: str, original_exception: _ProviderHTTPException, error_str: str) -> None:
     if hasattr(original_exception, "status_code"):
         verbose_logger.debug("status_code: %s", original_exception.status_code)
         if original_exception.status_code == 401:
@@ -636,6 +644,61 @@ def _map_anthropic_exception(
                 llm_provider="anthropic",
                 exception_status_code=original_exception.status_code,
             )
+
+
+def anthropic_error_exception(*, model: str, error_type: str, message: str, body: str, status_code: int) -> Exception:
+    """The exception for an Anthropic error that states its type, the same for an HTTP answer and a stream frame.
+
+    `status_code` is the status the error came with: an HTTP answer's own, or for a stream frame, which has none, the
+    status of its stated type. No text moves the error to another class. Only the decoded `message` of a 400 can
+    narrow it to the context-window or content-policy 400, and `body` is kept for the exception's text alone. An
+    overloaded error with a 5xx status is the InternalServerError a 529 answer is."""
+    from litellm.llms.anthropic.common_utils import AnthropicError
+
+    error_str: Final = redact_secret_string(body) if _ENABLE_SECRET_REDACTION else body
+    if error_type == "overloaded_error" and status_code >= 500:
+        return InternalServerError(message=f"AnthropicError - {error_str}", model=model, llm_provider="anthropic")
+    if status_code in (400, 413) and _anthropic_context_window_text(message):
+        return ContextWindowExceededError(
+            message=f"AnthropicError - {error_str}", model=model, llm_provider="anthropic"
+        )
+    if status_code in (400, 413) and "content filtering policy" in message:
+        return ContentPolicyViolationError(
+            message=f"AnthropicError - {error_str}", model=model, llm_provider="anthropic"
+        )
+    stated: Final = cast(  # cast-ok: exception_type casts every provider error to this protocol the same way
+        "_ProviderHTTPException", AnthropicError(status_code=status_code, message=body)
+    )
+    try:
+        _map_anthropic_status(model=model, original_exception=stated, error_str=error_str)
+        _map_exception_by_status(
+            model=model,
+            original_exception=stated,
+            custom_llm_provider="anthropic",
+            error_str=error_str,
+            exception_provider="AnthropicException",
+            extra_information="",
+        )
+    except Exception as mapped:  # noqa: BLE001  # both mappers hand the mapped error back by raising it
+        return mapped
+    return APIError(
+        status_code=status_code, message=f"AnthropicException - {error_str}", llm_provider="anthropic", model=model
+    )
+
+
+def _anthropic_stated_error(original_exception: object) -> tuple[str, str, str, int] | None:
+    """The type, the decoded message, the body and the status of an Anthropic error answer that states a type, or None
+    when it states none. The status is the answer's own."""
+    from litellm.llms.anthropic.common_utils import anthropic_error_detail_from_json, anthropic_error_status_code
+
+    raw: Final = getattr(original_exception, "message", None)
+    body: Final = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
+    detail: Final = anthropic_error_detail_from_json(body) if isinstance(body, str) else None
+    if detail is None or not isinstance(detail.type, str) or not isinstance(body, str):
+        return None
+    answered: Final = getattr(original_exception, "status_code", None)
+    status_code: Final = answered if isinstance(answered, int) else anthropic_error_status_code(detail.type)
+    return detail.type, detail.message if isinstance(detail.message, str) else "", body, status_code
 
 
 def _map_replicate_exception(
@@ -2455,6 +2518,21 @@ def exception_type(
             ################################################################################
             #################### Start of Provider Exception mapping ####################
             ################################################################################
+
+            stated_anthropic_error: Final = (
+                _anthropic_stated_error(mappable_exception)
+                if custom_llm_provider in ("anthropic", "anthropic_text")
+                else None
+            )
+            if stated_anthropic_error is not None:
+                stated_type, stated_message, stated_body, stated_status = stated_anthropic_error
+                raise anthropic_error_exception(
+                    model=model if isinstance(model, str) else "",
+                    error_type=stated_type,
+                    message=stated_message,
+                    body=stated_body,
+                    status_code=stated_status,
+                )
 
             if (
                 "Request Timeout Error" in error_str

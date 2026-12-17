@@ -81,6 +81,10 @@ def _stamp_served_service_tier(response: ModelResponseStream, complete_streaming
         setattr(response, "service_tier", served_tier)  # noqa: B010  # pydantic extra, not a declared field
 
 
+def _skips_stream_fallback(status_code: int | None) -> bool:
+    return status_code is not None and 400 <= status_code < 500 and status_code != 429
+
+
 def is_async_iterable(obj: object) -> bool:
     """
     Check if an object is an async iterable (can be used with 'async for').
@@ -2318,6 +2322,10 @@ class CustomStreamWrapper:
 
         429 (rate-limit) is explicitly exempted from the 4xx filter because
         it is transient and the Router should switch to another model group.
+        So is a read stall on an Anthropic stream: a raw httpx.ReadTimeout that
+        the provider mapping leaves unclassified becomes a 408 Timeout and keeps
+        the fallback. Any other timeout, and any other provider's read stall,
+        keeps the class and the handling the mapping gives it.
 
         An error an inner stream already wrapped (the chat-to-Responses bridge
         consumes a Responses stream) is rebuilt around the provider exception
@@ -2381,22 +2389,40 @@ class CustomStreamWrapper:
                     pass
             return None
 
-        mapped_status_code: Final = _normalize_status_code(mapped_exception)
-        original_status_code: Final = _normalize_status_code(e)
+        stream_model: Final = self.model
+        unclassified_read: Final = (
+            mapped_exception
+            if isinstance(e, httpx.ReadTimeout)
+            and isinstance(mapped_exception, litellm.APIConnectionError)
+            and self.custom_llm_provider == "anthropic"
+            else None
+        )
+        stream_read_stall: Final = unclassified_read is not None
+        public_exception: Final[Exception] = (
+            litellm.Timeout(
+                message="APITimeoutError - Stream read timed out. "
+                + unclassified_read.message.removeprefix("litellm.APIConnectionError: "),
+                model=stream_model or "",
+                llm_provider=self.custom_llm_provider or "",
+                litellm_debug_info=unclassified_read.litellm_debug_info,
+            )
+            if unclassified_read is not None
+            else mapped_exception
+        )
 
         # Raise non-retriable client errors directly (skip fallback).
         # Exception: 429 (rate-limit) IS retriable/transient — allow it
         # through so the Router can switch to a different model group.
-        if mapped_status_code is not None and 400 <= mapped_status_code < 500 and mapped_status_code != 429:
-            raise mapped_exception
-        if original_status_code is not None and 400 <= original_status_code < 500 and original_status_code != 429:
-            raise mapped_exception
+        if _skips_stream_fallback(_normalize_status_code(e)):
+            raise public_exception
+        if _skips_stream_fallback(_normalize_status_code(public_exception)) and not stream_read_stall:
+            raise public_exception
 
         raise MidStreamFallbackError(
-            message=str(mapped_exception),
-            model=self.model,
+            message=str(public_exception),
+            model=stream_model,
             llm_provider=self.custom_llm_provider or "anthropic",
-            original_exception=mapped_exception,
+            original_exception=public_exception,
             generated_content=self.response_uptil_now,
             is_pre_first_chunk=not self.sent_first_chunk,
         )

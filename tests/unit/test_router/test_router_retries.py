@@ -3,8 +3,8 @@ from __future__ import annotations
 import asyncio
 import datetime
 import uuid
-from collections.abc import Mapping
-from typing import Final
+from collections.abc import Callable, Mapping
+from typing import TYPE_CHECKING, Final
 from unittest.mock import AsyncMock
 
 import httpx
@@ -16,6 +16,7 @@ from pydantic import TypeAdapter
 import litellm
 from litellm import Router
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
 from litellm.router import AllowedFailsPolicy, RetryPolicy
 from litellm.router_utils import cooldown_handlers
@@ -25,6 +26,9 @@ from litellm.router_utils.router_callbacks.track_deployment_metrics import (
 )
 from litellm.utils import Rules, function_setup
 import os
+
+if TYPE_CHECKING:
+    from tests.unit.conftest import AnthropicUpstream, StallAfterPing
 
 internal_server_error = litellm.InternalServerError(
     message="internal server error",
@@ -2117,3 +2121,65 @@ async def test_the_routers_own_report_cools_for_the_deployments_time_not_the_cal
         model_id: value["cooldown_time"]
         for model_id, value in router.cooldown_cache.get_active_cooldowns(["pool-a"], parent_otel_span=None)
     } == {"pool-a": cooled_for}
+
+
+def _anthropic_pool_router() -> Router:
+    """Two Anthropic deployments in one group under a policy that gives a 429 one retry and a timeout none."""
+    return Router(
+        model_list=[
+            {
+                "model_name": "claude-pool",
+                "litellm_params": {
+                    "model": "anthropic/claude-sonnet-4-5",
+                    "api_key": f"sk-ant-{organization}",
+                    "api_base": f"https://{organization}.anthropic.invalid",
+                },
+                "model_info": {"id": organization},
+            }
+            for organization in ("org-a", "org-b")
+        ],
+        num_retries=2,
+        retry_policy=RetryPolicy(RateLimitErrorRetries=1, TimeoutErrorRetries=0),
+        retry_after=0,
+    )
+
+
+async def _routed_chat_stream_error(upstream: httpx.AsyncBaseTransport, **request: float) -> openai.APIError:
+    with pytest.raises(openai.APIError) as raised:
+        stream: Final = await _anthropic_pool_router().acompletion(
+            model="claude-pool",
+            messages=[{"role": "user", "content": "hi"}],
+            stream=True,
+            client=AsyncHTTPHandler(transport=upstream),
+            **request,
+        )
+        async for _ in stream:
+            pass
+    return raised.value
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_rate_limit_frame_reaches_the_router_caller_as_a_rate_limit_error(
+    anthropic_upstream: Callable[..., AnthropicUpstream], anthropic_error_event: Callable[[bytes], bytes]
+) -> None:
+    frame: Final = b'{"type": "error", "error": {"type": "rate_limit_error", "message": "slow down"}}'
+    upstream: Final = anthropic_upstream(200, anthropic_error_event(frame))
+
+    error: Final = await _routed_chat_stream_error(upstream)
+
+    assert type(error) is litellm.RateLimitError, error
+    assert error.status_code == 429
+    assert 1 <= upstream.request_count <= 2, "at most the one 429 retry the policy permits"
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_stall_reaches_the_router_caller_as_a_timeout_and_is_not_retried(
+    stalled_anthropic_upstream: StallAfterPing,
+) -> None:
+    stream_timeout: Final = 0.25
+
+    error: Final = await _routed_chat_stream_error(stalled_anthropic_upstream, stream_timeout=stream_timeout)
+
+    assert type(error) is litellm.Timeout, error
+    assert error.status_code == 408
+    assert stalled_anthropic_upstream.read_timeouts == (stream_timeout,), "one attempt, read with the stream timeout"
