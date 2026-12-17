@@ -16172,8 +16172,15 @@ class TestTierHealthFailover:
         router_instance.enable_pre_call_checks = True
         dead_ids = {d["model_info"]["id"] for d in router_instance.model_list if d["model_name"] == "dead-big"}
 
+        cooling: Final = {
+            "exception_received": "boom",
+            "status_code": "500",
+            "timestamp": time.time(),
+            "cooldown_time": 60.0,
+        }
+
         async def active_cooldowns(model_ids, parent_otel_span):
-            return [(i, {"exception_received": "boom"}) for i in model_ids if i in dead_ids]
+            return [(i, cooling) for i in model_ids if i in dead_ids]
 
         router_instance.cooldown_cache.async_get_active_cooldowns = active_cooldowns
         router_instance.cache = DualCache()

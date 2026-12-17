@@ -9,8 +9,9 @@ Use this to route requests between Teams
 
 import re
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, overload
+from typing import TYPE_CHECKING, Final, Literal, Protocol, cast, overload
 
 from litellm._logging import verbose_logger
 from litellm.constants import CONSUMED_REQUEST_TAGS_METADATA_KEY, ROUTING_REQUEST_TAGS_METADATA_KEY
@@ -22,7 +23,7 @@ if TYPE_CHECKING:
 
     LitellmRouter = _Router
 else:
-    LitellmRouter = Any
+    LitellmRouter = object
 
 
 class _TagLitellmParamsLike(Protocol):
@@ -320,6 +321,14 @@ def _trusted_only_pool(
     return _require_all_tags(_exclude_deployments(healthy_deployments, trusted_excluded), trusted_required)
 
 
+@dataclass(frozen=True, slots=True)
+class _NoTaggedDeployment:
+    """Tag routing allows the request none of the deployments it was given."""
+
+    model: str
+    request_tags: object
+
+
 def _resolve_or_fail_open(
     pool: Sequence[_DeploymentLike],
     healthy_deployments: _DeploymentPool,
@@ -330,7 +339,7 @@ def _resolve_or_fail_open(
     routing_confirmed: frozenset[str],
     model: str,
     request_tags: object,
-) -> tuple[_DeploymentLike, ...]:
+) -> tuple[_DeploymentLike, ...] | _NoTaggedDeployment:
     if pool:
         return tuple(pool)
     if _chain_allows_fail_open(healthy_deployments, excluded_set, required_set, routing_confirmed):
@@ -338,15 +347,13 @@ def _resolve_or_fail_open(
         # trace back to key/team policy. A constraint with no inherited backing at
         # all (or, when inherited_tags is unavailable, any constraint at all) can
         # be discarded; one inherited from key/team policy cannot -- if that alone
-        # is unsatisfiable, raise instead of silently routing around it.
+        # is unsatisfiable, deny the request instead of silently routing around it.
         trusted_pool: Final = _trusted_only_pool(
             healthy_deployments, excluded_set, required_set, inherited_excluded_set, inherited_required_set
         )
         if trusted_pool:
             return _default_tagged_pool(trusted_pool)
-    raise ValueError(
-        f"{RouterErrors.no_deployments_with_tag_routing.value}. Passed model={model} and tags={request_tags}"
-    )
+    return _NoTaggedDeployment(model, request_tags)
 
 
 def _resolve_constraint_only_pool(
@@ -358,7 +365,7 @@ def _resolve_constraint_only_pool(
     routing_confirmed: frozenset[str],
     model: str,
     request_tags: object,
-) -> tuple[_DeploymentLike, ...]:
+) -> tuple[_DeploymentLike, ...] | _NoTaggedDeployment:
     pool: Final = (
         _require_all_tags(_exclude_deployments(healthy_deployments, excluded_set), required_set)
         if required_set
@@ -492,7 +499,30 @@ async def get_deployments_for_tag(
     group, if set on any of its deployments, overrides the router-wide default.
     A request-level False never disables either of those, so per-request settings
     cannot escape an operator's or a chain owner's tag-routing policy.
+
+    Raises when tag routing allows the request none of `healthy_deployments`.
     """
+    decision: Final = await _tag_decision(
+        llm_router_instance, model, healthy_deployments, request_kwargs, metadata_variable_name
+    )
+    match decision:
+        case _NoTaggedDeployment():
+            raise ValueError(
+                f"{RouterErrors.no_deployments_with_tag_routing.value}. "
+                f"Passed model={decision.model} and tags={decision.request_tags}"
+            )
+        case _:
+            return decision
+
+
+async def _tag_decision(
+    llm_router_instance: LitellmRouter,
+    model: str,
+    healthy_deployments: _DeploymentPool,
+    request_kwargs: _RequestKwargsLike | None,
+    metadata_variable_name: Literal["metadata", "litellm_metadata"],
+) -> _DeploymentPool | _NoTaggedDeployment:
+    """The deployments among `healthy_deployments` that tag routing allows the request: see `get_deployments_for_tag`."""
     if request_kwargs is None or not healthy_deployments:
         verbose_logger.debug(
             "get_deployments_for_tag: skipping tag filter (request_kwargs=%s, healthy_deployments=%s)",
@@ -645,6 +675,36 @@ async def get_deployments_for_tag(
         healthy_deployments,
     )
     return healthy_deployments
+
+
+async def deployments_the_tags_allow(
+    llm_router_instance: LitellmRouter,
+    model: str,
+    deployments: Sequence[Mapping[str, object]],
+    request_kwargs: Mapping[str, object],
+) -> Sequence[Mapping[str, object]]:
+    """The deployments among `deployments` that tag routing allows this request, none when it allows none, decided
+    without raising and on a copy of the request's metadata, so a caller that only asks (a refusal counting the copies
+    a request could use) records no tag match on the request."""
+    metadata_name: Final = get_metadata_variable_name_from_kwargs(request_kwargs)
+    metadata: Final = request_kwargs.get(metadata_name)
+    detached: Final = (
+        {**request_kwargs, metadata_name: dict(metadata)} if isinstance(metadata, Mapping) else request_kwargs
+    )
+    decision: Final = await _tag_decision(
+        llm_router_instance,
+        model,
+        cast(_DeploymentPool, deployments),  # cast-ok: router deployments carry the fields _DeploymentLike reads
+        cast(_RequestKwargsLike, detached),  # cast-ok: request kwargs carry the fields _RequestKwargsLike reads
+        metadata_name,
+    )
+    return (
+        ()
+        if isinstance(decision, _NoTaggedDeployment)
+        else cast(  # cast-ok: tag routing returns a subset of the deployments it was given
+            Sequence[Mapping[str, object]], decision
+        )
+    )
 
 
 def _tags_in_metadata(metadata: object, key: str = "tags") -> list[str]:

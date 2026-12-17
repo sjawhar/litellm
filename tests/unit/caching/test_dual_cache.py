@@ -85,7 +85,7 @@ async def test_dual_cache_batch_get_cache_uses_sync_redis_client_inside_running_
     throwaway event loop, reusing an async Redis client created on another loop and
     corrupting its connection pool. The sync path must use the blocking client, never
     the async one, and never create an event loop, even when called from a coroutine
-    (e.g. async_raise_no_deployment_exception -> get_min_cooldown).
+    (e.g. raise_no_deployment_exception -> CooldownCache.get_active_cooldowns).
     """
     mock_redis = _redis_mock_for_sync_batch({"lit6729_key": "redis_value"})
     dual_cache = DualCache(in_memory_cache=InMemoryCache(), redis_cache=mock_redis)

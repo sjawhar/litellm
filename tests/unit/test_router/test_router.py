@@ -9677,11 +9677,11 @@ def _cool_down(router: Router, *deployment_ids: str) -> None:
         )
 
 
-async def _select_deployment(router: Router, use_async: bool) -> None:
+async def _select_deployment(router: Router, use_async: bool, model: str = "gpt-4o") -> None:
     if use_async:
-        await router.async_get_available_deployment(model="gpt-4o", request_kwargs={})
+        await router.async_get_available_deployment(model=model, request_kwargs={})
         return
-    router.get_available_deployment(model="gpt-4o", request_kwargs={})
+    router.get_available_deployment(model=model, request_kwargs={})
 
 
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
@@ -9708,6 +9708,69 @@ async def test_get_available_deployment_keeps_generic_error_when_cooldown_is_par
     _cool_down(router, "dep-0")
     with pytest.raises(RouterRateLimitError) as exc_info:
         await _select_deployment(router, use_async)
+    assert exc_info.value.all_deployments_in_cooldown is False
+    assert exc_info.value.type == "rate_limit_error"
+    assert RouterErrors.all_deployments_in_cooldown.value not in str(exc_info.value)
+
+
+def _wildcard_router_with_a_cooled_copy(w0_blocked: bool = False, enable_health_check_routing: bool = False) -> Router:
+    """Copies w-0 and w-1 of the wildcard anthropic/*, with w-1 cooling for anthropic/claude-a alone."""
+    from litellm.router_utils.cooldown_cache import ModelCooldownId
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "anthropic/*",
+                "litellm_params": {"model": "anthropic/*", "api_key": "fake"},
+                "model_info": {"id": deployment_id, "blocked": blocked},
+            }
+            for deployment_id, blocked in (("w-0", w0_blocked), ("w-1", False))
+        ],
+        enable_health_check_routing=enable_health_check_routing,
+    )
+    router.cooldown_cache.add_deployment_to_cooldown(
+        model_id=ModelCooldownId("w-1", "anthropic/claude-a"),
+        original_exception=litellm.RateLimitError(
+            message="upstream 429", llm_provider="anthropic", model="anthropic/claude-a"
+        ),
+        exception_status=429,
+        cooldown_time=60,
+    )
+    return router
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.asyncio
+async def test_get_available_deployment_keeps_generic_error_when_a_wildcard_copy_is_paused(use_async: bool):
+    """A paused wildcard copy is not cooling, so the other copy cooling for the model keeps the generic error, as a
+    paused deployment beside a cooled one does in a named group."""
+    from litellm.types.router import RouterErrors, RouterRateLimitError
+
+    router: Final = _wildcard_router_with_a_cooled_copy(w0_blocked=True)
+    with pytest.raises(RouterRateLimitError) as exc_info:
+        await _select_deployment(router, use_async, "anthropic/claude-a")
+    assert exc_info.value.cooldown_list == ["w-1"]
+    assert exc_info.value.all_deployments_in_cooldown is False
+    assert exc_info.value.type == "rate_limit_error"
+    assert RouterErrors.all_deployments_in_cooldown.value not in str(exc_info.value)
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.asyncio
+async def test_get_available_deployment_keeps_generic_error_when_a_wildcard_copy_is_unhealthy(use_async: bool):
+    """A wildcard copy the health checks mark unhealthy is not cooling, so the other copy cooling for the model keeps
+    the generic error, as an unhealthy deployment beside a cooled one does in a named group."""
+    import time
+
+    from litellm.types.router import RouterErrors, RouterRateLimitError
+
+    router: Final = _wildcard_router_with_a_cooled_copy(enable_health_check_routing=True)
+    router.health_state_cache.set_deployment_health_states(
+        {"w-0": {"is_healthy": False, "timestamp": time.time(), "reason": "health check failed"}}
+    )
+    with pytest.raises(RouterRateLimitError) as exc_info:
+        await _select_deployment(router, use_async, "anthropic/claude-a")
+    assert exc_info.value.cooldown_list == ["w-1"]
     assert exc_info.value.all_deployments_in_cooldown is False
     assert exc_info.value.type == "rate_limit_error"
     assert RouterErrors.all_deployments_in_cooldown.value not in str(exc_info.value)
@@ -9750,20 +9813,56 @@ def test_get_available_deployment_for_pass_through_raises_when_dict_blocked():
         )
 
 
-def test_get_available_deployment_for_pass_through_names_cooldown_despite_healthy_non_pass_through():
+def _mixed_pass_through_router(route: str) -> Router:
+    """Pass-through copies pt-0 and pt-1 and the ordinary copy plain-0 of gpt-4o, reached by that name, by the alias
+    gpt-alias, or as team-T's public name for its own copies."""
+    team_route: Final = route == "team public name"
+    return Router(
+        model_list=[
+            {
+                "model_name": f"team-T-{deployment_id}" if team_route else "gpt-4o",
+                "litellm_params": {
+                    "model": f"openai/gpt-4o-{deployment_id}",
+                    "api_key": "sk-fake-for-tests",
+                    "use_in_pass_through": deployment_id != "plain-0",
+                },
+                "model_info": {
+                    "id": deployment_id,
+                    **({"team_id": "team-T", "team_public_model_name": "gpt-4o"} if team_route else {}),
+                },
+            }
+            for deployment_id in ("pt-0", "pt-1", "plain-0")
+        ],
+        model_group_alias={"gpt-alias": "gpt-4o"},
+    )
+
+
+async def _select_pass_through(router: Router, use_async: bool, model: str, request_kwargs: dict[str, object]) -> None:
+    if use_async:
+        await router.async_get_available_deployment_for_pass_through(model=model, request_kwargs=request_kwargs)
+        return
+    router.get_available_deployment_for_pass_through(model=model, request_kwargs=request_kwargs)
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("route", ["named group", "alias", "team public name"])
+@pytest.mark.asyncio
+async def test_get_available_deployment_for_pass_through_names_cooldown_despite_healthy_non_pass_through(
+    route: str, use_async: bool
+):
+    """Every pass-through copy cooling is the whole pass-through group cooling, whatever ordinary copy stays healthy and
+    however the caller names the group."""
     from litellm.types.router import RouterRateLimitError
 
-    router: Final = _router_with_two_pass_through_deployments([False, False])
-    router.add_deployment(
-        Deployment(
-            model_name="gpt-4o",
-            litellm_params=LiteLLM_Params(model="openai/gpt-4o-plain", api_key="sk-fake-for-tests"),
-            model_info=ModelInfo(id="plain-0"),
-        )
-    )
+    router: Final = _mixed_pass_through_router(route)
     _cool_down(router, "pt-0", "pt-1")
+    model: Final = "gpt-alias" if route == "alias" else "gpt-4o"
+    request: Final[dict[str, object]] = (
+        {"metadata": {"user_api_key_team_id": "team-T"}} if route == "team public name" else {}
+    )
     with pytest.raises(RouterRateLimitError) as exc_info:
-        router.get_available_deployment_for_pass_through(model="gpt-4o", request_kwargs={})
+        await _select_pass_through(router, use_async, model, request)
+    assert sorted(exc_info.value.cooldown_list) == ["pt-0", "pt-1"]
     assert exc_info.value.all_deployments_in_cooldown is True
     assert exc_info.value.type == "all_deployments_in_cooldown"
 
@@ -15575,48 +15674,43 @@ async def test_aanthropic_messages_with_streaming_fallbacks_non_streaming_passth
     async def fake_original(**_kwargs):
         return plain_response
 
-    with patch.object(
-        router,
-        "_ageneric_api_call_with_fallbacks_helper",
-        new=AsyncMock(return_value=plain_response),
-    ):
-        out = await router._aanthropic_messages_with_streaming_fallbacks(
-            original_function=fake_original,
-            model="primary",
-            stream=False,
-        )
+    out = await router._aanthropic_messages_with_streaming_fallbacks(
+        original_function=fake_original,
+        model="primary",
+        stream=False,
+    )
     assert out is plain_response
+
+
+def _anthropic_messages_primary_overloaded_then_fallback_answers(calls: list[str]):
+    """The provider of _anthropic_messages_make_router's groups: the primary's stream fails with an overloaded error
+    event before any content, and the fallback's answers."""
+
+    async def fake_original(**kwargs):
+        calls.append(kwargs["model"])
+        if kwargs["model"] == "anthropic/claude-sonnet-4-5":
+            return _AnthropicMessagesFakeByteStream([_anthropic_messages_overloaded_error_chunk()])
+        return _AnthropicMessagesFallbackByteStream([_anthropic_messages_content_chunk("fallback answer")])
+
+    return fake_original
 
 
 @pytest.mark.asyncio
 async def test_aanthropic_messages_with_streaming_fallbacks_wraps_streaming_iterator():
-    """A streaming response is wrapped via _aanthropic_messages_streaming_iterator."""
+    """A streaming response comes back wrapped for mid-stream failover: the primary's error event before any content
+    hands the request to the fallback group, whose answer is all the caller reads."""
     router = _anthropic_messages_make_router()
-    streaming_iter = _AnthropicMessagesFakeByteStream([_anthropic_messages_content_chunk()])
-    wrapped_marker = object()
+    calls: list[str] = []
 
-    async def fake_original(**_kwargs):
-        return streaming_iter
+    out = await router._aanthropic_messages_with_streaming_fallbacks(
+        original_function=_anthropic_messages_primary_overloaded_then_fallback_answers(calls),
+        model="primary",
+        stream=True,
+    )
+    collected = [chunk async for chunk in out]
 
-    with (
-        patch.object(
-            router,
-            "_ageneric_api_call_with_fallbacks_helper",
-            new=AsyncMock(return_value=streaming_iter),
-        ),
-        patch.object(
-            router,
-            "_aanthropic_messages_streaming_iterator",
-            new=AsyncMock(return_value=wrapped_marker),
-        ) as mock_wrap,
-    ):
-        out = await router._aanthropic_messages_with_streaming_fallbacks(
-            original_function=fake_original,
-            model="primary",
-            stream=True,
-        )
-    assert out is wrapped_marker
-    mock_wrap.assert_awaited_once()
+    assert calls == ["anthropic/claude-sonnet-4-5", "bedrock/anthropic.claude-sonnet-4-5"]
+    assert collected == [_anthropic_messages_content_chunk("fallback answer")]
 
 
 # -------- mid-stream error handling --------
@@ -15855,77 +15949,50 @@ async def test_anthropic_messages_fallback_replaces_complexity_headers_before_ou
     }
 
 
+async def _fallback_metadata_after_the_primary_wrote_into_it(metadata_field: str) -> tuple[dict, dict]:
+    """The caller's `metadata_field` and the copy of it the fallback group's provider call is handed, after the
+    primary's provider call wrote a key of its own into it in place, as the primary attempt's own
+    _update_kwargs_with_deployment does, and then failed with an error event before any content. The key is one no
+    router code writes, so only a leak puts it into the fallback's copy."""
+    router = _anthropic_messages_make_router()
+    caller_metadata: dict = {"tag": "primary"}
+    fallback_metadata: list[dict] = []
+
+    async def fake_original(**kwargs):
+        if kwargs["model"] == "anthropic/claude-sonnet-4-5":
+            kwargs[metadata_field]["primary_attempt_only"] = "primary-deployment-object"
+            return _AnthropicMessagesFakeByteStream([_anthropic_messages_overloaded_error_chunk()])
+        fallback_metadata.append(dict(kwargs[metadata_field]))
+        return _AnthropicMessagesFallbackByteStream([_anthropic_messages_content_chunk("fallback answer")])
+
+    out = await router._aanthropic_messages_with_streaming_fallbacks(
+        original_function=fake_original, model="primary", stream=True, **{metadata_field: caller_metadata}
+    )
+    assert [chunk async for chunk in out] == [_anthropic_messages_content_chunk("fallback answer")]
+    return caller_metadata, fallback_metadata[0]
+
+
 @pytest.mark.asyncio
 async def test_aanthropic_messages_with_streaming_fallbacks_deep_copies_nested_metadata():
     """Bugbot regression: a shallow .copy() of kwargs still shares the
     nested litellm_metadata/metadata dict objects with the primary attempt.
-    _update_kwargs_with_deployment mutates that dict in place with
+    The primary attempt writes into that dict in place with
     deployment-specific fields, which must not leak into the fallback
     request's metadata."""
-    router = _anthropic_messages_make_router()
-    primary_metadata = {"model_group": "primary"}
-    streaming_iter_kwargs = {}
+    caller_metadata, fallback_metadata = await _fallback_metadata_after_the_primary_wrote_into_it("litellm_metadata")
 
-    async def fake_original(**_kwargs):
-        # Simulate _update_kwargs_with_deployment mutating the primary's
-        # litellm_metadata in place, as the real helper does.
-        primary_metadata["deployment"] = "primary-deployment-object"
-        return _AnthropicMessagesFakeByteStream([_anthropic_messages_content_chunk("hi")])
-
-    with patch.object(
-        router,
-        "_aanthropic_messages_streaming_iterator",
-        new=AsyncMock(side_effect=lambda **kwargs: streaming_iter_kwargs.update(kwargs) or "wrapped"),
-    ):
-        with patch.object(
-            router,
-            "_ageneric_api_call_with_fallbacks_helper",
-            new=AsyncMock(side_effect=fake_original),
-        ):
-            await router._aanthropic_messages_with_streaming_fallbacks(
-                original_function=fake_original,
-                model="primary",
-                stream=True,
-                litellm_metadata=primary_metadata,
-            )
-
-    fallback_kwargs = streaming_iter_kwargs["initial_kwargs"]
-    assert fallback_kwargs["litellm_metadata"] is not primary_metadata
-    assert "deployment" not in fallback_kwargs["litellm_metadata"]
+    assert caller_metadata["primary_attempt_only"] == "primary-deployment-object"
+    assert "primary_attempt_only" not in fallback_metadata
 
 
 @pytest.mark.asyncio
 async def test_aanthropic_messages_with_streaming_fallbacks_deep_copies_metadata_field():
     """Same regression as above for the (separate) `metadata` kwarg some
     call sites use instead of `litellm_metadata`."""
-    router = _anthropic_messages_make_router()
-    primary_metadata = {"tag": "primary"}
-    streaming_iter_kwargs = {}
+    caller_metadata, fallback_metadata = await _fallback_metadata_after_the_primary_wrote_into_it("metadata")
 
-    async def fake_original(**_kwargs):
-        primary_metadata["deployment"] = "primary-deployment-object"
-        return _AnthropicMessagesFakeByteStream([_anthropic_messages_content_chunk("hi")])
-
-    with patch.object(
-        router,
-        "_aanthropic_messages_streaming_iterator",
-        new=AsyncMock(side_effect=lambda **kwargs: streaming_iter_kwargs.update(kwargs) or "wrapped"),
-    ):
-        with patch.object(
-            router,
-            "_ageneric_api_call_with_fallbacks_helper",
-            new=AsyncMock(side_effect=fake_original),
-        ):
-            await router._aanthropic_messages_with_streaming_fallbacks(
-                original_function=fake_original,
-                model="primary",
-                stream=True,
-                metadata=primary_metadata,
-            )
-
-    fallback_kwargs = streaming_iter_kwargs["initial_kwargs"]
-    assert fallback_kwargs["metadata"] is not primary_metadata
-    assert "deployment" not in fallback_kwargs["metadata"]
+    assert caller_metadata["primary_attempt_only"] == "primary-deployment-object"
+    assert "primary_attempt_only" not in fallback_metadata
 
 
 @pytest.mark.asyncio
@@ -20765,6 +20832,44 @@ async def test_router_subclass_overriding_async_get_healthy_deployments_with_the
     assert response.choices[0].message.content == "hi"
 
 
+@pytest.mark.asyncio
+async def test_router_subclass_overriding_async_get_healthy_deployments_with_the_old_signature_routes_pass_through():
+    class OldSignatureRouter(litellm.Router):
+        async def async_get_healthy_deployments(
+            self,
+            model: str,
+            request_kwargs: dict,
+            messages: list[dict[str, str]] | None = None,
+            input: str | list | None = None,
+            specific_deployment: bool | None = False,
+            parent_otel_span: object | None = None,
+            health_check_probe: bool = False,
+        ):
+            return await super().async_get_healthy_deployments(
+                model=model,
+                request_kwargs=request_kwargs,
+                messages=messages,
+                input=input,
+                specific_deployment=specific_deployment,
+                parent_otel_span=parent_otel_span,
+                health_check_probe=health_check_probe,
+            )
+
+    router: Final = OldSignatureRouter(
+        model_list=[
+            {
+                "model_name": "m",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "x", "use_in_pass_through": True},
+                "model_info": {"id": "pt"},
+            }
+        ],
+    )
+
+    deployment: Final = await router.async_get_available_deployment_for_pass_through(model="m", request_kwargs={})
+
+    assert deployment["model_info"]["id"] == "pt"
+
+
 def test_get_deployment_credentials_with_provider_preserves_anthropic_wif_params():
     """
     Test that get_deployment_credentials_with_provider preserves a litellm_params-configured
@@ -24412,6 +24517,8 @@ async def test_aaarouter_dynamic_cooldown_message_retry_time(sync_mode):
     """
     from httpx import Headers, Request, Response
 
+    from litellm.router_utils.cooldown_cache import CooldownCache
+
     cooldown_time = 30.0
     router = Router(
         model_list=[
@@ -24430,6 +24537,9 @@ async def test_aaarouter_dynamic_cooldown_message_retry_time(sync_mode):
         ],
         cooldown_time=cooldown_time,
     )
+    # The retry delay is the time left until the cooldown expires: read it on a clock the test moves.
+    clock = MagicMock(return_value=1_000.0)
+    router.cooldown_cache = CooldownCache(cache=router.cache, default_cooldown_time=router.cooldown_time, clock=clock)
 
     # Build a 429 exception with retry-after header, matching what the OpenAI SDK raises
     mock_exception = litellm.RateLimitError(
@@ -24475,9 +24585,10 @@ async def test_aaarouter_dynamic_cooldown_message_retry_time(sync_mode):
             litellm_router_instance=router, parent_otel_span=None
         )
 
-    assert len(cooldown_deployments) > 0
+    assert sorted(cooldown_deployments) == sorted(model_ids)
 
-    # Verify that a subsequent call raises RouterRateLimitError with correct cooldown_time
+    # Verify that a subsequent call, 12 seconds into the cooldown, raises RouterRateLimitError with the time left
+    clock.return_value = 1_012.0
     if sync_mode:
         with pytest.raises(litellm.types.router.RouterRateLimitError) as exc_info:
             router.embedding(
@@ -24493,7 +24604,7 @@ async def test_aaarouter_dynamic_cooldown_message_retry_time(sync_mode):
                 mock_response=[0.1, 0.2, 0.3],
             )
 
-    assert exc_info.value.cooldown_time == cooldown_time
+    assert exc_info.value.cooldown_time == cooldown_time - 12
 
 
 @pytest.mark.parametrize("sync_mode", [True, False])
