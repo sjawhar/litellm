@@ -9,7 +9,7 @@ from typing import Final, Literal, cast
 import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import RESPONSE_FORMAT_TOOL_NAME
-from litellm.litellm_core_utils.hidden_params import get_hidden_params
+from litellm.litellm_core_utils.hidden_params import get_hidden_params, reports_no_usage_count, set_hidden_param
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     extract_reasoning_content,
 )
@@ -752,6 +752,9 @@ def convert_to_model_response_object(
                 if model_response_object.hidden_params is None:
                     model_response_object.hidden_params = {}
                 model_response_object.hidden_params.update(hidden_params)
+            if reports_no_usage_count(response_object.get("usage")):
+                # a later step gives a usage-less answer a zero Usage, so record now that none was reported
+                set_hidden_param(model_response_object, "usage_source", "none")
 
             if _response_headers is not None:
                 model_response_object._response_headers = _response_headers

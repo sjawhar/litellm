@@ -23,9 +23,11 @@ from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Mappin
 from concurrent import futures
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from copy import deepcopy
+from functools import cache as _cache
 from functools import partial
+from itertools import accumulate, chain, groupby, islice
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, Optional, Protocol, Union, cast, get_args
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, Optional, Protocol, TypeAlias, Union, cast, get_args
 from urllib.parse import urlsplit
 
 from litellm._logging import redact_string
@@ -96,14 +98,16 @@ from litellm.litellm_core_utils.health_check_utils import (
     _filter_model_params,
     create_health_check_response,
 )
-from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params
+from litellm.litellm_core_utils.hidden_params import (
+    HIDDEN_PARAMS_ATTR,
+    get_hidden_params,
+    set_hidden_param,
+    set_hidden_params,
+)
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.mock_functions import (
     mock_embedding,
     mock_image_generation,
-)
-from litellm.litellm_core_utils.prompt_templates.common_utils import (
-    get_content_from_model_response,
 )
 from litellm.litellm_core_utils.provider_affinity import add_provider_affinity_header
 from litellm.litellm_core_utils.request_timeout_resolver import (
@@ -182,7 +186,7 @@ from litellm.utils import (
     read_config_args,
     should_run_mock_completion,
     supports_httpx_timeout,
-    token_counter,
+    token_counter,  # pyright: ignore[reportUnusedImport]  # noqa: F401, RUF100  # litellm/__init__ re-export
     validate_and_fix_openai_messages,
     validate_and_fix_openai_tools,
     validate_and_fix_thinking_param,
@@ -291,14 +295,19 @@ from .types.llms.openai import (
 )
 from .types.utils import (
     AdapterCompletionStreamWrapper,
+    ChatCompletionMessageCustomToolCall,
     ChatCompletionMessageToolCall,
     CompletionTokensDetails,
     FileTypes,
+    FunctionCall,
     HiddenParams,
     LlmProviders,
     PromptTokensDetails,
     ProviderSpecificHeader,
+    UsageSource,
 )
+from .types.utils import ChatCompletionCustomToolCallPayload as _CustomToolCallPayload
+from .types.utils import Function as _ToolCallFunction
 
 ####### ENVIRONMENT VARIABLES ###################
 openai_chat_completions = OpenAIChatCompletion()
@@ -8925,15 +8934,11 @@ def stream_chunk_builder_text_completion(chunks: list, messages: Sequence | None
     # Combine the "content" strings into a single string || combine the 'function' strings into a single string
     combined_content: Final = "".join(content_list)
 
-    try:
-        prompt_tokens = token_counter(model=model, messages=messages)
-    except Exception:  # don't allow this failing to block a complete streaming response from being returned
-        print_verbose("token_counter failed, assuming prompt tokens is 0")
-        prompt_tokens = 0
-    completion_tokens: Final = token_counter(
+    usage, usage_source = ChunkProcessor(chunks, messages).calculate_usage_with_source(
+        chunks=chunks,  # pyright: ignore[reportUnknownArgumentType]  # stream chunks arrive untyped
         model=model,
-        text=combined_content,
-        count_response_tokens=True,  # count_response_tokens is a Flag to tell token counter this is a response, No need to add extra tokens we do for input messages
+        completion_output=combined_content,
+        messages=messages,
     )
 
     response: Final = {
@@ -8950,13 +8955,11 @@ def stream_chunk_builder_text_completion(chunks: list, messages: Sequence | None
                 "finish_reason": finish_reason,
             }
         ],
-        "usage": {
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "total_tokens": prompt_tokens + completion_tokens,
-        },
+        "usage": usage,
     }
-    return TextCompletionResponse(**response)
+    text_completion_response: Final = TextCompletionResponse(**response)
+    set_hidden_param(text_completion_response, "usage_source", usage_source)
+    return text_completion_response
 
 
 _CALCULATOR_PRICED_REPORTED_COST_PROVIDERS: Final = frozenset({LlmProviders.XAI.value})
@@ -9053,6 +9056,324 @@ def _simple_text_part(choices: Sequence[object]) -> str | None:
     return content if isinstance(content, str) else ""
 
 
+_StreamedPieceKind: TypeAlias = Literal["text", "compaction_start", "compaction_delta"]
+
+
+class _StreamedPiece(NamedTuple):
+    """One piece of a streamed reply: a text delta, or the content of a compaction block's start or delta."""
+
+    kind: _StreamedPieceKind
+    text: str
+
+
+def _stream_chunk_choices(chunk: object) -> Iterable[object]:
+    """Read choices as the original stream reconstruction did."""
+    choices: Final[object] = (
+        cast("Mapping[str, object]", chunk).get("choices")  # cast-ok: a dict chunk is keyed by name
+        if isinstance(chunk, dict)
+        else getattr(chunk, "choices", None)
+    )
+    return choices or ()  # pyright: ignore[reportReturnType]  # chunk choices arrive untyped
+
+
+def _compaction_start_piece(fields: object) -> tuple[_StreamedPiece, ...]:
+    match fields:
+        case {"compaction_start": {"content": str() as content}}:
+            return (_StreamedPiece("compaction_start", content),)
+        case {"compaction_start": Mapping()}:
+            return (_StreamedPiece("compaction_start", ""),)
+        case _:
+            return ()
+
+
+def _compaction_delta_piece(fields: object) -> tuple[_StreamedPiece, ...]:
+    match fields:
+        case {"compaction_delta": {"content": str() as content}}:
+            return (_StreamedPiece("compaction_delta", content),)
+        case {"compaction_delta": Mapping()}:
+            return (_StreamedPiece("compaction_delta", ""),)
+        case _:
+            return ()
+
+
+def _delta_pieces(delta: Mapping[str, object]) -> tuple[_StreamedPiece, ...]:
+    fields: Final = delta.get("provider_specific_fields")
+    content: Final = delta.get("content")
+    text: Final = (_StreamedPiece("text", content),) if isinstance(content, str) and content else ()
+    return (*_compaction_start_piece(fields), *_compaction_delta_piece(fields), *text)
+
+
+class _StreamedDelta(NamedTuple):
+    """One choice's delta, read from its chunk once."""
+
+    choice_index: int
+    delta: Mapping[str, object]
+
+
+def _stream_index(value: object) -> int:
+    return value if isinstance(value, int) else 0
+
+
+def _choice_index(choice: object) -> int:
+    return _stream_index(
+        cast("Mapping[str, object]", choice).get("index", 0)  # cast-ok: a dict choice is keyed by name
+        if isinstance(choice, Mapping)
+        else getattr(choice, "index", 0)
+    )
+
+
+def _first_choice(chunk: object) -> Iterable[object]:
+    """A chunk's first choice, which is the one the assembled reply is built from"""
+    return islice(_stream_chunk_choices(chunk), 1)
+
+
+def _streamed_deltas(chunks: Sequence[object]) -> tuple[_StreamedDelta, ...]:
+    """Each chunk's first choice delta, in stream order, read once"""
+    return tuple(
+        _StreamedDelta(_choice_index(choice), _stream_choice_delta(choice))
+        for choice in chain.from_iterable(map(_first_choice, chunks))
+    )
+
+
+def _opens_run(previous: _StreamedPieceKind | None, kind: _StreamedPieceKind) -> bool:
+    """A compaction start opens a block; any other piece continues the run of its own kind, text or compaction."""
+    return kind == "compaction_start" or previous is None or (previous == "text") != (kind == "text")
+
+
+def _compaction_summary(start: str, streamed: str) -> str:
+    """A compaction block's summary once, also when a stream sends it in both the start and the deltas."""
+    if streamed.startswith(start):
+        return streamed
+    if start.startswith(streamed):
+        return start
+    return start + streamed
+
+
+def _run_text(run: Sequence[_StreamedPiece]) -> str:
+    head: Final = run[0]
+    if head.kind == "text":
+        return "".join(piece.text for piece in run)
+    start: Final = head.text if head.kind == "compaction_start" else ""
+    streamed: Final = "".join(piece.text for piece in run if piece.kind == "compaction_delta")
+    return _compaction_summary(start, streamed)
+
+
+def _streamed_text(deltas: Sequence[_StreamedDelta]) -> str:
+    """A stream's text, with any compaction summaries in the order they streamed"""
+    pieces: Final = tuple(chain.from_iterable(_delta_pieces(streamed.delta) for streamed in deltas))
+    kinds: Final[tuple[_StreamedPieceKind, ...]] = tuple(piece.kind for piece in pieces)
+    run_ids: Final = accumulate(map(int, map(_opens_run, (None, *kinds), kinds)))
+    runs: Final = (
+        tuple(piece for _, piece in run)
+        for _, run in groupby(zip(run_ids, pieces, strict=True), key=lambda numbered: numbered[0])
+    )
+    return "".join(map(_run_text, runs))
+
+
+_CallField: TypeAlias = Literal["id", "type", "name", "arguments", "custom_name", "custom_input", "provider_fields"]
+
+
+class _CallFragment(NamedTuple):
+    """One field of a streamed tool call as a delta carried it."""
+
+    key: tuple[int, int]
+    field: _CallField
+    value: object
+
+
+def _delta_fields(value: object) -> Mapping[str, object] | None:
+    """A call or call payload in a delta as its fields, whether it streamed as a dict or as a pydantic object"""
+    if isinstance(value, BaseModel):
+        return value.model_dump()
+    if isinstance(value, Mapping):
+        return cast("Mapping[str, object]", value)  # cast-ok: a delta's call payload is keyed by name
+    return None
+
+
+def _tool_call_fragments(choice_index: int, tool_call: object) -> tuple[_CallFragment, ...]:
+    """The fields of one tool call fragment, read as ChunkProcessor.get_combined_tool_content reads them"""
+    fields: Final = _delta_fields(tool_call)
+    if fields is None:
+        return ()
+    function: Final = _delta_fields(fields.get("function"))
+    custom: Final = _delta_fields(fields.get("custom"))
+    if function is None and custom is None:
+        return ()
+    function_fields: Final = function or {}
+    custom_fields: Final = custom or {}
+    key: Final = (choice_index, _stream_index(fields.get("index", 0)))
+    carried: Final[tuple[tuple[_CallField, object], ...]] = (
+        ("id", fields.get("id")),
+        ("type", fields.get("type")),
+        ("name", function_fields.get("name")),
+        ("arguments", function_fields.get("arguments")),
+        ("custom_name", custom_fields.get("name")),
+        ("custom_input", custom_fields.get("input")),
+        ("provider_fields", fields.get("provider_specific_fields") or function_fields.get("provider_specific_fields")),
+    )
+    return tuple(_CallFragment(key, field, value) for field, value in carried if value)
+
+
+def _delta_tool_call_fragments(streamed: _StreamedDelta) -> Iterable[_CallFragment]:
+    tool_calls: Final = streamed.delta.get("tool_calls")
+    streamed_tool_calls: Final = (
+        cast("Sequence[object]", tool_calls)  # cast-ok: a delta's tool calls arrive untyped
+        if isinstance(tool_calls, (list, tuple))
+        else ()
+    )
+    return chain.from_iterable(_tool_call_fragments(streamed.choice_index, call) for call in streamed_tool_calls)
+
+
+def _last_text(fragments: Sequence[_CallFragment], field: _CallField) -> str | None:
+    values: Final = tuple(fragment.value for fragment in fragments if fragment.field == field)
+    return values[-1] if values and isinstance(values[-1], str) else None
+
+
+def _joined_text(fragments: Sequence[_CallFragment], field: _CallField) -> str:
+    values: Final = (fragment.value for fragment in fragments if fragment.field == field)
+    return "".join(value for value in values if isinstance(value, str))
+
+
+def _tool_call_json(fragments: Sequence[_CallFragment]) -> str:
+    """One tool call as the assembled reply serializes it, or nothing for a call the assembled reply leaves out"""
+    call_id: Final = _last_text(fragments, "id")
+    custom_name: Final = _last_text(fragments, "custom_name")
+    name: Final = _last_text(fragments, "name")
+    if call_id and custom_name:
+        return ChatCompletionMessageCustomToolCall(
+            id=call_id,
+            custom=_CustomToolCallPayload(name=custom_name, input=_joined_text(fragments, "custom_input")),
+        ).model_dump_json()
+    if not (call_id and name):
+        return ""
+    provider_fields: Final = dict(
+        chain.from_iterable(
+            cast("Mapping[str, object]", fragment.value).items()  # cast-ok: provider fields stream as a JSON object
+            for fragment in fragments
+            if fragment.field == "provider_fields" and isinstance(fragment.value, Mapping)
+        )
+    )
+    return ChatCompletionMessageToolCall(
+        id=call_id,
+        function=_ToolCallFunction(arguments=_joined_text(fragments, "arguments") or "{}", name=name),
+        type=_last_text(fragments, "type") or "function",
+        **({"provider_specific_fields": provider_fields} if provider_fields else {}),
+    ).model_dump_json()
+
+
+def _function_call_json(deltas: Sequence[_StreamedDelta]) -> str:
+    """A legacy function call as the assembled reply serializes it: the first call's name, every argument fragment"""
+    calls: Final = tuple(
+        fields for streamed in deltas if (fields := _delta_fields(streamed.delta.get("function_call"))) is not None
+    )
+    if not calls:
+        return ""
+    name: Final = calls[0].get("name")
+    return FunctionCall(
+        name=name if isinstance(name, str) else None,
+        arguments="".join(arguments for fields in calls if isinstance(arguments := fields.get("arguments"), str)),
+    ).model_dump_json()
+
+
+def _streamed_calls(deltas: Sequence[_StreamedDelta]) -> str:
+    """
+    The calls a stream's deltas carry as the assembled reply serializes them: its function call, then each tool call
+    in index order, read from the deltas in one pass
+    """
+    fragments: Final = tuple(chain.from_iterable(map(_delta_tool_call_fragments, deltas)))
+    calls: Final = groupby(sorted(fragments, key=lambda fragment: fragment.key), key=lambda fragment: fragment.key)
+    return _function_call_json(deltas) + "".join(_tool_call_json(tuple(call)) for _, call in calls)
+
+
+def _delta_reasoning(streamed: _StreamedDelta) -> str:
+    reasoning: Final = streamed.delta.get("reasoning_content")
+    return reasoning if isinstance(reasoning, str) else ""
+
+
+def _counted_reasoning_tokens(deltas: Sequence[_StreamedDelta]) -> int | None:
+    """The tokens of the reasoning a stream's deltas carry, or None when they carry none"""
+    reasoning: Final = "".join(map(_delta_reasoning, deltas))
+    return token_counter(text=reasoning, count_response_tokens=True) if reasoning else None
+
+
+def _counted_completion_output(deltas: Sequence[_StreamedDelta]) -> str:
+    """
+    The reply LiteLLM counts when a stream reports no completion usage, read from the deltas: its text and compaction
+    summaries in stream order, then each call serialized as the assembled reply serializes it
+    """
+    return _streamed_text(deltas) + _streamed_calls(deltas)
+
+
+class _StreamedReply(NamedTuple):
+    """The text, tool and function calls, and reasoning stream_chunk_builder assembles from a stream's deltas"""
+
+    content: str | None
+    tool_calls: tuple[ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall, ...] | None
+    function_call: FunctionCall | None
+    reasoning_content: str | None
+
+
+def _streamed_reply(processor: ChunkProcessor) -> _StreamedReply:
+    chunks: Final = processor.chunks
+    tool_call_chunks: Final = [
+        chunk
+        for chunk in chunks
+        if any(
+            "tool_calls" in choice["delta"] and choice["delta"]["tool_calls"] is not None
+            for choice in chunk.get("choices") or ()
+        )
+    ]
+    function_call_chunks: Final = [
+        chunk
+        for chunk in chunks
+        if chunk.get("choices")
+        and "function_call" in chunk["choices"][0]["delta"]
+        and chunk["choices"][0]["delta"]["function_call"] is not None
+    ]
+    content_chunks: Final = [
+        chunk
+        for chunk in chunks
+        if chunk.get("choices")
+        and "content" in chunk["choices"][0]["delta"]
+        and chunk["choices"][0]["delta"]["content"] is not None
+    ]
+    reasoning_chunks: Final = [
+        chunk
+        for chunk in chunks
+        if chunk.get("choices")
+        and "reasoning_content" in chunk["choices"][0]["delta"]
+        and chunk["choices"][0]["delta"]["reasoning_content"] is not None
+    ]
+    return _StreamedReply(
+        content=processor.get_combined_content(content_chunks) if content_chunks else None,
+        tool_calls=tuple(processor.get_combined_tool_content(tool_call_chunks)) if tool_call_chunks else None,
+        function_call=(
+            processor.get_combined_function_call_content(function_call_chunks) if function_call_chunks else None
+        ),
+        reasoning_content=processor.get_combined_reasoning_content(reasoning_chunks) if reasoning_chunks else None,
+    )
+
+
+def stream_usage_with_source(
+    processor: ChunkProcessor, count_prompt_tokens: Callable[[], int] | None
+) -> tuple[Usage, UsageSource]:
+    """
+    The usage of a stream's chunks: what they reported, and a side they left out counted from the prompt and from the
+    text, call and reasoning strings of their deltas. Nothing is assembled, so a stream whose assembly failed is billed
+    as it would have been.
+    """
+    chunks: Final = cast("Sequence[object]", processor.chunks)  # cast-ok: stream chunks arrive untyped
+    deltas: Final = _cache(lambda: _streamed_deltas(chunks))
+    return processor.calculate_usage_with_source(
+        chunks=processor.chunks,
+        model=processor.chunks[0]["model"],
+        completion_output=lambda: _counted_completion_output(deltas()),
+        messages=processor.messages,
+        reasoning_tokens=lambda: _counted_reasoning_tokens(deltas()),
+        count_prompt_tokens=count_prompt_tokens,
+    )
+
+
 def stream_chunk_builder(
     chunks: list,
     messages: Sequence | None = None,
@@ -9106,16 +9427,18 @@ def stream_chunk_builder(
         if is_simple_text_stream:
             if simple_content_parts:
                 response["choices"][0]["message"]["content"] = "".join(simple_content_parts)
-            completion_output = get_content_from_model_response(response)
-            usage = processor.calculate_usage(
+            streamed_chunks: Final = cast("Sequence[object]", chunks)  # cast-ok: stream chunks arrive untyped
+            usage, usage_source = processor.calculate_usage_with_source(
                 chunks=chunks,
                 model=model,
-                completion_output=completion_output,
-                messages=messages,
+                completion_output=lambda: _counted_completion_output(_streamed_deltas(streamed_chunks)),
+                messages=processor.messages,
                 reasoning_tokens=0,
                 count_prompt_tokens=count_prompt_tokens,
             )
             setattr(response, "usage", usage)
+            # the assembled response can share the first chunk's hidden params, and the mark is not the chunk's
+            set_hidden_params(response, {**(get_hidden_params(response) or {}), "usage_source": usage_source})
 
             # Propagate provider_specific_fields from chunk hidden params when present.
             for chunk in reversed(chunks):
@@ -9135,44 +9458,19 @@ def stream_chunk_builder(
             processor.apply_provider_assembled_streaming_metadata(response, chunks, logging_obj)
             return response
 
-        tool_call_chunks: Final = [
-            chunk
-            for chunk in chunks
-            if any(
-                "tool_calls" in choice["delta"] and choice["delta"]["tool_calls"] is not None
-                for choice in chunk.get("choices") or ()
-            )
-        ]
-
-        if len(tool_call_chunks) > 0:
-            tool_calls_list: Final = processor.get_combined_tool_content(tool_call_chunks)
+        reply: Final = _streamed_reply(processor)
+        if reply.tool_calls is not None:
             _choice = response.choices[0]
             _choice.message.content = None
-            _choice.message.tool_calls = tool_calls_list
+            _choice.message.tool_calls = list(reply.tool_calls)
 
-        function_call_chunks: Final = [
-            chunk
-            for chunk in chunks
-            if chunk.get("choices")
-            and "function_call" in chunk["choices"][0]["delta"]
-            and chunk["choices"][0]["delta"]["function_call"] is not None
-        ]
-
-        if len(function_call_chunks) > 0:
+        if reply.function_call is not None:
             _choice = response.choices[0]
             _choice.message.content = None
-            _choice.message.function_call = processor.get_combined_function_call_content(function_call_chunks)
+            _choice.message.function_call = reply.function_call
 
-        content_chunks: Final = [
-            chunk
-            for chunk in chunks
-            if chunk.get("choices")
-            and "content" in chunk["choices"][0]["delta"]
-            and chunk["choices"][0]["delta"]["content"] is not None
-        ]
-
-        if len(content_chunks) > 0:
-            response["choices"][0]["message"]["content"] = processor.get_combined_content(content_chunks)
+        if reply.content is not None:
+            response["choices"][0]["message"]["content"] = reply.content
 
         thinking_blocks: Final = [
             chunk
@@ -9187,18 +9485,8 @@ def stream_chunk_builder(
                 thinking_blocks
             )
 
-        reasoning_chunks: Final = [
-            chunk
-            for chunk in chunks
-            if chunk.get("choices")
-            and "reasoning_content" in chunk["choices"][0]["delta"]
-            and chunk["choices"][0]["delta"]["reasoning_content"] is not None
-        ]
-
-        if len(reasoning_chunks) > 0:
-            response["choices"][0]["message"]["reasoning_content"] = processor.get_combined_reasoning_content(
-                reasoning_chunks
-            )
+        if reply.reasoning_content is not None:
+            response["choices"][0]["message"]["reasoning_content"] = reply.reasoning_content
 
         annotation_chunks: Final = [
             chunk
@@ -9280,20 +9568,10 @@ def stream_chunk_builder(
                 _choice = response.choices[0]
                 _choice.message.provider_specific_fields = combined_provider_fields
 
-        completion_output = get_content_from_model_response(response)
+        chat_usage, chat_usage_source = stream_usage_with_source(processor, count_prompt_tokens)
 
-        reasoning_tokens: Final = processor.count_reasoning_tokens(response)
-
-        usage = processor.calculate_usage(
-            chunks=chunks,
-            model=model,
-            completion_output=completion_output,
-            messages=messages,
-            reasoning_tokens=reasoning_tokens,
-            count_prompt_tokens=count_prompt_tokens,
-        )
-
-        setattr(response, "usage", usage)
+        setattr(response, "usage", chat_usage)
+        set_hidden_params(response, {**(get_hidden_params(response) or {}), "usage_source": chat_usage_source})
 
         # Propagate provider_specific_fields from the last chunk (contains provider
         # metadata like traffic_type set during streaming)
@@ -9308,7 +9586,7 @@ def stream_chunk_builder(
                 )
                 break
 
-        _stamp_streaming_usage_cost(usage, response, logging_obj)
+        _stamp_streaming_usage_cost(chat_usage, response, logging_obj)
         _set_stream_builder_response_cost(response, logging_obj)
 
         processor.apply_provider_assembled_streaming_metadata(response, chunks, logging_obj)

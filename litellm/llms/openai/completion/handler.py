@@ -152,7 +152,9 @@ class OpenAITextCompletion(BaseLLM):
                 )
 
                 ## RESPONSE OBJECT
-                return TextCompletionResponse(**response_json)
+                return OpenAITextCompletionConfig.mark_unreported_usage(
+                    TextCompletionResponse(**response_json), response_json.get("usage")
+                )
         except Exception as e:
             status_code: Final = getattr(e, "status_code", 500)
             error_headers = getattr(e, "headers", None)
@@ -203,7 +205,9 @@ class OpenAITextCompletion(BaseLLM):
                 },
             )
             ## RESPONSE OBJECT
-            response_obj: Final = TextCompletionResponse(**response_json)
+            response_obj: Final = OpenAITextCompletionConfig.mark_unreported_usage(
+                TextCompletionResponse(**response_json), response_json.get("usage")
+            )
             response_obj.hidden_params.original_response = json.dumps(response_json)
             return response_obj
         except Exception as e:

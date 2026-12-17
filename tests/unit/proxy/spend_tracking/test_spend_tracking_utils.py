@@ -1,8 +1,9 @@
 import asyncio
 import datetime
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from datetime import timezone
+from itertools import chain
 from types import MappingProxyType
 from typing import Any, Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -14,8 +15,17 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 import litellm
 import litellm.constants as litellm_constants
 import litellm.proxy.spend_tracking.spend_tracking_utils as spend_tracking_utils
-from litellm.constants import LITELLM_TRUNCATED_PAYLOAD_FIELD, LITELLM_TRUNCATION_DB_SAFEGUARD_NOTE, LITTELM_CLI_SERVICE_ACCOUNT_NAME, LITTELM_INTERNAL_HEALTH_SERVICE_ACCOUNT_NAME, MAX_SPEND_LOG_MODEL_NAME_LENGTH, REDACTED_BY_LITELM_STRING, SESSION_ID_OMITTED_METADATA_KEY, UNKNOWN_MODEL_SPEND_LOG_MODEL
-from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+from litellm.constants import (
+    LITELLM_TRUNCATED_PAYLOAD_FIELD,
+    LITELLM_TRUNCATION_DB_SAFEGUARD_NOTE,
+    LITTELM_CLI_SERVICE_ACCOUNT_NAME,
+    LITTELM_INTERNAL_HEALTH_SERVICE_ACCOUNT_NAME,
+    MAX_SPEND_LOG_MODEL_NAME_LENGTH,
+    REDACTED_BY_LITELM_STRING,
+    SESSION_ID_OMITTED_METADATA_KEY,
+    UNKNOWN_MODEL_SPEND_LOG_MODEL,
+)
+from litellm.litellm_core_utils.litellm_logging import Logging, StandardLoggingPayloadSetup
 from litellm.llms.base_llm.ocr.transformation import OCRResponse, OCRUsageInfo
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.proxy._types import SpendLogsMetadataFields, SpendLogsPayload, UserAPIKeyAuth
@@ -51,6 +61,7 @@ from litellm.types.utils import (
     StandardLoggingModelInformation,
     StandardLoggingPayload,
     StandardLoggingPayloadErrorInformation,
+    UsageSource,
 )
 
 
@@ -581,9 +592,7 @@ def test_small_request_no_truncation():
 
     # Verify the content was NOT truncated
     assert sanitized["messages"][0]["content"] == small_content
-    assert (
-        len(sanitized["messages"][0]["content"]) == MAX_STRING_LENGTH_PROMPT_IN_DB - 100
-    )
+    assert len(sanitized["messages"][0]["content"]) == MAX_STRING_LENGTH_PROMPT_IN_DB - 100
 
 
 def test_configurable_string_length_env_var(monkeypatch):
@@ -4473,6 +4482,28 @@ def test_spend_log_for_response_creation_still_counts_tokens():
     assert payload["total_tokens"] == 6000
 
 
+@pytest.mark.parametrize(
+    ("call_type", "background", "expected_tokens", "expected_usage_source"),
+    [
+        ("aget_responses", None, 0, "none"),
+        ("aget_responses", True, 6000, "provider"),
+        ("aresponses", None, 6000, "provider"),
+    ],
+    ids=["foreground-retrieval", "background-retrieval", "creation"],
+)
+def test_response_row_without_standard_payload_says_where_its_tokens_came_from(
+    call_type: str, background: bool | None, expected_tokens: int, expected_usage_source: UsageSource
+) -> None:
+    """
+    A row records a retrieval's tokens as 0 because the created response's usage is billed by its create, so its
+    source says no usage was counted rather than calling the 0 the provider's
+    """
+    payload: Final = _spend_log_for_call_type(call_type, background=background)
+
+    assert payload["total_tokens"] == expected_tokens
+    assert json.loads(payload["metadata"])["usage_source"] == expected_usage_source
+
+
 REDACTED_RESPONSE_PLACEHOLDER: Final = {"text": "redacted-by-litellm"}
 CONSTANT_ID_FROM_HASHED_PLACEHOLDER: Final = "00fcbef15a3b0097e14b0ca016ed30a0"
 
@@ -5651,6 +5682,986 @@ def test_spend_log_request_id_is_the_response_id_a_bridged_messages_caller_recei
         )
         == "resp_01Lit6806Bridged"
     )
+
+
+_CHAT_COMPLETION_BODY: Final = MappingProxyType(
+    {
+        "id": "chatcmpl-usage-source",
+        "object": "chat.completion",
+        "created": 1767225600,
+        "model": "gpt-4o-mini",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "epsilon"}, "finish_reason": "stop"}],
+    }
+)
+
+_RESPONSES_API_BODY: Final = MappingProxyType(
+    {
+        "id": "resp_usage_source",
+        "object": "response",
+        "created_at": 1767225600,
+        "model": "gpt-4o-mini",
+        "status": "completed",
+        "output": [
+            {
+                "id": "msg_usage_source",
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "epsilon", "annotations": []}],
+            }
+        ],
+    }
+)
+
+_PROVIDER_COUNTS: Final = MappingProxyType({"full": (1234, 56), "zeros": (0, 0)})
+_WHOLE_ANSWER_USAGE_CASES: Final = ("full", "zeros", "null", "absent", "no-count")
+_USAGE_SOURCE_PROMPT: Final = ({"role": "user", "content": "count these input tokens please"},)
+
+
+def _with_usage(
+    body: Mapping[str, object], usage_case: str, input_key: str, output_key: str, total_key: str | None = None
+) -> dict[str, object]:
+    """The body with usage absent, null, a usage object of nulls that reports no count, or the provider's counts"""
+    without_usage: Final = {key: value for key, value in body.items() if key != "usage"}
+    if usage_case == "absent":
+        return without_usage
+    if usage_case == "null":
+        return {**without_usage, "usage": None}
+    if usage_case == "no-count":
+        totals_key: Final = {total_key: None} if total_key is not None else {}
+        return {**without_usage, "usage": {input_key: None, output_key: None, **totals_key}}
+    input_tokens, output_tokens = _PROVIDER_COUNTS[usage_case]
+    totals: Final = {total_key: input_tokens + output_tokens} if total_key is not None else {}
+    return {**without_usage, "usage": {input_key: input_tokens, output_key: output_tokens, **totals}}
+
+
+def _usage_source_logging_obj(call_type: str, model: str, provider: str, *, stream: bool) -> Logging:
+    logging_obj: Final = Logging(
+        model=model,
+        messages=list(_USAGE_SOURCE_PROMPT),
+        stream=stream,
+        call_type=call_type,
+        start_time=datetime.datetime.now(timezone.utc),
+        litellm_call_id="9143cafe-0000-4000-8000-000000000001",
+        function_id="1234",
+    )
+    logging_obj.optional_params = {}
+    logging_obj.model_call_details["custom_llm_provider"] = provider
+    return logging_obj
+
+
+def _whole_answer_spend_row(logging_obj: Logging, result: object) -> SpendLogsPayload:
+    now: Final = datetime.datetime.now(timezone.utc)
+    _, _, logged = logging_obj._success_handler_helper_fn(result=result, start_time=now, end_time=now)
+    return get_logging_payload(kwargs=logging_obj.model_call_details, response_obj=logged, start_time=now, end_time=now)
+
+
+def _streamed_answer_spend_row(logging_obj: Logging, assembled: object) -> SpendLogsPayload:
+    from litellm.litellm_core_utils.litellm_logging import get_standard_logging_object_payload
+
+    now: Final = datetime.datetime.now(timezone.utc)
+    standard_logging_object: Final = get_standard_logging_object_payload(
+        kwargs=logging_obj.model_call_details,
+        init_response_obj=assembled,
+        start_time=now,
+        end_time=now,
+        logging_obj=logging_obj,
+        status="success",
+    )
+    return get_logging_payload(
+        kwargs={**logging_obj.model_call_details, "standard_logging_object": standard_logging_object},
+        response_obj=assembled,
+        start_time=now,
+        end_time=now,
+    )
+
+
+def _whole_chat_completion(logging_obj: Logging, usage_case: str) -> object:
+    from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
+        convert_to_model_response_object,
+    )
+
+    return convert_to_model_response_object(
+        response_object=_with_usage(
+            _CHAT_COMPLETION_BODY, usage_case, "prompt_tokens", "completion_tokens", "total_tokens"
+        ),
+        model_response_object=litellm.ModelResponse(),
+        hidden_params={"headers": {}},
+    )
+
+
+def _whole_responses_api_answer(logging_obj: Logging, usage_case: str) -> object:
+    import httpx
+
+    from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+
+    return OpenAIResponsesAPIConfig().transform_response_api_response(
+        model="gpt-4o-mini",
+        raw_response=httpx.Response(
+            200, json=_with_usage(_RESPONSES_API_BODY, usage_case, "input_tokens", "output_tokens", "total_tokens")
+        ),
+        logging_obj=logging_obj,
+    )
+
+
+def _whole_messages_answer_parsed(logging_obj: Logging, usage_case: str) -> object:
+    return _with_usage(ANTHROPIC_MESSAGES_RESPONSE, usage_case, "input_tokens", "output_tokens")
+
+
+def _whole_messages_answer(logging_obj: Logging, usage_case: str) -> object:
+    import httpx
+
+    body: Final = _whole_messages_answer_parsed(logging_obj, usage_case)
+    logging_obj.model_call_details["httpx_response"] = httpx.Response(200, json=body)
+    return body
+
+
+def _whole_chat_completion_over_responses(logging_obj: Logging, usage_case: str) -> object:
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        LiteLLMResponsesTransformationHandler,
+    )
+
+    return LiteLLMResponsesTransformationHandler().transform_response(
+        model="gpt-4o-mini",
+        raw_response=_whole_responses_api_answer(logging_obj, usage_case),
+        model_response=litellm.ModelResponse(),
+        logging_obj=logging_obj,
+        request_data={},
+        messages=[],
+        optional_params={},
+        litellm_params={},
+        encoding=litellm.encoding,
+    )
+
+
+_WHOLE_ANSWER_ROUTES: Final = MappingProxyType(
+    {
+        "chat_completions": ("acompletion", "gpt-4o-mini", "openai", _whole_chat_completion),
+        "chat_completions_over_responses": (
+            "acompletion",
+            "gpt-4o-mini",
+            "openai",
+            _whole_chat_completion_over_responses,
+        ),
+        "responses": ("aresponses", "gpt-4o-mini", "openai", _whole_responses_api_answer),
+        "messages": ("anthropic_messages", "claude-haiku-4-5", "anthropic", _whole_messages_answer),
+        "messages_parsed_body": ("anthropic_messages", "claude-haiku-4-5", "anthropic", _whole_messages_answer_parsed),
+        "messages_over_responses": ("anthropic_messages", "gpt-4o-mini", "openai", _whole_responses_api_answer),
+    }
+)
+
+
+@pytest.mark.parametrize("usage_case", _WHOLE_ANSWER_USAGE_CASES)
+@pytest.mark.parametrize("route", sorted(_WHOLE_ANSWER_ROUTES))
+def test_whole_answer_spend_row_says_where_its_usage_came_from(route: str, usage_case: str) -> None:
+    """
+    A served answer always writes its row, and the row's usage_source tells a provider's zeros
+    apart from an answer that carried no usage at all, which records 0 tokens because nothing
+    could be counted
+    """
+    call_type, model, provider, build_answer = _WHOLE_ANSWER_ROUTES[route]
+    logging_obj: Final = _usage_source_logging_obj(call_type, model, provider, stream=False)
+
+    row: Final = _whole_answer_spend_row(logging_obj, build_answer(logging_obj, usage_case))
+
+    usage_source: Final = json.loads(row["metadata"]).get("usage_source")
+    if usage_case in _PROVIDER_COUNTS:
+        assert usage_source == "provider"
+        assert (row["prompt_tokens"], row["completion_tokens"]) == _PROVIDER_COUNTS[usage_case]
+    else:
+        assert usage_source == "none"
+        assert (row["prompt_tokens"], row["completion_tokens"], row["spend"]) == (0, 0, 0)
+
+
+def _streamed_chat_completion(logging_obj: Logging, usage_case: str) -> object:
+    from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+
+    def chunk(delta: Delta, finish_reason: str | None) -> ModelResponseStream:
+        return ModelResponseStream(
+            id="chatcmpl-usage-source",
+            created=1767225600,
+            model="gpt-4o-mini",
+            choices=[StreamingChoices(index=0, delta=delta, finish_reason=finish_reason)],
+        )
+
+    text_chunks: Final = [chunk(Delta(role="assistant", content="epsilon"), None), chunk(Delta(), "stop")]
+    usage_chunks: Final = (
+        [
+            ModelResponseStream(
+                id="chatcmpl-usage-source",
+                created=1767225600,
+                model="gpt-4o-mini",
+                choices=[],
+                usage=litellm.Usage(
+                    prompt_tokens=_PROVIDER_COUNTS[usage_case][0],
+                    completion_tokens=_PROVIDER_COUNTS[usage_case][1],
+                    total_tokens=sum(_PROVIDER_COUNTS[usage_case]),
+                ),
+            )
+        ]
+        if usage_case in _PROVIDER_COUNTS
+        else []
+    )
+    return litellm.stream_chunk_builder(chunks=[*text_chunks, *usage_chunks], messages=list(_USAGE_SOURCE_PROMPT))
+
+
+def _anthropic_sse_event(event_type: str, data: Mapping[str, object]) -> str:
+    return f"event: {event_type}\ndata: {json.dumps({'type': event_type, **data})}\n\n"
+
+
+_SERVER_TOOL_HISTORY: Final = (
+    {"role": "user", "content": "find the weather"},
+    {
+        "role": "assistant",
+        "content": [
+            {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "weather"}},
+            {
+                "type": "web_search_tool_result",
+                "tool_use_id": "srvtoolu_1",
+                "content": [{"type": "web_search_result", "url": "https://example.com", "title": "Weather"}],
+            },
+            {"type": "text", "text": "It is sunny"},
+        ],
+    },
+    {"role": "user", "content": "count these input tokens please"},
+)
+
+
+def _messages_stream_events(start_usage: Mapping[str, object], delta_usage: Mapping[str, object]) -> list[str]:
+    return [
+        _anthropic_sse_event(
+            "message_start",
+            {
+                "message": {
+                    "id": "msg_usage_source",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-haiku-4-5",
+                    "content": [],
+                    **start_usage,
+                }
+            },
+        ),
+        _anthropic_sse_event("content_block_start", {"index": 0, "content_block": {"type": "text", "text": ""}}),
+        _anthropic_sse_event("content_block_delta", {"index": 0, "delta": {"type": "text_delta", "text": "epsilon"}}),
+        _anthropic_sse_event("content_block_stop", {"index": 0}),
+        _anthropic_sse_event(
+            "message_delta", {"delta": {"stop_reason": "end_turn", "stop_sequence": None}, **delta_usage}
+        ),
+        _anthropic_sse_event("message_stop", {}),
+    ]
+
+
+def _messages_stream_sse(usage_case: str) -> list[str]:
+    if usage_case in _PROVIDER_COUNTS:
+        input_tokens, output_tokens = _PROVIDER_COUNTS[usage_case]
+        return _messages_stream_events(
+            {"usage": {"input_tokens": input_tokens, "output_tokens": 0}}, {"usage": {"output_tokens": output_tokens}}
+        )
+    no_usage: Final = {} if usage_case == "absent" else {"usage": None}
+    return _messages_stream_events(no_usage, no_usage)
+
+
+def _logged_messages_stream(
+    logging_obj: Logging,
+    events: Sequence[str],
+    history: Sequence[Mapping[str, object]] = _USAGE_SOURCE_PROMPT,
+    tools: Sequence[Mapping[str, object]] = (),
+) -> object:
+    from litellm.proxy.pass_through_endpoints.llm_provider_handlers.anthropic_passthrough_logging_handler import (
+        AnthropicPassthroughLoggingHandler,
+    )
+    from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType
+
+    logging_obj.model_call_details["stream"] = True
+    logged: Final = AnthropicPassthroughLoggingHandler._handle_logging_anthropic_collected_chunks(
+        litellm_logging_obj=logging_obj,
+        passthrough_success_handler_obj=MagicMock(),
+        url_route="/v1/messages",
+        request_body={
+            "model": "claude-haiku-4-5",
+            "system": "Answer in one word",
+            "messages": list(history),
+            **({"tools": list(tools)} if tools else {}),
+        },
+        endpoint_type=EndpointType.ANTHROPIC,
+        start_time=datetime.datetime.now(timezone.utc),
+        all_chunks=list(events),
+        end_time=datetime.datetime.now(timezone.utc),
+    )
+    return logged["result"]
+
+
+def _streamed_messages_answer(
+    logging_obj: Logging,
+    usage_case: str,
+    history: Sequence[Mapping[str, object]] = _USAGE_SOURCE_PROMPT,
+    *,
+    interrupted: bool = False,
+) -> object:
+    sse: Final = _messages_stream_sse(usage_case)
+    # an upstream that ends without message_delta leaves the reply for LiteLLM to count
+    events: Final = [event for event in sse if '"message_delta"' not in event] if interrupted else sse
+    return _logged_messages_stream(logging_obj, events, history)
+
+
+_STREAMED_ANSWER_ROUTES: Final = MappingProxyType(
+    {
+        "chat_completions": ("acompletion", "gpt-4o-mini", "openai", _streamed_chat_completion),
+        "messages": ("anthropic_messages", "claude-haiku-4-5", "anthropic", _streamed_messages_answer),
+    }
+)
+
+
+@pytest.mark.parametrize("usage_case", ["full", "zeros", "null", "absent"])
+@pytest.mark.parametrize("route", sorted(_STREAMED_ANSWER_ROUTES))
+def test_streamed_answer_spend_row_says_where_its_usage_came_from(route: str, usage_case: str) -> None:
+    """
+    A stream that carried no usage is billed from LiteLLM's own count of what it relayed, and the
+    row says so instead of passing that count off as the provider's
+    """
+    call_type, model, provider, build_answer = _STREAMED_ANSWER_ROUTES[route]
+    logging_obj: Final = _usage_source_logging_obj(call_type, model, provider, stream=True)
+
+    row: Final = _streamed_answer_spend_row(logging_obj, build_answer(logging_obj, usage_case))
+
+    usage_source: Final = json.loads(row["metadata"]).get("usage_source")
+    if usage_case in _PROVIDER_COUNTS:
+        assert usage_source == "provider"
+        assert (row["prompt_tokens"], row["completion_tokens"]) == _PROVIDER_COUNTS[usage_case]
+    else:
+        assert usage_source == "estimated"
+        assert row["prompt_tokens"] > 0
+        assert row["completion_tokens"] > 0
+
+
+@pytest.mark.parametrize("usage_case", ["absent", "full"])
+def test_messages_compaction_stream_counts_summary_when_usage_absent(usage_case: str) -> None:
+    from litellm.proxy.pass_through_endpoints.llm_provider_handlers.anthropic_passthrough_logging_handler import (
+        AnthropicPassthroughLoggingHandler,
+    )
+    from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType
+
+    logging_obj: Final = _usage_source_logging_obj("anthropic_messages", "claude-haiku-4-5", "anthropic", stream=True)
+    summary: Final = "The earlier messages are summarized here with enough detail to count."
+    message: Final = {
+        "id": "msg_compaction",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-haiku-4-5",
+        "content": [],
+    }
+    start_usage: Final = {"usage": {"input_tokens": 1234, "output_tokens": 0}} if usage_case == "full" else {}
+    delta_usage: Final = {"usage": {"output_tokens": 56}} if usage_case == "full" else {}
+    events: Final = [
+        _anthropic_sse_event("message_start", {"message": {**message, **start_usage}}),
+        _anthropic_sse_event(
+            "content_block_start", {"index": 0, "content_block": {"type": "compaction", "content": ""}}
+        ),
+        _anthropic_sse_event(
+            "content_block_delta", {"index": 0, "delta": {"type": "compaction_delta", "content": summary[:23]}}
+        ),
+        _anthropic_sse_event(
+            "content_block_delta", {"index": 0, "delta": {"type": "compaction_delta", "content": summary[23:]}}
+        ),
+        _anthropic_sse_event("content_block_stop", {"index": 0}),
+        _anthropic_sse_event(
+            "message_delta", {"delta": {"stop_reason": "end_turn", "stop_sequence": None}, **delta_usage}
+        ),
+        _anthropic_sse_event("message_stop", {}),
+    ]
+    now: Final = datetime.datetime.now(timezone.utc)
+    result: Final = AnthropicPassthroughLoggingHandler._handle_logging_anthropic_collected_chunks(
+        litellm_logging_obj=logging_obj,
+        passthrough_success_handler_obj=MagicMock(),
+        url_route="/v1/messages",
+        request_body={"model": "claude-haiku-4-5", "messages": list(_USAGE_SOURCE_PROMPT)},
+        endpoint_type=EndpointType.ANTHROPIC,
+        start_time=now,
+        all_chunks=events,
+        end_time=now,
+    )
+    row: Final = _streamed_answer_spend_row(logging_obj, result["result"])
+    rates: Final = litellm.get_model_info("claude-haiku-4-5", custom_llm_provider="anthropic")
+    if usage_case == "full":
+        assert (row["prompt_tokens"], row["completion_tokens"]) == (1234, 56)
+        assert json.loads(row["metadata"])["usage_source"] == "provider"
+    else:
+        assert row["prompt_tokens"] > 0
+        assert row["completion_tokens"] == litellm.token_counter(
+            model="claude-haiku-4-5", text=summary, count_response_tokens=True
+        )
+        assert row["completion_tokens"] > 0
+        assert json.loads(row["metadata"])["usage_source"] == "estimated"
+    assert row["spend"] == pytest.approx(
+        row["prompt_tokens"] * rates["input_cost_per_token"] + row["completion_tokens"] * rates["output_cost_per_token"]
+    )
+
+
+def _content_block_events(index: int, block_type: str, initial: str, deltas: Sequence[str]) -> tuple[str, ...]:
+    """The start, delta and stop events of one streamed text or compaction block"""
+    field: Final = "text" if block_type == "text" else "content"
+    delta_type: Final = "text_delta" if block_type == "text" else "compaction_delta"
+    return (
+        _anthropic_sse_event(
+            "content_block_start", {"index": index, "content_block": {"type": block_type, field: initial}}
+        ),
+        *(
+            _anthropic_sse_event("content_block_delta", {"index": index, "delta": {"type": delta_type, field: part}})
+            for part in deltas
+        ),
+        _anthropic_sse_event("content_block_stop", {"index": index}),
+    )
+
+
+@pytest.mark.parametrize("usage_case", ["absent", "null", "full"])
+@pytest.mark.parametrize(
+    ("blocks", "expected_output"),
+    [
+        ([("compaction", "", ["summary in ", "two pieces"])], "summary in two pieces"),
+        ([("compaction", "start only", [])], "start only"),
+        ([("compaction", "same summary", ["same ", "summary"])], "same summary"),
+        ([("compaction", "same", ["same summary"])], "same summary"),
+        ([("compaction", "same summary", ["same"])], "same summary"),
+        ([("compaction", "initial ", ["continuation"])], "initial continuation"),
+        (
+            [
+                ("text", "Before ", []),
+                ("compaction", "", ["summary"]),
+                ("text", " after", []),
+                ("compaction", " again", []),
+            ],
+            "Before summary after again",
+        ),
+    ],
+    ids=["deltas", "start", "duplicate", "deltas_extend_start", "start_extends_deltas", "continuation", "interleaved"],
+)
+def test_messages_compaction_stream_counts_ordered_blocks(
+    usage_case: str,
+    blocks: Sequence[tuple[str, str, Sequence[str]]],
+    expected_output: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.pass_through_endpoints.llm_provider_handlers.anthropic_passthrough_logging_handler import (
+        AnthropicPassthroughLoggingHandler,
+    )
+    from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType
+
+    if expected_output == "Before summary after again":
+        # Distinguish reordered strings even if the real tokenizer gives them the same count.
+        monkeypatch.setattr(
+            "litellm.litellm_core_utils.streaming_chunk_builder_utils.token_counter",
+            lambda **kwargs: 47 if kwargs.get("text") == "Before summary after again" else 1,
+        )
+
+    logging_obj: Final = _usage_source_logging_obj("anthropic_messages", "claude-haiku-4-5", "anthropic", stream=True)
+    content_events: Final = tuple(
+        chain.from_iterable(_content_block_events(index, *block) for index, block in enumerate(blocks))
+    )
+    message: Final = {
+        "id": "msg_compaction",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-haiku-4-5",
+        "content": [],
+    }
+    start_usage: Final = (
+        {"usage": {"input_tokens": 1234, "output_tokens": 0}}
+        if usage_case == "full"
+        else ({"usage": None} if usage_case == "null" else {})
+    )
+    delta_usage: Final = (
+        {"usage": {"output_tokens": 56}} if usage_case == "full" else ({"usage": None} if usage_case == "null" else {})
+    )
+    events: Final = [
+        _anthropic_sse_event("message_start", {"message": {**message, **start_usage}}),
+        *content_events,
+        _anthropic_sse_event(
+            "message_delta", {"delta": {"stop_reason": "end_turn", "stop_sequence": None}, **delta_usage}
+        ),
+        _anthropic_sse_event("message_stop", {}),
+    ]
+    now: Final = datetime.datetime.now(timezone.utc)
+    result: Final = AnthropicPassthroughLoggingHandler._handle_logging_anthropic_collected_chunks(
+        litellm_logging_obj=logging_obj,
+        passthrough_success_handler_obj=MagicMock(),
+        url_route="/v1/messages",
+        request_body={"model": "claude-haiku-4-5", "messages": list(_USAGE_SOURCE_PROMPT)},
+        endpoint_type=EndpointType.ANTHROPIC,
+        start_time=now,
+        all_chunks=events,
+        end_time=now,
+    )
+    row: Final = _streamed_answer_spend_row(logging_obj, result["result"])
+    rates: Final = litellm.get_model_info("claude-haiku-4-5", custom_llm_provider="anthropic")
+    if usage_case == "full":
+        assert (row["prompt_tokens"], row["completion_tokens"]) == (1234, 56)
+        assert json.loads(row["metadata"])["usage_source"] == "provider"
+    else:
+        assert row["prompt_tokens"] > 0
+        expected_tokens: Final = (
+            47
+            if expected_output == "Before summary after again"
+            else litellm.token_counter(model="claude-haiku-4-5", text=expected_output, count_response_tokens=True)
+        )
+        assert row["completion_tokens"] == expected_tokens
+        assert row["completion_tokens"] > 0
+        assert json.loads(row["metadata"])["usage_source"] == "estimated"
+    assert row["spend"] == pytest.approx(
+        row["prompt_tokens"] * rates["input_cost_per_token"] + row["completion_tokens"] * rates["output_cost_per_token"]
+    )
+
+
+@pytest.mark.parametrize("history", [_USAGE_SOURCE_PROMPT, _SERVER_TOOL_HISTORY], ids=["plain", "server_tool_blocks"])
+@pytest.mark.parametrize("usage_case", ["null", "absent"])
+def test_messages_stream_without_usage_is_priced_from_litellms_count(
+    usage_case: str, history: Sequence[Mapping[str, object]]
+) -> None:
+    """
+    A Messages stream that reported no usage bills the prompt and the reply LiteLLM counted, at the model's rates,
+    also when its history holds blocks the token counter cannot read
+    """
+    logging_obj: Final = _usage_source_logging_obj("anthropic_messages", "claude-haiku-4-5", "anthropic", stream=True)
+
+    row: Final = _streamed_answer_spend_row(logging_obj, _streamed_messages_answer(logging_obj, usage_case, history))
+
+    rates: Final = litellm.get_model_info("claude-haiku-4-5", custom_llm_provider="anthropic")
+    assert row["prompt_tokens"] > 0
+    assert row["completion_tokens"] > 0
+    assert row["spend"] == pytest.approx(
+        row["prompt_tokens"] * (rates["input_cost_per_token"] or 0)
+        + row["completion_tokens"] * (rates["output_cost_per_token"] or 0)
+    )
+
+
+@pytest.mark.parametrize(
+    ("start_usage", "delta_usage", "reported", "expected_usage_source"),
+    [
+        ({}, {"usage": {"output_tokens": 56}}, (None, 56), "estimated"),
+        ({"usage": None}, {"usage": {"output_tokens": 56}}, (None, 56), "estimated"),
+        ({"usage": {"input_tokens": 1234}}, {}, (1234, None), "estimated"),
+        ({"usage": {"input_tokens": 1234}}, {"usage": None}, (1234, None), "estimated"),
+        ({"usage": {"input_tokens": 0}}, {"usage": {"output_tokens": 56}}, (0, 56), "provider"),
+    ],
+    ids=["output-only", "start-null-output-only", "input-only", "input-only-delta-null", "explicit-zero-input"],
+)
+def test_messages_stream_counts_the_usage_side_no_event_reported(
+    start_usage: Mapping[str, object],
+    delta_usage: Mapping[str, object],
+    reported: tuple[int | None, int | None],
+    expected_usage_source: UsageSource,
+) -> None:
+    """
+    A Messages stream whose events report only one side of its usage keeps the provider's count of that side and bills
+    the other as LiteLLM counts a stream that reported nothing, and its row says so. A reported 0 is the provider's
+    """
+    silent_logging_obj: Final = _usage_source_logging_obj(
+        "anthropic_messages", "claude-haiku-4-5", "anthropic", stream=True
+    )
+    silent: Final = _streamed_answer_spend_row(
+        silent_logging_obj, _streamed_messages_answer(silent_logging_obj, "absent")
+    )
+    logging_obj: Final = _usage_source_logging_obj("anthropic_messages", "claude-haiku-4-5", "anthropic", stream=True)
+
+    row: Final = _streamed_answer_spend_row(
+        logging_obj, _logged_messages_stream(logging_obj, _messages_stream_events(start_usage, delta_usage))
+    )
+
+    expected_tokens: Final = tuple(
+        counted if provider_count is None else provider_count
+        for provider_count, counted in zip(
+            reported, (silent["prompt_tokens"], silent["completion_tokens"]), strict=True
+        )
+    )
+    rates: Final = litellm.get_model_info("claude-haiku-4-5", custom_llm_provider="anthropic")
+    assert (row["prompt_tokens"], row["completion_tokens"]) == expected_tokens
+    assert min(silent["prompt_tokens"], silent["completion_tokens"]) > 0
+    assert json.loads(row["metadata"])["usage_source"] == expected_usage_source
+    assert row["spend"] == pytest.approx(
+        row["prompt_tokens"] * rates["input_cost_per_token"] + row["completion_tokens"] * rates["output_cost_per_token"]
+    )
+
+
+_LONG_TOOL_DESCRIPTION: Final = "Look up the current weather for one city and report it in degrees. " * 100
+
+
+@pytest.mark.parametrize(
+    "input_schema",
+    [
+        {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+        {"type": "object", "properties": {"cities": {"type": "array"}}},
+    ],
+    ids=["typed-schema", "array-without-items"],
+)
+@pytest.mark.parametrize("history", [_USAGE_SOURCE_PROMPT, _SERVER_TOOL_HISTORY], ids=["plain", "server_tool_blocks"])
+def test_messages_stream_prompt_estimate_counts_tool_definitions_once(
+    history: Sequence[Mapping[str, object]], input_schema: Mapping[str, object]
+) -> None:
+    """
+    The prompt LiteLLM counts for a Messages stream that reported no usage holds the tool definitions the request sent,
+    once, as the Chat Completions prompt estimate does
+    """
+    without_tools_logging_obj: Final = _usage_source_logging_obj(
+        "anthropic_messages", "claude-haiku-4-5", "anthropic", stream=True
+    )
+    without_tools: Final = _streamed_answer_spend_row(
+        without_tools_logging_obj,
+        _logged_messages_stream(without_tools_logging_obj, _messages_stream_sse("absent"), history),
+    )
+    logging_obj: Final = _usage_source_logging_obj("anthropic_messages", "claude-haiku-4-5", "anthropic", stream=True)
+
+    with_tools: Final = _streamed_answer_spend_row(
+        logging_obj,
+        _logged_messages_stream(
+            logging_obj,
+            _messages_stream_sse("absent"),
+            history,
+            tools=[{"name": "get_weather", "description": _LONG_TOOL_DESCRIPTION, "input_schema": input_schema}],
+        ),
+    )
+
+    description_tokens: Final = litellm.token_counter(model="claude-haiku-4-5", text=_LONG_TOOL_DESCRIPTION)
+    assert description_tokens <= with_tools["prompt_tokens"] - without_tools["prompt_tokens"] < 2 * description_tokens
+    assert json.loads(with_tools["metadata"])["usage_source"] == "estimated"
+
+
+def test_interrupted_messages_stream_says_its_reply_was_counted():
+    """A /v1/messages stream whose upstream ends with no terminal event has its reply counted by LiteLLM"""
+    logging_obj: Final = _usage_source_logging_obj("anthropic_messages", "claude-haiku-4-5", "anthropic", stream=True)
+
+    row: Final = _streamed_answer_spend_row(
+        logging_obj, _streamed_messages_answer(logging_obj, "full", interrupted=True)
+    )
+
+    assert json.loads(row["metadata"])["usage_source"] == "estimated"
+    assert row["completion_tokens"] > 0
+
+
+def test_relayed_document_is_not_counted_as_its_base64_text():
+    """A document block the token counter cannot read counts as the file it is, not as its base64 characters"""
+    document: Final = {
+        "role": "user",
+        "content": [
+            {
+                "type": "document",
+                "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0xLjQK" * 20_000},
+            },
+            {"type": "server_tool_use", "id": "srvtoolu_2", "name": "web_search", "input": {"query": "weather"}},
+        ],
+    }
+    logging_obj: Final = _usage_source_logging_obj("anthropic_messages", "claude-haiku-4-5", "anthropic", stream=True)
+
+    row: Final = _streamed_answer_spend_row(
+        logging_obj, _streamed_messages_answer(logging_obj, "null", (*_USAGE_SOURCE_PROMPT, document))
+    )
+
+    assert 0 < row["prompt_tokens"] < 1_000
+
+
+def test_combined_provider_usage_keeps_standard_payload_source():
+    logging_obj: Final = _usage_source_logging_obj("acompletion", "gpt-4o-mini", "openai", stream=False)
+    _whole_answer_spend_row(logging_obj, _whole_chat_completion(logging_obj, "full"))
+    row: Final = get_logging_payload(
+        kwargs={
+            **logging_obj.model_call_details,
+            "combined_usage_object": litellm.Usage(prompt_tokens=1234, completion_tokens=56, total_tokens=1290),
+        },
+        response_obj={},
+        start_time=logging_obj.start_time,
+        end_time=logging_obj.start_time,
+    )
+    assert json.loads(row["metadata"])["usage_source"] == "provider"
+
+
+def test_combined_usage_falls_back_to_standard_estimate_or_provider():
+    from litellm.litellm_core_utils.litellm_logging import get_standard_logging_object_payload
+
+    logging_obj: Final = _usage_source_logging_obj("acompletion", "gpt-4o-mini", "openai", stream=True)
+    assembled: Final = cast(
+        litellm.ModelResponse, _streamed_chat_completion(logging_obj, "absent")
+    )  # cast-ok: chat stream
+    now: Final = logging_obj.start_time
+    standard: Final = get_standard_logging_object_payload(
+        kwargs=logging_obj.model_call_details,
+        init_response_obj=assembled,
+        start_time=now,
+        end_time=now,
+        logging_obj=logging_obj,
+        status="success",
+    )
+    kwargs: Final = {"combined_usage_object": assembled.usage}
+    estimated: Final = get_logging_payload({**kwargs, "standard_logging_object": standard}, {}, now, now)
+    provider: Final = get_logging_payload(kwargs, {}, now, now)
+    assert json.loads(estimated["metadata"])["usage_source"] == "estimated"
+    assert json.loads(provider["metadata"])["usage_source"] == "provider"
+
+
+def test_request_options_cannot_replace_the_provider_usage_source():
+    logging_obj: Final = _usage_source_logging_obj("acompletion", "gpt-4o-mini", "openai", stream=False)
+    logging_obj.update_environment_variables(
+        model="gpt-4o-mini",
+        user="",
+        optional_params={"combined_usage_source": "estimated"},
+        litellm_params={},
+    )
+    _whole_answer_spend_row(logging_obj, _whole_chat_completion(logging_obj, "full"))
+    logging_obj.model_call_details["combined_usage_object"] = litellm.Usage(
+        prompt_tokens=1234, completion_tokens=56, total_tokens=1290
+    )
+    row: Final = get_logging_payload(
+        kwargs=logging_obj.model_call_details,
+        response_obj={},
+        start_time=logging_obj.start_time,
+        end_time=logging_obj.start_time,
+    )
+    assert json.loads(row["metadata"])["usage_source"] == "provider"
+
+
+@pytest.mark.parametrize(
+    ("response", "expected_source"),
+    [
+        ({}, "none"),
+        ({"usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}}, "provider"),
+        ({"usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10}}, "provider"),
+        ({"usage": {}}, "provider"),
+    ],
+)
+def test_row_without_standard_payload_still_has_a_usage_source(
+    response: Mapping[str, object], expected_source: UsageSource
+) -> None:
+    now: Final = datetime.datetime.now(timezone.utc)
+    row: Final = get_logging_payload({"model": "gpt-4o-mini"}, response, now, now)
+    assert json.loads(row["metadata"])["usage_source"] == expected_source
+
+
+def test_failure_row_says_its_tokens_are_the_proxys_prompt_estimate():
+    """
+    A dispatched call that failed with no usage is billed from the proxy's own count of the prompt it sent, and the
+    row says those tokens are LiteLLM's, not the provider's
+    """
+    from litellm.proxy.utils import _failure_fields_to_lift
+
+    logging_obj: Final = _usage_source_logging_obj("acompletion", "gpt-4o-mini", "openai", stream=False)
+    logging_obj.model_call_details["first_api_call_start_time"] = logging_obj.start_time
+    logging_obj._failure_handler_helper_fn(RuntimeError("the provider timed out"), "traceback")
+    logging_obj.model_call_details["messages"] = list(_USAGE_SOURCE_PROMPT)
+    logging_obj.model_call_details["call_type"] = "acompletion"
+    lifted: Final = _failure_fields_to_lift({"litellm_logging_obj": logging_obj}, provider_billed=True)
+
+    row: Final = get_logging_payload(
+        kwargs={**logging_obj.model_call_details, **lifted},
+        response_obj={},
+        start_time=logging_obj.start_time,
+        end_time=logging_obj.model_call_details["end_time"],
+    )
+
+    assert json.loads(row["metadata"])["usage_source"] == "estimated"
+    assert row["prompt_tokens"] > 0
+    assert row["completion_tokens"] == 0
+
+
+def test_earlier_retry_rows_label_their_own_prompt_estimates():
+    from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+    from litellm.proxy.hooks.proxy_track_cost_callback import _failure_spend_rows
+    from litellm.proxy.utils import _failure_fields_to_lift
+
+    logging_obj: Final = _usage_source_logging_obj("acompletion", "gpt-4o-mini", "openai", stream=False)
+    params: Final = get_litellm_params(
+        metadata={
+            "attempted_retries": 1,
+            "model_info": {"id": "dep-final"},
+            "previous_models": ({"deployment_id": "dep-final", "exception_type": "Timeout", "attempted_retries": 0},),
+        }
+    )
+    logging_obj.update_environment_variables(model="gpt-4o-mini", user="", optional_params={}, litellm_params=params)
+    logging_obj.model_call_details["first_api_call_start_time"] = logging_obj.start_time
+    logging_obj.model_call_details["combined_usage_object"] = litellm.Usage(
+        prompt_tokens=500, completion_tokens=40, total_tokens=540
+    )
+    logging_obj.model_call_details["combined_usage_source"] = "provider"
+    logging_obj.model_call_details["response_cost"] = 0.01
+    _whole_answer_spend_row(logging_obj, _whole_chat_completion(logging_obj, "full"))
+    lifted: Final = _failure_fields_to_lift({"litellm_logging_obj": logging_obj}, provider_billed=True)
+    request: Final = {**logging_obj.model_call_details, **lifted, "litellm_params": params}
+    rows: Final = [
+        get_logging_payload(
+            kwargs=dict(row_kwargs),
+            response_obj={},
+            start_time=logging_obj.start_time,
+            end_time=logging_obj.start_time,
+        )
+        for _, row_kwargs in _failure_spend_rows(request, 0.01, None)
+    ]
+    assert len(rows) == 2
+    assert json.loads(rows[0]["metadata"])["usage_source"] == "provider"
+    assert (rows[0]["prompt_tokens"], rows[0]["completion_tokens"]) == (500, 40)
+    assert json.loads(rows[1]["metadata"])["usage_source"] == "estimated"
+    assert 0 < rows[1]["prompt_tokens"] < 500
+    assert rows[1]["completion_tokens"] == 0
+
+
+def test_streamed_text_completion_spend_row_says_its_usage_is_estimated():
+    """The text completion stream builder counts the tokens itself, so its row says they are LiteLLM's count"""
+    from litellm.types.utils import TextChoices, TextCompletionResponse
+
+    logging_obj: Final = _usage_source_logging_obj("atext_completion", "gpt-3.5-turbo-instruct", "openai", stream=True)
+    chunks: Final = [
+        TextCompletionResponse(
+            id="cmpl-usage-source",
+            model="gpt-3.5-turbo-instruct",
+            choices=[TextChoices(text=text, index=0, logprobs=None, finish_reason=finish_reason)],
+        )
+        for text, finish_reason in (("epsilon", None), ("", "stop"))
+    ]
+
+    row: Final = _streamed_answer_spend_row(
+        logging_obj, litellm.stream_chunk_builder(chunks=chunks, messages=list(_USAGE_SOURCE_PROMPT))
+    )
+
+    assert json.loads(row["metadata"])["usage_source"] == "estimated"
+    assert row["completion_tokens"] > 0
+
+
+def test_caller_metadata_cannot_set_the_usage_source():
+    """usage_source states what LiteLLM saw, so a caller's request metadata must not set it"""
+    logging_obj: Final = _usage_source_logging_obj("acompletion", "gpt-4o-mini", "openai", stream=False)
+    logging_obj.model_call_details["litellm_params"] = {"metadata": {"usage_source": "provider"}}
+
+    row: Final = _whole_answer_spend_row(logging_obj, _whole_chat_completion(logging_obj, "absent"))
+
+    assert json.loads(row["metadata"])["usage_source"] == "none"
+
+
+@pytest.mark.parametrize(("usage_case", "expected_usage_source"), [("full", "provider"), ("absent", "estimated")])
+def test_completion_backed_responses_stream_keeps_the_mark_off_the_callers_event(
+    usage_case: str, expected_usage_source: UsageSource
+) -> None:
+    """
+    A Responses stream served by a chat completion logs the chat completion it assembles, so the terminal event the
+    caller reads carries no mark while the logged answer still says where its usage came from
+    """
+    from litellm.responses.litellm_completion_transformation.streaming_iterator import (
+        LiteLLMCompletionStreamingIterator,
+    )
+
+    logging_obj: Final = _usage_source_logging_obj("aresponses", "gpt-4o-mini", "openai", stream=True)
+    assembled: Final = _streamed_chat_completion(logging_obj, usage_case)
+    iterator: Final = LiteLLMCompletionStreamingIterator(
+        model="gpt-4o-mini",
+        litellm_custom_stream_wrapper=MagicMock(logging_obj=logging_obj),
+        request_input="count these input tokens please",
+        responses_api_request={},
+        custom_llm_provider="openai",
+    )
+
+    event: Final = iterator._emit_terminal_response_event(assembled)
+
+    assert event is not None
+    assert "usage_source" not in (event.response._hidden_params or {})
+    row: Final = _streamed_answer_spend_row(logging_obj, assembled)
+    assert json.loads(row["metadata"])["usage_source"] == expected_usage_source
+
+
+@pytest.mark.parametrize("served", ["from the provider", "from the cache"])
+@pytest.mark.parametrize(("usage_case", "expected_usage_source"), [("full", "provider"), ("absent", "estimated")])
+def test_failure_row_keeps_the_source_of_the_usage_it_recovered(
+    usage_case: str, expected_usage_source: UsageSource, served: str
+) -> None:
+    """
+    A failure log that bills an already streamed answer says where that answer's usage came from. A cache hit
+    replays chunks that carry the stored answer's counts, so what LiteLLM rebuilds from them says `provider`
+    whatever the stored answer's source was: the source the cache read restored is the one that holds
+    """
+    logging_obj: Final = _usage_source_logging_obj("acompletion", "gpt-4o-mini", "openai", stream=True)
+    assembled: Final = _streamed_chat_completion(logging_obj, "full" if served == "from the cache" else usage_case)
+    if served == "from the cache":
+        logging_obj.cached_usage_source = expected_usage_source
+    logging_obj.record_assembled_response_for_failure(assembled)
+
+    logging_obj._failure_handler_helper_fn(RuntimeError("rejected by a post-call hook"), "traceback")
+
+    row: Final = get_logging_payload(
+        kwargs=logging_obj.model_call_details,
+        response_obj={},
+        start_time=logging_obj.start_time,
+        end_time=logging_obj.model_call_details["end_time"],
+    )
+    assert json.loads(row["metadata"])["usage_source"] == expected_usage_source
+    assert row["completion_tokens"] > 0
+
+
+def test_unassembled_messages_stream_row_counts_the_prompt_no_event_reported():
+    """A Messages stream whose assembly fails is billed by the fallback, which counts the prompt from the request"""
+    logging_obj: Final = _usage_source_logging_obj("anthropic_messages", "claude-haiku-4-5", "anthropic", stream=True)
+    silent_logging_obj: Final = _usage_source_logging_obj(
+        "anthropic_messages", "claude-haiku-4-5", "anthropic", stream=True
+    )
+    silent: Final = _streamed_answer_spend_row(
+        silent_logging_obj, _streamed_messages_answer(silent_logging_obj, "absent")
+    )
+    events: Final = [
+        *_messages_stream_events({}, {"usage": {"output_tokens": 56}}),
+        _anthropic_sse_event("error", {"error": {"type": "overloaded_error", "message": "Overloaded"}}),
+    ]
+
+    row: Final = _streamed_answer_spend_row(logging_obj, _logged_messages_stream(logging_obj, events))
+
+    assert (row["prompt_tokens"], row["completion_tokens"]) == (silent["prompt_tokens"], 56)
+    assert json.loads(row["metadata"])["usage_source"] == "estimated"
+
+
+@pytest.mark.parametrize("usage_case", _WHOLE_ANSWER_USAGE_CASES)
+def test_served_chat_completion_row_says_where_its_usage_came_from(usage_case: str) -> None:
+    """
+    A whole answer served through the provider path gets a zero Usage of LiteLLM's own making when the provider
+    reported none, so the row has to read the mark the conversion left, not the counts it finds
+    """
+    import httpx
+    from openai import OpenAI
+
+    body: Final = _with_usage(_CHAT_COMPLETION_BODY, usage_case, "prompt_tokens", "completion_tokens", "total_tokens")
+    client: Final = OpenAI(
+        api_key="not-a-real-key",
+        base_url="http://served.invalid/v1",
+        http_client=httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=body))),
+    )
+
+    answer: Final = litellm.completion(model="openai/gpt-4o-mini", messages=list(_USAGE_SOURCE_PROMPT), client=client)
+
+    row: Final = _whole_answer_spend_row(
+        _usage_source_logging_obj("acompletion", "gpt-4o-mini", "openai", stream=False), answer
+    )
+
+    assert json.loads(row["metadata"])["usage_source"] == ("provider" if usage_case in _PROVIDER_COUNTS else "none")
+    assert (row["prompt_tokens"], row["completion_tokens"]) == _PROVIDER_COUNTS.get(usage_case, (0, 0))
+
+
+@pytest.mark.parametrize("usage_case", _WHOLE_ANSWER_USAGE_CASES)
+def test_served_anthropic_chat_completion_row_says_where_its_usage_came_from(usage_case: str) -> None:
+    """
+    An Anthropic answer sent without usage is answered with no token counts, and its row records 0 tokens as none,
+    also where the chat path fills in a zero Usage after the transform
+    """
+    import httpx
+
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
+
+    body: Final = _with_usage(ANTHROPIC_MESSAGES_RESPONSE, usage_case, "input_tokens", "output_tokens")
+    client: Final = HTTPHandler(
+        client=httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=body)))
+    )
+
+    answer: Final = litellm.completion(
+        model="anthropic/claude-haiku-4-5", messages=list(_USAGE_SOURCE_PROMPT), api_key="not-a-real-key", client=client
+    )
+
+    row: Final = _whole_answer_spend_row(
+        _usage_source_logging_obj("acompletion", "claude-haiku-4-5", "anthropic", stream=False), answer
+    )
+
+    assert answer.choices[0].message.content == "epsilon"
+    assert json.loads(row["metadata"])["usage_source"] == ("provider" if usage_case in _PROVIDER_COUNTS else "none")
+    assert (row["prompt_tokens"], row["completion_tokens"]) == _PROVIDER_COUNTS.get(usage_case, (0, 0))
 
 
 def test_failed_agent_request_keeps_registered_display_name():

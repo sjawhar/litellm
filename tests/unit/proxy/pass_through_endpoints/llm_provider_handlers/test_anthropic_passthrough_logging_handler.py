@@ -1,7 +1,10 @@
 import asyncio
 import json
+from collections.abc import Mapping
 from datetime import datetime
-from typing import Any, Dict, Final, List
+from itertools import product
+from types import MappingProxyType
+from typing import Any, Dict, Final, List, NoReturn, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import httpx
@@ -11,6 +14,7 @@ import pytest
 
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.anthropic_passthrough_logging_handler import (
     AnthropicPassthroughLoggingHandler,
 )
@@ -2161,6 +2165,207 @@ def _sse_bytes(data: dict) -> bytes:
     return f"event: {data['type']}\ndata: {json.dumps(data)}\n\n".encode()
 
 
+_USAGE_SOURCE_MODEL: Final = "claude-haiku-4-5"
+_USAGE_SOURCE_REQUEST: Final = {
+    "model": _USAGE_SOURCE_MODEL,
+    "system": "Answer in one word",
+    "messages": [{"role": "user", "content": "count these input tokens please " * 100}],
+}
+
+
+_STREAMED_CONTENT_BLOCKS: Final = MappingProxyType(
+    {
+        "text": (
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "epsilon"}},
+            {"type": "content_block_stop", "index": 0},
+        ),
+        "tool_use": (
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "tool_use", "id": "toolu_usage", "name": "get_weather", "input": {}},
+            },
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": '{"city": "Paris, France", "days": 5}'},
+            },
+            {"type": "content_block_stop", "index": 0},
+        ),
+        "thinking": (
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}},
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "thinking_delta", "thinking": "Paris is in France, so the answer is in celsius."},
+            },
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "c2ln"}},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "epsilon"}},
+            {"type": "content_block_stop", "index": 1},
+        ),
+    }
+)
+
+
+def _messages_stream(
+    start_usage: Mapping[str, object], delta_usage: Mapping[str, object], content: str = "text"
+) -> list[bytes]:
+    return [
+        _sse_bytes(
+            {
+                "type": "message_start",
+                "message": {
+                    "id": "msg_usage_source",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": _USAGE_SOURCE_MODEL,
+                    "content": [],
+                    **start_usage,
+                },
+            }
+        ),
+        *map(_sse_bytes, _STREAMED_CONTENT_BLOCKS[content]),
+        _sse_bytes(
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, **delta_usage}
+        ),
+        _sse_bytes({"type": "message_stop"}),
+    ]
+
+
+_INTERRUPTED_TEXT_BLOCK: Final = (
+    {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+    {
+        "type": "content_block_delta",
+        "index": 0,
+        "delta": {"type": "text_delta", "text": "The response contains more than one token. " * 8},
+    },
+)
+
+
+def _interrupted_messages_stream(start_usage: Mapping[str, object], content: str = "text") -> list[bytes]:
+    """
+    A Messages stream cut off before message_delta, relaying more than message_start's output cursor counts: a long
+    text, or the tool call or thinking the matrix streams
+    """
+    blocks: Final = _INTERRUPTED_TEXT_BLOCK if content == "text" else _STREAMED_CONTENT_BLOCKS[content]
+    return [_messages_stream(start_usage, {}, content)[0], *map(_sse_bytes, blocks)]
+
+
+def _count_request_prompt() -> int:
+    return AnthropicPassthroughLoggingHandler.count_request_prompt_tokens(_USAGE_SOURCE_MODEL, _USAGE_SOURCE_REQUEST)
+
+
+def _billed(response: litellm.ModelResponse | litellm.TextCompletionResponse | None) -> tuple[int, int, str, float]:
+    """The prompt tokens, completion tokens, usage source and cost a response is billed with"""
+    assert isinstance(response, litellm.ModelResponse)
+    return (
+        response.usage.prompt_tokens,
+        response.usage.completion_tokens,
+        StandardLoggingPayloadSetup.get_usage_source(response),
+        litellm.completion_cost(
+            completion_response=response, model=_USAGE_SOURCE_MODEL, custom_llm_provider="anthropic"
+        ),
+    )
+
+
+def _raise_tool_call_assembly_error(*args: object, **kwargs: object) -> NoReturn:
+    raise RuntimeError("tool-call assembly failed")
+
+
+def _reported_output(start_usage: Mapping[str, object], delta_usage: Mapping[str, object]) -> int | None | str:
+    """
+    The output a matrix stream reports as its bill: message_delta's count, None when no event reports one, or "other"
+    for a stream whose bill comes from compaction iterations or message_start's count
+    """
+    usages: Final = tuple(
+        cast("Mapping[str, object]", event.get("usage") or {})  # cast-ok: an event's usage is a JSON object
+        for event in (start_usage, delta_usage)
+    )
+    if any(usage.get("iterations") for usage in usages):
+        return "other"
+    delta_output: Final = usages[1].get("output_tokens")
+    if isinstance(delta_output, int):
+        return delta_output
+    return None if all(usage.get("output_tokens") is None for usage in usages) else "other"
+
+
+_STREAMED_TEXT: Final = MappingProxyType({"text": "epsilon", "tool_use": "", "thinking": "epsilon"})
+
+
+def _billed_counts(response: litellm.ModelResponse | litellm.TextCompletionResponse | None) -> tuple[object, ...]:
+    """The counts beside tokens a response is billed for: cache reads and writes, and server tool requests"""
+    assert isinstance(response, litellm.ModelResponse)
+    server_tool_use: Final = getattr(response.usage, "server_tool_use", None)
+    return (
+        response.usage.prompt_tokens_details.cached_tokens if response.usage.prompt_tokens_details else None,
+        response.usage.prompt_tokens_details.cache_creation_tokens if response.usage.prompt_tokens_details else None,
+        server_tool_use.web_search_requests if server_tool_use is not None else None,
+    )
+
+
+_MATRIX_COUNTS: Final = MappingProxyType(
+    {
+        "input_tokens": (1234, 0),
+        "output_tokens": (56, 0),
+        "cache_read_input_tokens": (100, 0),
+        "cache_creation_input_tokens": (200, 0),
+        "iterations": (
+            (
+                {"type": "compaction", "input_tokens": 100, "output_tokens": 40},
+                {"type": "message", "input_tokens": 10, "output_tokens": 5},
+            ),
+            (),
+        ),
+        "server_tool_use": ({"web_search_requests": 2}, {"web_search_requests": 0}),
+    }
+)
+_MATRIX_BASELINE: Final = MappingProxyType({"input_tokens": 1234, "output_tokens": 56})
+_MATRIX_PLACEMENTS: Final = ("message_start", "message_delta", "both")
+_MATRIX_STATES: Final = ("present", "absent", "zero", "null")
+
+
+def _matrix_usage(field: str, state: str) -> dict[str, object]:
+    """The baseline usage with one count present, absent, 0 or null"""
+    others: Final = {key: value for key, value in _MATRIX_BASELINE.items() if key != field}
+    present, zero = _MATRIX_COUNTS[field]
+    match state:
+        case "present":
+            return {**others, field: present}
+        case "zero":
+            return {**others, field: zero}
+        case "null":
+            return {**others, field: None}
+        case _:
+            return others
+
+
+def _placed_usage(usage: Mapping[str, object], placement: str) -> tuple[dict[str, object], dict[str, object]]:
+    """The message_start and message_delta keys of a stream that reports the usage in that placement"""
+    reported: Final = {"usage": dict(usage)}
+    return (
+        reported if placement in ("message_start", "both") else {},
+        reported if placement in ("message_delta", "both") else {},
+    )
+
+
+_RECOVERY_MATRIX: Final = (
+    *(
+        pytest.param(
+            *_placed_usage(_matrix_usage(field, state), placement),
+            content,
+            id=f"{placement}-{field}-{state}-{content}",
+        )
+        for placement, field, state, content in product(
+            _MATRIX_PLACEMENTS, _MATRIX_COUNTS, _MATRIX_STATES, _STREAMED_CONTENT_BLOCKS
+        )
+    ),
+    *(pytest.param({}, {}, content, id=f"neither-{content}") for content in _STREAMED_CONTENT_BLOCKS),
+)
+
+
 class TestAnthropicUsageOnlyFallback:
     """When stream_chunk_builder cannot reassemble a large/agentic stream (returns
     None or raises), Anthropic still emits token usage in the message_start /
@@ -2308,6 +2513,22 @@ class TestAnthropicUsageOnlyFallback:
         logging_obj.litellm_params = {}
         return logging_obj
 
+    def _assembled_and_recovered(
+        self, events: list[bytes]
+    ) -> tuple[litellm.ModelResponse | litellm.TextCompletionResponse | None, litellm.ModelResponse | None]:
+        """The response the stream assembles to, and the one the usage-only recovery builds from it"""
+        return (
+            AnthropicPassthroughLoggingHandler.build_complete_streaming_response(
+                all_chunks=events,
+                litellm_logging_obj=self._real_logging_obj(),
+                model=_USAGE_SOURCE_MODEL,
+                count_prompt_tokens=_count_request_prompt,
+            ),
+            AnthropicPassthroughLoggingHandler.build_usage_only_response_from_chunks(
+                all_chunks=events, model=_USAGE_SOURCE_MODEL, count_prompt_tokens=_count_request_prompt
+            ),
+        )
+
     @patch("litellm.completion_cost")
     @patch.object(
         AnthropicPassthroughLoggingHandler, "build_complete_streaming_response"
@@ -2419,6 +2640,536 @@ class TestAnthropicUsageOnlyFallback:
 
         assert result["result"] is None
         assert result["kwargs"] == {}
+
+    @pytest.mark.parametrize(
+        ("start_usage", "delta_usage"),
+        [
+            ({"usage": {"input_tokens": 1234, "output_tokens": 1}}, {"usage": {"output_tokens": 56}}),
+            ({}, {"usage": {"output_tokens": 56}}),
+            ({"usage": {"cache_read_input_tokens": 100}}, {"usage": {"output_tokens": 56}}),
+            ({"usage": {"cache_creation_input_tokens": 100}}, {"usage": {"output_tokens": 56}}),
+            ({}, {"usage": {"input_tokens": 1234, "output_tokens": 56}}),
+            ({}, {"usage": {"input_tokens": 0, "output_tokens": 56}}),
+            ({}, {"usage": {"input_tokens": 1234, "cache_creation_input_tokens": 100, "output_tokens": 56}}),
+            ({"usage": {"input_tokens": 1234, "output_tokens": 1}}, {"usage": {"output_tokens": 0}}),
+        ],
+        ids=[
+            "full-usage",
+            "output-only",
+            "cache-read-without-input",
+            "cache-write-without-input",
+            "input-in-message-delta",
+            "explicit-zero-input-in-message-delta",
+            "input-and-cache-write-in-message-delta",
+            "terminal-zero-output",
+        ],
+    )
+    def test_usage_only_fallback_bills_what_the_assembled_stream_bills(
+        self, start_usage: Mapping[str, object], delta_usage: Mapping[str, object]
+    ):
+        """
+        The fallback for a stream LiteLLM could not assemble bills the counts the stream reported, from whichever event
+        reported them, and takes a prompt it counts from the request as the whole prompt, cache reads and writes
+        included
+        """
+        events: Final = _messages_stream(start_usage, delta_usage)
+
+        assembled: Final = _billed(
+            AnthropicPassthroughLoggingHandler.build_complete_streaming_response(
+                all_chunks=events,
+                litellm_logging_obj=self._real_logging_obj(),
+                model=_USAGE_SOURCE_MODEL,
+                count_prompt_tokens=_count_request_prompt,
+            )
+        )
+        fallback: Final = _billed(
+            AnthropicPassthroughLoggingHandler.build_usage_only_response_from_chunks(
+                all_chunks=events, model=_USAGE_SOURCE_MODEL, count_prompt_tokens=_count_request_prompt
+            )
+        )
+
+        assert assembled[1] == cast("Mapping[str, object]", delta_usage["usage"])["output_tokens"]  # cast-ok: JSON
+        assert fallback[:3] == assembled[:3]
+        assert fallback[3] == pytest.approx(assembled[3])
+
+    @pytest.mark.parametrize(("start_usage", "delta_usage", "content"), _RECOVERY_MATRIX)
+    def test_usage_only_recovery_bills_the_assembled_row_for_every_usage_shape(
+        self,
+        start_usage: Mapping[str, object],
+        delta_usage: Mapping[str, object],
+        content: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """
+        The recovery for a Messages stream LiteLLM could not assemble bills what the assembled stream bills, tokens,
+        source, cost, cache and server tool counts, wherever the stream put its usage, whichever count it reported,
+        left out, zeroed or nulled, and whatever it streamed, also when tool-call assembly fails. A reported output is
+        the provider's number, and an output nobody reported is billed for the calls and thinking, not only the text.
+        """
+        from litellm.litellm_core_utils.streaming_chunk_builder_utils import ChunkProcessor
+
+        events: Final = _messages_stream(start_usage, delta_usage, content)
+
+        assembled_response: Final = AnthropicPassthroughLoggingHandler.build_complete_streaming_response(
+            all_chunks=events,
+            litellm_logging_obj=self._real_logging_obj(),
+            model=_USAGE_SOURCE_MODEL,
+            count_prompt_tokens=_count_request_prompt,
+        )
+        monkeypatch.setattr(ChunkProcessor, "get_combined_tool_content", _raise_tool_call_assembly_error)
+        recovered_response: Final = AnthropicPassthroughLoggingHandler.build_usage_only_response_from_chunks(
+            all_chunks=events, model=_USAGE_SOURCE_MODEL, count_prompt_tokens=_count_request_prompt
+        )
+        assembled: Final = _billed(assembled_response)
+        recovered: Final = _billed(recovered_response)
+
+        assert recovered[:3] == assembled[:3]
+        assert recovered[3] == pytest.approx(assembled[3])
+        assert _billed_counts(recovered_response) == _billed_counts(assembled_response)
+        reported_output: Final = _reported_output(start_usage, delta_usage)
+        if isinstance(reported_output, int):
+            assert recovered[1] == reported_output
+        elif reported_output is None and content != "text":
+            visible: Final = litellm.token_counter(
+                model=_USAGE_SOURCE_MODEL, text=_STREAMED_TEXT[content], count_response_tokens=True
+            )
+            assert recovered[1] > visible
+
+    @pytest.mark.parametrize(
+        ("start_usage", "delta_usage"),
+        [
+            ({"usage": {"input_tokens": 1234, "output_tokens": 1}}, {"usage": {"output_tokens": 56}}),
+            ({}, {}),
+        ],
+        ids=["usage-reported", "usage-absent"],
+    )
+    def test_tool_call_assembly_fault_still_logs_the_streams_bill(
+        self, start_usage: Mapping[str, object], delta_usage: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """
+        A tool_use stream whose tool-call assembly raises is still billed through the handler's recovery, with the
+        provider's counts when it sent them and with its tool call counted when it did not
+        """
+        from litellm.litellm_core_utils.streaming_chunk_builder_utils import ChunkProcessor
+
+        events: Final = _messages_stream(start_usage, delta_usage, "tool_use")
+        assembled: Final = _billed(
+            AnthropicPassthroughLoggingHandler._assemble_streaming_response(
+                all_chunks=events,
+                litellm_logging_obj=self._real_logging_obj(),
+                model=_USAGE_SOURCE_MODEL,
+                speed=None,
+                count_prompt_tokens=_count_request_prompt,
+            )
+        )
+        monkeypatch.setattr(ChunkProcessor, "get_combined_tool_content", _raise_tool_call_assembly_error)
+        faulted: Final = AnthropicPassthroughLoggingHandler._assemble_streaming_response(
+            all_chunks=events,
+            litellm_logging_obj=self._real_logging_obj(),
+            model=_USAGE_SOURCE_MODEL,
+            speed=None,
+            count_prompt_tokens=_count_request_prompt,
+        )
+
+        assert _billed(faulted)[:3] == assembled[:3]
+        if start_usage:
+            assert assembled[:3] == (1234, 56, "provider")
+        else:
+            assert (assembled[0], assembled[2]) == (_count_request_prompt(), "estimated")
+            assert assembled[1] > 0
+
+    @pytest.mark.parametrize("terminal_input", [0, 1235])
+    def test_message_delta_input_count_replaces_message_starts(self, terminal_input: int) -> None:
+        """message_delta's input count is the stream's cumulative input, so it replaces message_start's, a 0 included"""
+        events: Final = _messages_stream(
+            {"usage": {"input_tokens": 1234, "output_tokens": 1}},
+            {"usage": {"input_tokens": terminal_input, "output_tokens": 56}},
+        )
+
+        assembled: Final = _billed(
+            AnthropicPassthroughLoggingHandler.build_complete_streaming_response(
+                all_chunks=events,
+                litellm_logging_obj=self._real_logging_obj(),
+                model=_USAGE_SOURCE_MODEL,
+                count_prompt_tokens=_count_request_prompt,
+            )
+        )
+        recovered: Final = _billed(
+            AnthropicPassthroughLoggingHandler.build_usage_only_response_from_chunks(
+                all_chunks=events, model=_USAGE_SOURCE_MODEL, count_prompt_tokens=_count_request_prompt
+            )
+        )
+
+        assert assembled[:3] == recovered[:3] == (terminal_input, 56, "provider")
+
+    @pytest.mark.parametrize("cursor", [1, 3])
+    @pytest.mark.parametrize("content", list(_STREAMED_CONTENT_BLOCKS))
+    def test_interrupted_stream_recovery_bills_the_assembled_row(
+        self, content: str, cursor: int, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """
+        A Messages stream cut off before message_delta reported only message_start's output cursor, so both the
+        assembled stream and its recovery, also under a tool-call assembly fault, bill the relayed reply LiteLLM counts
+        """
+        from litellm.litellm_core_utils.streaming_chunk_builder_utils import ChunkProcessor
+
+        events: Final = _interrupted_messages_stream(
+            {"usage": {"input_tokens": 1234, "output_tokens": cursor}}, content
+        )
+
+        assembled: Final = _billed(
+            AnthropicPassthroughLoggingHandler.build_complete_streaming_response(
+                all_chunks=events,
+                litellm_logging_obj=self._real_logging_obj(),
+                model=_USAGE_SOURCE_MODEL,
+                count_prompt_tokens=_count_request_prompt,
+            )
+        )
+        monkeypatch.setattr(ChunkProcessor, "get_combined_tool_content", _raise_tool_call_assembly_error)
+        recovered: Final = _billed(
+            AnthropicPassthroughLoggingHandler.build_usage_only_response_from_chunks(
+                all_chunks=events, model=_USAGE_SOURCE_MODEL, count_prompt_tokens=_count_request_prompt
+            )
+        )
+
+        assert recovered[:3] == assembled[:3]
+        assert recovered[3] == pytest.approx(assembled[3])
+        assert (recovered[0], recovered[2]) == (1234, "estimated")
+        assert recovered[1] > cursor
+
+    @pytest.mark.parametrize("content", list(_STREAMED_CONTENT_BLOCKS))
+    @pytest.mark.parametrize(
+        ("delta_usage", "reported_cache_read"),
+        [
+            ({}, 0),
+            ({"usage": None}, 0),
+            ({"usage": {}}, 0),
+            ({"usage": {"input_tokens": 1234}}, 0),
+            ({"usage": {"cache_read_input_tokens": 5}}, 5),
+            ({"usage": {"output_tokens": None}}, 0),
+        ],
+        ids=["usage-absent", "usage-null", "usage-empty", "input-only", "cache-only", "output-null"],
+    )
+    def test_a_terminal_event_without_an_output_count_leaves_the_cursor_unreported(
+        self, delta_usage: Mapping[str, object], reported_cache_read: int, content: str
+    ) -> None:
+        """
+        A message_delta that ends the reply without reporting the stream's output leaves message_start's count a
+        cursor, so the row says LiteLLM counted the reply and its bill does not move with the cursor
+        """
+
+        def billed(cursor: int) -> tuple[tuple[int, int, str, float], tuple[int, int, str, float]]:
+            events: Final = _messages_stream(
+                {"usage": {"input_tokens": 1234, "output_tokens": cursor}}, delta_usage, content
+            )
+            return (
+                _billed(
+                    AnthropicPassthroughLoggingHandler.build_complete_streaming_response(
+                        all_chunks=events,
+                        litellm_logging_obj=self._real_logging_obj(),
+                        model=_USAGE_SOURCE_MODEL,
+                        count_prompt_tokens=_count_request_prompt,
+                    )
+                ),
+                _billed(
+                    AnthropicPassthroughLoggingHandler.build_usage_only_response_from_chunks(
+                        all_chunks=events, model=_USAGE_SOURCE_MODEL, count_prompt_tokens=_count_request_prompt
+                    )
+                ),
+            )
+
+        small_cursor_assembled, small_cursor_recovered = billed(3)
+        large_cursor_assembled, large_cursor_recovered = billed(999)
+
+        assert small_cursor_recovered[:3] == small_cursor_assembled[:3]
+        assert large_cursor_recovered[:3] == large_cursor_assembled[:3]
+        assert small_cursor_recovered[:3] == large_cursor_recovered[:3]
+        assert (small_cursor_recovered[0], small_cursor_recovered[2]) == (1234 + reported_cache_read, "estimated")
+
+    @pytest.mark.parametrize("content", list(_STREAMED_CONTENT_BLOCKS))
+    def test_an_explicit_zero_output_after_the_cursor_is_the_count_billed(self, content: str) -> None:
+        """A message_delta that reports an output of 0 replaces message_start's cursor, and the row bills that 0"""
+        events: Final = _messages_stream(
+            {"usage": {"input_tokens": 1234, "output_tokens": 999}}, {"usage": {"output_tokens": 0}}, content
+        )
+
+        responses: Final = self._assembled_and_recovered(events)
+
+        assert _billed(responses[0])[:3] == _billed(responses[1])[:3] == (1234, 0, "provider")
+
+    @pytest.mark.parametrize("fault", [False, True], ids=["assembled", "builder-raises"])
+    def test_interrupted_stream_handler_row_counts_the_relayed_reply(
+        self, fault: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """
+        The handler bills a Messages stream cut off before message_delta for the reply it relayed, whether
+        stream_chunk_builder assembled it or raised and the usage-only recovery billed it
+        """
+        events: Final = _interrupted_messages_stream(
+            {"usage": {"input_tokens": 1234, "output_tokens": 1}}, "text"
+        )
+        expected: Final = _billed(
+            AnthropicPassthroughLoggingHandler._build_streaming_response_for_logging(
+                litellm_logging_obj=self._real_logging_obj(),
+                request_body=_USAGE_SOURCE_REQUEST,
+                all_chunks=events,
+                model=_USAGE_SOURCE_MODEL,
+            )
+        )
+        if fault:
+            monkeypatch.setattr(litellm, "stream_chunk_builder", _raise_tool_call_assembly_error)
+
+        billed: Final = _billed(
+            AnthropicPassthroughLoggingHandler._build_streaming_response_for_logging(
+                litellm_logging_obj=self._real_logging_obj(),
+                request_body=_USAGE_SOURCE_REQUEST,
+                all_chunks=events,
+                model=_USAGE_SOURCE_MODEL,
+            )
+        )
+
+        assert billed[:3] == expected[:3]
+        assert billed[3] == pytest.approx(expected[3])
+        assert (billed[0], billed[2]) == (1234, "estimated")
+        assert billed[1] > 1
+
+    @pytest.mark.parametrize(
+        ("start_cache", "delta_cache", "expected_cache_write"),
+        [
+            (
+                {"cache_creation_input_tokens": 0, "cache_creation": {"ephemeral_1h_input_tokens": 1795}},
+                {"cache_creation": {"ephemeral_1h_input_tokens": 1795}},
+                1795,
+            ),
+            (
+                {"cache_creation": {"ephemeral_1h_input_tokens": 1795}},
+                {"cache_creation_input_tokens": 0},
+                0,
+            ),
+            (
+                {"cache_creation_input_tokens": 800},
+                {"cache_creation": {"ephemeral_5m_input_tokens": 12, "ephemeral_1h_input_tokens": 8}},
+                20,
+            ),
+        ],
+        ids=["split-only-delta", "total-only-delta", "split-replaces-an-earlier-total"],
+    )
+    def test_the_latest_event_to_report_cache_writes_is_the_one_billed(
+        self,
+        start_cache: Mapping[str, object],
+        delta_cache: Mapping[str, object],
+        expected_cache_write: int,
+    ) -> None:
+        """
+        Cache writes are billed from the last event that reported them, in whichever form it sent them, and a total
+        an event sends beats the split in that same event
+        """
+        events: Final = _messages_stream(
+            {"usage": {"input_tokens": 1234, "output_tokens": 1, **start_cache}},
+            {"usage": {"output_tokens": 56, **delta_cache}},
+        )
+
+        responses: Final = (
+            AnthropicPassthroughLoggingHandler.build_complete_streaming_response(
+                all_chunks=events,
+                litellm_logging_obj=self._real_logging_obj(),
+                model=_USAGE_SOURCE_MODEL,
+                count_prompt_tokens=_count_request_prompt,
+            ),
+            AnthropicPassthroughLoggingHandler.build_usage_only_response_from_chunks(
+                all_chunks=events, model=_USAGE_SOURCE_MODEL, count_prompt_tokens=_count_request_prompt
+            ),
+        )
+
+        assert _billed(responses[0])[:3] == _billed(responses[1])[:3] == (1234 + expected_cache_write, 56, "provider")
+        assert _billed_counts(responses[0])[1] == _billed_counts(responses[1])[1] == expected_cache_write
+
+    @pytest.mark.parametrize(
+        "earlier_cache",
+        [{"cache_creation_input_tokens": 1913}, {"cache_creation": {"ephemeral_5m_input_tokens": 1913}}],
+        ids=["earlier-total", "earlier-split-only"],
+    )
+    @pytest.mark.parametrize(
+        "later_split",
+        [
+            {"ephemeral_1h_input_tokens": None},
+            {},
+            {"ephemeral_5m_input_tokens": None, "ephemeral_1h_input_tokens": None},
+        ],
+        ids=["null-part", "empty", "all-null"],
+    )
+    def test_a_split_that_reports_no_count_keeps_the_cache_writes_an_earlier_event_reported(
+        self, earlier_cache: Mapping[str, object], later_split: Mapping[str, object]
+    ) -> None:
+        """
+        A later cache_creation with no count in it reports no cache writes, so the cache writes an earlier event
+        reported stand, as a total or as a split alone
+        """
+        reported_cache_write: Final = 1913
+        events: Final = _messages_stream(
+            {"usage": {"input_tokens": 1234, "output_tokens": 1, **earlier_cache}},
+            {"usage": {"output_tokens": 56, "cache_creation": dict(later_split)}},
+        )
+        without_the_later_split: Final = _messages_stream(
+            {"usage": {"input_tokens": 1234, "output_tokens": 1, **earlier_cache}}, {"usage": {"output_tokens": 56}}
+        )
+
+        responses: Final = (
+            *self._assembled_and_recovered(events),
+            *self._assembled_and_recovered(without_the_later_split),
+        )
+
+        assert {_billed(response)[:3] for response in responses} == {(1234 + reported_cache_write, 56, "provider")}
+        assert {_billed_counts(response)[1] for response in responses} == {reported_cache_write}
+        assert _billed(responses[0])[3] == pytest.approx(_billed(responses[2])[3])
+        assert _billed(responses[1])[3] == pytest.approx(_billed(responses[2])[3])
+
+    def test_server_tool_counts_reported_on_different_events_are_all_kept(self) -> None:
+        """Each server tool counter is its last report, so counters message_start and message_delta send all stay"""
+        events: Final = _messages_stream(
+            {"usage": {"input_tokens": 1234, "output_tokens": 1, "server_tool_use": {"web_search_requests": 2}}},
+            {
+                "usage": {
+                    "output_tokens": 56,
+                    "server_tool_use": {"tool_search_requests": 3, "web_search_requests": None},
+                }
+            },
+        )
+
+        responses: Final = self._assembled_and_recovered(events)
+
+        counters: Final = tuple(
+            (response.usage.server_tool_use.web_search_requests, response.usage.server_tool_use.tool_search_requests)
+            for response in responses
+            if isinstance(response, litellm.ModelResponse) and response.usage.server_tool_use is not None
+        )
+        assert counters == ((2, 3), (2, 3))
+
+    @pytest.mark.parametrize(
+        ("delta_cache", "expected"),
+        [
+            ({}, (1634, 400)),
+            ({"cache_read_input_tokens": None}, (1634, 400)),
+            ({"cache_read_input_tokens": 0}, (1234, 0)),
+        ],
+        ids=["omitted", "null", "explicit-zero"],
+    )
+    def test_a_null_cache_count_keeps_the_count_an_earlier_event_reported(
+        self, delta_cache: Mapping[str, None | int], expected: tuple[int, int]
+    ) -> None:
+        """A later event's null cache count is unreported and keeps message_start's, where an explicit 0 replaces it"""
+        events: Final = _messages_stream(
+            {"usage": {"input_tokens": 1234, "output_tokens": 1, "cache_read_input_tokens": 400}},
+            {"usage": {"output_tokens": 56, **delta_cache}},
+        )
+
+        responses: Final = (
+            AnthropicPassthroughLoggingHandler.build_complete_streaming_response(
+                all_chunks=events,
+                litellm_logging_obj=self._real_logging_obj(),
+                model=_USAGE_SOURCE_MODEL,
+                count_prompt_tokens=_count_request_prompt,
+            ),
+            AnthropicPassthroughLoggingHandler.build_usage_only_response_from_chunks(
+                all_chunks=events, model=_USAGE_SOURCE_MODEL, count_prompt_tokens=_count_request_prompt
+            ),
+        )
+
+        assert _billed(responses[0])[:3] == _billed(responses[1])[:3] == (expected[0], 56, "provider")
+        assert _billed_counts(responses[0])[0] == _billed_counts(responses[1])[0] == expected[1]
+
+    @pytest.mark.parametrize("cache_field", ["cache_read_input_tokens", "cache_creation_input_tokens"])
+    def test_assembled_stream_prompt_estimate_holds_the_cache_the_stream_reported(self, cache_field: str) -> None:
+        """
+        A prompt LiteLLM counts for a stream that reported cache tokens but no input holds those cache tokens, also
+        when they exceed its own count of the whole prompt, as the fallback bills it
+        """
+        reported_cache: Final = _count_request_prompt() + 100
+        events: Final = _messages_stream({"usage": {cache_field: reported_cache}}, {"usage": {"output_tokens": 56}})
+
+        assembled: Final = _billed(
+            AnthropicPassthroughLoggingHandler.build_complete_streaming_response(
+                all_chunks=events,
+                litellm_logging_obj=self._real_logging_obj(),
+                model=_USAGE_SOURCE_MODEL,
+                count_prompt_tokens=_count_request_prompt,
+            )
+        )
+        fallback: Final = _billed(
+            AnthropicPassthroughLoggingHandler.build_usage_only_response_from_chunks(
+                all_chunks=events, model=_USAGE_SOURCE_MODEL, count_prompt_tokens=_count_request_prompt
+            )
+        )
+
+        assert assembled[:3] == (reported_cache, 56, "estimated")
+        assert fallback[:3] == assembled[:3]
+        assert fallback[3] == pytest.approx(assembled[3])
+
+
+def test_document_fallback_keeps_plain_text_and_omits_base64_bytes():
+    from litellm.proxy.pass_through_endpoints.llm_provider_handlers.anthropic_passthrough_logging_handler import (
+        _without_binary_payloads,
+    )
+
+    history: Final = [
+        {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "important words"}},
+        {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "a" * 1000}},
+    ]
+    result: Final = _without_binary_payloads(history)
+    assert result == [
+        {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "important words"}},
+        {"type": "document", "source": {"type": "base64", "media_type": "application/pdf"}},
+    ]
+
+    short: Final = {
+        "role": "assistant",
+        "content": [
+            {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_fetch", "input": {"data": "short"}},
+            {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "short"}},
+        ],
+    }
+    long: Final = {
+        "role": "assistant",
+        "content": [
+            {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_fetch", "input": {"data": "long " * 500}},
+            {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "long " * 500}},
+        ],
+    }
+    handler: Final = AnthropicPassthroughLoggingHandler()
+    short_count: Final = handler.count_request_prompt_tokens("claude-haiku-4-5", {"messages": [short]})
+    long_count: Final = handler.count_request_prompt_tokens("claude-haiku-4-5", {"messages": [long]})
+    assert long_count > short_count + 500
+
+
+@pytest.mark.parametrize("tool_type", ["server_tool_use", "mcp_tool_use"])
+@pytest.mark.parametrize("nested_image", [False, True], ids=["base64-discriminator", "image-shaped-input"])
+def test_document_fallback_preserves_tool_input_with_base64_type(nested_image: bool, tool_type: str):
+    def prompt(text: str) -> dict[str, object]:
+        return {
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": tool_type,
+                            "id": "srvtoolu_1",
+                            "name": "example",
+                            "input": (
+                                {"type": "image", "source": {"type": "base64", "data": text}}
+                                if nested_image
+                                else {"type": "base64", "data": text}
+                            ),
+                        }
+                    ],
+                }
+            ]
+        }
+
+    short: Final = AnthropicPassthroughLoggingHandler.count_request_prompt_tokens("claude-haiku-4-5", prompt("short"))
+    long: Final = AnthropicPassthroughLoggingHandler.count_request_prompt_tokens(
+        "claude-haiku-4-5", prompt("important words " * 500)
+    )
+    assert long > short + 500
 
 
 class TestAnthropicResponseCostRecordedOnModelCallDetails:
@@ -2641,25 +3392,6 @@ class TestRecordPartialUsageForFailure:
 
         assert "combined_usage_object" not in logging_obj.model_call_details
         assert "response_cost" not in logging_obj.model_call_details
-
-
-@pytest.mark.parametrize(
-    ("all_chunks", "interrupted"),
-    [
-        (['data: {"type": "content_block_delta"}'], True),
-        (['data: {"type": "message_delta"}', 'data: {"type": "message_stop"}'], False),
-        ([b'data: {"type": "message_delta"}\ndata: {"type": "message_stop"}\n'], False),
-        (['data: {"type": "message_delta"}', "data: [1, 2]", 'data: "text"', "data: 7", "data: null"], False),
-        (['data: {"type": "content_block_stop"}', "data: [1, 2]", "data: not json"], True),
-        (['data: {"type": "message_start"}', 'data: {"type": ["message_delta"]}', "data: {}"], True),
-        (["data: [1, 2]", "data: null", "event: message_delta"], True),
-        ([], True),
-    ],
-)
-def test_stream_was_interrupted_skips_data_lines_that_are_not_json_objects(
-    all_chunks: list[str | bytes], interrupted: bool
-):
-    assert AnthropicPassthroughLoggingHandler._stream_was_interrupted(all_chunks) is interrupted
 
 
 @pytest.mark.asyncio

@@ -15,6 +15,7 @@ assertions deterministic without touching production transform logic.
 """
 
 import time
+from typing import Final
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -518,6 +519,41 @@ def test_transform_response_sums_usage_across_lines(config):
     assert usage.prompt_tokens == 20
     assert usage.completion_tokens == 10
     assert usage.total_tokens == 30
+
+
+def test_transform_response_counts_a_result_line_without_usage_as_no_tokens(config: AnthropicBatchesConfig) -> None:
+    import json
+
+    from litellm.types.utils import ModelResponse
+
+    def result_line(**usage_fields: object) -> str:
+        message: Final = {
+            "id": "msg_x",
+            "model": "claude-sonnet-4-6",
+            "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": "a"}],
+            **usage_fields,
+        }
+        return json.dumps({"result": {"message": message}})
+
+    out: Final = config.transform_response(
+        model="claude-sonnet-4-6",
+        raw_response=httpx.Response(
+            status_code=200,
+            text=f"{result_line(usage={'input_tokens': 10, 'output_tokens': 5})}\n{result_line()}\n",
+            request=httpx.Request("GET", "https://api.anthropic.com"),
+        ),
+        model_response=ModelResponse(),
+        logging_obj=MagicMock(),
+        request_data={},
+        messages=[],
+        optional_params={},
+        litellm_params={},
+        encoding=None,
+    )
+
+    usage: Final = getattr(out, "usage")
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (10, 5, 15)
 
 
 def test_transform_response_skips_malformed_lines(config):

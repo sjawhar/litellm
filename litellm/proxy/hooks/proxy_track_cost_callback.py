@@ -206,6 +206,7 @@ def _attempt_spend_row_kwargs(
         **request_data,
         "litellm_params": litellm_params,
         "combined_usage_object": attempt.usage,
+        "combined_usage_source": "estimated",
         "response_cost": attempt.response_cost,
     }
     row.pop("billed_failed_attempts", None)

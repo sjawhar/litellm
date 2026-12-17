@@ -10,6 +10,7 @@ from typing_extensions import TypeIs  # noqa: TID251  # narrows untyped wire pay
 import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_value, is_nested_path
+from litellm.litellm_core_utils.hidden_params import reports_no_usage_count
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -39,6 +40,37 @@ def _apply_nested_drop_params(params: dict[str, object], additional_drop_params:
 def _output_token_detail(details: object, field: str) -> int | None:
     value: Final = getattr(details, field, None)
     return value if isinstance(value, int) else None
+
+
+def _without_nulls(value: object) -> object:
+    """A provider's usage JSON without its nulls at any depth: a null reports nothing, so the field keeps its default"""
+    if not isinstance(value, Mapping):
+        return value
+    fields: Final = cast("Mapping[object, object]", value)  # cast-ok: any JSON object
+    return {key: _without_nulls(item) for key, item in fields.items() if item is not None}
+
+
+def _reported_response_api_usage(usage: Mapping[str, object]) -> ResponseAPIUsage:
+    """
+    A Responses usage mapping as ResponseAPIUsage: a side it left out or nulled is 0, a detail it nulled keeps its
+    default, and a total it left out is the sum of its sides
+    """
+    reported: Final = cast("Mapping[str, object]", _without_nulls(usage))  # cast-ok: a mapping stays a mapping
+    input_tokens: Final = reported.get("input_tokens", 0)
+    output_tokens: Final = reported.get("output_tokens", 0)
+    summed_total: Final = (
+        input_tokens + output_tokens if isinstance(input_tokens, int) and isinstance(output_tokens, int) else None
+    )
+    return ResponseAPIUsage.model_validate(
+        {
+            "input_tokens_details": reported.get("input_token_details"),
+            "output_tokens_details": reported.get("output_token_details"),
+            **reported,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "total_tokens": reported.get("total_tokens", summed_total),
+        }
+    )
 
 
 def _is_object_sequence(value: object) -> TypeIs[Sequence[object]]:  # guard-ok: a list is a Sequence of anything
@@ -1169,12 +1201,10 @@ class ResponsesAPIRequestUtils:
 class ResponseAPILoggingUtils:
     @staticmethod
     def is_response_api_usage(usage: Mapping[str, object] | ResponseAPIUsage) -> bool:
-        """returns True if usage is from OpenAI Response API"""
+        """Whether the usage counts its sides as the Responses API does, input_tokens and output_tokens"""
         if isinstance(usage, ResponseAPIUsage):
             return True
-        if "input_tokens" in usage and "output_tokens" in usage:
-            return True
-        return False
+        return "input_tokens" in usage or "output_tokens" in usage
 
     _is_response_api_usage = is_response_api_usage
 
@@ -1193,7 +1223,7 @@ class ResponseAPILoggingUtils:
         server_side_tool_usage_details) are carried onto the returned Usage so
         provider cost calculators can read them after normalization.
         """
-        if usage_input is None:
+        if usage_input is None or reports_no_usage_count(usage_input):
             return Usage(
                 prompt_tokens=0,
                 completion_tokens=0,
@@ -1201,26 +1231,21 @@ class ResponseAPILoggingUtils:
             )
         if isinstance(usage_input, Usage):
             return usage_input
-        if isinstance(usage_input, dict) and not ResponseAPILoggingUtils.is_response_api_usage(usage_input):
+        if isinstance(usage_input, Mapping) and not ResponseAPILoggingUtils.is_response_api_usage(usage_input):
             return Usage(**usage_input)
-        response_api_usage: ResponseAPIUsage
-        if isinstance(usage_input, dict):
-            usage_input = dict(usage_input)  # shallow copy; avoid mutating caller
-            # Realtime *_token_details → *_tokens_details when unset.
-            if usage_input.get("input_tokens_details") is None and "input_token_details" in usage_input:
-                usage_input["input_tokens_details"] = usage_input["input_token_details"]
-            if usage_input.get("output_tokens_details") is None and "output_token_details" in usage_input:
-                usage_input["output_tokens_details"] = usage_input["output_token_details"]
-            if usage_input.get("total_tokens") is None:
-                input_tokens: Final = usage_input.get("input_tokens")
-                output_tokens: Final = usage_input.get("output_tokens")
-                if isinstance(input_tokens, int) and isinstance(output_tokens, int):
-                    usage_input["total_tokens"] = input_tokens + output_tokens
-            response_api_usage = ResponseAPIUsage(**usage_input)
-        else:
-            response_api_usage = usage_input
+        response_api_usage: Final = (
+            usage_input if isinstance(usage_input, ResponseAPIUsage) else _reported_response_api_usage(usage_input)
+        )
         prompt_tokens: Final[int] = response_api_usage.input_tokens or 0
         completion_tokens: Final[int] = response_api_usage.output_tokens or 0
+        # a usage that reported both sides is billed for their sum, as every other surface is; one that left a side
+        # out keeps the total it sent, the only count it gave for the side this reads as 0
+        left_a_side_out: Final = isinstance(usage_input, Mapping) and not all(
+            isinstance(usage_input.get(side), int) for side in ("input_tokens", "output_tokens")
+        )
+        total_tokens: Final[int] = (
+            response_api_usage.total_tokens if left_a_side_out else prompt_tokens + completion_tokens
+        )
         prompt_tokens_details: PromptTokensDetailsWrapper | None = None
         if response_api_usage.input_tokens_details:
             if isinstance(response_api_usage.input_tokens_details, dict):
@@ -1281,7 +1306,7 @@ class ResponseAPILoggingUtils:
         chat_usage: Final = Usage(
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
-            total_tokens=prompt_tokens + completion_tokens,
+            total_tokens=total_tokens,
             prompt_tokens_details=prompt_tokens_details,
             completion_tokens_details=completion_tokens_details,
             **extra_usage_fields,

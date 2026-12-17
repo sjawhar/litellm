@@ -25,6 +25,7 @@ from litellm._internal_context import current_service_target, service_target
 from litellm._logging import verbose_logger
 from litellm.constants import CACHED_STREAMING_CHUNK_DELAY
 from litellm.integrations.otel.runtime import phase_span
+from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.types.caching import *
 from litellm.types.utils import EmbeddingResponse, is_litellm_owned_kwarg
@@ -40,6 +41,36 @@ from .redis_cache import RedisCache, log_redis_failure
 from .redis_cluster_cache import RedisClusterCache
 from .redis_semantic_cache import RedisSemanticCache
 from .s3_cache import S3Cache
+
+CACHED_USAGE_SOURCE_KEY: Final = "_litellm_usage_source"
+"""Key under which a cached body keeps where its usage came from, when LiteLLM filled that usage in. The cache's
+read side takes it out before the body becomes a response, so a cache hit logs the stored answer's source."""
+
+
+def with_cached_usage_source(serialized: str, usage_source: object) -> str:
+    """The serialized answer, carrying where its usage came from when LiteLLM estimated it or none was reported."""
+    if usage_source not in ("estimated", "none"):
+        return serialized
+    body: Final[Mapping[str, object]] = json.loads(serialized)
+    return json.dumps({**body, CACHED_USAGE_SOURCE_KEY: usage_source})
+
+
+def serialize_for_cache(result: BaseModel) -> str:
+    """The answer as the cache stores it: its JSON, carrying the usage source its hidden params hold."""
+    hidden_params: Final = get_hidden_params(result)
+    return with_cached_usage_source(
+        result.model_dump_json(), hidden_params.get("usage_source") if hidden_params is not None else None
+    )
+
+
+def pop_cached_usage_source(cached: object) -> object:
+    """Take the usage source out of a cached body that carries one, and return it; None when it carries none."""
+    if not isinstance(cached, dict) or CACHED_USAGE_SOURCE_KEY not in cached:
+        return None
+    body: Final = cast("dict[str, object]", cached)  # cast-ok: a cached answer is a JSON object keyed by field name
+    # only a body the cache stored as text carries the key, so this dict is the read's own parse, not the cache's
+    return body.pop(CACHED_USAGE_SOURCE_KEY)
+
 
 RESPONSE_CACHE_TARGET: Final = "llm_response"
 
@@ -706,7 +737,7 @@ class Cache:
                 cache_key = self.get_cache_key(**kwargs)
             if cache_key is not None:
                 if isinstance(result, BaseModel):
-                    result = result.model_dump_json()
+                    result = serialize_for_cache(result)
 
                 ## DEFAULT TTL ##
                 if self.ttl is not None:

@@ -1,3 +1,5 @@
+import json
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Final
 from unittest.mock import MagicMock
@@ -11,6 +13,7 @@ from litellm.proxy.pass_through_endpoints.llm_provider_handlers.typesafe_passthr
     TypeSafePassthroughLoggingHandler,
 )
 from litellm.proxy.pass_through_endpoints.success_handler import PassThroughEndpointLogging
+from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 
 
 @pytest.fixture(autouse=True)
@@ -296,3 +299,54 @@ def test_success_handler_skips_typesafe_pricing_for_non_decisions_openrouter_rou
     assert normalized["standard_logging_response_object"] is None
     assert "combined_usage_object" not in normalized["kwargs"]
     assert normalized["kwargs"].get("model") != "openrouter/typesafe/jev-1.13-20260917"
+
+
+def _spend_row(response_body: Mapping[str, object]) -> tuple[int, int, object]:
+    """The prompt tokens, completion tokens and usage source of the spend row a typesafe 200 writes"""
+    now: Final = datetime.now()
+    logging_obj: Final = Logging(
+        model="typesafe/jev-1.13.0",
+        messages=[],
+        stream=False,
+        call_type="pass_through_endpoint",
+        start_time=now,
+        litellm_call_id="typesafe-usage-source",
+        function_id="1",
+    )
+    logging_obj.update_environment_variables(
+        model="typesafe/jev-1.13.0", user=None, optional_params={}, litellm_params={"metadata": {}}
+    )
+    logged: Final = TypeSafePassthroughLoggingHandler.typesafe_passthrough_handler(
+        httpx_response=_response(),
+        response_body=response_body,
+        logging_obj=logging_obj,
+        url_route="https://api.typesafe.ai/v1/systemone",
+        result=json.dumps(response_body),
+        start_time=now,
+        end_time=now,
+        cache_hit=False,
+        request_body={"model": "jev-latest"},
+        custom_llm_provider="typesafe",
+    )
+    row: Final = get_logging_payload(
+        kwargs={**logging_obj.model_call_details, **logged["kwargs"], "completion_start_time": now},
+        response_obj=logged["result"],
+        start_time=now,
+        end_time=now,
+    )
+    return row["prompt_tokens"], row["completion_tokens"], json.loads(row["metadata"])["usage_source"]
+
+
+@pytest.mark.parametrize("missing_usage", [{}, {"usage": None}], ids=["usage-absent", "usage-null"])
+def test_a_body_without_usage_writes_a_row_that_says_none(missing_usage: Mapping[str, object]) -> None:
+    """
+    A typesafe 200 whose body carried no usage writes the same 0/0 row as a body of explicit zeros, and only the
+    explicit zeros are the provider's
+    """
+    body: Final = {"model": "jev-1.13.0", "output": "hi"}
+
+    without_usage: Final = _spend_row({**body, **missing_usage})
+    explicit_zeros: Final = _spend_row({**body, "usage": {"input_tokens": 0, "output_tokens": 0}})
+
+    assert explicit_zeros == (0, 0, "provider")
+    assert without_usage == (*explicit_zeros[:2], "none")

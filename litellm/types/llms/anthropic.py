@@ -612,7 +612,7 @@ class MessageChunk(TypedDict, total=False):
     content: list
     stop_reason: str | None
     stop_sequence: str | None
-    usage: UsageDelta
+    usage: ReadOnly[UsageDelta | None]
     safeguard_results: ReadOnly[list[dict[str, object]]]
 
 
@@ -710,8 +710,8 @@ class AnthropicResponse(LiteLLMBaseModel):
     stop_sequence: str | None
     """Which custom stop sequence was generated, if any."""
 
-    usage: AnthropicResponseUsageBlock
-    """Billing and rate-limit usage."""
+    usage: AnthropicResponseUsageBlock | None = None
+    """Billing and rate-limit usage. Anthropic-compatible providers can leave it out or send null."""
 
 
 from .openai import ChatCompletionUsageBlock

@@ -3394,6 +3394,175 @@ def test_stream_chunk_builder_text_completion_combines_text_and_usage():
     assert response.usage.total_tokens == response.usage.prompt_tokens + response.usage.completion_tokens
 
 
+def _text_completion_chunks(last_usage: Mapping[str, int] | None) -> list[litellm.TextCompletionResponse]:
+    return [
+        litellm.TextCompletionResponse(
+            id="cmpl-usage",
+            object="text_completion",
+            created=1,
+            model="gpt-3.5-turbo-instruct",
+            choices=[{"text": text, "index": 0, "logprobs": None, "finish_reason": finish_reason}],
+            **({"usage": dict(last_usage)} if finish_reason is not None and last_usage is not None else {}),
+        )
+        for text, finish_reason in (("Hello", None), (" world", "stop"))
+    ]
+
+
+@pytest.mark.parametrize(
+    "reported_usage",
+    [
+        {"prompt_tokens": 1234, "completion_tokens": 56, "total_tokens": 1290},
+        {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        {"prompt_tokens": 1234},
+        {"completion_tokens": 56},
+    ],
+    ids=["reported-usage", "reported-zeros", "input-only", "output-only"],
+)
+def test_stream_chunk_builder_text_completion_keeps_the_usage_its_chunks_reported(
+    reported_usage: Mapping[str, int],
+) -> None:
+    """
+    A text completion stream keeps each count its chunks reported and counts, as it counts a stream whose chunks
+    carried no usage, only a side they left out, saying provider only when they reported both
+    """
+    from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+
+    prompt: Final = [{"role": "user", "content": "say hello"}]
+    silent: Final = litellm.stream_chunk_builder(chunks=_text_completion_chunks(None), messages=prompt)
+    reported: Final = litellm.stream_chunk_builder(chunks=_text_completion_chunks(reported_usage), messages=prompt)
+
+    assert isinstance(silent, litellm.TextCompletionResponse)
+    assert isinstance(reported, litellm.TextCompletionResponse)
+    assert StandardLoggingPayloadSetup.get_usage_source(silent) == "estimated"
+    assert min(silent.usage.prompt_tokens, silent.usage.completion_tokens) > 0
+    assert (
+        reported.usage.prompt_tokens,
+        reported.usage.completion_tokens,
+        StandardLoggingPayloadSetup.get_usage_source(reported),
+    ) == (
+        reported_usage.get("prompt_tokens", silent.usage.prompt_tokens),
+        reported_usage.get("completion_tokens", silent.usage.completion_tokens),
+        "provider" if {"prompt_tokens", "completion_tokens"} <= reported_usage.keys() else "estimated",
+    )
+
+
+_WEATHER_ARGUMENTS: Final = '{"city": "Paris", "unit": "celsius", "days": 5}'
+
+
+def _tool_call_chunk(delta: Mapping[str, object], finish_reason: str | None = None) -> dict[str, object]:
+    return {
+        "id": "chatcmpl-shapes",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "gpt-4o-mini",
+        "choices": [{"index": 0, "delta": dict(delta), "finish_reason": finish_reason}],
+    }
+
+
+def _tool_call_stream(shape: str) -> list[object]:
+    from litellm.types.utils import ChatCompletionDeltaToolCall, Function
+
+    as_objects: Final = shape == "dict-delta-object-calls"
+    opening: Final = (
+        ChatCompletionDeltaToolCall(
+            index=0, id="call_a", type="function", function=Function(name="get_weather", arguments="")
+        )
+        if as_objects
+        else {"index": 0, "id": "call_a", "type": "function", "function": {"name": "get_weather", "arguments": ""}}
+    )
+    arguments: Final = (
+        ChatCompletionDeltaToolCall(index=0, function=Function(arguments=_WEATHER_ARGUMENTS))
+        if as_objects
+        else {"index": 0, "function": {"arguments": _WEATHER_ARGUMENTS}}
+    )
+    chunks: Final = (
+        _tool_call_chunk({"role": "assistant", "content": None, "tool_calls": [opening]}),
+        _tool_call_chunk({"tool_calls": [arguments]}),
+        _tool_call_chunk({}, "tool_calls"),
+    )
+    if shape == "model-response-stream":
+        return [ModelResponseStream(**chunk) for chunk in chunks]
+    return list(chunks)
+
+
+@pytest.mark.parametrize("shape", ["dict-delta-object-calls", "dict-delta-dict-calls", "model-response-stream"])
+def test_stream_chunk_builder_counts_an_unreported_tool_call_as_the_assembled_reply_serializes_it(shape: str) -> None:
+    """
+    A tool call no chunk reported usage for is counted as the assembled reply serializes it, whether the call streamed
+    as a dict, as a pydantic object inside a dict delta, or inside a ModelResponseStream
+    """
+    from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+
+    response: Final = litellm.stream_chunk_builder(
+        chunks=_tool_call_stream(shape), messages=[{"role": "user", "content": "weather?"}]
+    )
+
+    assert isinstance(response, litellm.ModelResponse)
+    tool_calls: Final = response.choices[0].message.tool_calls or ()
+    assert len(tool_calls) == 1
+    assert (tool_calls[0].function.name, tool_calls[0].function.arguments) == ("get_weather", _WEATHER_ARGUMENTS)
+    assert StandardLoggingPayloadSetup.get_usage_source(response) == "estimated"
+    assert response.usage.completion_tokens == litellm.token_counter(
+        model="gpt-4o-mini", text=tool_calls[0].model_dump_json(), count_response_tokens=True
+    )
+
+
+def test_stream_usage_looks_at_each_call_fragment_a_bounded_number_of_times() -> None:
+    """
+    Counting the calls of a stream that reported no usage groups the argument fragments by call in one pass, so the
+    fragments' call indexes are compared a small constant number of times per fragment, not once per call
+    """
+    from itertools import count, product
+
+    from litellm.litellm_core_utils.streaming_chunk_builder_utils import ChunkProcessor
+    from litellm.main import stream_usage_with_source
+
+    looks: Final = count()
+
+    class CountedIndex(int):
+        """A tool call's index that counts each comparison the call counter makes with it"""
+
+        def __eq__(self, other: object) -> bool:
+            next(looks)
+            return int.__eq__(self, other)
+
+        def __lt__(self, other: int) -> bool:
+            next(looks)
+            return int.__lt__(self, other)
+
+        __hash__ = int.__hash__
+
+    calls: Final = 1024
+    fragments_per_call: Final = 16
+    openings: Final = (
+        _tool_call_chunk(
+            {
+                "tool_calls": [
+                    {
+                        "index": CountedIndex(call),
+                        "id": f"call_{call}",
+                        "function": {"name": f"tool_{call}", "arguments": ""},
+                    }
+                ]
+            }
+        )
+        for call in range(calls)
+    )
+    arguments: Final = (
+        _tool_call_chunk(
+            {"tool_calls": [{"index": CountedIndex(call), "function": {"arguments": f'{{"k{part}": {part}}}'}}]}
+        )
+        for call, part in product(range(calls), range(fragments_per_call))
+    )
+    chunks: Final = [*openings, *arguments]
+
+    usage, usage_source = stream_usage_with_source(ChunkProcessor(chunks=chunks), count_prompt_tokens=lambda: 1)
+
+    assert usage_source == "estimated"
+    assert usage.completion_tokens > calls * fragments_per_call
+    assert next(looks) <= 8 * len(chunks)
+
+
 def test_completion_forwards_store_and_prompt_cache_key_to_openai():
     """
     Regression test for https://github.com/BerriAI/litellm/issues/33184
@@ -3921,6 +4090,47 @@ def test_a_stream_that_reported_no_usage_is_still_billed(local_cost_map):
 
     assert cost > 0
     assert cost == pytest.approx(_priced_at(rebuilt.usage.prompt_tokens, rebuilt.usage.completion_tokens))
+
+
+@pytest.mark.parametrize("chunk_form", ["dict", "object"])
+def test_a_stream_that_reported_no_usage_counts_its_compaction_summary_as_reply(chunk_form: str):
+    """A stream without usage is billed for the compaction summary it streamed, in stream order with its text"""
+    text: Final = "Before the summary. "
+    summary: Final = "The earlier turns are summarized here with enough detail to count."
+    deltas: Final = (
+        {"role": "assistant", "content": text},
+        {"provider_specific_fields": {"compaction_start": {"content": summary[:20]}}},
+        {"provider_specific_fields": {"compaction_delta": {"content": summary[20:]}}},
+        {},
+    )
+    finish_reasons: Final = (None, None, None, "stop")
+
+    def chunk(delta: dict[str, object], finish_reason: str | None) -> object:
+        if chunk_form == "object":
+            return ModelResponseStream(
+                id="chatcmpl-compaction",
+                created=1700000000,
+                model=STREAM_COST_MODEL,
+                choices=[StreamingChoices(index=0, delta=Delta(**delta), finish_reason=finish_reason)],
+            )
+        return {
+            "id": "chatcmpl-compaction",
+            "object": "chat.completion.chunk",
+            "created": 1700000000,
+            "model": STREAM_COST_MODEL,
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+        }
+
+    rebuilt: Final = litellm.stream_chunk_builder(
+        chunks=[chunk(delta, finish_reason) for delta, finish_reason in zip(deltas, finish_reasons, strict=True)],
+        messages=[{"role": "user", "content": "hi"}],
+    )
+
+    assert rebuilt.choices[0].message.content == text
+    assert rebuilt.usage.completion_tokens == litellm.token_counter(
+        model=STREAM_COST_MODEL, text=text + summary, count_response_tokens=True
+    )
+    assert rebuilt._hidden_params["usage_source"] == "estimated"
 
 
 @pytest.mark.asyncio

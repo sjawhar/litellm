@@ -6,7 +6,9 @@ with guardrail transformations, specifically testing edge cases with empty choic
 """
 
 import json
-from typing import Any, Literal, Optional
+from collections.abc import Mapping
+from types import MappingProxyType
+from typing import Any, Final, Literal, NoReturn, Optional, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -2646,3 +2648,443 @@ class TestAnthropicMessagesHandlerPostCallHookResponse:
         native = {"type": "message", "role": "assistant", "content": [{"type": "text", "text": "hi"}]}
 
         assert AnthropicMessagesHandler().post_call_hook_response(native) is native
+
+
+class _BlockingGuardrail(CustomGuardrail):
+    """Blocks every response it is shown, as a guardrail that rejects the model's answer does"""
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        from litellm.exceptions import ModifyResponseException
+
+        raise ModifyResponseException(message="blocked", model="claude-haiku-4-5", request_data=request_data)
+
+
+class _ToolCallBlockingGuardrail(CustomGuardrail):
+    """Blocks a response only when it is shown a tool call, as a guardrail on tool use does"""
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        from litellm.exceptions import ModifyResponseException
+
+        if inputs.get("tool_calls"):
+            raise ModifyResponseException(
+                message="tool call blocked", model="claude-haiku-4-5", request_data=request_data
+            )
+        return inputs
+
+
+def _raise_tool_call_assembly_error(*args: object, **kwargs: object) -> NoReturn:
+    raise RuntimeError("tool-call assembly failed")
+
+
+class TestAnthropicMessagesHandlerBlockedStreamUsage:
+    """What a blocked /v1/messages stream is billed, whether the guardrail blocked it before or after it ended"""
+
+    _MODEL: Final = "claude-haiku-4-5"
+    _REQUEST: Final = MappingProxyType(
+        {"model": _MODEL, "messages": [{"role": "user", "content": "find the weather in paris"}]}
+    )
+
+    @classmethod
+    def _events(cls, token_usage: str, tool_count_event: str, content: str) -> tuple[str, ...]:
+        tool_count: Final = {"server_tool_use": {"web_search_requests": 2}}
+        start_usage: Final = {
+            **({"input_tokens": 1234, "output_tokens": 1} if token_usage == "reported" else {}),
+            **(tool_count if tool_count_event == "message_start" else {}),
+        }
+        delta_usage: Final = {
+            **({"output_tokens": 56} if token_usage == "reported" else {}),
+            **(tool_count if tool_count_event == "message_delta" else {}),
+        }
+        return cls._stream(start_usage or None, delta_usage or None, content)
+
+    @classmethod
+    def _stream(
+        cls, start_usage: Mapping[str, object] | None, delta_usage: Mapping[str, object] | None, content: str
+    ) -> tuple[str, ...]:
+        """A /v1/messages stream of the content whose events carry these usages, an event without one where None"""
+        message: Final = {
+            "id": "msg_blocked",
+            "type": "message",
+            "role": "assistant",
+            "model": cls._MODEL,
+            "content": [],
+        }
+        tool_use_block: Final = (
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "tool_use", "id": "toolu_blocked", "name": "get_weather", "input": {}},
+            },
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": '{"city": "Paris"}'},
+            },
+        )
+        text_block: Final = (
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "epsilon"}},
+        )
+        block: Final = tool_use_block if content == "tool_use" else text_block
+        return tuple(
+            f"event: {event['type']}\ndata: {json.dumps(event)}\n\n"
+            for event in (
+                {
+                    "type": "message_start",
+                    "message": {**message, **({"usage": dict(start_usage)} if start_usage is not None else {})},
+                },
+                *block,
+                {"type": "content_block_stop", "index": 0},
+                {
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                    **({"usage": dict(delta_usage)} if delta_usage is not None else {}),
+                },
+                {"type": "message_stop"},
+            )
+        )
+
+    @staticmethod
+    def _billed(response: object) -> tuple[int, int, str, object]:
+        from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+        from litellm.types.utils import ModelResponse
+
+        assert isinstance(response, ModelResponse)
+        server_tool_use: Final = getattr(response.usage, "server_tool_use", None)
+        return (
+            response.usage.prompt_tokens,
+            response.usage.completion_tokens,
+            StandardLoggingPayloadSetup.get_usage_source(response),
+            server_tool_use.web_search_requests if server_tool_use is not None else None,
+        )
+
+    @classmethod
+    async def _ended_block_response(
+        cls, events: tuple[str, ...], guardrail: CustomGuardrail | None = None
+    ) -> object:
+        """The original_response the guardrail attaches when it blocks the stream after it ended"""
+        from datetime import datetime
+
+        from litellm.exceptions import ModifyResponseException
+
+        logging_obj: Final = LiteLLMLoggingObj(
+            model=cls._MODEL,
+            messages=list(cls._REQUEST["messages"]),
+            stream=True,
+            call_type="pass_through_endpoint",
+            start_time=datetime.now(),
+            litellm_call_id="blocked-stream-usage",
+            function_id="1",
+        )
+        logging_obj.model_call_details["litellm_params"] = {}
+        served: Final = [event.encode() for event in events]
+        handler: Final = AnthropicMessagesHandler()
+        assert handler._check_streaming_has_ended(served)
+        with pytest.raises(ModifyResponseException) as blocked:
+            await handler.process_output_streaming_response(
+                responses_so_far=served,
+                guardrail_to_apply=guardrail or _BlockingGuardrail(guardrail_name="block"),
+                litellm_logging_obj=logging_obj,
+                request_data=dict(cls._REQUEST),
+            )
+        return blocked.value.original_response
+
+    @pytest.mark.parametrize("fault", [False, True], ids=["assembled", "assembly-raises"])
+    @pytest.mark.asyncio
+    async def test_an_ended_tool_call_stream_never_skips_a_guardrail_on_tool_calls(
+        self, fault: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """
+        A guardrail that blocks tool calls blocks an ended tool_use stream, also when the stream's assembly raises, so
+        its tool call is never returned unchecked, and the block carries the stream's bill
+        """
+        from litellm.litellm_core_utils.streaming_chunk_builder_utils import ChunkProcessor
+
+        if fault:
+            monkeypatch.setattr(ChunkProcessor, "get_combined_tool_content", _raise_tool_call_assembly_error)
+
+        blocked: Final = await self._ended_block_response(
+            self._events("reported", "neither", "tool_use"), _ToolCallBlockingGuardrail(guardrail_name="tools")
+        )
+
+        assert self._billed(blocked)[:3] == (1234, 56, "provider")
+
+    @pytest.mark.parametrize(
+        "delta_usage",
+        [None, {}, {"input_tokens": 1234}, {"cache_read_input_tokens": 5}, {"output_tokens": None}],
+        ids=["usage-absent", "usage-empty", "input-only", "cache-only", "output-null"],
+    )
+    @pytest.mark.asyncio
+    async def test_a_blocked_stream_whose_terminal_event_reports_no_output_counts_its_reply(
+        self, delta_usage: Mapping[str, object] | None
+    ) -> None:
+        """
+        A blocked stream whose message_delta reports no output is billed LiteLLM's count of its reply, not
+        message_start's output cursor, blocked before or after it ended
+        """
+        cursor: Final = 999
+        events: Final = self._stream({"input_tokens": 1234, "output_tokens": cursor}, delta_usage, "text")
+
+        ended: Final = self._billed(await self._ended_block_response(events))
+        recovered: Final = self._billed(
+            AnthropicMessagesHandler._build_streaming_usage_response(events, dict(self._REQUEST))
+        )
+
+        assert recovered == ended
+        assert ended[2] == "estimated"
+        assert ended[1] != cursor
+
+    @pytest.mark.parametrize("tool_count_event", ["message_start", "message_delta", "neither"])
+    @pytest.mark.parametrize("token_usage", ["reported", "absent"])
+    @pytest.mark.asyncio
+    async def test_blocked_stream_bills_what_the_ended_block_bills(
+        self, tool_count_event: str, token_usage: str
+    ) -> None:
+        """
+        A stream the guardrail blocks before it ended is billed what the same stream blocked after it ended is billed,
+        with the provider's counts, or with a prompt counted from the request when the stream reported none
+        """
+        events: Final = self._events(token_usage, tool_count_event, "text")
+
+        ended: Final = self._billed(await self._ended_block_response(events))
+        recovered: Final = self._billed(
+            AnthropicMessagesHandler._build_streaming_usage_response(events, dict(self._REQUEST))
+        )
+
+        assert recovered == ended
+        if token_usage == "reported":
+            assert ended[:3] == (1234, 56, "provider")
+        else:
+            assert ended[0] > 0
+            assert ended[2] == "estimated"
+
+    @pytest.mark.parametrize("token_usage", ["reported", "absent"])
+    def test_blocked_stream_keeps_its_bill_when_tool_call_assembly_fails(
+        self, token_usage: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """
+        A blocked tool_use stream whose tool-call assembly raises is billed as it is without the fault: the provider's
+        counts when it sent them, and its tool call counted when it did not
+        """
+        from litellm.litellm_core_utils.streaming_chunk_builder_utils import ChunkProcessor
+
+        events: Final = self._events(token_usage, "neither", "tool_use")
+        expected: Final = self._billed(
+            AnthropicMessagesHandler._build_streaming_usage_response(events, dict(self._REQUEST))
+        )
+        monkeypatch.setattr(ChunkProcessor, "get_combined_tool_content", _raise_tool_call_assembly_error)
+
+        faulted: Final = self._billed(
+            AnthropicMessagesHandler._build_streaming_usage_response(events, dict(self._REQUEST))
+        )
+
+        assert faulted == expected
+        assert faulted[1] > 0
+        if token_usage == "reported":
+            assert faulted[:3] == (1234, 56, "provider")
+
+    @pytest.mark.parametrize("token_usage", ["reported", "absent"])
+    @pytest.mark.asyncio
+    async def test_ended_stream_is_still_blocked_when_tool_call_assembly_fails(
+        self, token_usage: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """
+        The guardrail still blocks an ended tool_use stream whose tool-call assembly raises, and the block carries the
+        bill the stream has without the fault: the provider's counts, or its counted prompt and tool call
+        """
+        from litellm.litellm_core_utils.streaming_chunk_builder_utils import ChunkProcessor
+
+        events: Final = self._events(token_usage, "neither", "tool_use")
+        expected: Final = self._billed(await self._ended_block_response(events))
+        monkeypatch.setattr(ChunkProcessor, "get_combined_tool_content", _raise_tool_call_assembly_error)
+
+        faulted: Final = self._billed(await self._ended_block_response(events))
+
+        assert faulted == expected
+        assert faulted[0] > 0 and faulted[1] > 0
+        if token_usage == "reported":
+            assert faulted[:3] == (1234, 56, "provider")
+        else:
+            assert faulted[2] == "estimated"
+
+    @pytest.mark.parametrize("cause", ["recovery-raises", "no-usage-event"])
+    def test_a_blocked_stream_the_usage_recovery_cannot_bill_counts_what_no_event_reported(
+        self, cause: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """
+        A block whose usage recovery raises, or whose stream was cut before any usage event, still carries a bill: the
+        counts its events reported, the rest counted from the request and the relayed reply, never an error, never no
+        row
+        """
+        from litellm.proxy.pass_through_endpoints.llm_provider_handlers.anthropic_passthrough_logging_handler import (
+            AnthropicPassthroughLoggingHandler,
+        )
+
+        if cause == "recovery-raises":
+            monkeypatch.setattr(
+                AnthropicPassthroughLoggingHandler,
+                "build_usage_only_response_from_chunks",
+                _raise_tool_call_assembly_error,
+            )
+        cut_stream: Final = self._stream({"server_tool_use": {"web_search_requests": 2}}, None, "text")[1:3]
+        events: Final = self._events("absent", "neither", "text") if cause == "recovery-raises" else cut_stream
+
+        billed: Final = self._billed(
+            AnthropicMessagesHandler._build_streaming_usage_response(events, dict(self._REQUEST))
+        )
+
+        assert billed[0] == AnthropicPassthroughLoggingHandler.count_request_prompt_tokens(
+            self._MODEL, self._REQUEST
+        )
+        assert billed[1] > 0
+        assert billed[2] == "estimated"
+
+    @pytest.mark.parametrize("tool_count_event", ["message_start", "message_delta"])
+    @pytest.mark.parametrize(
+        "cache",
+        [{}, {"cache_read_input_tokens": 77}, {"cache_creation_input_tokens": 88}],
+        ids=["no-cache", "cache-read", "cache-write"],
+    )
+    def test_a_blocked_stream_whose_recovery_raises_keeps_the_counts_its_events_reported(
+        self, cache: Mapping[str, object], tool_count_event: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """
+        A usage recovery that raises leaves the counts the stream's own events reported, so the block bills the input
+        and the cache and server tool counts they carry, and counts only the output no event reported
+        """
+        from litellm.proxy.pass_through_endpoints.llm_provider_handlers.anthropic_passthrough_logging_handler import (
+            AnthropicPassthroughLoggingHandler,
+        )
+
+        reported_input: Final = 1234
+        tool_count: Final = {"server_tool_use": {"web_search_requests": 2}}
+        on_delta: Final = tool_count_event == "message_delta"
+        events: Final = self._stream(
+            {"input_tokens": reported_input, "output_tokens": 1, **cache, **({} if on_delta else tool_count)},
+            tool_count if on_delta else None,
+            "text",
+        )
+        monkeypatch.setattr(
+            AnthropicPassthroughLoggingHandler,
+            "build_usage_only_response_from_chunks",
+            _raise_tool_call_assembly_error,
+        )
+
+        billed: Final = self._billed(
+            AnthropicMessagesHandler._build_streaming_usage_response(events, dict(self._REQUEST))
+        )
+
+        assert billed[0] == reported_input + sum(cast("int", count) for count in cache.values())
+        assert billed[1] > 0
+        assert billed[2] == "estimated"
+        assert billed[3] == 2
+
+    _SPLIT: Final = MappingProxyType({"ephemeral_5m_input_tokens": 100, "ephemeral_1h_input_tokens": 50})
+
+    @pytest.mark.parametrize(
+        ("start_extra", "delta_extra"),
+        [
+            ({}, {}),
+            ({"cache_read_input_tokens": 77}, {}),
+            ({"cache_creation": dict(_SPLIT)}, {"cache_creation": None}),
+            ({"cache_creation": dict(_SPLIT)}, {"cache_creation": {}}),
+            (
+                {"cache_creation": dict(_SPLIT)},
+                {"cache_creation": {"ephemeral_5m_input_tokens": None, "ephemeral_1h_input_tokens": None}},
+            ),
+            (
+                {"cache_creation_input_tokens": 150, "cache_creation": dict(_SPLIT)},
+                {"cache_creation_input_tokens": 150},
+            ),
+            (
+                {"cache_creation_input_tokens": 150, "cache_creation": dict(_SPLIT)},
+                {"cache_creation_input_tokens": 400},
+            ),
+            ({}, {"cache_creation": dict(_SPLIT)}),
+            ({}, {"input_tokens": None}),
+            ({}, {"input_tokens": 0}),
+            ({"server_tool_use": {"web_search_requests": 2}}, {"server_tool_use": {"tool_search_requests": 3}}),
+        ],
+        ids=[
+            "plain",
+            "cache-read",
+            "split-only-then-null-split",
+            "split-only-then-empty-split",
+            "split-only-then-all-null-split",
+            "split-then-equal-flat-total",
+            "split-then-other-flat-total",
+            "split-only-on-delta",
+            "later-null-input",
+            "terminal-zero-input",
+            "tool-counts-on-different-events",
+        ],
+    )
+    def test_a_recovery_error_leaves_the_bill_of_a_stream_whose_events_reported_its_usage(
+        self,
+        start_extra: Mapping[str, object],
+        delta_extra: Mapping[str, object],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """
+        A stream whose events reported both sides leaves the counted fallback nothing to count, so a block whose usage
+        recovery raises bills and labels what the recovery bills: every count, the cache writes of the last event that
+        reported any, and `provider`
+        """
+        from litellm.proxy.pass_through_endpoints.llm_provider_handlers.anthropic_passthrough_logging_handler import (
+            AnthropicPassthroughLoggingHandler,
+        )
+
+        events: Final = self._stream(
+            {"input_tokens": 1234, "output_tokens": 1, **start_extra}, {"output_tokens": 56, **delta_extra}, "text"
+        )
+        recovered: Final = self._reported_bill(
+            AnthropicMessagesHandler._build_streaming_usage_response(events, dict(self._REQUEST))
+        )
+        monkeypatch.setattr(
+            AnthropicPassthroughLoggingHandler,
+            "build_usage_only_response_from_chunks",
+            _raise_tool_call_assembly_error,
+        )
+
+        faulted: Final = self._reported_bill(
+            AnthropicMessagesHandler._build_streaming_usage_response(events, dict(self._REQUEST))
+        )
+
+        assert faulted == recovered
+        assert recovered[-1] == "provider"
+
+    @staticmethod
+    def _reported_bill(response: object) -> tuple[object, ...]:
+        """A blocked stream's counts, its cache split and server tool counters included, and its source"""
+        from pydantic import BaseModel
+
+        from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+        from litellm.types.utils import ModelResponse
+
+        assert isinstance(response, ModelResponse)
+        usage: Final = response.usage
+        details: Final = usage.prompt_tokens_details
+        split: Final[object] = getattr(details, "cache_creation_token_details", None)
+        server_tool_use: Final[object] = getattr(usage, "server_tool_use", None)
+        return (
+            usage.prompt_tokens,
+            usage.completion_tokens,
+            details.cached_tokens if details is not None else None,
+            details.cache_creation_tokens if details is not None else None,
+            split.model_dump() if isinstance(split, BaseModel) else split,
+            getattr(server_tool_use, "web_search_requests", None),
+            getattr(server_tool_use, "tool_search_requests", None),
+            StandardLoggingPayloadSetup.get_usage_source(response),
+        )

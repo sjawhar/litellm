@@ -35,7 +35,7 @@ from litellm.llms.vertex_ai.vertex_ai_partner_models.anthropic.transformation im
 )
 from litellm.types.llms.anthropic import ANTHROPIC_BETA_HEADER_VALUES, ANTHROPIC_TOOL_SEARCH_TOOL_TYPES
 from litellm.types.llms.openai import ChatCompletionToolCallFunctionChunk
-from litellm.types.utils import ChatCompletionToolCallChunk, ServerToolUse, Usage
+from litellm.types.utils import ChatCompletionToolCallChunk, ModelResponse, ServerToolUse, Usage
 
 
 def test_response_format_transformation_unit_test():
@@ -5172,6 +5172,26 @@ def test_transform_parsed_response_no_reverse_map_is_noop():
     assert out.choices[0].message.tool_calls[0].function.name == "plain_tool"
 
 
+@pytest.mark.parametrize("usage_fields", [{}, {"usage": None}], ids=["usage_missing", "usage_null"])
+def test_transform_parsed_response_without_reported_usage_returns_the_message_with_no_usage(
+    usage_fields: dict[str, object],
+) -> None:
+    out: Final = AnthropicConfig().transform_parsed_response(
+        completion_response={
+            "id": "msg_x",
+            "model": "claude-sonnet-4-6",
+            "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": "hello"}],
+            **usage_fields,
+        },
+        raw_response=httpx.Response(status_code=200),
+        model_response=ModelResponse(),
+    )
+
+    assert out.choices[0].message.content == "hello"
+    assert "usage" not in out.model_dump(), "a response the provider sent without usage must not report token counts"
+
+
 def test_streaming_iterator_reverse_maps_tool_use_name():
     """Streaming `content_block_start` for tool_use should reverse-map the name."""
     from litellm.llms.anthropic.chat.handler import ModelResponseIterator
@@ -7968,6 +7988,110 @@ def test_calculate_usage_sums_cache_tokens_across_compaction_iterations():
     assert usage.completion_tokens == 250
     assert usage.prompt_tokens_details.cache_creation_tokens == 60
     assert usage.prompt_tokens_details.cached_tokens == 17020
+
+
+@pytest.mark.parametrize(
+    "flat_cache_creation",
+    [{}, {"cache_creation_input_tokens": None}],
+    ids=["flat-absent", "flat-null"],
+)
+def test_calculate_usage_bills_the_cache_writes_a_usage_reports_only_as_its_split(
+    flat_cache_creation: dict[str, int | None],
+) -> None:
+    """A usage that reports its cache writes only as the 5m/1h split bills the same writes as the flat total"""
+    split: Final = {"ephemeral_5m_input_tokens": 12, "ephemeral_1h_input_tokens": 8}
+
+    split_only: Final = AnthropicConfig().calculate_usage(
+        usage_object={"input_tokens": 80, "output_tokens": 1, "cache_creation": split, **flat_cache_creation},
+        reasoning_content=None,
+    )
+    with_total: Final = AnthropicConfig().calculate_usage(
+        usage_object={
+            "input_tokens": 80,
+            "output_tokens": 1,
+            "cache_creation": split,
+            "cache_creation_input_tokens": 20,
+        },
+        reasoning_content=None,
+    )
+
+    assert (split_only.prompt_tokens, split_only.prompt_tokens_details.cache_creation_tokens) == (
+        with_total.prompt_tokens,
+        with_total.prompt_tokens_details.cache_creation_tokens,
+    )
+    assert split_only.prompt_tokens > 80
+
+
+def test_a_reported_cache_write_total_is_what_the_row_bills() -> None:
+    """The cache write total a usage reports is the count billed, a 0 included, whatever its 5m/1h split holds"""
+    stale_split: Final = {"ephemeral_5m_input_tokens": 12, "ephemeral_1h_input_tokens": 8}
+
+    reported_zero: Final = AnthropicConfig().calculate_usage(
+        usage_object={
+            "input_tokens": 80,
+            "output_tokens": 1,
+            "cache_creation": stale_split,
+            "cache_creation_input_tokens": 0,
+        },
+        reasoning_content=None,
+    )
+    without_cache_writes: Final = AnthropicConfig().calculate_usage(
+        usage_object={"input_tokens": 80, "output_tokens": 1}, reasoning_content=None
+    )
+
+    assert (reported_zero.prompt_tokens, reported_zero.prompt_tokens_details.cache_creation_tokens) == (
+        without_cache_writes.prompt_tokens,
+        without_cache_writes.prompt_tokens_details.cache_creation_tokens,
+    )
+
+
+@pytest.mark.parametrize(
+    "split",
+    [
+        {},
+        {"ephemeral_5m_input_tokens": None, "ephemeral_1h_input_tokens": None},
+        {"ephemeral_5m_input_tokens": 11, "ephemeral_1h_input_tokens": 7},
+    ],
+    ids=["split-empty", "split-null", "split-disagrees-with-the-total"],
+)
+def test_cache_writes_are_priced_from_the_count_the_row_bills(split: dict[str, int | None]) -> None:
+    """
+    A 5m/1h split prices the cache write only when its parts sum to the count the row bills; a split that reports
+    nothing, or a stale one a later total replaced, costs what that count costs with no split at all
+    """
+    from litellm import completion_cost
+    from litellm.types.utils import Choices, Message, ModelResponse
+
+    billed_cache_creation: Final = 2557
+
+    def priced(cache_creation: dict[str, int | None] | None) -> Usage:
+        return AnthropicConfig().calculate_usage(
+            usage_object={
+                "input_tokens": 80,
+                "output_tokens": 5,
+                "cache_creation_input_tokens": billed_cache_creation,
+                **({"cache_creation": cache_creation} if cache_creation is not None else {}),
+            },
+            reasoning_content=None,
+        )
+
+    usage: Final = priced(dict(split))
+    flat_only: Final = priced(None)
+    without_cache_writes: Final = AnthropicConfig().calculate_usage(
+        usage_object={"input_tokens": 80, "output_tokens": 5}, reasoning_content=None
+    )
+
+    def cost(usage_to_price: Usage) -> float:
+        answer: Final = ModelResponse(
+            model="claude-haiku-4-5",
+            choices=[Choices(finish_reason="stop", index=0, message=Message(role="assistant", content=""))],
+            usage=usage_to_price,
+        )
+        return completion_cost(completion_response=answer, model="claude-haiku-4-5", custom_llm_provider="anthropic")
+
+    assert usage.prompt_tokens_details.cache_creation_tokens == billed_cache_creation
+    assert cost(usage) == cost(flat_only)
+    assert cost(usage) > cost(without_cache_writes)
 
 
 def _two_function_tools() -> list[dict]:

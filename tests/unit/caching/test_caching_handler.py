@@ -37,6 +37,7 @@ from litellm.types.utils import (
     TextCompletionResponse,
     TranscriptionResponse,
     Embedding,
+    Usage,
 )
 from litellm.types.llms.openai import ResponsesAPIResponse
 from collections.abc import Awaitable, Callable
@@ -2800,3 +2801,130 @@ async def test_async_get_cache_answers_400_for_a_single_object_embedding_input()
             call_type=CallTypes.aembedding.value,
             kwargs={"model": model, "custom_llm_provider": "gemini", "input": clip_block, "caching": True},
         )
+
+
+_USAGE_SOURCE_PROMPT: Final = ({"role": "user", "content": "count these input tokens please"},)
+
+
+def _usage_source_logging_obj(call_type: str, model: str, *, stream: bool) -> LiteLLMLogging:
+    logging_obj: Final = LiteLLMLogging(
+        model=model,
+        messages=list(_USAGE_SOURCE_PROMPT),
+        stream=stream,
+        call_type=call_type,
+        start_time=datetime.now(),
+        litellm_call_id=str(uuid.uuid4()),
+        function_id="1234",
+    )
+    logging_obj.optional_params = {}
+    return logging_obj
+
+
+def _streamed_answer(usage: Usage | None) -> ModelResponse:
+    def chunk(choices: list[StreamingChoices], chunk_usage: Usage | None = None) -> ModelResponseStream:
+        return ModelResponseStream(
+            id="chatcmpl-usage-source", created=1767225600, model="gpt-4o-mini", choices=choices, usage=chunk_usage
+        )
+
+    chunks: Final = [
+        chunk([StreamingChoices(index=0, delta=Delta(role="assistant", content="epsilon"), finish_reason=None)]),
+        chunk([StreamingChoices(index=0, delta=Delta(), finish_reason="stop")]),
+        *(() if usage is None else (chunk([], usage),)),
+    ]
+    answer: Final = litellm.stream_chunk_builder(chunks=chunks, messages=list(_USAGE_SOURCE_PROMPT))
+    assert isinstance(answer, ModelResponse)
+    return answer
+
+
+def _messages_answer_without_usage() -> object:
+    logging_obj: Final = _usage_source_logging_obj("anthropic_messages", "claude-haiku-4-5", stream=True)
+    logging_obj.model_call_details["custom_llm_provider"] = "anthropic"
+    _, _, logged = logging_obj._success_handler_helper_fn(
+        result={
+            "id": "msg_usage_source",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-haiku-4-5",
+            "content": [{"type": "text", "text": "epsilon"}],
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": None,
+        },
+        start_time=logging_obj.start_time,
+        end_time=logging_obj.start_time,
+    )
+    return logged
+
+
+@pytest.mark.parametrize("write", ["sync", "async"])
+@pytest.mark.parametrize(
+    ("stored", "expected_usage_source"),
+    [
+        (lambda: _streamed_answer(Usage(prompt_tokens=1234, completion_tokens=56, total_tokens=1290)), "provider"),
+        (lambda: _streamed_answer(None), "estimated"),
+        (_messages_answer_without_usage, "none"),
+    ],
+    ids=["streamed-provider-usage", "streamed-without-usage", "messages-answer-without-usage"],
+)
+def test_cache_hit_logs_the_usage_source_of_the_stored_answer(
+    stored: Callable[[], object], expected_usage_source: str, write: str
+):
+    """
+    A cache hit logs the stored answer's usage, so its log says where that usage came from, whichever writer stored
+    it, and the answer the caller gets from the cache carries no trace of the mark
+    """
+    from litellm.caching.caching import serialize_for_cache
+
+    answer: Final = stored()
+    assert isinstance(answer, ModelResponse)
+    cache: Final = Cache(type="local")
+    # the async writer serializes before it hands the answer to the cache, as caching_handler.async_set_cache does
+    cache.add_cache(
+        result=serialize_for_cache(answer) if write == "async" else answer, cache_key="usage-source-cache-key"
+    )
+    hit_logging_obj: Final = _usage_source_logging_obj("acompletion", "gpt-4o-mini", stream=False)
+    hit_logging_obj.model_call_details["custom_llm_provider"] = "openai"
+
+    hit: Final = LLMCachingHandler(
+        original_function=litellm.acompletion, request_kwargs={}, start_time=datetime.now()
+    )._convert_cached_result_to_model_response(
+        cached_result=cache.get_cache(cache_key="usage-source-cache-key"),
+        call_type="acompletion",
+        kwargs={},
+        logging_obj=hit_logging_obj,
+        model="gpt-4o-mini",
+        args=(),
+    )
+    hit_logging_obj._success_handler_helper_fn(
+        result=hit, start_time=hit_logging_obj.start_time, end_time=hit_logging_obj.start_time
+    )
+
+    assert "_litellm_usage_source" not in json.loads(hit.model_dump_json())
+    assert (
+        hit_logging_obj.model_call_details["standard_logging_object"]["metadata"]["usage_source"]
+        == expected_usage_source
+    )
+
+
+@pytest.mark.asyncio
+async def test_async_cache_hit_does_not_log_internal_usage_marker(monkeypatch: pytest.MonkeyPatch):
+    from litellm.caching.caching import serialize_for_cache
+
+    cache: Final = Cache(type="local")
+    monkeypatch.setattr(litellm, "cache", cache)
+    cache.add_cache(result=serialize_for_cache(_streamed_answer(None)), cache_key="usage-source-async-hit")
+    logging_obj: Final = _usage_source_logging_obj("acompletion", "gpt-4o-mini", stream=False)
+    handler: Final = LLMCachingHandler(
+        original_function=litellm.acompletion, request_kwargs={}, start_time=datetime.now()
+    )
+    hit: Final = await handler.async_get_cache(
+        model="gpt-4o-mini",
+        original_function=litellm.acompletion,
+        logging_obj=logging_obj,
+        start_time=datetime.now(),
+        call_type="acompletion",
+        kwargs={"cache_key": "usage-source-async-hit"},
+    )
+    assert hit is not None and hit.cached_result is not None
+    assert logging_obj.cached_usage_source == "estimated"
+    assert "_litellm_usage_source" not in logging_obj.model_call_details["original_response"]

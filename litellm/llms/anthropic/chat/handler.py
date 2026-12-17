@@ -46,12 +46,12 @@ from litellm.types.responses.main import (
 )
 from litellm.types.utils import (
     Delta,
-    GenericStreamingChunk,
     LlmProviders,
     ModelResponse,
     ModelResponseStream,
     StreamingChoices,
     Usage,
+    UsageTokenCount,
     generate_id,
 )
 
@@ -67,6 +67,65 @@ if TYPE_CHECKING:
 
 def _loads_stream_chunk(payload: str) -> dict[str, object]:
     return json.loads(payload)
+
+
+_ANTHROPIC_USAGE_COUNT_FIELDS: Final[tuple[tuple[UsageTokenCount, str], ...]] = (
+    ("prompt_tokens", "input_tokens"),
+    ("completion_tokens", "output_tokens"),
+)
+_ANTHROPIC_CUMULATIVE_FIELDS: Final[tuple[tuple[UsageTokenCount, tuple[str, ...]], ...]] = (
+    ("prompt_tokens", ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "cache_creation")),
+    ("completion_tokens", ("output_tokens",)),
+)
+
+
+def _merged_server_tool_counts(earlier: object, reported: object) -> Mapping[str, object]:
+    """The server_tool_use an event's report leaves: each counter's last non-null count, or nothing it changes"""
+    if not isinstance(reported, Mapping):
+        return MappingProxyType({})
+    earlier_counts: Final = (
+        cast("Mapping[str, object]", earlier) if isinstance(earlier, Mapping) else {}  # cast-ok: an event's JSON object
+    )
+    reported_counts: Final = {
+        counter: count
+        for counter, count in cast("Mapping[str, object]", reported).items()  # cast-ok: an event's JSON object
+        if count is not None
+    }
+    return MappingProxyType({"server_tool_use": MappingProxyType({**earlier_counts, **reported_counts})})
+
+
+def reported_split(anthropic_usage_chunk: Mapping[str, object]) -> Mapping[str, object] | None:
+    """The cache-write split an event's usage reported, or None: a split with no count in it reports nothing"""
+    split: Final = anthropic_usage_chunk.get("cache_creation")
+    if not isinstance(split, Mapping) or all(count is None for count in split.values()):
+        return None
+    return cast("Mapping[str, object]", split)  # cast-ok: an event's usage is a JSON object
+
+
+def merged_usage_counts(
+    earlier: Mapping[str, object], anthropic_usage_chunk: Mapping[str, object]
+) -> Mapping[str, object]:
+    """
+    The counts a stream has reported once one more event's usage is read. message_delta usage is cumulative but may
+    omit fields reported at message_start, and a null count is unreported, so it keeps the count an earlier event
+    reported; so does a split with no count in it, and each server tool counter. The latest event to report cache
+    writes replaces the earlier one, in whichever form
+    """
+    reports_split: Final = reported_split(anthropic_usage_chunk) is not None
+    reports_cache_writes: Final = reports_split or anthropic_usage_chunk.get("cache_creation_input_tokens") is not None
+    reported_counts: Final = {
+        field: count
+        for field, count in anthropic_usage_chunk.items()
+        if count is not None and (field != "cache_creation" or reports_split)
+    }
+    replaced_cache_writes: Final = (
+        {"cache_creation", "cache_creation_input_tokens"} if reports_cache_writes else frozenset()
+    )
+    earlier_counts: Final = {field: count for field, count in earlier.items() if field not in replaced_cache_writes}
+    server_tool_counts: Final = _merged_server_tool_counts(
+        earlier_counts.get("server_tool_use"), reported_counts.get("server_tool_use")
+    )
+    return MappingProxyType({**earlier_counts, **reported_counts, **server_tool_counts})
 
 
 async def make_call(
@@ -558,6 +617,7 @@ class ModelResponseIterator:
         self.json_mode = json_mode
         self.speed = speed
         self._cumulative_usage: Mapping[str, object] = MappingProxyType({})
+        self._output_reported = False
         # rewritten-name -> caller's original. Built per-request from the
         # forward map in AnthropicConfig._build_request_tool_name_maps; only
         # contains entries we actually rewrote, so a tool legitimately named
@@ -633,16 +693,23 @@ class ModelResponseIterator:
         return False
 
     def _handle_usage(self, anthropic_usage_chunk: Mapping[str, object]) -> Usage:
-        # message_delta usage is cumulative but may omit fields reported at message_start.
-        self._cumulative_usage = MappingProxyType({**self._cumulative_usage, **anthropic_usage_chunk})
+        self._cumulative_usage = merged_usage_counts(self._cumulative_usage, anthropic_usage_chunk)
         reasoning_content: Final = "".join(self.reasoning_content_chunks) if self.reasoning_content_chunks else None
         usage: Final = AnthropicConfig().calculate_usage(
             usage_object=self._cumulative_usage,
             reasoning_content=reasoning_content,
             speed=self.speed,
         )
-        if usage.speed is not None:
-            self.speed = usage.speed
+        usage_speed: Final[object] = getattr(usage, "speed", None)
+        if isinstance(usage_speed, str):
+            self.speed = usage_speed
+        if not self._cumulative_usage.get("iterations"):
+            usage.unreported_counts = frozenset(
+                count for count, field in _ANTHROPIC_USAGE_COUNT_FIELDS if self._cumulative_usage.get(field) is None
+            )
+        if not self._output_reported:
+            # message_start's output_tokens is a cursor: only a message_delta's output count reports the stream's output
+            usage.cursor_counts = frozenset({"completion_tokens"})
         return usage
 
     def _content_block_delta_helper(
@@ -998,8 +1065,8 @@ class ModelResponseIterator:
                 start_message: Final = message_start_block["message"]
                 if "model" in start_message:
                     self.served_model = start_message["model"]
-                if "usage" in message_start_block["message"]:
-                    usage = self._handle_usage(anthropic_usage_chunk=message_start_block["message"]["usage"])
+                if "usage" in start_message and (start_usage := start_message["usage"]) is not None:
+                    usage = self._handle_usage(anthropic_usage_chunk=start_usage)
             elif type_chunk == "error":
                 """
                 {"type":"error","error":{"details":null,"type":"api_error","message":"Internal server error"}      }
@@ -1094,15 +1161,25 @@ class ModelResponseIterator:
             Tuple of (finish_reason, usage, container)
         """
         message_delta: Final = MessageBlockDelta(**chunk)
-        finish_reason = map_finish_reason(finish_reason=message_delta["delta"].get("stop_reason", "stop") or "stop")
+        delta: Final = message_delta.get("delta") or {}
+        finish_reason = map_finish_reason(finish_reason=delta.get("stop_reason", "stop") or "stop")
         # Override finish_reason to "stop" if we converted response_format tools
         # (matches OpenAI behavior and non-streaming Anthropic implementation)
         if self.converted_response_format_tool:
             finish_reason = "stop"
-        usage: Final = (
-            self._handle_usage(anthropic_usage_chunk=message_delta["usage"]) if "usage" in message_delta else None
+        container: Final = delta.get("container")
+        delta_usage: Final = message_delta.get("usage")
+        if delta_usage is None:
+            return finish_reason, None, container
+        if delta_usage.get("output_tokens") is not None:
+            self._output_reported = True
+        usage: Final = self._handle_usage(anthropic_usage_chunk=delta_usage)
+        # message_delta's counts are the stream's cumulative totals, which replace message_start's, a 0 included
+        usage.cumulative_counts = frozenset(
+            count
+            for count, fields in _ANTHROPIC_CUMULATIVE_FIELDS
+            if any(delta_usage.get(field) is not None for field in fields)
         )
-        container: Final = message_delta["delta"].get("container")
         return finish_reason, usage, container
 
     def _handle_accumulated_json_chunk(self, data_str: str, is_final: bool = False) -> ModelResponseStream | None:
@@ -1195,14 +1272,10 @@ class ModelResponseIterator:
                         return result
                     # If None, continue loop to get more chunks for accumulation
                 else:
-                    return GenericStreamingChunk(
-                        text="",
-                        is_finished=False,
-                        finish_reason="",
-                        usage=None,
-                        index=0,
-                        tool_use=None,
-                    )
+                    # a line that is not an event's data, such as "event:", a keep-alive or a blank line, carries
+                    # nothing, and an empty chunk after the terminal message_delta ends the stream in the caller's
+                    # wrapper before a later usage event is read
+                    continue
             except StopIteration:
                 raise StopIteration
             except ValueError as e:
@@ -1241,14 +1314,7 @@ class ModelResponseIterator:
                         return result
                     # If None, continue loop to get more chunks for accumulation
                 else:
-                    return GenericStreamingChunk(
-                        text="",
-                        is_finished=False,
-                        finish_reason="",
-                        usage=None,
-                        index=0,
-                        tool_use=None,
-                    )
+                    continue
             except StopAsyncIteration:
                 raise StopAsyncIteration
             except ValueError as e:

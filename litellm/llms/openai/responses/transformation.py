@@ -12,6 +12,7 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import process_response_headers
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
+from litellm.litellm_core_utils.hidden_params import reports_no_usage_count
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
     safe_convert_created_field,
 )
@@ -630,6 +631,9 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
         # Store processed headers in additional_headers so they get returned to the client
         response.hidden_params["additional_headers"] = processed_headers
         response.hidden_params["headers"] = raw_response_headers
+        if reports_no_usage_count(raw_response_json.get("usage")):
+            # a usage of nulls reports no count, which the row must not read as the provider's zeros
+            response.hidden_params["usage_source"] = "none"
         return response
 
     def validate_environment(self, headers: dict, model: str, litellm_params: GenericLiteLLMParams | None) -> dict:

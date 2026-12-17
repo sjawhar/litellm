@@ -26,7 +26,12 @@ import litellm
 from litellm import ModelResponse
 from litellm._logging import verbose_logger
 from litellm.integrations.anthropic_cache_control_hook import supports_openai_prompt_cache_breakpoint
-from litellm.litellm_core_utils.hidden_params import get_hidden_params, get_or_create_hidden_params
+from litellm.litellm_core_utils.hidden_params import (
+    get_hidden_params,
+    get_or_create_hidden_params,
+    reports_no_usage_count,
+    set_hidden_param,
+)
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     responses_reasoning_items_from_thinking_blocks,
     with_prompt_cache_breakpoint,
@@ -1204,6 +1209,10 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                     model_response_hidden_params[key] = merged_headers
                 else:
                     model_response_hidden_params[key] = value
+
+        if reports_no_usage_count(raw_response.usage):
+            # the chat usage above is zeros LiteLLM filled in, not counts the provider sent
+            set_hidden_param(model_response, "usage_source", "none")
 
         return model_response
 

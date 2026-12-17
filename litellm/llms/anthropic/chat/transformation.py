@@ -23,6 +23,7 @@ from litellm.constants import (
     RESPONSE_FORMAT_TOOL_NAME,
 )
 from litellm.litellm_core_utils.core_helpers import map_finish_reason
+from litellm.litellm_core_utils.hidden_params import reports_no_usage_count
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     sanitize_input_schema_for_anthropic,
 )
@@ -2420,6 +2421,13 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         return any(key in usage_object for key in ("cache_read_input_tokens", "cache_creation_input_tokens"))
 
     @staticmethod
+    def _split_total(details: CacheCreationTokenDetails | None) -> int:
+        """The cache writes a 5m/1h split reports; 0 where it reports none"""
+        if details is None:
+            return 0
+        return (details.ephemeral_5m_input_tokens or 0) + (details.ephemeral_1h_input_tokens or 0)
+
+    @staticmethod
     def _aggregate_cache_creation_token_details(
         iterations: Sequence[Mapping[str, Any]],
     ) -> CacheCreationTokenDetails | None:
@@ -2487,9 +2495,13 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             prompt_tokens += cache_creation_input_tokens + cache_read_input_tokens
 
         if not iterations:
-            if "cache_creation_input_tokens" in _usage and _usage["cache_creation_input_tokens"] is not None:
-                cache_creation_input_tokens = _usage["cache_creation_input_tokens"]
-                prompt_tokens += cache_creation_input_tokens
+            reported_cache_creation: Final = _usage.get("cache_creation_input_tokens")
+            cache_creation_input_tokens = (
+                reported_cache_creation
+                if reported_cache_creation is not None
+                else self._split_total(cache_creation_token_details)
+            )
+            prompt_tokens += cache_creation_input_tokens
             if "cache_read_input_tokens" in _usage and _usage["cache_read_input_tokens"] is not None:
                 cache_read_input_tokens = _usage["cache_read_input_tokens"]
                 prompt_tokens += cache_read_input_tokens
@@ -2521,7 +2533,11 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         prompt_tokens_details: Final = PromptTokensDetailsWrapper(
             cached_tokens=cache_read_input_tokens,
             cache_creation_tokens=cache_creation_input_tokens,
-            cache_creation_token_details=cache_creation_token_details,
+            cache_creation_token_details=(
+                cache_creation_token_details
+                if self._split_total(cache_creation_token_details) == cache_creation_input_tokens
+                else None
+            ),
             text_tokens=raw_input_tokens,
         )
         completion_token_details: Final = self._build_completion_token_details(
@@ -2762,13 +2778,18 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             map_finish_reason(completion_response["stop_reason"]),
         )
 
-        usage: Final = self.calculate_usage(
-            usage_object=completion_response["usage"],
-            reasoning_content=reasoning_content,
-            completion_response=completion_response,
-            speed=speed,
-        )
-        setattr(model_response, "usage", usage)
+        if not reports_no_usage_count(completion_response.get("usage")):
+            usage: Final = self.calculate_usage(
+                usage_object=completion_response["usage"],
+                reasoning_content=reasoning_content,
+                completion_response=completion_response,
+                speed=speed,
+            )
+            setattr(model_response, "usage", usage)
+        else:
+            _hidden_params["usage_source"] = "none"
+            if hasattr(model_response, "usage"):
+                delattr(model_response, "usage")
 
         model_response.created = int(time.time())
         model_response.model = completion_response["model"]
