@@ -224,8 +224,9 @@ from litellm.router_utils.fallback_event_handlers import (
     check_non_standard_fallback_format,
     clear_routed_deployment,
     committed_retry_budget_for_request,
-    current_pre_routing_selection,
     current_request_routing_state,
+    current_routing_group,
+    current_routing_record,
     fallback_entry_routing_scope,
     fallback_lookup_groups,
     fallbacks_disabled_for_request,
@@ -235,16 +236,18 @@ from litellm.router_utils.fallback_event_handlers import (
     mid_stream_fallback_snapshot_kwargs,
     mid_stream_retry_kwargs,
     per_request_fallback_controls,
-    pinned_routing_group,
+    pinned_routing_record,
+    rebind_routing_entry_group,
     record_disable_fallbacks,
-    record_pre_routing_selection,
     record_retry_attempt,
     record_routed_deployment,
+    resolve_routing_group,
     routed_configured_deployment_id,
     routed_deployment_id,
     run_async_fallback,
     separate_request_routing_scope,
     snapshot_routing_level,
+    stage_routing_selection,
     stream_in_request_routing_scope,
     sync_stream_in_request_routing_scope,
 )
@@ -7639,8 +7642,10 @@ class Router:
         # client-credential failure whose dynamic id differs from the configured id must still keep the
         # re-pick off the just-failed configured deployment.
         configured_id: Final = routed_configured_deployment_id() or effective_id
-        selected_group: Final = current_pre_routing_selection() or original_model_group
-        failover_group: Final = self.routable_model_group(selected_group)
+        record: Final = current_routing_record()
+        failover_group: Final = (
+            record.resolved_group if record is not None else self.routable_model_group(original_model_group)
+        )
         routing_state: Final = current_request_routing_state()
         if routing_state is None:
             return None
@@ -7659,8 +7664,8 @@ class Router:
             original_model_group,
         )
 
-        # run_async_fallback pins this retry to the selected group by the entry's identity.
-        entry: Final = {"model": selected_group}
+        # run_async_fallback pins this retry to the level's routing record by the entry's identity.
+        entry: Final = {"model": failover_group}
         failover_kwargs: Final = {
             **input_kwargs,
             "fallback_model_group": [entry],
@@ -7734,7 +7739,7 @@ class Router:
         _request_team_id: Final[str | None] = (kwargs.get("metadata", {}) or {}).get("user_api_key_team_id")
         # Use wildcard-aware lookup so order-based fallback also works for model
         # groups resolved via pattern routing (e.g. `openai/*` -> `openai/gpt-4.1-mini`).
-        order_model_group: Final = current_pre_routing_selection() or original_model_group
+        order_model_group: Final = current_routing_group() or original_model_group
         all_deployments: Final = self.get_model_list(model_name=order_model_group, team_id=_request_team_id) or ()
         _order_set: Final[set] = {
             litellm.utils.get_deployment_order(d)
@@ -7959,7 +7964,8 @@ class Router:
         The request's routing state is scoped to this call: a hop or mid-stream re-entry continues the state it
         handed over, and anything else, a request a hook of another request starts included, gets a fresh one.
         """
-        with fallback_entry_routing_scope():
+        entry_model: Final[object] = kwargs.get("model")
+        with fallback_entry_routing_scope(entry_model if isinstance(entry_model, str) else None):
             model_group: Final[str | None] = kwargs.get("model")
             compaction_surface: Final = surface_for_call(
                 getattr(kwargs.get("original_generic_function") or kwargs.get("original_function"), "__name__", "")
@@ -8158,9 +8164,8 @@ class Router:
             _retry_policy_applies = False
             if request_num_retries != 0 and (self.retry_policy is not None or model_group_retry_policy is not None):
                 # get num_retries from retry policy
-                # Use the model_group captured at the start of the function, or get it from metadata
-                # kwargs.get("model") at this point is the deployment model, not the model_group
-                _model_group_for_retry_policy = model_group or _metadata.get("model_group") or kwargs.get("model")
+                # The name the caller sent, captured before a pick replaced kwargs["model"] with the deployment model
+                _model_group_for_retry_policy = model_group or kwargs.get("model")
                 # Use per-request model_group_retry_policy if provided, otherwise use self
                 _retry_policy_retries: Final = _get_num_retries_from_retry_policy(
                     exception=original_exception,
@@ -8955,7 +8960,7 @@ class Router:
         pre-routing hook selected wins over the requested group.
         """
         request_team_id: Final[str | None] = (kwargs.get("metadata", {}) or {}).get("user_api_key_team_id")
-        order_model_group: Final = current_pre_routing_selection() or model_group
+        order_model_group: Final = current_routing_group() or model_group
         return self.get_model_list(model_name=order_model_group, team_id=request_team_id) or ()
 
     def _anthropic_messages_order_levels(self, model_group: str, kwargs: Mapping[str, Any]) -> tuple[int, ...]:
@@ -8990,9 +8995,7 @@ class Router:
         failed_id: Final = routed_configured_deployment_id()
         if failed_id is None:
             return False
-        tried: Final = _weighted_failover_tried_ids(
-            self.routable_model_group(current_pre_routing_selection() or model_group)
-        )
+        tried: Final = _weighted_failover_tried_ids(self.routable_model_group(current_routing_group() or model_group))
         remaining: Final = await self._weighted_failover_remaining_ids(
             self._anthropic_messages_group_deployments(model_group, kwargs), tried | {failed_id}
         )
@@ -11050,17 +11053,17 @@ class Router:
         target: Final = self.get_model_from_alias(model_name)
         return target if target is not None else model_name
 
-    def _pick_exclusions(self, requested_model: str, caller_excluded: object) -> tuple[str, ...]:
+    def _pick_exclusions(self, model_group: str, caller_excluded: object) -> tuple[str, ...]:
         """
-        What a pick for requested_model leaves out: weighted failover's exclusions in that model group for this
-        request, plus any `_excluded_deployment_ids` the caller passed for this attempt alone.
+        What a pick in model_group leaves out: weighted failover's exclusions in that group for this request, plus
+        any `_excluded_deployment_ids` the caller passed for this attempt alone.
         """
         caller_ids: Final = (
             frozenset(item for item in caller_excluded if isinstance(item, str))
             if isinstance(caller_excluded, (list, tuple, set, frozenset))
             else frozenset()
         )
-        return tuple(sorted(_weighted_failover_tried_ids(self.routable_model_group(requested_model)) | caller_ids))
+        return tuple(sorted(_weighted_failover_tried_ids(model_group) | caller_ids))
 
     def _routable_deployments(self, model_name: str, team_id: str | None) -> tuple[DeploymentTypedDict, ...]:
         """
@@ -13594,7 +13597,6 @@ class Router:
         - Dict, if specific model chosen
         """
 
-        requested_model: Final = model
         model, healthy_deployments = self._common_checks_available_deployment(
             model=model,
             messages=messages,
@@ -13602,6 +13604,8 @@ class Router:
             specific_deployment=specific_deployment,
             request_kwargs=request_kwargs,
         )
+        resolved_group: Final = self.routable_model_group(model)
+        resolve_routing_group(resolved_group)
 
         # IF TEAM ID SPECIFIED ON MODEL, AND REQUEST CONTAINS USER_API_KEY_TEAM_ID, FILTER OUT MODELS THAT ARE NOT IN THE TEAM
         ## THIS PREVENTS WRITING FILES OF OTHER TEAMS TO MODELS THAT ARE TEAM-ONLY MODELS
@@ -13716,7 +13720,7 @@ class Router:
         healthy_deployments = litellm.utils.get_excluded_filtered_deployments(
             cast(list[dict], healthy_deployments),
             excluded_deployment_ids=self._pick_exclusions(
-                requested_model, (request_kwargs or {}).pop("_excluded_deployment_ids", None)
+                resolved_group, (request_kwargs or {}).pop("_excluded_deployment_ids", None)
             ),
         )
 
@@ -13915,10 +13919,10 @@ class Router:
             # this hook can modify the model, messages before the routing decision is made
             #########################################################
             responses_call: Final = input is not None and messages is None
-            # A weighted-failover retry stays in the group already selected, so it does not ask the hook again.
+            pinned_record: Final = pinned_routing_record()
             pre_routing_hook_response: Final = (
                 None
-                if pinned_routing_group() is not None
+                if pinned_record is not None
                 else await self.async_pre_routing_hook(
                     model=model,
                     request_kwargs=request_kwargs,
@@ -13930,10 +13934,17 @@ class Router:
             if pre_routing_hook_response is not None:
                 model = pre_routing_hook_response.model
                 messages = pre_routing_hook_response.messages
-                record_pre_routing_selection(model)
+            stage_routing_selection(
+                pre_routing_hook_response.model if pre_routing_hook_response else None,
+                pre_routing_hook_response.litellm_params if pre_routing_hook_response else None,
+            )
             tier_pins_ceiling: Final = self._pin_tier_params_onto_request(
                 model=model,
-                tier_litellm_params=pre_routing_hook_response.litellm_params if pre_routing_hook_response else None,
+                tier_litellm_params=(
+                    pinned_record.tier_params
+                    if pinned_record is not None
+                    else (pre_routing_hook_response.litellm_params if pre_routing_hook_response else None)
+                ),
                 request_kwargs=request_kwargs,
                 responses_call=responses_call,
             )
@@ -14079,9 +14090,10 @@ class Router:
 
             # 1. Execute pre-routing hook
             responses_call: Final = input is not None and messages is None
+            pinned_record: Final = pinned_routing_record()
             pre_routing_hook_response: Final = (
                 None
-                if pinned_routing_group() is not None
+                if pinned_record is not None
                 else await self.async_pre_routing_hook(
                     model=model,
                     request_kwargs=request_kwargs,
@@ -14093,10 +14105,17 @@ class Router:
             if pre_routing_hook_response is not None:
                 model = pre_routing_hook_response.model
                 messages = pre_routing_hook_response.messages
-                record_pre_routing_selection(model)
+            stage_routing_selection(
+                pre_routing_hook_response.model if pre_routing_hook_response else None,
+                pre_routing_hook_response.litellm_params if pre_routing_hook_response else None,
+            )
             tier_pins_ceiling: Final = self._pin_tier_params_onto_request(
                 model=model,
-                tier_litellm_params=pre_routing_hook_response.litellm_params if pre_routing_hook_response else None,
+                tier_litellm_params=(
+                    pinned_record.tier_params
+                    if pinned_record is not None
+                    else (pre_routing_hook_response.litellm_params if pre_routing_hook_response else None)
+                ),
                 request_kwargs=request_kwargs,
                 responses_call=responses_call,
             )
@@ -14420,6 +14439,7 @@ class Router:
                 ttl=_CLAUDE_CODE_SESSION_ROUTER_TTL_SECONDS,
             )
             self._stamp_or_clear_metadata_key(request_kwargs, "model_group", bound_model)
+            rebind_routing_entry_group(bound_model)
             return bound_registered_model
 
         if self._select_pre_routing_strategy(registered_model_name, request_kwargs) is None:
@@ -14840,7 +14860,6 @@ class Router:
         # users need to explicitly call a specific deployment, by setting `specific_deployment = True` as completion()/embedding() kwarg
         # When this was no explicit we had several issues with fallbacks timing out
 
-        requested_model: Final = model
         model, healthy_deployments = self._common_checks_available_deployment(
             model=model,
             messages=messages,
@@ -14848,6 +14867,8 @@ class Router:
             specific_deployment=specific_deployment,
             request_kwargs=request_kwargs,
         )
+        resolved_group: Final = self.routable_model_group(model)
+        resolve_routing_group(resolved_group)
         strategy, strategy_selector = self._get_routing_context(model, request_kwargs)
         pick_attributes: Final = _deployment_pick_attributes(
             model, _ROUTING_KWARGS_ADAPTER.validate_python(request_kwargs)
@@ -14908,7 +14929,7 @@ class Router:
         healthy_deployments = litellm.utils.get_excluded_filtered_deployments(
             healthy_deployments,
             excluded_deployment_ids=self._pick_exclusions(
-                requested_model, (request_kwargs or {}).pop("_excluded_deployment_ids", None)
+                resolved_group, (request_kwargs or {}).pop("_excluded_deployment_ids", None)
             ),
         )
 

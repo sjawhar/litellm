@@ -23,12 +23,14 @@ from litellm.router_utils.fallback_event_handlers import (
     RequestRoutingState,
     RoutedDeployment,
     RoutingLevel,
+    RoutingRecord,
     _trigger_cooldown_for_failed_deployment,
     attempted_retries_for_request,
     carry_over_routed_deployment,
     committed_retry_budget_for_request,
-    current_pre_routing_selection,
     current_request_routing_state,
+    current_routing_group,
+    current_routing_record,
     fallback_attempt_key,
     fallback_entry_routing_scope,
     get_fallback_model_group,
@@ -37,15 +39,16 @@ from litellm.router_utils.fallback_event_handlers import (
     log_success_fallback_event,
     mid_stream_fallback_snapshot_kwargs,
     mid_stream_retry_kwargs,
-    pinned_routing_group,
-    record_pre_routing_selection,
+    pinned_routing_record,
     record_retry_attempt,
     record_routed_deployment,
     request_routing_scope,
     routed_configured_deployment_id,
+    resolve_routing_group,
     routed_deployment_id,
     routing_level_scope,
     run_async_fallback,
+    stage_routing_selection,
     snapshot_routing_level,
     stream_in_request_routing_scope,
     sync_stream_in_request_routing_scope,
@@ -663,7 +666,7 @@ async def test_run_async_fallback_can_target_the_requested_group_when_a_pre_rout
     tier fallback may legitimately target that originally requested group."""
     router = RecordingRouter()
 
-    with routing_level_scope(RoutingLevel(selected_group="selected-tier")):
+    with routing_level_scope(_level("selected-tier")):
         await run_async_fallback(
             litellm_router=router,
             fallback_model_group=["requested-model"],
@@ -683,8 +686,8 @@ class PinRecordingRouter(RecordingRouter):
 
     async def async_function_with_fallbacks(self, *args, **kwargs):
         with fallback_entry_routing_scope():
-            self.pinned_group = pinned_routing_group()
-            self.selected_group = current_pre_routing_selection()
+            self.pinned_record = pinned_routing_record()
+            self.selected_group = current_routing_group()
             return await super().async_function_with_fallbacks(*args, **kwargs)
 
 
@@ -699,7 +702,7 @@ async def test_run_async_fallback_pins_the_weighted_retry_it_was_handed_by_ident
     pinned = PinRecordingRouter()
     unpinned = PinRecordingRouter()
 
-    with request_routing_scope(state):
+    with request_routing_scope(state), routing_level_scope(_level("primary-model")):
         for router, entry in ((pinned, weighted_entry), (unpinned, look_alike)):
             await run_async_fallback(
                 litellm_router=router,
@@ -711,12 +714,13 @@ async def test_run_async_fallback_pins_the_weighted_retry_it_was_handed_by_ident
                 attempted_targets=AttemptedFallbackTargets(frozenset({"primary-model"})),
             )
 
-    assert (pinned.received_kwargs["model"], pinned.pinned_group, pinned.selected_group) == (
+    assert pinned.pinned_record is not None
+    assert (pinned.received_kwargs["model"], pinned.pinned_record.resolved_group, pinned.selected_group) == (
         "primary-model",
         "primary-model",
         "primary-model",
     )
-    assert (unpinned.received_kwargs["model"], unpinned.pinned_group) == ("other-model", None)
+    assert (unpinned.received_kwargs["model"], unpinned.pinned_record) == ("other-model", None)
 
 
 @pytest.mark.asyncio
@@ -1305,29 +1309,37 @@ async def test_run_async_fallback_preserves_original_model_group_on_nested_fallb
     assert metadata["original_model_group"] == "primary-model"
 
 
-class TestPreRoutingSelectionCarriesToFallbacks:
-    """#38832: a complexity/auto router picks a tier behind the router name, but fallback
-    lookup kept using the router name, so the tier's configured chain never ran."""
+def _level(group: str) -> RoutingLevel:
+    return RoutingLevel(record=RoutingRecord(resolved_group=group, tier_params=None, lookup_groups=(group,)))
 
-    def test_selection_is_recorded_for_the_current_level(self):
-        with routing_level_scope(RoutingLevel()):
-            record_pre_routing_selection("tier1")
-            assert current_pre_routing_selection() == "tier1"
 
-    def test_selection_never_lands_in_the_request_kwargs(self):
-        """The tier stamp lives in router state, so neither metadata bucket, one of them the provider's own
-        request field on /v1/messages, can carry it, share it or forge it."""
-        kwargs = {"metadata": {"user_id": "u1"}, "litellm_metadata": {}}
+class TestRoutingRecord:
+    """#38832: a complexity/auto router picks a tier behind the router name; the level's record carries what the pick
+    resolved, the tier's parameters and the groups whose fallbacks apply."""
 
-        with routing_level_scope(RoutingLevel()):
-            record_pre_routing_selection("tier-x")
+    def test_a_pick_stages_then_resolves_the_levels_record(self):
+        with routing_level_scope(RoutingLevel(entry_group="smart-router")):
+            stage_routing_selection("tier1", {"max_tokens": 5})
+            resolve_routing_group("tier1-group")
+            assert current_routing_record() == RoutingRecord(
+                "tier1-group", {"max_tokens": 5}, ("tier1", "tier1-group", "smart-router")
+            )
 
-        assert kwargs == {"metadata": {"user_id": "u1"}, "litellm_metadata": {}}
+    def test_no_level_records_nothing(self):
+        stage_routing_selection("tier1", None)
+        resolve_routing_group("tier1")
 
-    def test_no_level_reads_and_records_nothing(self):
-        record_pre_routing_selection("tier1")
+        assert current_routing_record() is None
 
-        assert current_pre_routing_selection() is None
+    def test_a_pinned_level_keeps_the_record_it_retries(self):
+        pinned = RoutingRecord("tier1", {"max_tokens": 5}, ("tier1",))
+        with request_routing_scope(RequestRoutingState()):
+            with hand_over_request_routing_state(pinned), fallback_entry_routing_scope("tier1"):
+                stage_routing_selection("other", None)
+                resolve_routing_group("other")
+                assert (pinned_routing_record(), current_routing_record()) == (pinned, pinned)
+            with hand_over_request_routing_state(), fallback_entry_routing_scope("tier1"):
+                assert (pinned_routing_record(), current_routing_record()) == (None, None)
 
     def test_fallbacks_resolve_against_the_selected_tier(self):
         """The lookup the router performs, keyed on the tier rather than the router name."""
@@ -1336,59 +1348,53 @@ class TestPreRoutingSelectionCarriesToFallbacks:
         assert get_fallback_model_group(fallbacks=fallbacks, model_group="smart-router")[0] is None
 
 
-class TestPreRoutingSelectionIsPerLevel:
-    """#38832 review: a fallback hop must start without the previous hop's tier, and what a hop or a stream
-    selects must never become another level's selection."""
+class TestRoutingRecordIsPerLevel:
+    """#38832 review: a fallback hop starts without the previous hop's record, and what a hop or a stream records
+    never becomes another level's record."""
 
-    def test_a_fallback_level_starts_without_a_selection(self):
-        with routing_level_scope(RoutingLevel(selected_group="tier1")), fallback_entry_routing_scope():
-            assert current_pre_routing_selection() is None
+    def test_a_fallback_level_starts_without_a_record(self):
+        with routing_level_scope(_level("tier1")), fallback_entry_routing_scope("fb"):
+            assert current_routing_record() is None
 
-    def test_a_hops_selection_does_not_reach_the_level_that_opened_it(self):
-        with routing_level_scope(RoutingLevel(selected_group="tier1")):
-            with fallback_entry_routing_scope():
-                record_pre_routing_selection("tier2")
-            assert current_pre_routing_selection() == "tier1"
+    def test_a_hops_record_does_not_reach_the_level_that_opened_it(self):
+        with routing_level_scope(_level("tier1")):
+            with fallback_entry_routing_scope("fb"):
+                resolve_routing_group("tier2")
+            assert current_routing_group() == "tier1"
 
-    def test_a_stream_snapshot_and_the_live_level_never_share_a_selection(self):
-        live = RoutingLevel(selected_group="tier1")
+    def test_a_stream_snapshot_and_the_live_level_never_share_a_record(self):
+        live = _level("tier1")
         with routing_level_scope(live):
             snapshot = snapshot_routing_level()
-            record_pre_routing_selection("tier2")
+            resolve_routing_group("tier2")
 
-        assert snapshot == RoutingLevel(selected_group="tier1")
-        assert live.selected_group == "tier2"
-
-    def test_a_weighted_retry_level_is_pinned_and_selects_its_group(self):
-        with request_routing_scope(RequestRoutingState()):
-            with hand_over_request_routing_state("tier1"), fallback_entry_routing_scope():
-                assert (pinned_routing_group(), current_pre_routing_selection()) == ("tier1", "tier1")
-            with hand_over_request_routing_state(), fallback_entry_routing_scope():
-                assert (pinned_routing_group(), current_pre_routing_selection()) == (None, None)
+        assert snapshot == _level("tier1")
+        assert live.record is not None and live.record.resolved_group == "tier2"
 
 
 class TestOrderedFallbackLookupGroups:
-    def test_tier_first_then_requested_group_deduped(self):
+    def test_record_first_then_requested_group_deduped(self):
         from litellm.router_utils.fallback_event_handlers import fallback_lookup_groups
 
-        with routing_level_scope(RoutingLevel(selected_group="tier1")):
+        with routing_level_scope(_level("tier1")):
             assert fallback_lookup_groups({}, "smart-router") == ("tier1", "smart-router")
             assert fallback_lookup_groups({}, "tier1") == ("tier1",)
         assert fallback_lookup_groups({}, "smart-router") == ("smart-router",)
         assert fallback_lookup_groups({}, None) == ()
 
-    def test_session_remap_keeps_the_bound_router_between_tier_and_requested_group(self):
+    def test_the_entry_group_comes_between_the_record_and_the_requested_group(self):
         from litellm.router_utils.fallback_event_handlers import fallback_lookup_groups
 
-        kwargs = {"litellm_metadata": {"model_group": "smart-router"}}
+        tier_level = RoutingLevel(entry_group="smart-router", record=RoutingRecord("tier1", None, ("tier1",)))
+        with routing_level_scope(tier_level):
+            assert fallback_lookup_groups({}, "requested-model") == ("tier1", "smart-router", "requested-model")
+        with routing_level_scope(RoutingLevel(entry_group="smart-router")):
+            assert fallback_lookup_groups({}, "requested-model") == ("smart-router", "requested-model")
 
-        with routing_level_scope(RoutingLevel(selected_group="tier1")):
-            assert fallback_lookup_groups(kwargs, "requested-model") == (
-                "tier1",
-                "smart-router",
-                "requested-model",
-            )
-        assert fallback_lookup_groups({"metadata": {"model_group": []}}, "requested-model") == (
+    def test_metadata_model_group_is_never_read_for_routing(self):
+        from litellm.router_utils.fallback_event_handlers import fallback_lookup_groups
+
+        assert fallback_lookup_groups({"litellm_metadata": {"model_group": "smart-router"}}, "requested-model") == (
             "requested-model",
         )
 
@@ -2124,14 +2130,11 @@ async def test_tier_stamp_never_reaches_provider_bound_metadata():
         assert body.get("metadata") == {"user_id": "u1"}
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
-def test_record_pre_routing_selection_writes_no_request_metadata():
-    """The Anthropic request's own metadata field, or any other bucket, must never carry the tier stamp."""
-    kwargs = {"metadata": {"user_id": "u1"}, "litellm_metadata": {}}
-
-    with routing_level_scope(RoutingLevel()):
-        record_pre_routing_selection("tier-x")
-
-    assert kwargs == {"metadata": {"user_id": "u1"}, "litellm_metadata": {}}
+def test_record_routing_group_reads_no_request_metadata():
+    """A level's record comes from the router's own pick, so a forged selection in the request metadata is not one."""
+    with routing_level_scope(RoutingLevel(entry_group="router-group")):
+        resolve_routing_group("router-group")
+        assert current_routing_record() == RoutingRecord("router-group", None, ("router-group",))
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 @pytest.mark.asyncio
@@ -2178,7 +2181,7 @@ async def test_configured_content_policy_list_stays_authoritative_over_generic_r
 def test_refusal_fallback_available_arms_on_generic_rows_only_without_content_policy():
     router = Router(model_list=[FABLE_TIER, OPUS_TARGET], fallbacks=[{"tier-group": ["opus-target"]}])
 
-    with routing_level_scope(RoutingLevel(selected_group="tier-group")):
+    with routing_level_scope(_level("tier-group")):
         assert router._refusal_fallback_available("router-group", {}) is True
     assert router._refusal_fallback_available("router-group", {}) is False
     assert router._refusal_fallback_available("router-group", {"content_policy_fallbacks": [{"other": ["x"]}]}) is False
@@ -2246,7 +2249,7 @@ def test_refusal_gate_keys_on_pre_routing_tier_stamp():
     def anthropic_messages(**kwargs: Any) -> None:
         return None
 
-    with routing_level_scope(RoutingLevel(selected_group="tier-group")):
+    with routing_level_scope(_level("tier-group")):
         assert (
             router._should_raise_anthropic_refusal_error(
                 model="router-group",

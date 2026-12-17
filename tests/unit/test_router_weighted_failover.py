@@ -18,6 +18,7 @@ from litellm import Router
 from litellm.router_utils.fallback_event_handlers import (
     RequestRoutingState,
     RoutingLevel,
+    RoutingRecord,
     current_request_routing_state,
     request_routing_scope,
     routing_level_scope,
@@ -413,7 +414,7 @@ async def test_maybe_run_weighted_failover_shares_exclusions_between_an_alias_an
         other_group_result = await _fail_over("openai/sonnet", "B")
 
     assert (alias_result, group_result, other_group_result) == ("ok", None, "ok")
-    assert hops == [({"model": "front"}, ["A"]), ({"model": "openai/sonnet"}, ["B"])]
+    assert hops == [({"model": "openai/opus"}, ["A"]), ({"model": "openai/sonnet"}, ["B"])]
 
 
 @pytest.mark.asyncio
@@ -441,7 +442,11 @@ async def test_weighted_failover_keys_its_exclusions_by_the_group_a_pre_routing_
     monkeypatch.setattr("litellm.router.run_async_fallback", _stub_run_async_fallback)
 
     def _picked(model_group: str):
-        return routing_level_scope(RoutingLevel(selected_group=model_group))
+        return routing_level_scope(
+            RoutingLevel(
+                record=RoutingRecord(resolved_group=model_group, tier_params=None, lookup_groups=(model_group,))
+            )
+        )
 
     async def _fail_over(model_group: str, kwargs: dict, failed_id: str) -> object:
         exc = Exception("fail")

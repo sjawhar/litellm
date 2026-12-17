@@ -68,8 +68,10 @@ from litellm.router_utils.fallback_event_handlers import (
     MID_STREAM_FALLBACK_CONTROLS_KEY,
     RequestRoutingState,
     RoutedDeployment,
+    RoutingRecord,
     current_request_routing_state,
     fallback_entry_routing_scope,
+    hand_over_request_routing_state,
     request_routing_scope,
 )
 from litellm.router_utils.router_callbacks.track_deployment_metrics import get_deployment_successes_for_current_minute
@@ -26740,6 +26742,213 @@ async def test_a_budget_check_that_refuses_other_groups_lets_the_failover_retry_
     assert calls == [(_HDO_WIRE, "opus"), (_HDO_V2_WIRE, "opus")]
     assert response._hidden_params["model_id"] == "b"
     assert refused == []
+
+
+class _PinsTierCeiling(Router):
+    """A router whose pre-routing hook sends "smart-router" to openai/opus with that tier's max_tokens of 5."""
+
+    async def async_pre_routing_hook(self, model, request_kwargs, messages=None, input=None, specific_deployment=False):
+        if model != "smart-router":
+            return None
+        return PreRoutingHookResponse(model="openai/opus", messages=messages, litellm_params={"max_tokens": 5})
+
+
+def _capture_ceilings(respx_mock: respx.MockRouter, statuses: Mapping[str, int], ceilings: list[object]) -> None:
+    """Answer each wire with its status and record the max_tokens every call carried."""
+
+    def reply(api_base: str, request: httpx.Request) -> httpx.Response:
+        ceilings.append(json.loads(request.content).get("max_tokens"))
+        if statuses[api_base] == 200:
+            return httpx.Response(200, json=_FALLBACK_WIRE_BACKUP_REPLY)
+        return httpx.Response(statuses[api_base], json={"error": {"message": "slow down", "type": "error"}})
+
+    for api_base in statuses:
+        respx_mock.post(f"{api_base}/chat/completions").mock(side_effect=functools.partial(reply, api_base))
+
+
+@pytest.mark.asyncio
+async def test_a_weighted_failover_retry_keeps_the_selected_tiers_parameters(monkeypatch):
+    """The hook caps the opus tier at 5 output tokens and the caller asks for 100. The retry after a's 429 reuses the
+    level's record, so it sends the tier's 5 too, never the caller's 100."""
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = _wildcard_account_router(("a", _HDO_WIRE, 0), ("b", _HDO_V2_WIRE, 0), router_class=_PinsTierCeiling)
+    ceilings: list[object] = []
+    with respx.mock(assert_all_called=False) as respx_mock:
+        _capture_ceilings(respx_mock, {_HDO_WIRE: 429, _HDO_V2_WIRE: 200}, ceilings)
+        response = await router.acompletion(
+            model="smart-router",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=100,
+            _router_weights={"openai/opus": {"a": 1}},
+        )
+
+    assert ceilings == [5, 5]
+    assert response._hidden_params["model_id"] == "b"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["async", "sync"])
+async def test_a_fallback_through_a_name_the_default_fallback_resolves_never_retries_an_excluded_deployment(surface):
+    """alpha's a and b each answer 429. Its fallback names ghost, which no deployment serves, so the default fallback
+    resolves it back to alpha; the record keys the exclusions by alpha, so neither deployment is called again. The
+    sync surface picks through the sync picker."""
+    calls: list[str] = []
+
+    def refuse(**kwargs):
+        calls.append(kwargs["model"])
+        raise litellm.RateLimitError(message="Too many requests", llm_provider="openai", model=kwargs["model"])
+
+    async def provider(**kwargs):
+        return refuse(**kwargs)
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "alpha",
+                "litellm_params": {"model": f"openai/{deployment_id}", "api_key": "sk-test"},
+                "model_info": {"id": deployment_id},
+            }
+            for deployment_id in ("a", "b")
+        ],
+        routing_strategy="simple-shuffle",
+        enable_weighted_failover=True,
+        num_retries=0,
+        disable_cooldowns=True,
+        fallbacks=[{"alpha": ["ghost"]}, {"*": ["alpha"]}],
+    )
+    messages: Final = [{"role": "user", "content": "hi"}]
+    if surface == "async":
+        with patch("litellm.acompletion", new=provider), pytest.raises(litellm.RateLimitError):
+            await router.acompletion(model="alpha", messages=messages)
+    else:
+        with patch("litellm.completion", new=refuse), pytest.raises(litellm.RateLimitError):
+            router.completion(model="alpha", messages=messages)
+
+    assert sorted(calls) == ["openai/a", "openai/b"]
+
+
+@pytest.mark.asyncio
+async def test_a_pinned_pass_through_pick_reuses_the_records_tier_parameters_without_the_hook():
+    """A pass-through pick inside a weighted-failover retry's level reuses that level's record: the hook is not asked
+    again, and the tier's max_tokens of 5 lands on the request instead of the caller's 100."""
+    hook_calls: list[str] = []
+
+    class _CountsHookCalls(_PinsTierCeiling):
+        async def async_pre_routing_hook(
+            self, model, request_kwargs, messages=None, input=None, specific_deployment=False
+        ):
+            hook_calls.append(model)
+            return await super().async_pre_routing_hook(model, request_kwargs, messages, input, specific_deployment)
+
+    router: Final = _CountsHookCalls(
+        model_list=[
+            {
+                "model_name": "openai/opus",
+                "litellm_params": {"model": "openai/opus", "api_key": "sk-test", "use_in_pass_through": True},
+                "model_info": {"id": "a"},
+            }
+        ]
+    )
+    request_kwargs: dict[str, object] = {"model": "openai/opus", "max_tokens": 100}
+    pinned: Final = RoutingRecord("openai/opus", {"max_tokens": 5}, ("openai/opus",))
+    with request_routing_scope(RequestRoutingState()):
+        with hand_over_request_routing_state(pinned), fallback_entry_routing_scope("openai/opus"):
+            deployment = await router.async_get_available_deployment_for_pass_through(
+                model="openai/opus", request_kwargs=request_kwargs, messages=[{"role": "user", "content": "hi"}]
+            )
+
+    assert hook_calls == []
+    assert request_kwargs["max_tokens"] == 5
+    assert deployment["model_info"]["id"] == "a"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_requests_sharing_one_metadata_dict_each_reach_their_own_fallback_chain():
+    """Request one waits in its provider call while request two routes over the same metadata dict. When one then
+    fails, its level's record sends it down one's chain, never two's."""
+    two_routed = asyncio.Event()
+    one_waiting = asyncio.Event()
+    calls: list[str] = []
+
+    async def provider(**kwargs):
+        model = kwargs["model"].removeprefix("openai/")
+        calls.append(model)
+        if model == "one":
+            one_waiting.set()
+            await two_routed.wait()
+            raise litellm.RateLimitError(message="Too many requests", llm_provider="openai", model=model)
+        if model == "two":
+            two_routed.set()
+        return litellm.ModelResponse()
+
+    router: Final = Router(
+        model_list=[
+            {"model_name": group, "litellm_params": {"model": f"openai/{group}", "api_key": "sk-test"}}
+            for group in ("one", "one-backup", "two", "two-backup")
+        ],
+        num_retries=0,
+        disable_cooldowns=True,
+        fallbacks=[{"one": ["one-backup"]}, {"two": ["two-backup"]}],
+    )
+    shared_metadata: dict[str, object] = {}
+    with patch("litellm.acompletion", new=provider):
+        first = asyncio.create_task(
+            router.acompletion(model="one", messages=[{"role": "user", "content": "hi"}], metadata=shared_metadata)
+        )
+        await asyncio.wait_for(one_waiting.wait(), timeout=10)
+        await router.acompletion(model="two", messages=[{"role": "user", "content": "hi"}], metadata=shared_metadata)
+        await asyncio.wait_for(first, timeout=10)
+
+    assert calls == ["one", "two", "one-backup"]
+
+
+@pytest.mark.asyncio
+async def test_a_routed_request_writes_no_routing_input_into_the_callers_metadata():
+    """The hook selects opus behind smart-router. Routing keeps that in the router's own record, so the caller's dict
+    afterwards holds only the log-only model_group, the name the caller sent, and nothing naming the selected tier."""
+    calls: list[str] = []
+
+    async def provider(**kwargs):
+        calls.append(kwargs["model"])
+        return litellm.ModelResponse()
+
+    router: Final = _wildcard_account_router(("a", _HDO_WIRE, 0), router_class=_SelectsByPrompt)
+    metadata: dict[str, object] = {}
+    with patch("litellm.acompletion", new=provider):
+        await router.acompletion(
+            model="smart-router",
+            messages=[{"role": "user", "content": "opus"}],
+            metadata=metadata,
+            _router_weights={"openai/opus": {"a": 1}},
+        )
+
+    assert calls == ["openai/opus"]
+    assert metadata.get("model_group") == "smart-router"
+    assert "pre_routing_selected_model" not in metadata
+    assert not any(isinstance(value, RoutingRecord) for value in metadata.values())
+
+
+@pytest.mark.asyncio
+async def test_a_retry_policy_stays_keyed_on_the_name_the_caller_sent(monkeypatch):
+    """front is an alias of opus and the retry policy is set for front. The request names front, so that policy's two
+    rate-limit retries apply, though the deployments serve the alias target."""
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = _wildcard_account_router(
+        ("a", _HDO_WIRE, 0),
+        model_group_alias={"front": "openai/opus"},
+        model_group_retry_policy={"front": RetryPolicy(RateLimitErrorRetries=2)},
+        retry_after=0,
+    )
+    calls: list[tuple[str, str]] = []
+    with respx.mock(assert_all_called=False) as respx_mock:
+        _answer_accounts(respx_mock, {_HDO_WIRE: {"opus": 429}}, calls)
+        with pytest.raises(litellm.RateLimitError):
+            await router.acompletion(
+                model="front", messages=[{"role": "user", "content": "hi"}], _router_weights={"openai/opus": {"a": 1}}
+            )
+
+    assert calls == [(_HDO_WIRE, "opus")] * 3
+
 
 
 @pytest.mark.asyncio

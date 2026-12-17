@@ -436,19 +436,29 @@ class RequestRoutingState:
         return self.weighted_retry_entry is not None and entry is self.weighted_retry_entry
 
 
+@dataclass(frozen=True, slots=True)
+class RoutingRecord:
+    """
+    What one fallback level routed to: the group its picks resolved, after the pre-routing hook, aliases and the
+    default fallback model, the hook's tier parameters, and the groups whose configured fallbacks apply, in order.
+    """
+
+    resolved_group: str
+    tier_params: Mapping[str, object] | None
+    lookup_groups: tuple[str, ...]
+
+
 @dataclass(slots=True)
 class RoutingLevel:
     """
-    The router's own state for one fallback level of a request: the model group the level's pre-routing hook
-    selected, which the level's fallback lookup, weighted failover and fallback checks key off, and, on a
-    weighted-failover retry, the group the retry stays in, which its picks take without running the hook again. Each
-    fallback wrapper scopes a level of its own (fallback_entry_routing_scope), so a hop's selection never becomes its
-    caller's and overlapping requests never share one, and a stream runs in a copy of the level it opened in
-    (snapshot_routing_level), so the live level and the stream never share a selection.
+    The router's own cell for one fallback level of a request, scoped by its fallback wrapper
+    (fallback_entry_routing_scope): the group the wrapper was entered with and the level's routing record. A
+    weighted-failover retry's level starts pinned to the record it retries, so its picks reuse that record.
     """
 
-    pinned_group: str | None = None
-    selected_group: str | None = None
+    entry_group: str | None = None
+    record: RoutingRecord | None = None
+    pinned: bool = False
 
 
 _REQUEST_ROUTING_STATE: Final = ContextVar[RequestRoutingState | None](
@@ -456,7 +466,7 @@ _REQUEST_ROUTING_STATE: Final = ContextVar[RequestRoutingState | None](
 )
 _HOP_ROUTING_STATE: Final = ContextVar[RequestRoutingState | None]("litellm_router_hop_routing_state", default=None)
 _ROUTING_LEVEL: Final = ContextVar[RoutingLevel | None]("litellm_router_routing_level", default=None)
-_HOP_PINNED_GROUP: Final = ContextVar[str | None]("litellm_router_hop_pinned_group", default=None)
+_HOP_PINNED_RECORD: Final = ContextVar[RoutingRecord | None]("litellm_router_hop_pinned_record", default=None)
 
 _T = TypeVar("_T")
 
@@ -506,34 +516,36 @@ def request_routing_scope(state: RequestRoutingState | None) -> AbstractContextM
     return _ContextBinding(_REQUEST_ROUTING_STATE, state)
 
 
-def fallback_entry_routing_scope() -> AbstractContextManager[None]:
+def fallback_entry_routing_scope(entry_group: str | None = None) -> AbstractContextManager[None]:
     """
     The scope a fallback wrapper runs its request in: the state the hop or mid-stream re-entry calling it handed
-    over, a hand-over this consumes, else a fresh one, and a fallback level of its own, pinned to the group a
-    weighted-failover retry handed over. So a new request, including one a hook of another request starts, never
-    shares or replaces another request's state, and no level's selection becomes another's.
+    over, a hand-over this consumes, else a fresh one, and a fallback level of its own, pinned to the record a
+    weighted-failover retry handed over. So a new request never shares or replaces another request's state, and no
+    level's record becomes another's.
     """
     inherited: Final = _HOP_ROUTING_STATE.get()
     _HOP_ROUTING_STATE.set(None)
-    pinned_group: Final = _HOP_PINNED_GROUP.get()
-    _HOP_PINNED_GROUP.set(None)
+    pinned_record: Final = _HOP_PINNED_RECORD.get()
+    _HOP_PINNED_RECORD.set(None)
     return _ContextBindings(
         (
             request_routing_scope(inherited if inherited is not None else RequestRoutingState()),
-            routing_level_scope(RoutingLevel(pinned_group=pinned_group, selected_group=pinned_group)),
+            routing_level_scope(
+                RoutingLevel(entry_group=entry_group, record=pinned_record, pinned=pinned_record is not None)
+            ),
         )
     )
 
 
-def hand_over_request_routing_state(pinned_group: str | None = None) -> AbstractContextManager[None]:
+def hand_over_request_routing_state(pinned_record: RoutingRecord | None = None) -> AbstractContextManager[None]:
     """
-    Hands the current request's state, and for a weighted-failover retry the group it stays in, to the fallback
+    Hands the current request's state, and for a weighted-failover retry the record it reuses, to the fallback
     wrapper call made inside the block, which continues it.
     """
     return _ContextBindings(
         (
             _ContextBinding(_HOP_ROUTING_STATE, _REQUEST_ROUTING_STATE.get()),
-            _ContextBinding(_HOP_PINNED_GROUP, pinned_group),
+            _ContextBinding(_HOP_PINNED_RECORD, pinned_record),
         )
     )
 
@@ -550,29 +562,60 @@ def current_request_routing_state() -> RequestRoutingState | None:
     return _REQUEST_ROUTING_STATE.get()
 
 
-def record_pre_routing_selection(selected_model: str) -> None:
-    """Remember, for the current fallback level, the model group its pre-routing hook selected."""
+def rebind_routing_entry_group(group: str) -> None:
+    """A Claude Code subagent's concrete model is remapped to the router its session is bound to; that router's
+    fallback chain is the level's, so it becomes the level's entry group."""
     level: Final = _ROUTING_LEVEL.get()
-    if level is not None:
-        level.selected_group = selected_model
+    if level is not None and not level.pinned:
+        level.entry_group = group
 
 
-def current_pre_routing_selection() -> str | None:
-    """The model group the current fallback level's pre-routing hook selected, if one did."""
+def stage_routing_selection(hook_group: str | None, tier_params: Mapping[str, object] | None) -> None:
+    """Start the current level's record for a pick, with what its pre-routing hook returned; a pinned level keeps its."""
     level: Final = _ROUTING_LEVEL.get()
-    return level.selected_group if level is not None else None
+    if level is None or level.pinned:
+        return
+    level.record = RoutingRecord(
+        resolved_group=hook_group or level.entry_group or "",
+        tier_params=tier_params,
+        lookup_groups=(hook_group,) if hook_group else (),
+    )
 
 
-def pinned_routing_group() -> str | None:
-    """The group the current weighted-failover retry stays in; its picks take it without running the hook again."""
+def resolve_routing_group(resolved_group: str) -> None:
+    """Finish the current level's record with the group its pick resolved; a pinned level keeps its record."""
     level: Final = _ROUTING_LEVEL.get()
-    return level.pinned_group if level is not None else None
+    if level is None or level.pinned:
+        return
+    staged: Final = level.record
+    lookup: Final = (*(staged.lookup_groups if staged else ()), resolved_group, level.entry_group)
+    level.record = RoutingRecord(
+        resolved_group=resolved_group,
+        tier_params=staged.tier_params if staged else None,
+        lookup_groups=tuple(dict.fromkeys(group for group in lookup if group)),
+    )
+
+
+def current_routing_record() -> RoutingRecord | None:
+    level: Final = _ROUTING_LEVEL.get()
+    return level.record if level is not None else None
+
+
+def current_routing_group() -> str | None:
+    record: Final = current_routing_record()
+    return record.resolved_group if record is not None else None
+
+
+def pinned_routing_record() -> RoutingRecord | None:
+    """The record a weighted-failover retry reuses: its picks take it without running the pre-routing hook again."""
+    level: Final = _ROUTING_LEVEL.get()
+    return level.record if level is not None and level.pinned else None
 
 
 def snapshot_routing_level() -> RoutingLevel | None:
     """A copy of the current fallback level, for a stream to run its steps in."""
     level: Final = _ROUTING_LEVEL.get()
-    return RoutingLevel(pinned_group=level.pinned_group, selected_group=level.selected_group) if level else None
+    return RoutingLevel(entry_group=level.entry_group, record=level.record, pinned=level.pinned) if level else None
 
 
 def routing_level_scope(level: RoutingLevel | None) -> AbstractContextManager[None]:
@@ -700,20 +743,22 @@ def fallbacks_disabled_for_request(kwargs: Mapping[str, object]) -> bool:
 
 def fallback_lookup_groups(kwargs: Mapping[str, object], model_group: str | None) -> tuple[str, ...]:
     """
-    Ordered keys for resolving a fallback chain: the tier a pre-routing hook selected wins,
-    then the routed group, then the requested group, then the group the request was
-    originally for. The routed group differs when Claude Code session affinity remaps a
-    subagent's concrete model to its bound router. The original group differs on a fallback
-    hop that fails after `run_async_fallback` already returned its stream: the hop has no
-    chain of its own, so it resumes the original group's chain, and `attempted_targets` keeps
-    the entries already tried from being repeated.
+    Ordered keys for resolving a fallback chain: the current level's routing record (the tier a pre-routing hook
+    selected, the group the pick resolved, the group the fallback wrapper was entered with), else the wrapper's entry
+    group, then the requested group, then the group the request was originally for. The entry group differs when
+    Claude Code session affinity remaps a subagent's concrete model to its bound router. The original group differs
+    on a fallback hop that fails after `run_async_fallback` already returned its stream: the hop has no chain of its
+    own, so it resumes the original group's chain, and `attempted_targets` keeps the entries already tried from being
+    repeated. The caller's metadata `model_group` is written for logging and never read here.
     """
+    level: Final = _ROUTING_LEVEL.get()
+    record: Final = level.record if level is not None else None
+    record_groups: Final = record.lookup_groups if record is not None else ()
+    entry_group: Final = level.entry_group if level is not None else None
     metadata: Final = kwargs.get(get_metadata_variable_name_from_kwargs(kwargs))
-    routed_group_value: Final = metadata.get("model_group") if isinstance(metadata, Mapping) else None
-    routed_group: Final = routed_group_value if isinstance(routed_group_value, str) else None
     original_group_value: Final = metadata.get("original_model_group") if isinstance(metadata, Mapping) else None
     original_group: Final = original_group_value if isinstance(original_group_value, str) else None
-    ordered: Final = (current_pre_routing_selection(), routed_group, model_group, original_group)
+    ordered: Final = (*record_groups, entry_group, model_group, original_group)
     return tuple(dict.fromkeys(group for group in ordered if group))
 
 
@@ -814,12 +859,7 @@ async def _is_fallback_target_authorized(
 ) -> bool:
     access_check: Final = litellm_router.fallback_access_check
     target: Final = _get_fallback_target_model_group(fallback_entry)
-    if (
-        access_check is None
-        or target is None
-        or target == original_model_group
-        or target == current_pre_routing_selection()
-    ):
+    if access_check is None or target is None or target == original_model_group or target == current_routing_group():
         return True
     if await access_check(model=target, request_kwargs=kwargs, llm_router=litellm_router):
         return True
@@ -941,7 +981,7 @@ async def run_async_fallback(
     attempted: Final = (
         carried_targets if isinstance(carried_targets, AttemptedFallbackTargets) else AttemptedFallbackTargets()
     )
-    failed_model_group: Final = current_pre_routing_selection() or original_model_group
+    failed_model_group: Final = current_routing_group() or original_model_group
     attempted.record(failed_model_group)
     routing_state: Final = _REQUEST_ROUTING_STATE.get()
 
@@ -956,8 +996,6 @@ async def run_async_fallback(
     for mg in fallback_model_group:
         if mg == failed_model_group:
             continue
-        # A weighted-failover retry moves to another deployment of the group this level already selected, so the
-        # caller is not spending on another group: the budget check, which gates moves into other groups, skips it.
         weighted_retry = routing_state is not None and routing_state.is_weighted_retry(mg)
         if same_model_group_only and _get_fallback_target_model_group(mg) != original_model_group:
             verbose_router_logger.info(
@@ -968,6 +1006,9 @@ async def run_async_fallback(
             continue
         if not await _is_fallback_target_authorized(litellm_router, mg, original_model_group, kwargs):
             continue
+        # A weighted-failover retry moves to another deployment of the group the level's record already resolved, so
+        # the caller is not spending on another group; every other hop, a priority advance into a paid level of the
+        # same group included, pays the budget check.
         if not weighted_retry and not await _is_fallback_target_within_budget(
             litellm_router, mg, original_model_group, kwargs
         ):
@@ -1005,7 +1046,7 @@ async def run_async_fallback(
             kwargs["attempted_targets"] = attempted
             if include_fallback_errors:
                 kwargs["include_fallback_errors"] = include_fallback_errors
-            with hand_over_request_routing_state(_get_fallback_target_model_group(mg) if weighted_retry else None):
+            with hand_over_request_routing_state(current_routing_record() if weighted_retry else None):
                 response = await litellm_router.async_function_with_fallbacks(*args, **kwargs)
             verbose_router_logger.info("Successful fallback b/w models.")
             response = add_fallback_headers_to_response(
