@@ -92,6 +92,7 @@ from litellm.litellm_core_utils.fallback_generalizations import (
 )
 from litellm.litellm_core_utils.sensitive_data_masker import redact_credentials_in_payload
 from litellm.litellm_core_utils.tokenizer import strip_special_tokens
+from litellm.router_utils.routing_pass import mark_provider_attempt, take_router_state
 from litellm.rust_bridge import tokenizer as tokenizer_dispatch
 from litellm.rust_bridge.catalog import decision
 from litellm.rust_bridge.configuration import Decision
@@ -1693,6 +1694,7 @@ def client(original_function):
 
     @wraps(original_function)
     def wrapper(*args, **kwargs):
+        take_router_state(cast("dict[str, object]", kwargs))  # cast-ok: the wrapper's own call kwargs
         # DO NOT MOVE THIS. It always needs to run first
         # Check if this is an async function. If so only execute the async function
         call_type: Final = _get_call_type_from_public_name(original_function.__name__)
@@ -1984,6 +1986,7 @@ def client(original_function):
 
     @wraps(original_function)
     async def wrapper_async(*args, **kwargs):
+        pooled_call: Final = take_router_state(cast("dict[str, object]", kwargs))  # cast-ok: the wrapper's own kwargs
         print_args_passed_to_litellm(original_function, args, kwargs)
         start_time: Final = datetime.datetime.now()
         call_type: Final = _get_call_type_from_public_name(original_function.__name__)
@@ -2124,6 +2127,8 @@ def client(original_function):
                         if hasattr(deployment_error, name):
                             delattr(deployment_error, name)
                 setattr(deployment_error, "_litellm_router_failure_reported", False)  # noqa: B010  # a reused exception is a new attempt
+                if pooled_call:
+                    mark_provider_attempt(deployment_error)
                 setattr(  # noqa: B010  # capture this attempt before failure hooks
                     deployment_error,
                     "_litellm_attempt_start_time",

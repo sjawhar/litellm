@@ -1,0 +1,791 @@
+{
+ "model_group_alias": {
+  "anthropic/claude-fable-5": "claude-fable-5",
+  "anthropic/claude-fable-5-1": "claude-fable-5-1",
+  "anthropic/claude-fable-5-2": "claude-fable-5-2",
+  "anthropic/claude-opus-5-5": "claude-opus-5-5",
+  "gpt-5.6": "openai/gpt-5.6",
+  "gpt-5.6-sol": "openai/gpt-5.6-sol",
+  "gpt-6-astra": "openai/gpt-6-astra",
+  "gpt-6-luna": "openai/gpt-6-luna",
+  "gpt-6.1-sol": "openai/gpt-6.1-sol",
+  "gpt-6.1-sol-flex": "openai/gpt-6.1-sol-flex",
+  "gpt-6.1-sol-flex-only": "openai/gpt-6.1-sol-flex-only",
+  "gpt-6.1-terra": "openai/gpt-6.1-terra",
+  "gpt-6.2-astra": "openai/gpt-6.2-astra",
+  "gpt-6.2-sol": "openai/gpt-6.2-sol",
+  "vertex_ai/deep-research-pro-preview-12-2025": "deep-research-pro-preview-12-2025",
+  "vertex_ai/gemini-3.1-pro-preview-customtools": "gemini-3.1-pro-preview-customtools",
+  "vertex_ai/gemini-4-argon": "gemini-4-argon",
+  "vertex_ai/gemini-4-carbon": "gemini-4-carbon",
+  "vertex_ai/gemini-4-hydrogen": "gemini-4-hydrogen",
+  "vertex_ai/gemini-4-neon": "gemini-4-neon",
+  "vertex_ai/gemini-robotics-er-2-preview": "gemini-robotics-er-2-preview",
+  "vertex_ai/google/gemma-4-26b-a4b-it-maas": "google/gemma-4-26b-a4b-it-maas",
+  "vertex_ai/medlm-large": "medlm-large",
+  "vertex_ai/medlm-medium": "medlm-medium"
+ },
+ "model_list": [
+  {
+   "litellm_params": {
+    "model": "anthropic/claude-opus-5-5"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "36908a7d2c1bf8b70838a7c8a07d498d50604db662151f76e42f37f9039919fe"
+   },
+   "model_name": "claude-opus-5-5"
+  },
+  {
+   "litellm_params": {
+    "model": "anthropic/claude-opus-5-5"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "ff887a56cb5cf621bb314ec0564ce60e4dda0d22d976aa567e24e98468de516d"
+   },
+   "model_name": "claude-opus-5-5"
+  },
+  {
+   "litellm_params": {
+    "model": "anthropic/claude-fable-5-1"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "hdo-v2-cvp-claude-fable-5-1"
+   },
+   "model_name": "claude-fable-5-1"
+  },
+  {
+   "litellm_params": {
+    "model": "anthropic/claude-fable-5-2"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "hdo-v2-cvp-claude-fable-5-2"
+   },
+   "model_name": "claude-fable-5-2"
+  },
+  {
+   "litellm_params": {
+    "model": "anthropic/claude-fable-5"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "hdo-v2-cvp-claude-fable-5"
+   },
+   "model_name": "claude-fable-5"
+  },
+  {
+   "litellm_params": {
+    "model": "anthropic/claude-opus-5-5"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "hdo-cvp-claude-opus-5-5-cvp"
+   },
+   "model_name": "claude-opus-5-5-cvp"
+  },
+  {
+   "litellm_params": {
+    "model": "anthropic/*"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "93e736f57d6079d380a438e2f24796fe13b3d854afdb7e00f6fd1385b630c34f"
+   },
+   "model_name": "anthropic/*"
+  },
+  {
+   "litellm_params": {
+    "model": "anthropic/*"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "8c0c3fc735e7f72d76aa02cc6d52289b209c95dd12ef77da96917335c0b1f905"
+   },
+   "model_name": "anthropic/*"
+  },
+  {
+   "litellm_params": {
+    "model": "anthropic/claude-opus-5-5"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "pbc-claude-opus-5-5"
+   },
+   "model_name": "pbc/claude-opus-5-5"
+  },
+  {
+   "litellm_params": {
+    "model": "anthropic/claude-opus-5"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "pbc-claude-opus-5"
+   },
+   "model_name": "pbc/claude-opus-5"
+  },
+  {
+   "litellm_params": {
+    "model": "anthropic/claude-fable-5-1"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "pbc-claude-fable-5-1"
+   },
+   "model_name": "pbc/claude-fable-5-1"
+  },
+  {
+   "litellm_params": {
+    "model": "anthropic/claude-fable-5"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "pbc-claude-fable-5"
+   },
+   "model_name": "pbc/claude-fable-5"
+  },
+  {
+   "litellm_params": {
+    "model": "anthropic/claude-sonnet-5-5"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "pbc-claude-sonnet-5-5"
+   },
+   "model_name": "pbc/claude-sonnet-5-5"
+  },
+  {
+   "litellm_params": {
+    "model": "anthropic/claude-opus-4-8"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "pbc-claude-opus-4-8"
+   },
+   "model_name": "pbc/claude-opus-4-8"
+  },
+  {
+   "litellm_params": {
+    "model": "anthropic/claude-opus-4-7"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "pbc-claude-opus-4-7"
+   },
+   "model_name": "pbc/claude-opus-4-7"
+  },
+  {
+   "litellm_params": {
+    "model": "anthropic/claude-opus-4-6"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "pbc-claude-opus-4-6"
+   },
+   "model_name": "pbc/claude-opus-4-6"
+  },
+  {
+   "litellm_params": {
+    "model": "anthropic/claude-haiku-5-5"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "pbc-claude-haiku-5-5"
+   },
+   "model_name": "pbc/claude-haiku-5-5"
+  },
+  {
+   "litellm_params": {
+    "model": "anthropic/*"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "pbc-wildcard"
+   },
+   "model_name": "pbc/*"
+  },
+  {
+   "litellm_params": {
+    "model": "anthropic/claude-opus-5-5"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "pbc-default-claude-opus-5-5"
+   },
+   "model_name": "pbc/default/claude-opus-5-5"
+  },
+  {
+   "litellm_params": {
+    "model": "anthropic/claude-opus-5"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "pbc-default-claude-opus-5"
+   },
+   "model_name": "pbc/default/claude-opus-5"
+  },
+  {
+   "litellm_params": {
+    "model": "anthropic/claude-opus-4-8"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "pbc-default-claude-opus-4-8"
+   },
+   "model_name": "pbc/default/claude-opus-4-8"
+  },
+  {
+   "litellm_params": {
+    "model": "anthropic/claude-sonnet-5-5"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "pbc-default-claude-sonnet-5-5"
+   },
+   "model_name": "pbc/default/claude-sonnet-5-5"
+  },
+  {
+   "litellm_params": {
+    "model": "anthropic/claude-sonnet-5"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "pbc-default-claude-sonnet-5"
+   },
+   "model_name": "pbc/default/claude-sonnet-5"
+  },
+  {
+   "litellm_params": {
+    "model": "anthropic/claude-fable-5-1"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "pbc-default-claude-fable-5-1"
+   },
+   "model_name": "pbc/default/claude-fable-5-1"
+  },
+  {
+   "litellm_params": {
+    "model": "anthropic/claude-fable-5"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "pbc-default-claude-fable-5"
+   },
+   "model_name": "pbc/default/claude-fable-5"
+  },
+  {
+   "litellm_params": {
+    "model": "anthropic/claude-haiku-5-5"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "pbc-default-claude-haiku-5-5"
+   },
+   "model_name": "pbc/default/claude-haiku-5-5"
+  },
+  {
+   "litellm_params": {
+    "model": "anthropic/claude-haiku-4-5-20251001"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "pbc-default-claude-haiku-4-5-20251001"
+   },
+   "model_name": "pbc/default/claude-haiku-4-5-20251001"
+  },
+  {
+   "litellm_params": {
+    "model": "anthropic/*"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "pbc-default-wildcard"
+   },
+   "model_name": "pbc/default/*"
+  },
+  {
+   "litellm_params": {
+    "model": "openai/gpt-6-astra"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "openai-gpt-6-astra"
+   },
+   "model_name": "openai/gpt-6-astra"
+  },
+  {
+   "litellm_params": {
+    "model": "openai/gpt-6.1-sol"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "openai-gpt-6-1-sol"
+   },
+   "model_name": "openai/gpt-6.1-sol"
+  },
+  {
+   "litellm_params": {
+    "model": "openai/gpt-5.6-sol"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "openai-gpt-5-6-sol"
+   },
+   "model_name": "openai/gpt-5.6-sol"
+  },
+  {
+   "litellm_params": {
+    "model": "openai/gpt-5.6"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "openai-gpt-5-6"
+   },
+   "model_name": "openai/gpt-5.6"
+  },
+  {
+   "litellm_params": {
+    "model": "openai/gpt-6.1-sol"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "openai-gpt-6-1-sol-flex"
+   },
+   "model_name": "openai/gpt-6.1-sol-flex"
+  },
+  {
+   "litellm_params": {
+    "model": "openai/gpt-6.1-sol"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "openai-gpt-6-1-sol-flex-standard"
+   },
+   "model_name": "openai/gpt-6.1-sol-flex"
+  },
+  {
+   "litellm_params": {
+    "model": "openai/gpt-6.1-sol"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "openai-gpt-6-1-sol-flex-only"
+   },
+   "model_name": "openai/gpt-6.1-sol-flex-only"
+  },
+  {
+   "litellm_params": {
+    "model": "openai/gpt-6.1-terra"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "openai-gpt-6-1-terra"
+   },
+   "model_name": "openai/gpt-6.1-terra"
+  },
+  {
+   "litellm_params": {
+    "model": "openai/gpt-6-luna"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "openai-gpt-6-luna"
+   },
+   "model_name": "openai/gpt-6-luna"
+  },
+  {
+   "litellm_params": {
+    "model": "openai/gpt-live-1.1"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "openai-gpt-live-1-1"
+   },
+   "model_name": "openai/gpt-live-1.1"
+  },
+  {
+   "litellm_params": {
+    "model": "openai/gpt-6.2-sol"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "openai-gpt-6-2-sol"
+   },
+   "model_name": "openai/gpt-6.2-sol"
+  },
+  {
+   "litellm_params": {
+    "model": "openai/gpt-6.2-astra"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "openai-gpt-6-2-astra"
+   },
+   "model_name": "openai/gpt-6.2-astra"
+  },
+  {
+   "litellm_params": {
+    "model": "openai/*"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "openai-wildcard"
+   },
+   "model_name": "openai/*"
+  },
+  {
+   "litellm_params": {
+    "model": "openai/*"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "astra-preview-wildcard"
+   },
+   "model_name": "astra-preview/*"
+  },
+  {
+   "litellm_params": {
+    "model": "azure_ai/FW-Kimi-K3.1-Pro"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "azure-fw-kimi-k3-1-pro"
+   },
+   "model_name": "kimi-k3.1-pro"
+  },
+  {
+   "litellm_params": {
+    "model": "vertex_ai/gemini-embedding-2"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "vertex-gemini-embedding-2"
+   },
+   "model_name": "gemini-embedding-2"
+  },
+  {
+   "litellm_params": {
+    "model": "vertex_ai/gemini-4-neon"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "vertex-gemini-4-neon"
+   },
+   "model_name": "gemini-4-neon"
+  },
+  {
+   "litellm_params": {
+    "model": "vertex_ai/gemini-4-argon"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "vertex-gemini-4-argon"
+   },
+   "model_name": "gemini-4-argon"
+  },
+  {
+   "litellm_params": {
+    "model": "vertex_ai/gemini-4-carbon"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "vertex-gemini-4-carbon"
+   },
+   "model_name": "gemini-4-carbon"
+  },
+  {
+   "litellm_params": {
+    "model": "vertex_ai/gemini-4-hydrogen"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "vertex-gemini-4-hydrogen"
+   },
+   "model_name": "gemini-4-hydrogen"
+  },
+  {
+   "litellm_params": {
+    "model": "vertex_ai/medlm-large"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "vertex-medlm-large"
+   },
+   "model_name": "medlm-large"
+  },
+  {
+   "litellm_params": {
+    "model": "vertex_ai/medlm-medium"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "vertex-medlm-medium"
+   },
+   "model_name": "medlm-medium"
+  },
+  {
+   "litellm_params": {
+    "model": "vertex_ai/deep-research-pro-preview-12-2025"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "vertex-deep-research-pro-preview-12-2025"
+   },
+   "model_name": "deep-research-pro-preview-12-2025"
+  },
+  {
+   "litellm_params": {
+    "model": "vertex_ai/gemini-3.1-pro-preview-customtools"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "vertex-gemini-3-1-pro-preview-customtools"
+   },
+   "model_name": "gemini-3.1-pro-preview-customtools"
+  },
+  {
+   "litellm_params": {
+    "model": "vertex_ai/gemini-robotics-er-2-preview"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "vertex-gemini-robotics-er-2-preview"
+   },
+   "model_name": "gemini-robotics-er-2-preview"
+  },
+  {
+   "litellm_params": {
+    "model": "vertex_ai/google/gemma-4-26b-a4b-it-maas"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "vertex-google-gemma-4-26b-a4b-it-maas"
+   },
+   "model_name": "google/gemma-4-26b-a4b-it-maas"
+  },
+  {
+   "litellm_params": {
+    "model": "vertex_ai/*"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "vertex-wildcard"
+   },
+   "model_name": "vertex_ai/*"
+  },
+  {
+   "litellm_params": {
+    "model": "anthropic/claude-fable-5-2"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "hdo-v2-claude-fable-5-2-write-priced"
+   },
+   "model_name": "claude-fable-5-2-write-priced"
+  },
+  {
+   "litellm_params": {
+    "model": "anthropic/claude-opus-5-5"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "hdo-v2-claude-opus-5-5-write-priced"
+   },
+   "model_name": "claude-opus-5-5-hdo-v2-write-priced"
+  },
+  {
+   "litellm_params": {
+    "model": "anthropic/claude-sonnet-5-5"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "hdo-v2-claude-sonnet-5-5-write-priced"
+   },
+   "model_name": "claude-sonnet-5-5-hdo-v2-write-priced"
+  },
+  {
+   "litellm_params": {
+    "model": "anthropic/claude-sonnet-5-5"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "hdo-v2-claude-sonnet-5-5-uncached"
+   },
+   "model_name": "claude-sonnet-5-5-hdo-v2-uncached"
+  },
+  {
+   "litellm_params": {
+    "model": "openai/gpt-6.2-astra"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "openai-gpt-6-2-astra-write-priced"
+   },
+   "model_name": "openai/gpt-6.2-astra-write-priced"
+  },
+  {
+   "litellm_params": {
+    "model": "openai/gpt-6.2-sol"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "openai-gpt-6-2-sol-write-priced"
+   },
+   "model_name": "openai/gpt-6.2-sol-write-priced"
+  },
+  {
+   "litellm_params": {
+    "model": "azure_ai/FW-Kimi-K3.1-Pro"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "azure-fw-kimi-k3-1-pro-billed-priced"
+   },
+   "model_name": "kimi-k3.1-pro-billed-priced"
+  },
+  {
+   "litellm_params": {
+    "model": "hosted_vllm/gateway-probe-stream"
+   },
+   "model_info": {
+    "access_groups": [
+     "every-model"
+    ],
+    "id": "517c0139-9f1c-47e7-8b5c-e9ab52841865"
+   },
+   "model_name": "gateway-probe/stream"
+  }
+ ],
+ "pool_model_groups": [
+  "claude-opus-5-5",
+  "anthropic/*"
+ ],
+ "source": "theorem-labs/agent-infra#12192 model-gateway/litellm/config.yaml at 3307093142bb67a1300872befc001d1fc456fa04, read 2026-12-19: each deployment's model_name, provider model and model_info id, the model_group_alias map and router_general_settings.pool_model_groups"
+}
