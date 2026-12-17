@@ -92,6 +92,13 @@ from litellm.litellm_core_utils.fallback_generalizations import (
 )
 from litellm.litellm_core_utils.sensitive_data_masker import redact_credentials_in_payload
 from litellm.litellm_core_utils.tokenizer import strip_special_tokens
+from litellm.router_utils.routing_pass import (
+    POOL_HISTORY_ATTR,
+    POOLED_ROUTE_KEY,
+    PROVIDER_ATTEMPT_ATTR,
+    mark_provider_attempt,
+    pooled_call_kwargs,
+)
 from litellm.rust_bridge import tokenizer as tokenizer_dispatch
 from litellm.rust_bridge.catalog import decision
 from litellm.rust_bridge.configuration import Decision
@@ -2123,6 +2130,9 @@ def client(original_function):
                     ):
                         if hasattr(deployment_error, name):
                             delattr(deployment_error, name)
+                for pool_mark in (POOLED_ROUTE_KEY, PROVIDER_ATTEMPT_ATTR, POOL_HISTORY_ATTR):
+                    if hasattr(deployment_error, pool_mark):
+                        delattr(deployment_error, pool_mark)
                 setattr(deployment_error, "_litellm_router_failure_reported", False)  # noqa: B010  # a reused exception is a new attempt
                 setattr(  # noqa: B010  # capture this attempt before failure hooks
                     deployment_error,
@@ -2130,6 +2140,8 @@ def client(original_function):
                     logging_obj.model_call_details.get("api_call_start_time") or start_time,
                 )
                 setattr(deployment_error, "_litellm_attempt_end_time", _deployment_call_end_time)  # noqa: B010  # preserve provider duration
+                if pooled_call_kwargs(cast("Mapping[str, object]", call_kwargs)):  # cast-ok: the call's own kwargs
+                    mark_provider_attempt(deployment_error)
                 try:
                     await async_post_call_failure_deployment_hook(
                         request_data=call_kwargs,
