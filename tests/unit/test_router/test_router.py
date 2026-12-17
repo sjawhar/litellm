@@ -1,4 +1,4 @@
-import ast, asyncio, importlib, time
+import ast, asyncio, contextlib, importlib, time
 import copy
 import functools
 import gc
@@ -8,11 +8,12 @@ import logging
 import os
 import sys
 import threading
+import uuid
 import warnings
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import httpx
@@ -67,7 +68,11 @@ from litellm.router_utils.fallback_event_handlers import (
     DISABLE_FALLBACKS_METADATA_KEY,
     MID_STREAM_FALLBACK_CONTROLS_KEY,
 )
-from litellm.router_utils.router_callbacks.track_deployment_metrics import get_deployment_successes_for_current_minute
+from litellm.router_utils.router_callbacks.track_deployment_metrics import (
+    get_deployment_failures_for_current_minute,
+    get_deployment_successes_for_current_minute,
+)
+from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
 from litellm.scheduler import FlowItem
 from litellm.types.llms.openai import ChatCompletionRequest
 from litellm.types.router import (
@@ -86,7 +91,7 @@ from litellm.llms.base_llm.vector_store.transformation import(
     LiteLLMVectorStoreEmbeddingExecutor,
     RouterVectorStoreEmbeddingExecutor,
 )
-from litellm.types.utils import CallTypes, CredentialItem
+from litellm.types.utils import CallTypes, CredentialItem, ModelResponse
 from litellm.utils import _invalidate_model_cost_lowercase_map
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 from tests.large_text import text
@@ -25292,3 +25297,2008 @@ async def test_responses_fallback_wrapper_disconnect_billing_keeps_the_primary_s
     wrapped.adopt_fallback_headers(fallback)
 
     assert wrapped.partial_response_on_disconnect().response.usage.output_tokens == primary_tokens + fallback_tokens
+
+
+# =====================================================================
+# A /v1/messages stream's own error frame is a failed attempt of its deployment
+# =====================================================================
+
+
+def _anthropic_messages_cooldown_pool_router(
+    deployment_ids: tuple[str, ...] = ("pool-a", "pool-b"), num_retries: int = 1
+) -> Router:
+    """A /v1/messages group whose deployments cool down on their first refused or failed answer."""
+    return Router(
+        model_list=[
+            {
+                "model_name": "glm",
+                "litellm_params": {"model": f"anthropic/glm-{deployment_id}", "api_key": "sk-test"},
+                "model_info": {
+                    "id": deployment_id,
+                    "allowed_fails_policy": {
+                        "RateLimitErrorAllowedFails": 0,
+                        "InternalServerErrorAllowedFails": 0,
+                    },
+                },
+            }
+            for deployment_id in deployment_ids
+        ],
+        num_retries=num_retries,
+        fallbacks=[],
+    )
+
+
+def _anthropic_messages_pool_deployment_id(litellm_model: str) -> str:
+    return litellm_model.removeprefix("anthropic/glm-")
+
+
+def _proxy_logging_object_for_pool() -> object:
+    """The proxy builds one Logging object per request and hands it to the router, so every attempt of
+    that request runs its failure callbacks through the same one."""
+    logging_obj, _ = litellm.utils.function_setup(
+        "anthropic_messages",
+        litellm.utils.Rules(),
+        datetime.now(),
+        model="glm",
+        messages=[{"role": "user", "content": "ping"}],
+        litellm_call_id=str(uuid.uuid4()),
+    )
+    return logging_obj
+
+
+def _anthropic_messages_rate_limited_before_content():
+    return _AnthropicMessagesFakeByteStream(
+        [_anthropic_messages_message_start_chunk(), _anthropic_messages_rate_limit_error_chunk()]
+    )
+
+
+class _AnthropicMessagesDeploymentFailureRecorder(CustomLogger):
+    """Records which deployment each failed attempt was reported for, and what it failed with."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures: list[tuple[object, type]] = []
+
+    async def async_post_call_failure_deployment_hook(
+        self,
+        request_data: Mapping[str, object],
+        exception: Exception,
+        call_type: object,
+        fallback_depth: int | None = None,
+    ) -> None:
+        metadata: Final = request_data.get("litellm_metadata")
+        model_info: Final = metadata.get("model_info") if isinstance(metadata, Mapping) else None
+        deployment_id: Final = model_info.get("id") if isinstance(model_info, Mapping) else None
+        self.failures.append((deployment_id, type(exception)))
+
+
+@pytest.mark.asyncio
+async def test_an_error_frame_before_content_cools_its_own_deployment():
+    """A rate_limit_error frame sent before any content is that deployment's refusal, so it cools and the
+    retry runs on the other deployment of the group, whose stream is the one the client reads."""
+    router: Final = _anthropic_messages_cooldown_pool_router()
+    provider: Final = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_rate_limited_before_content, _anthropic_messages_retried_stream
+    )
+
+    stream = await _anthropic_messages_stream_through_router(router, provider)
+    body = [chunk async for chunk in stream]
+
+    called: Final = [_anthropic_messages_pool_deployment_id(model) for model, _, _ in provider.calls]
+    assert body == [_anthropic_messages_message_start_chunk(), _anthropic_messages_content_chunk("pong")]
+    assert await async_get_cooldown_deployments(litellm_router_instance=router, parent_otel_span=None) == [called[0]]
+    assert sorted(called) == ["pool-a", "pool-b"]
+
+
+@pytest.mark.asyncio
+async def test_an_error_frame_before_content_reaches_the_deployment_failure_hook(monkeypatch: pytest.MonkeyPatch):
+    """The frame never reaches the wrapped provider call's own failure path, so the stream reports it to the
+    deployment failure hook itself, once, as the class the same answer raises before a stream opens."""
+    recorder: Final = _AnthropicMessagesDeploymentFailureRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    router: Final = _anthropic_messages_cooldown_pool_router()
+    provider: Final = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_rate_limited_before_content, _anthropic_messages_retried_stream
+    )
+
+    stream = await _anthropic_messages_stream_through_router(router, provider)
+    [chunk async for chunk in stream]
+
+    refused_on: Final = _anthropic_messages_pool_deployment_id(provider.calls[0][0])
+    assert recorder.failures == [(refused_on, litellm.RateLimitError)]
+
+
+@pytest.mark.asyncio
+async def test_final_error_frame_is_forwarded_and_counted(monkeypatch: pytest.MonkeyPatch):
+    """A final pre-content error frame is forwarded unchanged but still counts against its deployment."""
+    recorder: Final = _AnthropicMessagesDeploymentFailureRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    router: Final = _anthropic_messages_cooldown_pool_router(("pool-a",), num_retries=0)
+    provider: Final = _AnthropicMessagesScriptedProvider(_anthropic_messages_rate_limited_before_content)
+
+    stream = await _anthropic_messages_stream_through_router(router, provider)
+    body = [chunk async for chunk in stream]
+
+    assert body == [_anthropic_messages_message_start_chunk(), _anthropic_messages_rate_limit_error_chunk()]
+    assert await async_get_cooldown_deployments(litellm_router_instance=router, parent_otel_span=None) == ["pool-a"]
+    assert recorder.failures == [("pool-a", litellm.RateLimitError)]
+    assert len(provider.calls) == 1
+
+
+def _anthropic_messages_pool_internal_server_error():
+    raise litellm.InternalServerError(message="glm is down", model="glm", llm_provider="anthropic")
+
+
+@pytest.mark.asyncio
+async def test_a_failed_retry_of_a_stream_cools_the_deployment_it_ran_on():
+    """The retry a frame opened is an attempt of its own: when it fails before its stream opens, its
+    deployment cools too, so the frame's deployment and the retry's both stop taking calls."""
+    router: Final = _anthropic_messages_cooldown_pool_router()
+    provider: Final = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_rate_limited_before_content, _anthropic_messages_pool_internal_server_error
+    )
+
+    stream = await _anthropic_messages_stream_through_router(
+        router, provider, litellm_logging_obj=_proxy_logging_object_for_pool()
+    )
+    with pytest.raises(litellm.InternalServerError, match="glm is down"):
+        [chunk async for chunk in stream]
+
+    cooled: Final = await async_get_cooldown_deployments(litellm_router_instance=router, parent_otel_span=None)
+    assert sorted(cooled) == ["pool-a", "pool-b"]
+
+
+class _AnthropicMessagesDroppingTransportStream(httpx.AsyncByteStream):
+    """An Anthropic event stream whose connection drops after message_start, or one that completes."""
+
+    def __init__(self, drops: bool) -> None:
+        self._drops = drops
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield _anthropic_messages_message_start_chunk()
+        if self._drops:
+            raise httpx.ReadError("provider connection closed")
+        yield _anthropic_messages_content_chunk("pong")
+        yield b'event: message_stop\ndata: {"type": "message_stop"}\n\n'
+
+
+@pytest.fixture
+def _single_failure_executor(monkeypatch: pytest.MonkeyPatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from litellm.litellm_core_utils import litellm_logging
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        monkeypatch.setattr(litellm_logging, "executor", executor)
+        yield executor
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared_logging", [True, False], ids=["one-logging-object", "logging-object-per-attempt"])
+async def test_a_stream_that_drops_before_content_counts_one_failure(
+    shared_logging: bool, monkeypatch: pytest.MonkeyPatch, _single_failure_executor
+):
+    """A stream the provider drops before content logs its own failure, which counts it against its deployment,
+    so the retry that takes over must not count that failure again."""
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+
+    posted: Final[list[object]] = []
+
+    async def _post(_handler: AsyncHTTPHandler, *args: object, **kwargs: object) -> httpx.Response:
+        posted.append(json.loads(cast(str, kwargs["data"]))["model"])
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            request=httpx.Request("POST", "https://api.anthropic.com/v1/messages"),
+            stream=_AnthropicMessagesDroppingTransportStream(drops=len(posted) == 1),
+        )
+
+    monkeypatch.setattr(AsyncHTTPHandler, "post", _post)
+    router: Final = _anthropic_messages_cooldown_pool_router()
+    shared: Final = {"litellm_logging_obj": _proxy_logging_object_for_pool()} if shared_logging else {}
+
+    stream = await router.aanthropic_messages(
+        model="glm", messages=[{"role": "user", "content": "ping"}], max_tokens=16, stream=True, **shared
+    )
+    body = b"".join([chunk async for chunk in stream])
+    await GLOBAL_LOGGING_WORKER.flush()
+    await asyncio.to_thread(_single_failure_executor.submit(lambda: None).result)
+
+    failures: Final = [
+        get_deployment_failures_for_current_minute(litellm_router_instance=router, deployment_id=deployment_id)
+        for deployment_id in ("pool-a", "pool-b")
+    ]
+    assert b"pong" in body
+    assert len(posted) == 2
+    assert sum(failures) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared_logging", [True, False])
+@pytest.mark.parametrize("failure_count", [1, 2])
+async def test_anthropic_completion_bridge_stream_failure_is_counted_once(
+    shared_logging: bool, failure_count: int, monkeypatch: pytest.MonkeyPatch, _single_failure_executor
+):
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+
+    calls: Final[list[int]] = []
+    real_completion: Final = litellm.acompletion
+
+    async def completion(*args: object, **kwargs: object):
+        calls.append(1)
+        kwargs["mock_response"] = "Exception: mock_streaming_error" if len(calls) <= failure_count else "pong"
+        return await real_completion(*args, **kwargs)
+
+    monkeypatch.setattr(litellm, "acompletion", completion)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "glm",
+                "litellm_params": {
+                    "model": "hosted_vllm/glm-a",
+                    "api_key": "sk-test",
+                    "api_base": "http://127.0.0.1:9",
+                },
+                "model_info": {"id": "pool-a", "allowed_fails_policy": {"InternalServerErrorAllowedFails": 100}},
+            }
+        ],
+        num_retries=failure_count,
+    )
+    stream = await router.aanthropic_messages(
+        model="glm",
+        messages=[{"role": "user", "content": "ping"}],
+        max_tokens=16,
+        stream=True,
+        **({"litellm_logging_obj": _proxy_logging_object_for_pool()} if shared_logging else {}),
+    )
+    body: Final = b"".join([chunk async for chunk in stream])
+    await GLOBAL_LOGGING_WORKER.flush()
+    await asyncio.to_thread(_single_failure_executor.submit(lambda: None).result)
+
+    assert b"content_block_delta" in body
+    assert len(calls) == failure_count + 1
+    assert (
+        get_deployment_failures_for_current_minute(litellm_router_instance=router, deployment_id="pool-a")
+        == failure_count
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared_logging", [True, False])
+async def test_each_native_stream_drop_is_counted_with_shared_or_fresh_logger(
+    shared_logging: bool, monkeypatch: pytest.MonkeyPatch, _single_failure_executor
+):
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+
+    calls: Final[list[object]] = []
+
+    async def post(_handler: AsyncHTTPHandler, *args: object, **kwargs: object) -> httpx.Response:
+        calls.append(json.loads(cast(str, kwargs["data"]))["model"])
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            request=httpx.Request("POST", "https://api.anthropic.com/v1/messages"),
+            stream=_AnthropicMessagesDroppingTransportStream(drops=len(calls) <= 2),
+        )
+
+    monkeypatch.setattr(AsyncHTTPHandler, "post", post)
+    router: Final = _anthropic_messages_cooldown_pool_router(num_retries=2)
+    shared: Final = {"litellm_logging_obj": _proxy_logging_object_for_pool()} if shared_logging else {}
+    stream = await router.aanthropic_messages(
+        model="glm", messages=[{"role": "user", "content": "ping"}], max_tokens=16, stream=True, **shared
+    )
+    body: Final = b"".join([chunk async for chunk in stream])
+    await GLOBAL_LOGGING_WORKER.flush()
+    await asyncio.to_thread(_single_failure_executor.submit(lambda: None).result)
+
+    counts: Final = [
+        get_deployment_failures_for_current_minute(litellm_router_instance=router, deployment_id=dep)
+        for dep in ("pool-a", "pool-b")
+    ]
+    assert b"pong" in body
+    assert len(calls) == 3
+    assert sum(counts) == 2
+
+
+@pytest.mark.asyncio
+async def test_streamed_safeguard_refusal_does_not_count_as_deployment_failure(monkeypatch: pytest.MonkeyPatch):
+    recorder: Final = _AnthropicMessagesDeploymentFailureRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "glm",
+                "litellm_params": {"model": "anthropic/glm-a", "api_key": "sk-test"},
+                "model_info": {"id": "pool-a"},
+            },
+            {
+                "model_name": "fb",
+                "litellm_params": {"model": "anthropic/fb-model", "api_key": "sk-test"},
+                "model_info": {"id": "fb-a"},
+            },
+        ],
+        num_retries=0,
+        content_policy_fallbacks=[{"glm": ["fb"]}],
+    )
+    refusal: Final = (
+        b'event: message_delta\ndata: {"type": "message_delta", '
+        b'"delta": {"stop_reason": "refusal", "stop_details": {"category": "cyber"}}}\n\n'
+    )
+    provider: Final = _AnthropicMessagesScriptedProvider(
+        lambda: _AnthropicMessagesFakeByteStream([_anthropic_messages_message_start_chunk(), refusal]),
+        _anthropic_messages_retried_stream,
+    )
+
+    stream = await _anthropic_messages_stream_through_router(router, provider)
+    body: Final = b"".join([chunk async for chunk in stream])
+
+    assert b"pong" in body
+    assert len(provider.calls) == 2
+    assert recorder.failures == []
+    assert get_deployment_failures_for_current_minute(litellm_router_instance=router, deployment_id="pool-a") == 0
+
+
+@pytest.mark.asyncio
+async def test_native_stream_drop_after_content_keeps_logging_ownership(monkeypatch: pytest.MonkeyPatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from litellm.litellm_core_utils import litellm_logging
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+
+    class DropAfterContent(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield _anthropic_messages_message_start_chunk()
+            yield _anthropic_messages_content_chunk("partial")
+            raise httpx.ReadError("connection closed")
+
+    async def post(_handler: AsyncHTTPHandler, *args: object, **kwargs: object) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            request=httpx.Request("POST", "https://api.anthropic.com/v1/messages"),
+            stream=DropAfterContent(),
+        )
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        monkeypatch.setattr(litellm_logging, "executor", executor)
+        monkeypatch.setattr(AsyncHTTPHandler, "post", post)
+        router: Final = _anthropic_messages_cooldown_pool_router(("pool-a",))
+        stream = await router.aanthropic_messages(
+            model="glm",
+            messages=[{"role": "user", "content": "ping"}],
+            max_tokens=16,
+            stream=True,
+            litellm_logging_obj=_proxy_logging_object_for_pool(),
+        )
+        received: Final[list[bytes]] = []
+        with pytest.raises(httpx.ReadError):
+            await _anthropic_messages_drain_into(stream, received)
+        await GLOBAL_LOGGING_WORKER.flush()
+        await asyncio.to_thread(executor.submit(lambda: None).result)
+
+        assert any(b"partial" in chunk for chunk in received)
+        assert get_deployment_failures_for_current_minute(litellm_router_instance=router, deployment_id="pool-a") == 1
+
+
+@pytest.mark.asyncio
+async def test_native_stream_rate_limit_cools_on_event_loop_once(monkeypatch: pytest.MonkeyPatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from litellm.litellm_core_utils import litellm_logging
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+    from litellm.router_utils import cooldown_handlers
+
+    class RateLimitedStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield _anthropic_messages_message_start_chunk()
+            raise litellm.RateLimitError(message="limit", model="glm", llm_provider="anthropic")
+
+    calls: Final[list[str]] = []
+    events: Final[list[str]] = []
+
+    async def event(litellm_router_instance, deployment_id, **kwargs):
+        events.append(deployment_id)
+
+    async def post(_handler: AsyncHTTPHandler, *args: object, **kwargs: object) -> httpx.Response:
+        calls.append(json.loads(cast(str, kwargs["data"]))["model"])
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            request=httpx.Request("POST", "https://api.anthropic.com/v1/messages"),
+            stream=RateLimitedStream() if len(calls) == 1 else _AnthropicMessagesDroppingTransportStream(False),
+        )
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        monkeypatch.setattr(litellm_logging, "executor", executor)
+        monkeypatch.setattr(cooldown_handlers, "router_cooldown_event_callback", event)
+        monkeypatch.setattr(AsyncHTTPHandler, "post", post)
+        router: Final = _anthropic_messages_cooldown_pool_router()
+        stream = await router.aanthropic_messages(
+            model="glm",
+            messages=[{"role": "user", "content": "ping"}],
+            max_tokens=16,
+            stream=True,
+            litellm_logging_obj=_proxy_logging_object_for_pool(),
+        )
+        body: Final = b"".join([chunk async for chunk in stream])
+        await GLOBAL_LOGGING_WORKER.flush()
+        await asyncio.to_thread(executor.submit(lambda: None).result)
+        await asyncio.sleep(0)
+        cooled: Final = await async_get_cooldown_deployments(litellm_router_instance=router, parent_otel_span=None)
+
+        assert b"pong" in body
+        assert len(calls) == 2
+        assert cooled == [calls[0].removeprefix("glm-")]
+        assert events == cooled
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared_logging", [True, False])
+async def test_bridge_stream_failure_cools_once_on_event_loop(shared_logging: bool, monkeypatch: pytest.MonkeyPatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from litellm.litellm_core_utils import litellm_logging
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+    from litellm.router_utils import cooldown_handlers
+
+    calls: Final[list[str]] = []
+    events: Final[list[str]] = []
+    real: Final = litellm.acompletion
+
+    async def completion(*args: object, **kwargs: object):
+        calls.append(cast(str, kwargs["model"]))
+        kwargs["mock_response"] = "pong"
+        result = await real(*args, **kwargs)
+        if len(calls) == 1:
+            async def boom():
+                raise litellm.InternalServerError(message="glm is down", llm_provider="hosted_vllm", model="glm")
+                yield  # pragma: no cover
+
+            result.completion_stream = boom()
+        return result
+
+    async def event(litellm_router_instance, deployment_id, **kwargs):
+        events.append(deployment_id)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        monkeypatch.setattr(litellm_logging, "executor", executor)
+        monkeypatch.setattr(litellm, "acompletion", completion)
+        monkeypatch.setattr(cooldown_handlers, "router_cooldown_event_callback", event)
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "glm",
+                    "litellm_params": {
+                        "model": f"hosted_vllm/{deployment_id}",
+                        "api_key": "sk-test",
+                        "api_base": "http://127.0.0.1:9",
+                    },
+                    "model_info": {"id": deployment_id, "allowed_fails_policy": {"InternalServerErrorAllowedFails": 0}},
+                }
+                for deployment_id in ("pool-a", "pool-b")
+            ],
+            num_retries=1,
+        )
+        stream = await router.aanthropic_messages(
+            model="glm",
+            messages=[{"role": "user", "content": "ping"}],
+            max_tokens=16,
+            stream=True,
+            **({"litellm_logging_obj": _proxy_logging_object_for_pool()} if shared_logging else {}),
+        )
+        body: Final = b"".join([chunk async for chunk in stream])
+        await GLOBAL_LOGGING_WORKER.flush()
+        await asyncio.to_thread(executor.submit(lambda: None).result)
+        await asyncio.sleep(0)
+        cooled: Final = await async_get_cooldown_deployments(litellm_router_instance=router, parent_otel_span=None)
+
+        assert b"content_block_delta" in body
+        assert len(calls) == 2
+        assert cooled == [calls[0].removeprefix("hosted_vllm/")]
+        assert events == cooled
+
+
+@pytest.mark.asyncio
+async def test_pumped_stream_with_content_then_error_still_counts_failure(monkeypatch: pytest.MonkeyPatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from litellm.litellm_core_utils import litellm_logging
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+    from litellm.llms.anthropic.pass_through.messages.streaming_iterator import (
+        AnthropicMessagesStreamingResponse,
+        BaseAnthropicMessagesStreamingIterator,
+    )
+
+    async def upstream() -> AsyncIterator[bytes]:
+        yield _anthropic_messages_message_start_chunk()
+        yield _anthropic_messages_content_chunk("partial")
+        raise httpx.ReadError("connection closed")
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        monkeypatch.setattr(litellm_logging, "executor", executor)
+        router: Final = _anthropic_messages_cooldown_pool_router(("pool-a",))
+        logger: Final = cast(LiteLLMLogging, _proxy_logging_object_for_pool())
+        model_info: Final = {"id": "pool-a"}
+        logger.model_call_details["litellm_params"] = {
+            "model_info": model_info,
+            "metadata": {"model_group": "glm", "model_info": model_info},
+            "aanthropic_messages": True,
+        }
+        producer: Final = BaseAnthropicMessagesStreamingIterator(logger, {"model": "glm", "stream": True})
+        response: Final = AnthropicMessagesStreamingResponse(
+            completion_stream=producer.async_sse_wrapper(upstream()),
+            hidden_params={"additional_headers": {}},
+            litellm_logging_obj=logger,
+        )
+        stream = await router._aanthropic_messages_streaming_iterator(
+            response=response,
+            initial_kwargs={
+                "model": "glm",
+                "stream": True,
+                "litellm_logging_obj": logger,
+                "litellm_metadata": {"model_info": model_info},
+            },
+        )
+        received: Final[list[bytes]] = []
+        with pytest.raises(httpx.ReadError):
+            await _anthropic_messages_drain_into(stream, received)
+        await GLOBAL_LOGGING_WORKER.flush()
+        await asyncio.to_thread(executor.submit(lambda: None).result)
+
+        assert any(b"partial" in chunk for chunk in received)
+        assert get_deployment_failures_for_current_minute(litellm_router_instance=router, deployment_id="pool-a") == 1
+
+
+def test_pumped_stream_counts_only_real_content_as_committed():
+    from litellm.router import _anthropic_stream_committed_by_chunks
+
+    pings: Final = (_anthropic_messages_ping_chunk(),) * 201
+    lifecycle: Final = (_anthropic_messages_message_start_chunk(),) * 200
+    assert not _anthropic_stream_committed_by_chunks((*pings, *lifecycle))
+    assert not _anthropic_stream_committed_by_chunks((*pings, *lifecycle, _anthropic_messages_message_start_chunk()))
+    assert _anthropic_stream_committed_by_chunks((*pings, _anthropic_messages_content_chunk("hello")))
+
+
+@pytest.mark.asyncio
+async def test_detached_pumped_stream_reports_failure_before_reader_observes_it(monkeypatch: pytest.MonkeyPatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from litellm.litellm_core_utils import litellm_logging
+    from litellm.llms.anthropic.pass_through.messages.streaming_iterator import (
+        AnthropicMessagesStreamingResponse,
+        BaseAnthropicMessagesStreamingIterator,
+    )
+    from litellm.router_utils import cooldown_handlers
+
+    fail: Final = asyncio.Event()
+    cooled: Final = asyncio.Event()
+    events: Final[list[str]] = []
+
+    async def event(litellm_router_instance, deployment_id, **kwargs):
+        events.append(deployment_id)
+        cooled.set()
+
+    async def upstream() -> AsyncIterator[bytes]:
+        yield _anthropic_messages_ping_chunk()
+        await fail.wait()
+        raise litellm.RateLimitError(message="limit", model="glm", llm_provider="anthropic")
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        monkeypatch.setattr(litellm_logging, "executor", executor)
+        monkeypatch.setattr(cooldown_handlers, "router_cooldown_event_callback", event)
+        router: Final = _anthropic_messages_cooldown_pool_router(("pool-a",))
+        logger: Final = cast(LiteLLMLogging, _proxy_logging_object_for_pool())
+        model_info: Final = {"id": "pool-a"}
+        logger.model_call_details["litellm_params"] = {
+            "model_info": model_info,
+            "metadata": {"model_group": "glm", "model_info": model_info},
+            "aanthropic_messages": True,
+        }
+        producer: Final = BaseAnthropicMessagesStreamingIterator(logger, {"model": "glm", "stream": True})
+        response: Final = AnthropicMessagesStreamingResponse(
+            completion_stream=producer.async_sse_wrapper(upstream()),
+            hidden_params={"additional_headers": {}},
+            litellm_logging_obj=logger,
+        )
+        initial_kwargs: Final = {
+            "model": "glm",
+            "stream": True,
+            "litellm_logging_obj": logger,
+            "litellm_metadata": {"model_info": model_info},
+        }
+        stream = await router._aanthropic_messages_streaming_iterator(response=response, initial_kwargs=initial_kwargs)
+        assert await stream.__anext__() == _anthropic_messages_ping_chunk()
+        fail.set()
+        await asyncio.wait_for(cooled.wait(), timeout=5)
+        await stream.aclose()
+
+        assert events == ["pool-a"]
+        assert get_deployment_failures_for_current_minute(litellm_router_instance=router, deployment_id="pool-a") == 1
+
+
+# =====================================================================
+# A completion-bridge stream's failure keeps the provider's own class, and a
+# caller-set timeout cools nothing, under the proxy's detached-stream hook
+# =====================================================================
+
+
+def _bridge_pool_router(num_retries: int, retry_policy: object = None) -> Router:
+    """A /v1/messages group served by completion deployments (no native endpoint), which cool on their
+    first failure of any class the policy allows none of."""
+    return Router(
+        model_list=[
+            {
+                "model_name": "glm",
+                "litellm_params": {"model": f"hosted_vllm/{i}", "api_key": "sk-test", "api_base": "http://127.0.0.1:9"},
+                "model_info": {
+                    "id": i,
+                    "allowed_fails_policy": {
+                        "InternalServerErrorAllowedFails": 0,
+                        "AuthenticationErrorAllowedFails": 0,
+                        "TimeoutErrorAllowedFails": 0,
+                        "RateLimitErrorAllowedFails": 0,
+                    },
+                },
+            }
+            for i in ("pool-a", "pool-b")
+        ],
+        num_retries=num_retries,
+        retry_policy=retry_policy,
+    )
+
+
+async def _run_bridge_stream_with_detached_hook(
+    router: Router, completion, monkeypatch: pytest.MonkeyPatch, request_extra: dict | None = None
+) -> tuple[list[type], list[str]]:
+    """Drives a /v1/messages stream through the bridge with the proxy's on_detached_stream_failure hook armed
+    (as the gateway arms it), returning the classes the deployment-failure hook saw and the cooled deployments."""
+    from litellm.litellm_core_utils import litellm_logging
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+
+    hook_classes: list[type] = []
+
+    class _Recorder(CustomLogger):
+        async def async_post_call_failure_deployment_hook(
+            self, request_data, exception, call_type, fallback_depth=None
+        ):
+            hook_classes.append(type(exception))
+
+    monkeypatch.setattr(litellm, "callbacks", [_Recorder()])
+    monkeypatch.setattr(litellm, "acompletion", completion)
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        monkeypatch.setattr(litellm_logging, "executor", executor)
+        logger: Final = cast(Any, _proxy_logging_object_for_pool())
+
+        async def _on_detached(_exc: Exception) -> None:
+            return None
+
+        logger.on_detached_stream_failure = _on_detached
+        with contextlib.suppress(Exception):
+            stream = await router.aanthropic_messages(
+                model="glm",
+                messages=[{"role": "user", "content": "ping"}],
+                max_tokens=16,
+                stream=True,
+                litellm_logging_obj=logger,
+                **(request_extra or {}),
+            )
+            async for _ in stream:
+                pass
+        await GLOBAL_LOGGING_WORKER.flush()
+        await asyncio.to_thread(executor.submit(lambda: None).result)
+    cooled: Final = await async_get_cooldown_deployments(litellm_router_instance=router, parent_otel_span=None)
+    return hook_classes, cooled
+
+
+def _bridge_completion_that_fails_once(error: Exception, calls: list[str]):
+    real: Final = litellm.acompletion
+
+    async def completion(*args: object, **kwargs: object):
+        calls.append(cast(str, kwargs.get("model")))
+        kwargs["mock_response"] = "pong"
+        result = await real(*args, **kwargs)
+        if len(calls) == 1:
+            async def boom():
+                raise error
+                yield  # pragma: no cover
+
+            result.completion_stream = boom()
+        return result
+
+    return completion
+
+
+@pytest.mark.asyncio
+async def test_bridge_provider_401_cools_with_authentication_error(monkeypatch: pytest.MonkeyPatch):
+    """A provider 401 must cool its deployment and reach the hook as AuthenticationError."""
+    calls: Final[list[str]] = []
+    error: Final = litellm.AuthenticationError(message="bad key", llm_provider="hosted_vllm", model="glm")
+    hook_classes, cooled = await _run_bridge_stream_with_detached_hook(
+        _bridge_pool_router(num_retries=1), _bridge_completion_that_fails_once(error, calls), monkeypatch
+    )
+    assert hook_classes == [litellm.AuthenticationError]
+    assert cooled == [calls[0].removeprefix("hosted_vllm/")]
+
+
+@pytest.mark.asyncio
+async def test_bridge_caller_timeout_cools_nothing(monkeypatch: pytest.MonkeyPatch):
+    """The caller's own short timeout expiring before content is not the deployment's fault, so no deployment
+    is cooled, the way the non-stream path's is_caller_timeout_408 guard protects it."""
+    calls: Final[list[str]] = []
+    real: Final = litellm.acompletion
+
+    async def completion(*args: object, **kwargs: object):
+        calls.append(cast(str, kwargs.get("model")))
+        kwargs["mock_response"] = "pong"
+        result = await real(*args, **kwargs)
+        if len(calls) == 1:
+            async def slow():
+                await asyncio.sleep(0.2)
+                raise httpx.ReadTimeout("read timed out")
+                yield  # pragma: no cover
+
+            result.completion_stream = slow()
+        return result
+
+    _hook, cooled = await _run_bridge_stream_with_detached_hook(
+        _bridge_pool_router(num_retries=1),
+        completion,
+        monkeypatch,
+        request_extra={"timeout": 0.1, "client_side_timeout": True},
+    )
+    assert cooled == []
+
+
+@pytest.mark.asyncio
+async def test_bridge_declined_rate_limit_cools_the_deployment_once(monkeypatch: pytest.MonkeyPatch):
+    """A rate-limit the retry policy grants no retry, with no fallback, is that deployment's refusal: it cools
+    exactly the deployment that answered it, once."""
+    calls: Final[list[str]] = []
+    error: Final = litellm.RateLimitError(message="limit", llm_provider="hosted_vllm", model="glm")
+    _hook, cooled = await _run_bridge_stream_with_detached_hook(
+        _bridge_pool_router(num_retries=1, retry_policy=RetryPolicy(RateLimitErrorRetries=0)),
+        _bridge_completion_that_fails_once(error, calls),
+        monkeypatch,
+    )
+    assert cooled == [calls[0].removeprefix("hosted_vllm/")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared_logging", [True, False])
+async def test_every_native_stream_attempt_drops_before_content(
+    shared_logging: bool, monkeypatch: pytest.MonkeyPatch, _single_failure_executor
+):
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+
+    calls: Final[list[str]] = []
+
+    async def post(_handler: AsyncHTTPHandler, *args: object, **kwargs: object) -> httpx.Response:
+        calls.append(json.loads(cast(str, kwargs["data"]))["model"])
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            request=httpx.Request("POST", "https://api.anthropic.com/v1/messages"),
+            stream=_AnthropicMessagesDroppingTransportStream(True),
+        )
+
+    monkeypatch.setattr(AsyncHTTPHandler, "post", post)
+    router: Final = _anthropic_messages_cooldown_pool_router(("pool-a",), num_retries=1)
+    shared: Final = {"litellm_logging_obj": _proxy_logging_object_for_pool()} if shared_logging else {}
+    stream = await router.aanthropic_messages(
+        model="glm", messages=[{"role": "user", "content": "ping"}], max_tokens=16, stream=True, **shared
+    )
+    with pytest.raises(httpx.ReadError):
+        [chunk async for chunk in stream]
+    await GLOBAL_LOGGING_WORKER.flush()
+    await asyncio.to_thread(_single_failure_executor.submit(lambda: None).result)
+
+    assert len(calls) == 2
+    assert get_deployment_failures_for_current_minute(litellm_router_instance=router, deployment_id="pool-a") == 2
+
+
+@pytest.mark.asyncio
+async def test_bridge_raw_failure_is_counted_once_when_hook_is_slow(
+    monkeypatch: pytest.MonkeyPatch, _single_failure_executor
+):
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+
+    calls: Final[list[str]] = []
+    real: Final = litellm.acompletion
+
+    class SlowHook(CustomLogger):
+        async def async_post_call_failure_deployment_hook(
+            self, request_data, exception, call_type, fallback_depth=None
+        ):
+            await asyncio.sleep(0.1)
+
+    async def completion(*args: object, **kwargs: object):
+        calls.append(cast(str, kwargs["model"]))
+        kwargs["mock_response"] = "pong"
+        result = await real(*args, **kwargs)
+        if len(calls) == 1:
+            async def boom():
+                raise httpx.ReadError("connection closed")
+                yield  # pragma: no cover
+            result.completion_stream = boom()
+        return result
+
+    monkeypatch.setattr(litellm, "callbacks", [SlowHook()])
+    monkeypatch.setattr(litellm, "acompletion", completion)
+    router: Final = _bridge_pool_router(num_retries=1)
+    logger: Final = cast(Any, _proxy_logging_object_for_pool())
+
+    async def on_detached(_exc: Exception) -> None:
+        pass
+
+    logger.on_detached_stream_failure = on_detached
+    stream = await router.aanthropic_messages(
+        model="glm",
+        messages=[{"role": "user", "content": "ping"}],
+        max_tokens=16,
+        stream=True,
+        litellm_logging_obj=logger,
+    )
+    [chunk async for chunk in stream]
+    await GLOBAL_LOGGING_WORKER.flush()
+    await asyncio.to_thread(_single_failure_executor.submit(lambda: None).result)
+
+    counts: Final = [
+        get_deployment_failures_for_current_minute(litellm_router_instance=router, deployment_id=dep)
+        for dep in ("pool-a", "pool-b")
+    ]
+    assert len(calls) == 2
+    assert sum(counts) == 1
+
+
+@pytest.mark.asyncio
+async def test_final_split_error_frame_is_forwarded_and_counted():
+    router: Final = _anthropic_messages_cooldown_pool_router(("pool-a",), num_retries=0)
+    frame: Final = _anthropic_messages_rate_limit_error_chunk()
+    chunks: Final = [_anthropic_messages_message_start_chunk(), frame[: len(frame) // 2], frame[len(frame) // 2 :]]
+    provider: Final = _AnthropicMessagesScriptedProvider(lambda: _AnthropicMessagesFakeByteStream(chunks))
+    stream = await _anthropic_messages_stream_through_router(router, provider)
+    assert [chunk async for chunk in stream] == chunks
+    assert get_deployment_failures_for_current_minute(litellm_router_instance=router, deployment_id="pool-a") == 1
+
+
+@pytest.mark.asyncio
+async def test_final_coalesced_start_and_partial_error_counts_both_deployments():
+    router: Final = _anthropic_messages_cooldown_pool_router()
+    frame: Final = _anthropic_messages_rate_limit_error_chunk()
+    midpoint: Final = len(frame) // 2
+    provider: Final = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_rate_limited_before_content,
+        lambda: _AnthropicMessagesFakeByteStream(
+            [_anthropic_messages_message_start_chunk() + frame[:midpoint], frame[midpoint:]]
+        ),
+    )
+    stream = await _anthropic_messages_stream_through_router(
+        router, provider, litellm_logging_obj=_proxy_logging_object_for_pool()
+    )
+    [chunk async for chunk in stream]
+    assert len(provider.calls) == 2
+    assert sorted(_anthropic_messages_pool_deployment_id(call[0]) for call in provider.calls) == ["pool-a", "pool-b"]
+    assert {
+        dep: get_deployment_failures_for_current_minute(litellm_router_instance=router, deployment_id=dep)
+        for dep in ("pool-a", "pool-b")
+    } == {"pool-a": 1, "pool-b": 1}
+
+
+@pytest.mark.asyncio
+async def test_fresh_logger_native_stream_caller_timeout_cools_nothing(monkeypatch: pytest.MonkeyPatch):
+    """A /v1/messages stream with a fresh logger that lacks api_call_start_time must still recognise a
+    caller-supplied short timeout: the router snapshots the attempt start at stream open and stamps it on
+    the failure trigger so is_caller_timeout_408 compares the actual attempt duration, not zero."""
+    from litellm.litellm_core_utils import litellm_logging
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+    from concurrent.futures import ThreadPoolExecutor
+
+    class _Slow(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield _anthropic_messages_message_start_chunk()
+            await asyncio.sleep(0.3)
+            raise litellm.Timeout(message="caller timeout", model="glm", llm_provider="anthropic")
+
+    calls: Final[list[str]] = []
+
+    async def _post(_handler: AsyncHTTPHandler, *args: object, **kwargs: object) -> httpx.Response:
+        calls.append(json.loads(cast(str, kwargs["data"]))["model"])
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            request=httpx.Request("POST", "https://api.anthropic.com/v1/messages"),
+            stream=_Slow(),
+        )
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        monkeypatch.setattr(litellm_logging, "executor", executor)
+        monkeypatch.setattr(AsyncHTTPHandler, "post", _post)
+        router: Final = _anthropic_messages_cooldown_pool_router(num_retries=0)
+        stream = await router.aanthropic_messages(
+            model="glm",
+            messages=[{"role": "user", "content": "ping"}],
+            max_tokens=16,
+            stream=True,
+            timeout=0.1,
+            client_side_timeout=True,
+        )
+        with contextlib.suppress(Exception):
+            [chunk async for chunk in stream]
+        await GLOBAL_LOGGING_WORKER.flush()
+        await asyncio.to_thread(executor.submit(lambda: None).result)
+
+    assert len(calls) == 1
+    assert await async_get_cooldown_deployments(litellm_router_instance=router, parent_otel_span=None) == []
+    assert get_deployment_failures_for_current_minute(litellm_router_instance=router, deployment_id="pool-a") == 0
+    assert get_deployment_failures_for_current_minute(litellm_router_instance=router, deployment_id="pool-b") == 0
+
+
+# =====================================================================
+# A marked admission refusal is the request's, not the deployment's: no
+# path that reports a failed attempt counts it or cools the deployment
+# =====================================================================
+
+
+def _marked_admission_refusal() -> HTTPException:
+    from litellm.router_utils.admission_refusal import mark_admission_refusal
+
+    refusal: Final = HTTPException(status_code=429, detail="bucket full")
+    mark_admission_refusal(refusal)
+    return refusal
+
+
+def _admission_routed_kwargs(deployment_id: str) -> dict[str, object]:
+    """The kwargs of a stream attempt the router picked ``deployment_id`` for."""
+    kwargs: Final[dict[str, object]] = {
+        "model": "glm",
+        "stream": True,
+        "litellm_metadata": {"model_info": {"id": deployment_id}},
+    }
+    return kwargs
+
+
+def _admission_logging_object(call_type: str, deployment_id: str) -> LiteLLMLogging:
+    """A request Logging object whose payload names ``deployment_id``, so its own failure dispatch would count
+    against that deployment unless the router marked the failure as already handled."""
+    logging_obj: Final = cast(
+        LiteLLMLogging,
+        litellm.utils.function_setup(
+            call_type, litellm.utils.Rules(), datetime.now(), model="glm", input="hi", litellm_call_id=str(uuid.uuid4())
+        )[0],
+    )
+    logging_obj.model_call_details.setdefault("litellm_params", {})["model_info"] = {"id": deployment_id}
+    return logging_obj
+
+
+class _RefusingResponsesStream(BaseResponsesAPIStreamingIterator):
+    """A Responses stream whose read fails with ``refusal`` the way the provider iterator reports a failure."""
+
+    def __init__(self, logging_obj: LiteLLMLogging, refusal: Exception) -> None:
+        super().__init__(
+            response=httpx.Response(200),
+            model="anthropic/glm-pool-a",
+            responses_api_provider_config=None,
+            logging_obj=logging_obj,
+            custom_llm_provider="anthropic",
+        )
+        self._refusal = refusal
+
+    def __aiter__(self) -> "_RefusingResponsesStream":
+        return self
+
+    async def __anext__(self) -> object:
+        self._handle_failure(self._refusal)
+        raise self._refusal
+
+
+class _ReportingRefusalByteStream:
+    """A /v1/messages source whose read hands its failure to the router through the stream's failure context, the
+    way the native pass-through does, then raises it."""
+
+    def __init__(self, refusal: Exception) -> None:
+        self._refusal = refusal
+
+    def __aiter__(self) -> "_ReportingRefusalByteStream":
+        return self
+
+    async def __anext__(self) -> bytes:
+        from litellm.litellm_core_utils.core_helpers import report_router_stream_failure
+
+        await report_router_stream_failure(self._refusal)
+        raise self._refusal
+
+    async def aclose(self) -> None:
+        return None
+
+
+class _AdmitsOnlyTheFirstPick(CustomLogger):
+    """Admits the request's first deployment pick and rejects every later one with a 429, marked or not."""
+
+    def __init__(self, marked: bool = True) -> None:
+        super().__init__()
+        self.marked: Final = marked
+        self.picks: Final[list[str]] = []
+
+    async def async_pre_call_check(self, deployment: dict, parent_otel_span: object) -> None:
+        self.picks.append(deployment["model_info"]["id"])
+        if len(self.picks) > 1:
+            raise _rejection(self.marked)
+
+
+class _RefusesEveryPick(CustomLogger):
+    def __init__(self, marked: bool = True) -> None:
+        super().__init__()
+        self.marked: Final = marked
+
+    async def async_pre_call_check(self, deployment: dict, parent_otel_span: object) -> None:
+        raise _rejection(self.marked)
+
+
+class _RefusalOutcome(NamedTuple):
+    router: Router
+    failures: Mapping[str, int]
+    cooled_excludes: frozenset[str]
+    cooled_includes: frozenset[str] = frozenset()
+
+
+def _admission_pool_router(num_retries: int) -> Router:
+    """A /v1/messages group of two deployments under the router's default cooldown rule, which cools a deployment of
+    a multi-deployment group on its first 429."""
+    return Router(
+        model_list=[
+            {
+                "model_name": "glm",
+                "litellm_params": {"model": f"anthropic/glm-{deployment_id}", "api_key": "sk-test"},
+                "model_info": {"id": deployment_id},
+            }
+            for deployment_id in ("pool-a", "pool-b")
+        ],
+        num_retries=num_retries,
+        fallbacks=[],
+    )
+
+
+async def _refusal_reported_by_a_routed_stream(monkeypatch: pytest.MonkeyPatch, marked: bool) -> _RefusalOutcome:
+    """Router._routed_stream_failure_context's report: a routed Responses stream fails with the rejection."""
+    router: Final = _admission_pool_router(num_retries=0)
+    logging_obj: Final = _admission_logging_object("aresponses", "pool-a")
+    stream = await router._aresponses_streaming_iterator(
+        response=_RefusingResponsesStream(logging_obj, _rejection(marked)),
+        initial_kwargs=_admission_routed_kwargs("pool-a"),
+    )
+    with pytest.raises(HTTPException):
+        async for _event in stream:
+            pass
+    return _RefusalOutcome(
+        router,
+        {"pool-a": 0 if marked else 1},
+        frozenset({"pool-a"}) if marked else frozenset(),
+        frozenset() if marked else frozenset({"pool-a"}),
+    )
+
+
+async def _refusal_reported_by_a_messages_stream(monkeypatch: pytest.MonkeyPatch, marked: bool) -> _RefusalOutcome:
+    """The /v1/messages stream's own report: its source hands the rejection to the router during a read."""
+    router: Final = _admission_pool_router(num_retries=0)
+    stream = await router._aanthropic_messages_streaming_iterator(
+        response=_ReportingRefusalByteStream(_rejection(marked)),
+        initial_kwargs=_admission_routed_kwargs("pool-a"),
+    )
+    with pytest.raises(HTTPException):
+        async for _chunk in stream:
+            pass
+    return _RefusalOutcome(
+        router,
+        {"pool-a": 0 if marked else 1},
+        frozenset({"pool-a"}) if marked else frozenset(),
+        frozenset() if marked else frozenset({"pool-a"}),
+    )
+
+
+async def _refusal_recovered_by_a_messages_stream(monkeypatch: pytest.MonkeyPatch, marked: bool) -> _RefusalOutcome:
+    """_aanthropic_messages_recover_stream_error: the first attempt's stream raises the rejection wrapped for a
+    retry, already marked a stream failure by a reporter outside this stream's own context. A refusal is final, so
+    the client gets it with no retry and the provider is called once; any other rejection is retried and served."""
+    rejection: Final = _rejection(marked)
+    setattr(rejection, "_litellm_router_stream_failure", True)  # noqa: B010  # reported outside this stream's context
+    router: Final = _admission_pool_router(num_retries=1)
+    provider: Final = _AnthropicMessagesScriptedProvider(
+        lambda: _AnthropicMessagesRaisingByteStream(
+            [],
+            MidStreamFallbackError(
+                message="refused",
+                model="glm",
+                llm_provider="anthropic",
+                original_exception=rejection,
+                is_pre_first_chunk=True,
+            ),
+        ),
+        _anthropic_messages_retried_stream,
+    )
+    stream = await _anthropic_messages_stream_through_router(router, provider)
+    received: Final[list[bytes]] = []
+    ended_with: Final = await _drain_until_error(stream, received)
+    refused_on: Final = _anthropic_messages_pool_deployment_id(provider.calls[0][0])
+    if marked:
+        assert (ended_with, received, len(provider.calls)) == (rejection, [], 1)
+    else:
+        assert (ended_with, any(b"pong" in chunk for chunk in received), len(provider.calls)) == (None, True, 2)
+    return _RefusalOutcome(
+        router,
+        {refused_on: 0 if marked else 1},
+        frozenset({refused_on}) if marked else frozenset(),
+        frozenset() if marked else frozenset({refused_on}),
+    )
+
+
+async def _refusal_of_a_messages_same_group_retry(monkeypatch: pytest.MonkeyPatch, marked: bool) -> _RefusalOutcome:
+    """_aanthropic_messages_retry_same_group: a rate-limit frame before content cools its deployment, and the
+    pre-call check rejects the retry's pick before that retry's stream opens."""
+    admission: Final = _AdmitsOnlyTheFirstPick(marked)
+    monkeypatch.setattr(litellm, "callbacks", [admission])
+    router: Final = _admission_pool_router(num_retries=1)
+    provider: Final = _AnthropicMessagesScriptedProvider(_anthropic_messages_rate_limited_before_content)
+    stream = await _anthropic_messages_stream_through_router(
+        router, provider, litellm_logging_obj=_proxy_logging_object_for_pool()
+    )
+    await _drain_until_error(stream, [])
+    framed, refused = admission.picks
+    return _RefusalOutcome(
+        router,
+        {framed: 1, refused: 0 if marked else 1},
+        frozenset({refused}) if marked else frozenset(),
+        frozenset({framed}),
+    )
+
+
+def _rate_limit_rejection(marked: bool) -> litellm.RateLimitError:
+    """The rejection a quota hook raises, which the pre-call path counts and cools unless it is a refusal."""
+    from litellm.router_utils.admission_refusal import mark_admission_refusal
+
+    rejection: Final = litellm.RateLimitError(message="bucket full", model="glm", llm_provider="anthropic")
+    if marked:
+        mark_admission_refusal(rejection)
+    return rejection
+
+
+class _RefusesEveryPickWithARateLimit(CustomLogger):
+    """Rejects every deployment pick with a rate-limit error, marked as an admission refusal or not."""
+
+    def __init__(self, marked: bool) -> None:
+        super().__init__()
+        self.marked: Final = marked
+        self.picks: Final[list[str]] = []
+
+    async def async_pre_call_check(self, deployment: dict, parent_otel_span: object) -> None:
+        self.picks.append(deployment["model_info"]["id"])
+        raise _rate_limit_rejection(self.marked)
+
+
+class _AdmitsOnlyTheFirstPickThenRateLimits(CustomLogger):
+    """Admits the request's first deployment pick and rejects every later one with a rate-limit error."""
+
+    def __init__(self, marked: bool) -> None:
+        super().__init__()
+        self.marked: Final = marked
+        self.picks: Final[list[str]] = []
+
+    async def async_pre_call_check(self, deployment: dict, parent_otel_span: object) -> None:
+        self.picks.append(deployment["model_info"]["id"])
+        if len(self.picks) > 1:
+            raise _rate_limit_rejection(self.marked)
+
+
+async def _refusal_of_a_first_attempt(monkeypatch: pytest.MonkeyPatch, marked: bool) -> _RefusalOutcome:
+    """async_function_with_retries' first attempt: the pre-call check rejects the pick with a rate-limit error,
+    which the pre-call path counts and cools unless it is a refusal."""
+    admission: Final = _RefusesEveryPickWithARateLimit(marked)
+    monkeypatch.setattr(litellm, "callbacks", [admission])
+    router: Final = _anthropic_messages_cooldown_pool_router()
+    with pytest.raises(litellm.RateLimitError):
+        await router.acompletion(model="glm", messages=[{"role": "user", "content": "ping"}])
+    refused: Final = admission.picks[0]
+    return _RefusalOutcome(
+        router,
+        {refused: 0 if marked else 1},
+        frozenset({refused}) if marked else frozenset(),
+        frozenset() if marked else frozenset({refused}),
+    )
+
+
+async def _refusal_of_a_retry(monkeypatch: pytest.MonkeyPatch, marked: bool) -> _RefusalOutcome:
+    """async_function_with_retries' retry loop: the first attempt fails upstream, and the pre-call check rejects
+    the retry's pick with a rate-limit error."""
+    admission: Final = _AdmitsOnlyTheFirstPickThenRateLimits(marked)
+    monkeypatch.setattr(litellm, "callbacks", [admission])
+    router: Final = _anthropic_messages_cooldown_pool_router()
+    with pytest.raises(litellm.RateLimitError):
+        await router.acompletion(
+            model="glm",
+            messages=[{"role": "user", "content": "ping"}],
+            mock_response="litellm.InternalServerError",
+            litellm_logging_obj=_proxy_logging_object_for_pool(),
+        )
+    failed, refused = admission.picks
+    if refused == failed:
+        return _RefusalOutcome(router, {failed: 1 if marked else 2}, frozenset(), frozenset({failed}))
+    return _RefusalOutcome(
+        router,
+        {failed: 1, refused: 0 if marked else 1},
+        frozenset({refused}) if marked else frozenset(),
+        frozenset({failed}) if marked else frozenset({failed, refused}),
+    )
+
+
+_ADMISSION_REFUSAL_CALLERS: Final[Mapping[str, Callable[[pytest.MonkeyPatch, bool], Awaitable[_RefusalOutcome]]]] = {
+    "routed-stream-report": _refusal_reported_by_a_routed_stream,
+    "messages-stream-report": _refusal_reported_by_a_messages_stream,
+    "messages-stream-recovery": _refusal_recovered_by_a_messages_stream,
+    "messages-same-group-retry": _refusal_of_a_messages_same_group_retry,
+    "first-attempt": _refusal_of_a_first_attempt,
+    "retry-loop": _refusal_of_a_retry,
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller", list(_ADMISSION_REFUSAL_CALLERS))
+@pytest.mark.parametrize("marked", [True, False], ids=["admission-refusal", "unmarked-rejection"])
+async def test_a_marked_admission_refusal_is_never_counted_or_cooled(
+    caller: str, marked: bool, monkeypatch: pytest.MonkeyPatch
+):
+    """An admission refusal says the request may not use that deployment now, not that the deployment failed, so
+    whichever path reports the attempt it ended counts nothing and cools nothing, including the request Logging
+    object's own failure dispatch. Each path still counts and cools the same rejection when it is not marked."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from litellm.litellm_core_utils import litellm_logging
+    from litellm.responses import streaming_iterator as responses_streaming_iterator
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        monkeypatch.setattr(litellm_logging, "executor", executor)
+        monkeypatch.setattr(responses_streaming_iterator, "executor", executor)
+        outcome: Final = await _ADMISSION_REFUSAL_CALLERS[caller](monkeypatch, marked)
+        pending: Final = [task for task in asyncio.all_tasks() if task is not asyncio.current_task()]
+        if pending:
+            await asyncio.wait(pending, timeout=10)
+        await GLOBAL_LOGGING_WORKER.flush()
+        await asyncio.to_thread(executor.submit(lambda: None).result)
+
+    failures: Final = {
+        deployment_id: get_deployment_failures_for_current_minute(
+            litellm_router_instance=outcome.router, deployment_id=deployment_id
+        )
+        for deployment_id in outcome.failures
+    }
+    cooled: Final = frozenset(
+        await async_get_cooldown_deployments(litellm_router_instance=outcome.router, parent_otel_span=None)
+    )
+    assert (failures, cooled & outcome.cooled_excludes, outcome.cooled_includes - cooled) == (
+        dict(outcome.failures),
+        frozenset(),
+        frozenset(),
+    )
+
+
+class _RejectsTheSameGroupRetry(CustomLogger):
+    """Admits every deployment pick except the request's second, the same-group retry, which it rejects with a 429:
+    a marked admission refusal, or an unmarked rejection the router may route around."""
+
+    def __init__(self, marked: bool) -> None:
+        super().__init__()
+        self.marked: Final = marked
+        self.picks: Final[list[str]] = []
+        self.rejections: Final[list[HTTPException]] = []
+
+    async def async_pre_call_check(self, deployment: dict, parent_otel_span: object) -> None:
+        self.picks.append(deployment["model_info"]["id"])
+        if len(self.picks) == 2:
+            rejection: Final = HTTPException(status_code=429, detail="bucket full")
+            if self.marked:
+                from litellm.router_utils.admission_refusal import mark_admission_refusal
+
+                mark_admission_refusal(rejection)
+            self.rejections.append(rejection)
+            raise rejection
+
+
+async def _drain_until_error(stream: AsyncIterable[bytes], received: list[bytes]) -> BaseException | None:
+    """Reads ``stream`` into ``received`` and returns the error that ended it, if one did."""
+    try:
+        await _anthropic_messages_drain_into(stream, received)
+    except Exception as error:  # noqa: BLE001  # the test compares whichever error ended the stream
+        return error
+    return None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marked", [True, False], ids=["admission-refusal", "unmarked-rejection"])
+async def test_a_refused_same_group_stream_retry_runs_no_fallback(marked: bool, monkeypatch: pytest.MonkeyPatch):
+    """A /v1/messages stream's first attempt answers a rate-limit frame before content, so the router retries in
+    the group, and the pre-call check rejects that retry's pick. An admission refusal is final, however the router
+    wrapped it: no deployment of the fallback group is picked, and the client gets the refusal itself, not the
+    provider frame the router held. An unmarked rejection still falls back, and the fallback group serves the
+    stream."""
+    admission: Final = _RejectsTheSameGroupRetry(marked)
+    monkeypatch.setattr(litellm, "callbacks", [admission])
+    router: Final = Router(
+        model_list=[
+            *(
+                {
+                    "model_name": "glm",
+                    "litellm_params": {"model": f"anthropic/glm-{deployment_id}", "api_key": "sk-test"},
+                    "model_info": {"id": deployment_id},
+                }
+                for deployment_id in ("pool-a", "pool-b")
+            ),
+            {
+                "model_name": "glm-fallback",
+                "litellm_params": {"model": "anthropic/glm-fb", "api_key": "sk-test"},
+                "model_info": {"id": "fb"},
+            },
+        ],
+        num_retries=1,
+        fallbacks=[{"glm": ["glm-fallback"]}],
+    )
+    provider: Final = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_rate_limited_before_content, _anthropic_messages_retried_stream
+    )
+    stream = await _anthropic_messages_stream_through_router(
+        router, provider, litellm_logging_obj=_proxy_logging_object_for_pool()
+    )
+    received: Final[list[bytes]] = []
+    ended_with: Final = await _drain_until_error(stream, received)
+
+    framed, retried, *fallback_picks = admission.picks
+    assert retried != framed
+    assert (fallback_picks, ended_with) == (([], admission.rejections[0]) if marked else (["fb"], None))
+    if marked:
+        assert received == []
+    else:
+        assert any(b"pong" in chunk for chunk in received)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marked", [True, False], ids=["admission-refusal", "unmarked-rejection"])
+async def test_a_refused_same_group_stream_retry_is_not_retried_again(marked: bool, monkeypatch: pytest.MonkeyPatch):
+    """A /v1/messages stream's first attempt answers a rate-limit frame before content and the group has retries
+    to spare, and the pre-call check rejects the first retry's pick. An admission refusal is final: the router
+    makes no further retry, and the client gets the refusal itself, not the provider frame the router held. An
+    unmarked rejection is retried again, and that retry serves the stream."""
+    admission: Final = _RejectsTheSameGroupRetry(marked)
+    monkeypatch.setattr(litellm, "callbacks", [admission])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "glm",
+                "litellm_params": {"model": f"anthropic/glm-{deployment_id}", "api_key": "sk-test"},
+                "model_info": {"id": deployment_id},
+            }
+            for deployment_id in ("pool-a", "pool-b", "pool-c")
+        ],
+        num_retries=2,
+        fallbacks=[],
+    )
+    provider: Final = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_rate_limited_before_content, _anthropic_messages_retried_stream
+    )
+    stream = await _anthropic_messages_stream_through_router(
+        router, provider, litellm_logging_obj=_proxy_logging_object_for_pool()
+    )
+    received: Final[list[bytes]] = []
+    ended_with: Final = await _drain_until_error(stream, received)
+
+    assert (len(admission.picks), ended_with) == ((2, admission.rejections[0]) if marked else (3, None))
+    if marked:
+        assert received == []
+    else:
+        assert any(b"pong" in chunk for chunk in received)
+
+
+async def _content_or_error(call: Awaitable[ModelResponse]) -> str | None:
+    """The reply text of a completion, or the repr of the error it ended with."""
+    try:
+        response: Final = await call
+    except Exception as error:  # noqa: BLE001  # the test compares whichever outcome the call ended with
+        return repr(error)
+    return response.choices[0].message.content
+
+
+def _unrelated_503_raised_while_handling(refusal: Exception, model: str, suppress_context: bool) -> Exception:
+    """A provider 503 raised inside the handler of ``refusal``; Python attaches the refusal as its __context__."""
+    try:
+        raise refusal
+    except Exception:
+        try:
+            if suppress_context:
+                raise litellm.ServiceUnavailableError(
+                    message="upstream down", model=model, llm_provider="openai"
+                ) from None
+            raise litellm.ServiceUnavailableError(  # noqa: B904  # the refusal must ride along only as __context__
+                message="upstream down", model=model, llm_provider="openai"
+            )
+        except litellm.ServiceUnavailableError as unrelated:
+            return unrelated
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suppress_context", [False, True], ids=["implicit-context", "raise-from-none"])
+async def test_a_provider_5xx_raised_while_handling_a_refusal_counts_cools_and_falls_back(suppress_context: bool):
+    """A provider call handles a marked admission refusal from some inner call, then fails with its own 503. That 503
+    is the deployment's failure, and the refusal is only the exception it was raised while handling (with or without
+    ``raise ... from None``), so the router counts the 503 against the deployment, cools the deployment, and falls
+    back to the next model group."""
+    real_acompletion: Final = litellm.acompletion
+    called: Final[list[str]] = []
+
+    async def provider(**call_kwargs: object) -> ModelResponse:
+        model: Final = str(call_kwargs["model"])
+        called.append(model)
+        if model != "openai/fb":
+            raise _unrelated_503_raised_while_handling(_marked_admission_refusal(), model, suppress_context)
+        return await real_acompletion(**{**call_kwargs, "mock_response": "pong"})
+
+    router: Final = Router(
+        model_list=[
+            *(
+                {
+                    "model_name": "glm",
+                    "litellm_params": {"model": f"openai/{deployment_id}", "api_key": "sk-test"},
+                    "model_info": {
+                        "id": deployment_id,
+                        "allowed_fails_policy": {"ServiceUnavailableErrorAllowedFails": 0},
+                    },
+                }
+                for deployment_id in ("pool-a", "pool-b")
+            ),
+            {
+                "model_name": "glm-fallback",
+                "litellm_params": {"model": "openai/fb", "api_key": "sk-test"},
+                "model_info": {"id": "fb"},
+            },
+        ],
+        num_retries=0,
+        fallbacks=[{"glm": ["glm-fallback"]}],
+    )
+
+    with patch("litellm.acompletion", new=provider):
+        content: Final = await _content_or_error(
+            router.acompletion(
+                model="glm",
+                messages=[{"role": "user", "content": "ping"}],
+                litellm_logging_obj=_proxy_logging_object_for_pool(),
+            )
+        )
+
+    failed_on: Final = called[0].removeprefix("openai/")
+    failures: Final = get_deployment_failures_for_current_minute(
+        litellm_router_instance=router, deployment_id=failed_on
+    )
+    cooled: Final = frozenset(
+        await async_get_cooldown_deployments(litellm_router_instance=router, parent_otel_span=None)
+    )
+    assert (content, called[-1], failures, cooled) == ("pong", "openai/fb", 1, frozenset({failed_on}))
+
+
+def _rejection(marked: bool) -> HTTPException:
+    from litellm.router_utils.admission_refusal import mark_admission_refusal
+
+    rejection: Final = HTTPException(status_code=429, detail="bucket full")
+    if marked:
+        mark_admission_refusal(rejection)
+    return rejection
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marked", [True, False], ids=["admission-refusal", "provider-429"])
+async def test_the_global_failure_callback_does_not_charge_a_wrapped_refusal(marked: bool):
+    """A chat stream reports the 429 inside its MidStreamFallbackError but dispatches request logging with the
+    wrapper, so the global failure callback receives another object than the one the router reported. A wrapped
+    admission refusal charges the deployment nothing; a wrapped provider 429 still counts and cools it."""
+    from litellm.router_utils.admission_refusal import mark_admission_refusal
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "glm",
+                "litellm_params": {"model": f"openai/{deployment_id}", "api_key": "sk-test"},
+                "model_info": {
+                    "id": deployment_id,
+                    "allowed_fails_policy": {
+                        "RateLimitErrorAllowedFails": 0,
+                        "ServiceUnavailableErrorAllowedFails": 0,
+                    },
+                },
+            }
+            for deployment_id in ("pool-a", "pool-b")
+        ],
+        num_retries=0,
+    )
+    inner: Final = litellm.RateLimitError(message="bucket full", model="glm", llm_provider="openai")
+    if marked:
+        mark_admission_refusal(inner)
+    logged: Final = MidStreamFallbackError(
+        message="bucket full", model="glm", llm_provider="openai", original_exception=inner, is_pre_first_chunk=True
+    )
+
+    router.deployment_callback_on_failure(
+        {"exception": logged, "litellm_params": {"model_info": {"id": "pool-a"}, "metadata": {}}}, None, None, None
+    )
+    pending: Final = [task for task in asyncio.all_tasks() if task is not asyncio.current_task()]
+    if pending:
+        await asyncio.wait(pending, timeout=10)
+
+    failures: Final = get_deployment_failures_for_current_minute(litellm_router_instance=router, deployment_id="pool-a")
+    cooled: Final = await async_get_cooldown_deployments(litellm_router_instance=router, parent_otel_span=None)
+    assert (failures, cooled) == ((0, []) if marked else (1, ["pool-a"]))
+
+
+class _RejectsSelection(CustomLogger):
+    """A deployment-selection hook that rejects the request with a 429, marked as an admission refusal or not."""
+
+    def __init__(self, marked: bool) -> None:
+        super().__init__()
+        self.marked: Final = marked
+        self.rejections: Final[list[HTTPException]] = []
+
+    async def async_filter_deployments(
+        self,
+        model: str,
+        healthy_deployments: list,
+        messages: object,
+        request_kwargs: dict | None = None,
+        parent_otel_span: object = None,
+    ) -> list[dict]:
+        rejection: Final = _rejection(self.marked)
+        self.rejections.append(rejection)
+        raise rejection
+
+
+async def _result_or_error(call: Awaitable[object]) -> object:
+    """What a call returned, or the exception it raised."""
+    try:
+        return await call
+    except Exception as error:  # noqa: BLE001  # the test compares whichever outcome the call ended with
+        return error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marked", [True, False], ids=["admission-refusal", "unmarked-rejection"])
+async def test_a_selection_hook_refusal_is_not_passed_through_to_the_provider(
+    marked: bool, monkeypatch: pytest.MonkeyPatch
+):
+    """A pass-through call routes to a deployment when one is picked and otherwise calls the provider directly. A
+    selection hook's admission refusal is final, so the caller gets it and the provider is not called; any other
+    selection failure still passes the call through."""
+    hook: Final = _RejectsSelection(marked)
+    monkeypatch.setattr(litellm, "callbacks", [hook])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "glm",
+                "litellm_params": {"model": "anthropic/glm-pool-a", "api_key": "sk-test"},
+                "model_info": {"id": "pool-a"},
+            }
+        ],
+        num_retries=0,
+    )
+    passed_through: Final[list[str]] = []
+
+    async def provider(**call_kwargs: object) -> str:
+        passed_through.append(str(call_kwargs["model"]))
+        return "provider response"
+
+    outcome: Final = await _result_or_error(
+        router._ageneric_api_call_with_fallbacks_helper(
+            model="glm",
+            original_generic_function=provider,
+            passthrough_on_no_deployment=True,
+            messages=[{"role": "user", "content": "ping"}],
+        )
+    )
+
+    assert (outcome, passed_through) == ((hook.rejections[0], []) if marked else ("provider response", ["glm"]))
+
+
+class _RejectsEveryPick(CustomLogger):
+    def __init__(self, marked: bool) -> None:
+        super().__init__()
+        self.marked: Final = marked
+
+    async def async_pre_call_check(self, deployment: dict, parent_otel_span: object) -> None:
+        raise _rejection(self.marked)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["acompletion", "aanthropic_messages", "aembedding"])
+@pytest.mark.parametrize("marked", [True, False], ids=["admission-refusal", "unmarked-rejection"])
+async def test_a_pre_call_refusal_is_not_tallied_as_a_failed_call(
+    surface: str, marked: bool, monkeypatch: pytest.MonkeyPatch
+):
+    """The router's per-model call tallies record a failure for every attempt that failed. A pre-call admission
+    refusal made no call, so no surface tallies it; an unmarked pre-call rejection still is."""
+    monkeypatch.setattr(litellm, "callbacks", [_RejectsEveryPick(marked)])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "glm",
+                "litellm_params": {"model": "anthropic/glm-pool-a", "api_key": "sk-test"},
+                "model_info": {"id": "pool-a"},
+            }
+        ],
+        num_retries=0,
+    )
+    messages: Final = [{"role": "user", "content": "ping"}]
+
+    calls: Final = {
+        "acompletion": lambda: router.acompletion(model="glm", messages=messages),
+        "aanthropic_messages": lambda: router.aanthropic_messages(model="glm", messages=messages, max_tokens=16),
+        "aembedding": lambda: router.aembedding(model="glm", input=["ping"]),
+    }
+    with pytest.raises(HTTPException):
+        await calls[surface]()
+
+    assert sum(router.fail_calls.values()) == (0 if marked else 1)
+
+
+class _RefusesTheSecondPick(CustomLogger):
+    """Records every deployment pick, and refuses the request's second pick when ``refuse`` is set."""
+
+    def __init__(self, refuse: bool) -> None:
+        super().__init__()
+        self.refuse: Final = refuse
+        self.picks: Final[list[str]] = []
+        self.rejections: Final[list[HTTPException]] = []
+
+    async def async_pre_call_check(self, deployment: dict, parent_otel_span: object) -> None:
+        self.picks.append(deployment["model_info"]["id"])
+        if self.refuse and len(self.picks) == 2:
+            refusal: Final = _rejection(marked=True)
+            self.rejections.append(refusal)
+            raise refusal
+
+
+def _weighted_messages_pool_router(num_retries: int) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "glm",
+                "litellm_params": {"model": f"anthropic/glm-{deployment_id}", "api_key": "sk-test"},
+                "model_info": {"id": deployment_id},
+            }
+            for deployment_id in ("pool-a", "pool-b", "pool-c")
+        ],
+        routing_strategy="simple-shuffle",
+        enable_weighted_failover=True,
+        num_retries=num_retries,
+        fallbacks=[],
+    )
+
+
+class _WeightedOutcome(NamedTuple):
+    ended_with: BaseException | None
+    served: bool
+    provider_calls: int
+    framed_failures: int
+    second_failures: int
+
+
+async def _weighted_messages_outcome(
+    num_retries: int, refuse: bool, monkeypatch: pytest.MonkeyPatch
+) -> tuple[_WeightedOutcome, _RefusesTheSecondPick, list[bytes]]:
+    """A /v1/messages stream on a weighted-failover pool whose first attempt answers a rate-limit frame before
+    content. The second deployment the router picks is either refused before its call or fails in its call."""
+    gate: Final = _RefusesTheSecondPick(refuse)
+    monkeypatch.setattr(litellm, "callbacks", [gate])
+    router: Final = _weighted_messages_pool_router(num_retries)
+    provider: Final = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_rate_limited_before_content,
+        _anthropic_messages_pool_internal_server_error,
+        _anthropic_messages_retried_stream,
+    )
+    stream = await _anthropic_messages_stream_through_router(
+        router, provider, litellm_logging_obj=_proxy_logging_object_for_pool()
+    )
+    received: Final[list[bytes]] = []
+    ended_with: Final = await _drain_until_error(stream, received)
+    framed, second = gate.picks[:2]
+    return (
+        _WeightedOutcome(
+            ended_with=ended_with,
+            served=any(b"pong" in chunk for chunk in received),
+            provider_calls=len(provider.calls),
+            framed_failures=get_deployment_failures_for_current_minute(
+                litellm_router_instance=router, deployment_id=framed
+            ),
+            second_failures=get_deployment_failures_for_current_minute(
+                litellm_router_instance=router, deployment_id=second
+            ),
+        ),
+        gate,
+        received,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("num_retries", "refuse", "provider_calls", "served", "second_failures"),
+    [
+        (1, True, 1, False, 0),
+        (0, True, 1, False, 0),
+        (1, False, 2, False, 1),
+        (0, False, 3, True, 1),
+    ],
+    ids=[
+        "refused-same-group-retry",
+        "refused-weighted-replacement-after-held-frame",
+        "same-group-retry-provider-error",
+        "weighted-replacement-provider-error",
+    ],
+)
+async def test_with_weighted_failover_a_refused_replacement_makes_no_call_and_no_charge(
+    num_retries: int,
+    refuse: bool,
+    provider_calls: int,
+    served: bool,
+    second_failures: int,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """With weighted failover on, the replacement for an attempt that answered a rate-limit frame is a same-group
+    retry when the group has retries, and a weighted re-pick when it has none. When that replacement is refused, the
+    router makes no further provider call, charges the refused deployment nothing, and the client gets the refusal.
+    When the replacement's own provider call fails instead, that failure counts against its deployment and routing
+    goes on as for any provider error: a weighted re-pick moves to the third deployment, which serves the stream;
+    a failed same-group retry ends the stream with that retry's own error."""
+    outcome, gate, received = await _weighted_messages_outcome(num_retries, refuse, monkeypatch)
+
+    if refuse:
+        assert outcome.ended_with is gate.rejections[0]
+    elif served:
+        assert outcome.ended_with is None
+    else:
+        assert isinstance(outcome.ended_with, litellm.InternalServerError)
+    assert outcome._replace(ended_with=None) == _WeightedOutcome(None, served, provider_calls, 1, second_failures)
+    if not served:
+        assert received == []
+
+
+def _rejection_behind_cause_links(marked: bool, links: int) -> Exception:
+    """A rejection whose root cause, ``links`` explicit ``raise ... from`` hops down, is a refusal when marked."""
+    root: Final = _rejection(marked)
+    carried: Exception = root  # rebind-ok: each hop wraps the one before it
+    for hop in range(links):
+        outer = litellm.RateLimitError(message=f"hop {hop}", model="glm", llm_provider="anthropic")
+        outer.__cause__ = carried
+        carried = outer
+    return carried
+
+
+class _RejectsTheRetryBehindCauseLinks(CustomLogger):
+    """Rejects the request's second deployment pick with a rejection wrapped behind ``links`` cause hops."""
+
+    def __init__(self, marked: bool, links: int) -> None:
+        super().__init__()
+        self.marked: Final = marked
+        self.links: Final = links
+        self.picks: Final[list[str]] = []
+
+    async def async_pre_call_check(self, deployment: dict, parent_otel_span: object) -> None:
+        self.picks.append(deployment["model_info"]["id"])
+        if len(self.picks) == 2:
+            raise _rejection_behind_cause_links(self.marked, self.links)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marked", [True, False], ids=["admission-refusal", "unmarked-rejection"])
+async def test_a_refused_retry_behind_the_last_recognized_cause_link_runs_no_fallback(
+    marked: bool, monkeypatch: pytest.MonkeyPatch
+):
+    """is_admission_refusal follows a bounded number of wrapping links. A refusal exactly at that bound is still
+    recognized, so the retry path must not wrap it into one more link before the fallback dispatcher reads it: no
+    deployment of the fallback group is picked. An unmarked rejection at the same depth still falls back."""
+    from litellm.router_utils.admission_refusal import _MAX_WRAPPING_LINKS
+    from litellm.router_utils.admission_refusal import is_admission_refusal as _is_admission_refusal
+
+    admission: Final = _RejectsTheRetryBehindCauseLinks(marked, _MAX_WRAPPING_LINKS)
+    monkeypatch.setattr(litellm, "callbacks", [admission])
+    router: Final = Router(
+        model_list=[
+            *(
+                {
+                    "model_name": "glm",
+                    "litellm_params": {"model": f"anthropic/glm-{deployment_id}", "api_key": "sk-test"},
+                    "model_info": {"id": deployment_id},
+                }
+                for deployment_id in ("pool-a", "pool-b")
+            ),
+            {
+                "model_name": "glm-fallback",
+                "litellm_params": {"model": "anthropic/glm-fb", "api_key": "sk-test"},
+                "model_info": {"id": "fb"},
+            },
+        ],
+        num_retries=1,
+        fallbacks=[{"glm": ["glm-fallback"]}],
+    )
+    provider: Final = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_rate_limited_before_content, _anthropic_messages_retried_stream
+    )
+    stream = await _anthropic_messages_stream_through_router(
+        router, provider, litellm_logging_obj=_proxy_logging_object_for_pool()
+    )
+    received: Final[list[bytes]] = []
+    ended_with: Final = await _drain_until_error(stream, received)
+
+    framed, retried, *fallback_picks = admission.picks
+    assert retried != framed
+    assert fallback_picks == ([] if marked else ["fb"])
+    if marked:
+        assert isinstance(ended_with, BaseException) and _is_admission_refusal(ended_with)
+        assert get_deployment_failures_for_current_minute(litellm_router_instance=router, deployment_id=retried) == 0
+    else:
+        assert (ended_with, any(b"pong" in chunk for chunk in received)) == (None, True)
+
+
+class _RefusingResponsesSource:
+    """A Responses stream that yields ``held`` lifecycle events and then fails with ``error``."""
+
+    def __init__(self, held: tuple[object, ...], error: Exception) -> None:
+        self._remaining = list(held)
+        self._error = error
+        self.completed_response = None
+        self.response = None
+
+    def __aiter__(self) -> "_RefusingResponsesSource":
+        return self
+
+    async def __anext__(self) -> object:
+        if self._remaining:
+            return self._remaining.pop(0)
+        raise self._error
+
+    async def aclose(self) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marked", [True, False], ids=["admission-refusal", "provider-error"])
+async def test_a_responses_stream_refusal_replays_no_held_events(marked: bool):
+    """A Responses stream holds its lifecycle events until the first real output. When the stream then fails, the
+    client gets those held events back for an ordinary provider error. An admission refusal is final, so it is
+    raised with nothing replayed, the same rule the /v1/messages stream follows for a held provider frame."""
+    from litellm.types.llms.openai import ResponsesAPIStreamEvents
+
+    router: Final = _admission_pool_router(num_retries=0)
+    created: Final = SimpleNamespace(type=ResponsesAPIStreamEvents.RESPONSE_CREATED, response=SimpleNamespace(id="r1"))
+    error: Final = (
+        _rejection(marked=True)
+        if marked
+        else litellm.InternalServerError(message="glm is down", model="glm", llm_provider="openai")
+    )
+    stream = await router._aresponses_streaming_iterator(
+        response=_RefusingResponsesSource((created,), error), initial_kwargs=_admission_routed_kwargs("pool-a")
+    )
+
+    received: Final[list[object]] = []
+    ended_with: Final = await _drain_until_error(stream, received)
+
+    assert ended_with is error
+    assert received == ([] if marked else [created])
+
+
+def _responses_created_event() -> object:
+    from litellm.types.llms.openai import ResponsesAPIStreamEvents
+
+    return SimpleNamespace(type=ResponsesAPIStreamEvents.RESPONSE_CREATED, response=SimpleNamespace(id="r1"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marked", [True, False], ids=["admission-refusal", "unmarked-rejection"])
+async def test_a_refused_responses_replacement_replays_no_held_events(marked: bool, monkeypatch: pytest.MonkeyPatch):
+    """A Responses stream fails mid-stream, so the router runs the fallback chain for a replacement. An admission
+    refusal is final, so no replacement is attempted and the primary's held announcement is dropped: the client
+    sees exactly one response announced, the refusal's. Any other mid-stream failure with no replacement to run
+    leaves the client the primary's announcement."""
+    monkeypatch.setattr(litellm, "callbacks", [])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "glm",
+                "litellm_params": {"model": "openai/pool-a", "api_key": "sk-test"},
+                "model_info": {"id": "pool-a"},
+            }
+        ],
+        num_retries=0,
+        fallbacks=[],
+    )
+    created: Final = _responses_created_event()
+    rejection: Final = _rejection(marked)
+    mid_stream_failure: Final = MidStreamFallbackError(
+        message="bucket full",
+        model="glm",
+        llm_provider="openai",
+        original_exception=rejection,
+        is_pre_first_chunk=True,
+    )
+    stream = await router._aresponses_streaming_iterator(
+        response=_RefusingResponsesSource((created,), mid_stream_failure),
+        initial_kwargs=_admission_routed_kwargs("pool-a"),
+    )
+
+    received: Final[list[object]] = []
+    ended_with: Final = await _drain_until_error(stream, received)
+
+    assert ended_with is rejection
+    assert received == ([] if marked else [created])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marked", [True, False], ids=["admission-refusal", "unmarked-rejection"])
+async def test_a_selection_hook_refusal_adds_no_deployment_rpm_usage(marked: bool, monkeypatch: pytest.MonkeyPatch):
+    """The router counts a deployment's requests per minute from its failure callback as well as its successes. A
+    selection hook's rejection is dispatched there with the request's own metadata, which on a proxy request names
+    the model group and the deployment. An admission refusal used no deployment capacity, so it adds no usage; any
+    other rejection still does."""
+    hook: Final = _RejectsSelection(marked)
+    monkeypatch.setattr(litellm, "callbacks", [hook])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "glm",
+                "litellm_params": {"model": "openai/pool-a", "api_key": "sk-test"},
+                "model_info": {"id": "pool-a"},
+            }
+        ],
+        num_retries=0,
+    )
+    messages: Final = [{"role": "user", "content": "ping"}]
+    logging_obj: Final = _proxy_logging_object_for_pool()
+    logging_obj.model_call_details.setdefault("litellm_params", {}).update(
+        {"metadata": {"model_group": "glm", "deployment": "openai/pool-a"}, "model_info": {"id": "pool-a"}}
+    )
+
+    with pytest.raises(HTTPException):
+        await router.acompletion(model="glm", messages=messages, litellm_logging_obj=logging_obj)
+    pending: Final = [task for task in asyncio.all_tasks() if task is not asyncio.current_task()]
+    if pending:
+        await asyncio.wait(pending, timeout=10)
+
+    rpm_keys: Final = [key for key in router.cache.in_memory_cache.cache_dict if ":rpm:" in str(key)]
+    assert (rpm_keys == []) is marked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marked", [True, False], ids=["admission-refusal", "provider-error"])
+async def test_a_refusal_reaches_no_deployment_failure_hook(marked: bool, monkeypatch: pytest.MonkeyPatch):
+    """A failed attempt the router reports runs the deployment failure hook, which tells a hook author's code the
+    deployment failed. An admission refusal is the request's, not the deployment's, so no hook runs for it."""
+    from litellm import router as router_module
+
+    called: Final[list[str]] = []
+
+    async def recording_hook(request_data: dict, exception: Exception, call_type: object) -> None:
+        called.append(type(exception).__name__)
+
+    monkeypatch.setattr(router_module, "async_post_call_failure_deployment_hook", recording_hook)
+    router: Final = _admission_pool_router(num_retries=0)
+    exception: Final = (
+        _rejection(marked=True)
+        if marked
+        else litellm.InternalServerError(message="glm is down", model="glm", llm_provider="openai")
+    )
+
+    reported: Final = await router._areport_failed_attempt(
+        exception=exception,
+        deployment_id="pool-a",
+        kwargs={"litellm_metadata": {"model_info": {"id": "pool-a"}}},
+        failure_hook_call_type=CallTypes.acompletion.value,
+    )
+
+    assert (reported, called) == ((False, []) if marked else (True, ["InternalServerError"]))

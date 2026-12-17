@@ -1,12 +1,17 @@
+import asyncio
 import logging
 from collections.abc import Callable, Mapping
+from datetime import datetime
+from typing import Final
+from uuid import uuid4
 
 import pytest
 
 import litellm
 from litellm import Router
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.router_utils.admission_refusal import mark_admission_refusal
+from litellm.exceptions import MidStreamFallbackError
+from litellm.router_utils.admission_refusal import is_admission_refusal, mark_admission_refusal
 from litellm.router_utils.cooldown_handlers import get_cooldown_deployments
 
 REFUSED_DEPLOYMENT = "org-a"
@@ -157,6 +162,7 @@ async def test_marked_admission_refusal_logs_no_router_traceback_at_debug(monkey
 
     assert counter.tracebacks == 0
 
+
 @pytest.mark.asyncio
 async def test_unmarked_pre_call_rate_limit_still_cools_down_and_moves_to_another_deployment(
     monkeypatch: pytest.MonkeyPatch,
@@ -247,3 +253,133 @@ async def test_refusal_on_a_weighted_failover_pick_ends_the_request_with_no_cros
 
     assert admission.raised == (refused.value,)
     assert admission.attempts == ("upstream-fails", REFUSED_DEPLOYMENT)
+
+
+class _FailureSpy(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures: tuple[BaseException, ...] = ()
+
+    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        exception: Final = kwargs.get("exception")
+        if isinstance(exception, BaseException):
+            self.failures = (*self.failures, exception)
+
+
+async def _drain_background_tasks() -> None:
+    pending: Final = [task for task in asyncio.all_tasks() if task is not asyncio.current_task()]
+    if pending:
+        await asyncio.wait(pending, timeout=10)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("marked", "dispatched"), ((True, ()), (False, ("refusal",))), ids=("marked", "unmarked"))
+async def test_pre_call_admission_refusal_on_a_logged_request_dispatches_no_failure(
+    monkeypatch: pytest.MonkeyPatch, marked: bool, dispatched: tuple[str, ...]
+):
+    def refusal() -> Exception:
+        error: Final = litellm.ServiceUnavailableError(
+            message="limiter unverifiable", llm_provider="openai", model="gpt-5.6"
+        )
+        return _marked(error) if marked else error
+
+    admission: Final = _RefusesOneDeployment(refusal)
+    spy: Final = _FailureSpy()
+    monkeypatch.setattr(litellm, "callbacks", [admission, spy])
+    router: Final = Router(
+        model_list=[
+            _mock_deployment("claude", REFUSED_DEPLOYMENT, "never served"),
+            _mock_deployment("claude", OTHER_DEPLOYMENT, "never served", weight=0),
+        ],
+        num_retries=0,
+    )
+    logging_obj, data = litellm.utils.function_setup(
+        original_function="acompletion",
+        rules_obj=litellm.utils.Rules(),
+        start_time=datetime.now(),
+        model="claude",
+        messages=[{"role": "user", "content": "hi"}],
+        litellm_call_id=uuid4().hex,
+        metadata={},
+    )
+
+    with pytest.raises(litellm.ServiceUnavailableError) as refused:
+        await router.acompletion(**data, litellm_logging_obj=logging_obj)
+    await _drain_background_tasks()
+
+    assert admission.raised == (refused.value,)
+    assert tuple("refusal" for failure in spy.failures if failure is refused.value) == dispatched
+
+
+def _refusal(marked: bool) -> Exception:
+    refusal: Final = litellm.RateLimitError(message="bucket full", model="glm", llm_provider="anthropic")
+    if marked:
+        mark_admission_refusal(refusal)
+    return refusal
+
+
+def _carried_by_a_stream_fallback(inner: Exception) -> Exception:
+    return MidStreamFallbackError(
+        message="stream fallback", model="glm", llm_provider="anthropic", original_exception=inner
+    )
+
+
+def _raised_from(inner: Exception) -> Exception:
+    outer: Final = RuntimeError("raised from")
+    outer.__cause__ = inner
+    return outer
+
+
+def _raised_while_handling(inner: Exception) -> Exception:
+    outer: Final = ValueError("raised while handling")
+    outer.__context__ = inner
+    return outer
+
+
+def _unrelated_503_raised_from_none_while_handling(inner: Exception) -> Exception:
+    try:
+        raise inner
+    except Exception:
+        try:
+            raise litellm.ServiceUnavailableError(
+                message="upstream down", model="glm", llm_provider="anthropic"
+            ) from None
+        except litellm.ServiceUnavailableError as unrelated:
+            return unrelated
+
+
+@pytest.mark.parametrize(
+    ("wrap", "marked", "expected"),
+    [
+        (lambda refusal: _raised_from(_carried_by_a_stream_fallback(refusal)), True, True),
+        (lambda refusal: _carried_by_a_stream_fallback(_raised_from(refusal)), True, True),
+        (lambda refusal: _raised_from(_carried_by_a_stream_fallback(refusal)), False, False),
+        (lambda refusal: _raised_while_handling(_carried_by_a_stream_fallback(refusal)), True, False),
+        (_unrelated_503_raised_from_none_while_handling, True, False),
+    ],
+    ids=[
+        "marked-under-stream-fallback-under-cause",
+        "marked-under-cause-under-stream-fallback",
+        "unmarked-under-stream-fallback-under-cause",
+        "marked-only-as-the-error-being-handled",
+        "marked-only-as-the-error-being-handled-from-none",
+    ],
+)
+def test_a_refusal_wrapped_two_levels_deep_is_still_a_refusal(
+    wrap: Callable[[Exception], Exception], marked: bool, expected: bool
+) -> None:
+    """The router carries a failure on in wrappers of different types: a stream fallback error's original
+    exception, or an exception raised from it. A marked refusal under two such wrappers is still a refusal, and an
+    unmarked error under the same wrappers is not. A new error raised while a refusal was being handled is its own
+    failure, not the refusal."""
+    assert is_admission_refusal(wrap(_refusal(marked))) is expected
+
+
+def test_an_unmarked_cyclic_exception_chain_is_not_a_refusal() -> None:
+    """Two errors each raised from the other form a cycle; the refusal check ends on it and finds no mark."""
+    first: Final = ValueError("first")
+    second: Final = ValueError("second")
+    first.__cause__ = second
+    second.__cause__ = first
+
+    assert is_admission_refusal(first) is False
