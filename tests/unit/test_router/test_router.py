@@ -26643,9 +26643,14 @@ class _SelectsByPrompt(Router):
 
 class _RewritesDirectOpus(Router):
     """A router whose pre-routing hook sends "smart-router" to openai/opus and a request naming openai/opus directly
-    to openai/sonnet."""
+    to openai/sonnet, and records every name it is asked to route."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.hook_models: list[str] = []
 
     async def async_pre_routing_hook(self, model, request_kwargs, messages=None, input=None, specific_deployment=False):
+        self.hook_models.append(model)
         rewrites: Final = {"smart-router": "openai/opus", "openai/opus": "openai/sonnet"}
         return PreRoutingHookResponse(model=rewrites[model], messages=messages) if model in rewrites else None
 
@@ -26695,7 +26700,7 @@ async def test_overlapping_requests_sharing_metadata_each_fail_over_within_the_g
 @pytest.mark.asyncio
 async def test_a_weighted_failover_retry_does_not_run_the_pre_routing_hook_again(monkeypatch):
     """The hook rewrites smart-router to opus, and a request naming opus directly to sonnet. The failover retries
-    opus, the group already selected, so the hook never gets to turn the retry into a sonnet call."""
+    opus, the group already selected, so the hook routes the request once and never turns the retry into sonnet."""
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     router: Final = _wildcard_account_router(("a", _HDO_WIRE, 0), ("b", _HDO_V2_WIRE, 0), router_class=_RewritesDirectOpus)
     calls: list[tuple[str, str]] = []
@@ -26711,6 +26716,7 @@ async def test_a_weighted_failover_retry_does_not_run_the_pre_routing_hook_again
 
     assert calls == [(_HDO_WIRE, "opus"), (_HDO_V2_WIRE, "opus")]
     assert response._hidden_params["model_id"] == "b"
+    assert router.hook_models == ["smart-router"]
 
 
 @pytest.mark.asyncio
@@ -26850,7 +26856,9 @@ async def test_a_pinned_pass_through_pick_reuses_the_records_tier_parameters_wit
         ]
     )
     request_kwargs: dict[str, object] = {"model": "openai/opus", "max_tokens": 100}
-    pinned: Final = RoutingRecord("openai/opus", {"max_tokens": 5}, ("openai/opus",))
+    pinned: Final = RoutingRecord(
+        "openai/opus", {"max_tokens": 5}, ("openai/opus",), requested_name="openai/opus", selected_name="openai/opus"
+    )
     with request_routing_scope(RequestRoutingState()):
         with hand_over_request_routing_state(pinned), fallback_entry_routing_scope("openai/opus"):
             deployment = await router.async_get_available_deployment_for_pass_through(
@@ -26948,6 +26956,147 @@ async def test_a_retry_policy_stays_keyed_on_the_name_the_caller_sent(monkeypatc
             )
 
     assert calls == [(_HDO_WIRE, "opus")] * 3
+
+
+def _two_group_alias_router(**router_settings: object) -> Router:
+    """Group tier holds a (weighted so simple-shuffle picks it first) and b; group other holds c. front aliases tier."""
+    return Router(
+        model_list=[
+            {
+                "model_name": group,
+                "litellm_params": {"model": f"openai/{deployment_id}", "api_key": "sk-test", "weight": weight},
+                "model_info": {"id": deployment_id},
+            }
+            for group, deployment_id, weight in (("tier", "a", 10**9), ("tier", "b", 1), ("other", "c", 1))
+        ],
+        routing_strategy="simple-shuffle",
+        enable_weighted_failover=True,
+        num_retries=0,
+        disable_cooldowns=True,
+        retry_after=0,
+        **router_settings,
+    )
+
+
+def _scripted_deployments(replies: Mapping[str, list[bool]], calls: list[str]):
+    """A stand-in for litellm.acompletion: each deployment answers in turn from its list, True for a reply and False
+    for a 429, repeating its last answer once the list runs out."""
+    answered: dict[str, int] = {}
+
+    async def provider(**kwargs):
+        deployment = kwargs["model"].removeprefix("openai/")
+        calls.append(deployment)
+        turn = answered.get(deployment, 0)
+        answered[deployment] = turn + 1
+        script = replies[deployment]
+        if script[min(turn, len(script) - 1)]:
+            return litellm.ModelResponse()
+        raise litellm.RateLimitError(message="Too many requests", llm_provider="openai", model=deployment)
+
+    return provider
+
+
+@pytest.mark.asyncio
+async def test_a_weighted_failover_retry_resolves_an_alias_chain_once():
+    """front aliases tier and tier aliases other. The router resolves an alias one hop, so the request for front picks
+    tier's a, and after a's 429 the weighted retry stays in tier and reaches b, never other's c."""
+    calls: list[str] = []
+    refused: list[str] = []
+
+    async def refuse_other_groups(model, request_kwargs, llm_router):
+        refused.append(model)
+        return False
+
+    router: Final = _two_group_alias_router(
+        model_group_alias={"front": "tier", "tier": "other"}, fallback_budget_check=refuse_other_groups
+    )
+    provider: Final = _scripted_deployments({"a": [False], "b": [True], "c": [True]}, calls)
+    with patch("litellm.acompletion", new=provider):
+        await router.acompletion(model="front", messages=[{"role": "user", "content": "hi"}])
+
+    assert calls == ["a", "b"]
+    assert refused == []
+
+
+@pytest.mark.asyncio
+async def test_a_cross_group_fallback_behind_an_alias_chain_still_pays_the_budget_check():
+    """With tier's a and b both answering 429, the request for front falls back to other, a real move into another
+    group: the budget check refuses it, so c is never called."""
+    calls: list[str] = []
+    refused: list[str] = []
+
+    async def refuse_other_groups(model, request_kwargs, llm_router):
+        refused.append(model)
+        return False
+
+    router: Final = _two_group_alias_router(
+        model_group_alias={"front": "tier", "tier": "other"},
+        fallbacks=[{"front": ["other"]}],
+        fallback_budget_check=refuse_other_groups,
+    )
+    provider: Final = _scripted_deployments({"a": [False], "b": [False], "c": [True]}, calls)
+    with patch("litellm.acompletion", new=provider), pytest.raises(litellm.RateLimitError):
+        await router.acompletion(model="front", messages=[{"role": "user", "content": "hi"}])
+
+    assert calls == ["a", "b"]
+    assert refused and set(refused) == {"other"}
+
+
+@pytest.mark.asyncio
+async def test_a_retry_policy_keyed_by_the_callers_alias_survives_a_weighted_retry():
+    """The policy gives front one rate-limit retry. a fails twice, the weighted retry moves to b, and b's own retry,
+    still keyed by front, reaches its second answer."""
+    calls: list[str] = []
+    router: Final = _two_group_alias_router(
+        model_group_alias={"front": "tier"},
+        model_group_retry_policy={"front": RetryPolicy(RateLimitErrorRetries=1)},
+    )
+    provider: Final = _scripted_deployments({"a": [False], "b": [False, True], "c": [True]}, calls)
+    with patch("litellm.acompletion", new=provider):
+        await router.acompletion(model="front", messages=[{"role": "user", "content": "hi"}])
+
+    assert calls == ["a", "a", "b", "b"]
+
+
+class _LooksUpAnotherGroup(CustomLogger):
+    """A deployment filter that, while filtering group one, picks a deployment of group side and returns one's
+    candidates unchanged."""
+
+    def __init__(self, router: Router) -> None:
+        super().__init__()
+        self.router = router
+
+    async def async_filter_deployments(
+        self, model, healthy_deployments, messages, request_kwargs=None, parent_otel_span=None
+    ):
+        if model == "one":
+            await self.router.async_get_available_deployment(
+                model="side", request_kwargs={}, messages=[{"role": "user", "content": "side"}]
+            )
+        return healthy_deployments
+
+
+@pytest.mark.asyncio
+async def test_a_pick_inside_a_deployment_filter_leaves_the_outer_requests_record_alone(monkeypatch):
+    """The filter picks from side while the request routes to one. When one answers 429, the request's failover follows
+    one's fallback to one-backup and never side's fallback to other."""
+    calls: list[str] = []
+    router: Final = Router(
+        model_list=[
+            {"model_name": group, "litellm_params": {"model": f"openai/{group}", "api_key": "sk-test"}}
+            for group in ("one", "one-backup", "side", "other")
+        ],
+        num_retries=0,
+        disable_cooldowns=True,
+        fallbacks=[{"one": ["one-backup"]}, {"side": ["other"]}],
+    )
+    monkeypatch.setattr(litellm, "callbacks", [_LooksUpAnotherGroup(router)])
+    provider: Final = _scripted_deployments({"one": [False], "one-backup": [True], "other": [True]}, calls)
+    with patch("litellm.acompletion", new=provider):
+        await router.acompletion(model="one", messages=[{"role": "user", "content": "hi"}])
+
+    assert calls == ["one", "one-backup"]
+
 
 
 

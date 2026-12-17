@@ -414,7 +414,7 @@ async def test_maybe_run_weighted_failover_shares_exclusions_between_an_alias_an
         other_group_result = await _fail_over("openai/sonnet", "B")
 
     assert (alias_result, group_result, other_group_result) == ("ok", None, "ok")
-    assert hops == [({"model": "openai/opus"}, ["A"]), ({"model": "openai/sonnet"}, ["B"])]
+    assert hops == [({"model": "front"}, ["A"]), ({"model": "openai/sonnet"}, ["B"])]
 
 
 @pytest.mark.asyncio
@@ -444,7 +444,9 @@ async def test_weighted_failover_keys_its_exclusions_by_the_group_a_pre_routing_
     def _picked(model_group: str):
         return routing_level_scope(
             RoutingLevel(
-                record=RoutingRecord(resolved_group=model_group, tier_params=None, lookup_groups=(model_group,))
+                record=RoutingRecord(
+                    model_group, None, (model_group,), requested_name=model_group, selected_name=model_group
+                )
             )
         )
 

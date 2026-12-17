@@ -439,13 +439,17 @@ class RequestRoutingState:
 @dataclass(frozen=True, slots=True)
 class RoutingRecord:
     """
-    What one fallback level routed to: the group its picks resolved, after the pre-routing hook, aliases and the
-    default fallback model, the hook's tier parameters, and the groups whose configured fallbacks apply, in order.
+    What one fallback level routed to: the group its picks resolved, after the pre-routing hook, one hop of
+    `model_group_alias` and the default fallback model, the hook's tier parameters, the groups whose configured
+    fallbacks apply, in order, the name the level was asked for, which a weighted-failover retry names again so the
+    retry policy keyed by it still applies, and the name the pick resolved from, which the retry's picks resolve again.
     """
 
     resolved_group: str
     tier_params: Mapping[str, object] | None
     lookup_groups: tuple[str, ...]
+    requested_name: str
+    selected_name: str
 
 
 @dataclass(slots=True)
@@ -467,6 +471,7 @@ _REQUEST_ROUTING_STATE: Final = ContextVar[RequestRoutingState | None](
 _HOP_ROUTING_STATE: Final = ContextVar[RequestRoutingState | None]("litellm_router_hop_routing_state", default=None)
 _ROUTING_LEVEL: Final = ContextVar[RoutingLevel | None]("litellm_router_routing_level", default=None)
 _HOP_PINNED_RECORD: Final = ContextVar[RoutingRecord | None]("litellm_router_hop_pinned_record", default=None)
+_IN_DEPLOYMENT_FILTER: Final = ContextVar[bool]("litellm_router_in_deployment_filter", default=False)
 
 _T = TypeVar("_T")
 
@@ -565,27 +570,44 @@ def current_request_routing_state() -> RequestRoutingState | None:
 def rebind_routing_entry_group(group: str) -> None:
     """A Claude Code subagent's concrete model is remapped to the router its session is bound to; that router's
     fallback chain is the level's, so it becomes the level's entry group."""
-    level: Final = _ROUTING_LEVEL.get()
-    if level is not None and not level.pinned:
+    level: Final = _recording_level()
+    if level is not None:
         level.entry_group = group
 
 
-def stage_routing_selection(hook_group: str | None, tier_params: Mapping[str, object] | None) -> None:
-    """Start the current level's record for a pick, with what its pre-routing hook returned; a pinned level keeps its."""
+def deployment_filter_scope() -> AbstractContextManager[None]:
+    """
+    Runs a deployment filter. A pick the filter makes, such as looking up another group, neither writes the level's
+    record nor reuses a weighted retry's pinned record.
+    """
+    return _ContextBinding(_IN_DEPLOYMENT_FILTER, True)
+
+
+def _recording_level() -> RoutingLevel | None:
     level: Final = _ROUTING_LEVEL.get()
-    if level is None or level.pinned:
+    return None if level is None or level.pinned or _IN_DEPLOYMENT_FILTER.get() else level
+
+
+def stage_routing_selection(
+    requested_name: str, hook_group: str | None, tier_params: Mapping[str, object] | None
+) -> None:
+    """Start the current level's record for a pick, with what its pre-routing hook returned; a pinned level keeps its."""
+    level: Final = _recording_level()
+    if level is None:
         return
     level.record = RoutingRecord(
-        resolved_group=hook_group or level.entry_group or "",
+        resolved_group=hook_group or requested_name,
         tier_params=tier_params,
         lookup_groups=(hook_group,) if hook_group else (),
+        requested_name=requested_name,
+        selected_name=hook_group or requested_name,
     )
 
 
-def resolve_routing_group(resolved_group: str) -> None:
+def resolve_routing_group(pick_name: str, resolved_group: str) -> None:
     """Finish the current level's record with the group its pick resolved; a pinned level keeps its record."""
-    level: Final = _ROUTING_LEVEL.get()
-    if level is None or level.pinned:
+    level: Final = _recording_level()
+    if level is None:
         return
     staged: Final = level.record
     lookup: Final = (*(staged.lookup_groups if staged else ()), resolved_group, level.entry_group)
@@ -593,6 +615,8 @@ def resolve_routing_group(resolved_group: str) -> None:
         resolved_group=resolved_group,
         tier_params=staged.tier_params if staged else None,
         lookup_groups=tuple(dict.fromkeys(group for group in lookup if group)),
+        requested_name=staged.requested_name if staged else pick_name,
+        selected_name=staged.selected_name if staged else pick_name,
     )
 
 
@@ -609,7 +633,7 @@ def current_routing_group() -> str | None:
 def pinned_routing_record() -> RoutingRecord | None:
     """The record a weighted-failover retry reuses: its picks take it without running the pre-routing hook again."""
     level: Final = _ROUTING_LEVEL.get()
-    return level.record if level is not None and level.pinned else None
+    return level.record if level is not None and level.pinned and not _IN_DEPLOYMENT_FILTER.get() else None
 
 
 def snapshot_routing_level() -> RoutingLevel | None:
@@ -1006,12 +1030,7 @@ async def run_async_fallback(
             continue
         if not await _is_fallback_target_authorized(litellm_router, mg, original_model_group, kwargs):
             continue
-        # A weighted-failover retry moves to another deployment of the group the level's record already resolved, so
-        # the caller is not spending on another group; every other hop, a priority advance into a paid level of the
-        # same group included, pays the budget check.
-        if not weighted_retry and not await _is_fallback_target_within_budget(
-            litellm_router, mg, original_model_group, kwargs
-        ):
+        if not await _is_fallback_target_within_budget(litellm_router, mg, original_model_group, kwargs):
             continue
         attempt_key = None if weighted_retry else fallback_attempt_key(mg)
         if attempt_key is not None:

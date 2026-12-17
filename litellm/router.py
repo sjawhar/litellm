@@ -227,6 +227,7 @@ from litellm.router_utils.fallback_event_handlers import (
     current_request_routing_state,
     current_routing_group,
     current_routing_record,
+    deployment_filter_scope,
     fallback_entry_routing_scope,
     fallback_lookup_groups,
     fallbacks_disabled_for_request,
@@ -7664,8 +7665,9 @@ class Router:
             original_model_group,
         )
 
-        # run_async_fallback pins this retry to the level's routing record by the entry's identity.
-        entry: Final = {"model": failover_group}
+        # run_async_fallback pins this retry to the level's routing record by the entry's identity. The entry names the
+        # level's requested name, so the retry resolves it the same single alias hop and keeps its retry policy.
+        entry: Final = {"model": record.requested_name if record is not None else original_model_group}
         failover_kwargs: Final = {
             **input_kwargs,
             "fallback_model_group": [entry],
@@ -8995,7 +8997,7 @@ class Router:
         failed_id: Final = routed_configured_deployment_id()
         if failed_id is None:
             return False
-        tried: Final = _weighted_failover_tried_ids(self.routable_model_group(current_routing_group() or model_group))
+        tried: Final = _weighted_failover_tried_ids(current_routing_group() or self.routable_model_group(model_group))
         remaining: Final = await self._weighted_failover_remaining_ids(
             self._anthropic_messages_group_deployments(model_group, kwargs), tried | {failed_id}
         )
@@ -9226,13 +9228,14 @@ class Router:
         for _callback in litellm.callbacks:
             if isinstance(_callback, CustomLogger):
                 try:
-                    returned_healthy_deployments = await _callback.async_filter_deployments(
-                        model=model,
-                        healthy_deployments=returned_healthy_deployments,
-                        messages=messages,
-                        request_kwargs=request_kwargs,
-                        parent_otel_span=parent_otel_span,
-                    )
+                    with deployment_filter_scope():
+                        returned_healthy_deployments = await _callback.async_filter_deployments(
+                            model=model,
+                            healthy_deployments=returned_healthy_deployments,
+                            messages=messages,
+                            request_kwargs=request_kwargs,
+                            parent_otel_span=parent_otel_span,
+                        )
                 except Exception as e:
                     ## LOG FAILURE EVENT
                     if logging_obj is not None:
@@ -13597,6 +13600,7 @@ class Router:
         - Dict, if specific model chosen
         """
 
+        pick_name: Final = model
         model, healthy_deployments = self._common_checks_available_deployment(
             model=model,
             messages=messages,
@@ -13604,8 +13608,8 @@ class Router:
             specific_deployment=specific_deployment,
             request_kwargs=request_kwargs,
         )
-        resolved_group: Final = self.routable_model_group(model)
-        resolve_routing_group(resolved_group)
+        resolved_group: Final = model
+        resolve_routing_group(pick_name, resolved_group)
 
         # IF TEAM ID SPECIFIED ON MODEL, AND REQUEST CONTAINS USER_API_KEY_TEAM_ID, FILTER OUT MODELS THAT ARE NOT IN THE TEAM
         ## THIS PREVENTS WRITING FILES OF OTHER TEAMS TO MODELS THAT ARE TEAM-ONLY MODELS
@@ -13919,6 +13923,7 @@ class Router:
             # this hook can modify the model, messages before the routing decision is made
             #########################################################
             responses_call: Final = input is not None and messages is None
+            requested_name: Final = model
             pinned_record: Final = pinned_routing_record()
             pre_routing_hook_response: Final = (
                 None
@@ -13931,10 +13936,17 @@ class Router:
                     specific_deployment=specific_deployment,
                 )
             )
-            if pre_routing_hook_response is not None:
-                model = pre_routing_hook_response.model
-                messages = pre_routing_hook_response.messages
+            routed: Final = (
+                (pinned_record.selected_name, messages)
+                if pinned_record is not None
+                else (pre_routing_hook_response.model, pre_routing_hook_response.messages)
+                if pre_routing_hook_response is not None
+                else None
+            )
+            if routed is not None:
+                model, messages = routed
             stage_routing_selection(
+                requested_name,
                 pre_routing_hook_response.model if pre_routing_hook_response else None,
                 pre_routing_hook_response.litellm_params if pre_routing_hook_response else None,
             )
@@ -14090,6 +14102,7 @@ class Router:
 
             # 1. Execute pre-routing hook
             responses_call: Final = input is not None and messages is None
+            requested_name: Final = model
             pinned_record: Final = pinned_routing_record()
             pre_routing_hook_response: Final = (
                 None
@@ -14102,10 +14115,17 @@ class Router:
                     specific_deployment=specific_deployment,
                 )
             )
-            if pre_routing_hook_response is not None:
-                model = pre_routing_hook_response.model
-                messages = pre_routing_hook_response.messages
+            routed: Final = (
+                (pinned_record.selected_name, messages)
+                if pinned_record is not None
+                else (pre_routing_hook_response.model, pre_routing_hook_response.messages)
+                if pre_routing_hook_response is not None
+                else None
+            )
+            if routed is not None:
+                model, messages = routed
             stage_routing_selection(
+                requested_name,
                 pre_routing_hook_response.model if pre_routing_hook_response else None,
                 pre_routing_hook_response.litellm_params if pre_routing_hook_response else None,
             )
@@ -14860,6 +14880,7 @@ class Router:
         # users need to explicitly call a specific deployment, by setting `specific_deployment = True` as completion()/embedding() kwarg
         # When this was no explicit we had several issues with fallbacks timing out
 
+        pick_name: Final = model
         model, healthy_deployments = self._common_checks_available_deployment(
             model=model,
             messages=messages,
@@ -14867,8 +14888,8 @@ class Router:
             specific_deployment=specific_deployment,
             request_kwargs=request_kwargs,
         )
-        resolved_group: Final = self.routable_model_group(model)
-        resolve_routing_group(resolved_group)
+        resolved_group: Final = model
+        resolve_routing_group(pick_name, resolved_group)
         strategy, strategy_selector = self._get_routing_context(model, request_kwargs)
         pick_attributes: Final = _deployment_pick_attributes(
             model, _ROUTING_KWARGS_ADAPTER.validate_python(request_kwargs)

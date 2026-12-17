@@ -47,6 +47,7 @@ from litellm.router_utils.fallback_event_handlers import (
     resolve_routing_group,
     routed_deployment_id,
     routing_level_scope,
+    deployment_filter_scope,
     run_async_fallback,
     stage_routing_selection,
     snapshot_routing_level,
@@ -1310,7 +1311,7 @@ async def test_run_async_fallback_preserves_original_model_group_on_nested_fallb
 
 
 def _level(group: str) -> RoutingLevel:
-    return RoutingLevel(record=RoutingRecord(resolved_group=group, tier_params=None, lookup_groups=(group,)))
+    return RoutingLevel(record=RoutingRecord(group, None, (group,), requested_name=group, selected_name=group))
 
 
 class TestRoutingRecord:
@@ -1319,24 +1320,49 @@ class TestRoutingRecord:
 
     def test_a_pick_stages_then_resolves_the_levels_record(self):
         with routing_level_scope(RoutingLevel(entry_group="smart-router")):
-            stage_routing_selection("tier1", {"max_tokens": 5})
-            resolve_routing_group("tier1-group")
+            stage_routing_selection("smart-router", "tier1", {"max_tokens": 5})
+            resolve_routing_group("tier1", "tier1-group")
             assert current_routing_record() == RoutingRecord(
-                "tier1-group", {"max_tokens": 5}, ("tier1", "tier1-group", "smart-router")
+                "tier1-group",
+                {"max_tokens": 5},
+                ("tier1", "tier1-group", "smart-router"),
+                requested_name="smart-router",
+                selected_name="tier1",
             )
 
+    def test_a_pick_without_a_hook_records_the_name_it_was_asked_for(self):
+        with routing_level_scope(RoutingLevel(entry_group="front")):
+            resolve_routing_group("front", "tier")
+            assert current_routing_record() == RoutingRecord(
+                "tier", None, ("tier", "front"), requested_name="front", selected_name="front"
+            )
+
+    def test_a_pick_inside_a_deployment_filter_leaves_the_record_alone(self):
+        with routing_level_scope(_level("one")):
+            with deployment_filter_scope():
+                stage_routing_selection("side", None, None)
+                resolve_routing_group("side", "side")
+            assert current_routing_group() == "one"
+
+    def test_a_pick_inside_a_deployment_filter_does_not_reuse_the_pinned_record(self):
+        pinned_level = RoutingLevel(record=_level("one").record, pinned=True)
+        with routing_level_scope(pinned_level):
+            with deployment_filter_scope():
+                assert pinned_routing_record() is None
+            assert pinned_routing_record() == pinned_level.record
+
     def test_no_level_records_nothing(self):
-        stage_routing_selection("tier1", None)
-        resolve_routing_group("tier1")
+        stage_routing_selection("tier1", None, None)
+        resolve_routing_group("tier1", "tier1")
 
         assert current_routing_record() is None
 
     def test_a_pinned_level_keeps_the_record_it_retries(self):
-        pinned = RoutingRecord("tier1", {"max_tokens": 5}, ("tier1",))
+        pinned = RoutingRecord("tier1", {"max_tokens": 5}, ("tier1",), requested_name="smart", selected_name="tier1")
         with request_routing_scope(RequestRoutingState()):
             with hand_over_request_routing_state(pinned), fallback_entry_routing_scope("tier1"):
-                stage_routing_selection("other", None)
-                resolve_routing_group("other")
+                stage_routing_selection("other", None, None)
+                resolve_routing_group("other", "other")
                 assert (pinned_routing_record(), current_routing_record()) == (pinned, pinned)
             with hand_over_request_routing_state(), fallback_entry_routing_scope("tier1"):
                 assert (pinned_routing_record(), current_routing_record()) == (None, None)
@@ -1359,14 +1385,14 @@ class TestRoutingRecordIsPerLevel:
     def test_a_hops_record_does_not_reach_the_level_that_opened_it(self):
         with routing_level_scope(_level("tier1")):
             with fallback_entry_routing_scope("fb"):
-                resolve_routing_group("tier2")
+                resolve_routing_group("tier2", "tier2")
             assert current_routing_group() == "tier1"
 
     def test_a_stream_snapshot_and_the_live_level_never_share_a_record(self):
         live = _level("tier1")
         with routing_level_scope(live):
             snapshot = snapshot_routing_level()
-            resolve_routing_group("tier2")
+            resolve_routing_group("tier2", "tier2")
 
         assert snapshot == _level("tier1")
         assert live.record is not None and live.record.resolved_group == "tier2"
@@ -1385,7 +1411,7 @@ class TestOrderedFallbackLookupGroups:
     def test_the_entry_group_comes_between_the_record_and_the_requested_group(self):
         from litellm.router_utils.fallback_event_handlers import fallback_lookup_groups
 
-        tier_level = RoutingLevel(entry_group="smart-router", record=RoutingRecord("tier1", None, ("tier1",)))
+        tier_level = RoutingLevel(entry_group="smart-router", record=_level("tier1").record)
         with routing_level_scope(tier_level):
             assert fallback_lookup_groups({}, "requested-model") == ("tier1", "smart-router", "requested-model")
         with routing_level_scope(RoutingLevel(entry_group="smart-router")):
@@ -2133,8 +2159,10 @@ async def test_tier_stamp_never_reaches_provider_bound_metadata():
 def test_record_routing_group_reads_no_request_metadata():
     """A level's record comes from the router's own pick, so a forged selection in the request metadata is not one."""
     with routing_level_scope(RoutingLevel(entry_group="router-group")):
-        resolve_routing_group("router-group")
-        assert current_routing_record() == RoutingRecord("router-group", None, ("router-group",))
+        resolve_routing_group("router-group", "router-group")
+        assert current_routing_record() == RoutingRecord(
+            "router-group", None, ("router-group",), requested_name="router-group", selected_name="router-group"
+        )
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 @pytest.mark.asyncio
