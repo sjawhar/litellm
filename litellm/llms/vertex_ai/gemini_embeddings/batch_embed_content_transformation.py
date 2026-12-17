@@ -4,12 +4,14 @@ Transformation logic from OpenAI /v1/embeddings format to Google AI Studio /batc
 Why separate file? Make it easy to see how transformation works
 """
 
+import itertools
 from collections.abc import Iterator, Mapping, Sequence
-from typing import Annotated, Final, Literal, cast
+from typing import Annotated, Final, Literal, TypeVar, cast
 
 from pydantic import ConfigDict, Field, TypeAdapter, ValidationError
 
 from litellm.exceptions import BadRequestError
+from litellm.litellm_core_utils.core_helpers import iter_items
 from litellm.llms.vertex_ai.common_utils import GEMINI_FILES_API_URI_PREFIX, gemini_video_metadata_from_openai
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.vertex_ai import (
@@ -46,6 +48,10 @@ SUPPORTED_EMBEDDING_MIME_TYPES: Final = {
 
 
 _GEMINI_API_V1BETA: Final = GEMINI_FILES_API_URI_PREFIX.removesuffix("files/")
+
+# Vertex answers 400 "The number of requests must be between 1 and 250" above this.
+BATCH_EMBED_CONTENTS_MAX_REQUESTS: Final = 250
+_Item = TypeVar("_Item")
 
 
 def is_file_reference(s: str) -> bool:
@@ -441,7 +447,7 @@ def transform_openai_input_gemini_embed_content(
     input: GeminiEmbeddingInput,
     model: str,
     optional_params: dict,
-    resolved_files: dict[str, dict[str, str]] | None = None,
+    resolved_files: Mapping[str, Mapping[str, str]] | None = None,
     drop_params: bool = False,
 ) -> dict:
     """
@@ -477,6 +483,59 @@ def transform_openai_input_gemini_embed_content(
     }
 
     return request_body
+
+
+def _own_embedding_input(
+    element: GeminiEmbeddingElement | list[str] | list[GeminiEmbeddingElement],
+) -> GeminiEmbeddingInput:
+    if isinstance(element, (str, list)):
+        return element
+    file_block_alone: Final[list[GeminiEmbeddingElement]] = [element]
+    return file_block_alone
+
+
+def inputs_per_embedding(embedding_input: GeminiEmbeddingInput) -> tuple[GeminiEmbeddingInput, ...]:
+    """
+    Split an OpenAI `input` into the elements that each get their own embedding.
+
+    A string or a file content block is one embedding, a flat array is one embedding
+    per element, and a nested array is one combined embedding per inner array,
+    matching the online `batchEmbedContents` path.
+    """
+    if isinstance(embedding_input, list):
+        return tuple(_own_embedding_input(element) for element in embedding_input)
+    return (embedding_input,)
+
+
+def batch_embed_contents_chunks(items: Sequence[_Item]) -> tuple[Sequence[_Item], ...]:
+    """`items` cut into the chunks Vertex batchEmbedContents takes in one call."""
+    return tuple(
+        items[start : start + BATCH_EMBED_CONTENTS_MAX_REQUESTS]
+        for start in range(0, len(items), BATCH_EMBED_CONTENTS_MAX_REQUESTS)
+    )
+
+
+def transform_openai_input_gemini_embed_content_requests(
+    input: GeminiEmbeddingInput,
+    model: str,
+    optional_params: dict[str, object],
+    resolved_files: Mapping[str, Mapping[str, str]] | None = None,
+    drop_params: bool = False,
+) -> tuple[Mapping[str, object], ...]:
+    """One embedContent request body per embedding the caller asked for, as `inputs_per_embedding` splits them."""
+    items: Final = inputs_per_embedding(input)
+    if not items:
+        raise _invalid_input("Embedding input must not be empty")
+    return tuple(
+        transform_openai_input_gemini_embed_content(
+            input=item,
+            model=model,
+            optional_params=optional_params,
+            resolved_files=resolved_files,
+            drop_params=drop_params,
+        )
+        for item in items
+    )
 
 
 _IMAGE_MIME_TYPES: Final = frozenset({"image/png", "image/jpeg"})
@@ -607,6 +666,74 @@ def process_embed_content_response(
         resolved_files=resolved_files or {},
     )
 
+    return model_response
+
+
+def _summed(counts: Sequence[int | None]) -> int | None:
+    known: Final = tuple(count for count in counts if count is not None)
+    return sum(known) if known else None
+
+
+def _summed_usage(usages: Sequence[Usage]) -> Usage:
+    details: Final = tuple(usage.prompt_tokens_details for usage in usages if usage.prompt_tokens_details is not None)
+    return Usage(
+        prompt_tokens=sum(usage.prompt_tokens for usage in usages),
+        total_tokens=sum(usage.total_tokens for usage in usages),
+        prompt_tokens_details=PromptTokensDetailsWrapper(
+            text_tokens=_summed(tuple(detail.text_tokens for detail in details)),
+            audio_tokens=_summed(tuple(detail.audio_tokens for detail in details)),
+            image_tokens=_summed(tuple(detail.image_tokens for detail in details)),
+            video_tokens=_summed(tuple(detail.video_tokens for detail in details)),
+        )
+        if details
+        else None,
+    )
+
+
+def _chunk_inputs(input: GeminiEmbeddingInput) -> tuple[GeminiEmbeddingInput, ...]:
+    if not isinstance(input, list):
+        return (input,)
+    return tuple(
+        input[start : start + BATCH_EMBED_CONTENTS_MAX_REQUESTS]
+        for start in range(0, len(input), BATCH_EMBED_CONTENTS_MAX_REQUESTS)
+    )
+
+
+def process_batch_embed_contents_responses(
+    input: GeminiEmbeddingInput,
+    model_response: EmbeddingResponse,
+    model: str,
+    response_jsons: Sequence[dict[str, object]],
+    resolved_files: Mapping[str, Mapping[str, str]] | None = None,
+) -> EmbeddingResponse:
+    """
+    Process the Vertex batchEmbedContents responses to the leading `batch_embed_contents_chunks` of the input, in order.
+
+    Each chunk's usage is read against the inputs of that chunk, and the chunks' embeddings and usage add up.
+    """
+    answered_chunks: Final = tuple(zip(_chunk_inputs(input), response_jsons, strict=False))
+    model_response.data = [
+        Embedding.model_validate(
+            {"embedding": _mapping_adapter.validate_python(embedding)["values"], "index": idx, "object": "embedding"}
+        )
+        for idx, embedding in enumerate(
+            itertools.chain.from_iterable(
+                iter_items(response_json["embeddings"]) for _, response_json in answered_chunks
+            )
+        )
+    ]
+    model_response.model = model
+    model_response.usage = _summed_usage(
+        tuple(
+            _usage_from_embed_content_response(
+                input=chunk_input,
+                model=model,
+                raw_usage_metadata=response_json.get("usageMetadata"),
+                resolved_files=resolved_files or {},
+            )
+            for chunk_input, response_json in answered_chunks
+        )
+    )
     return model_response
 
 
