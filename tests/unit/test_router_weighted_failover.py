@@ -17,9 +17,10 @@ import litellm
 from litellm import Router
 from litellm.router_utils.fallback_event_handlers import (
     RequestRoutingState,
+    RoutingLevel,
     current_request_routing_state,
-    record_pre_routing_selection,
     request_routing_scope,
+    routing_level_scope,
 )
 from litellm.utils import get_excluded_filtered_deployments
 
@@ -383,10 +384,13 @@ async def test_maybe_run_weighted_failover_shares_exclusions_between_an_alias_an
         enable_weighted_failover=True,
         model_group_alias={"front": "openai/opus"},
     )
-    hops: list[list[str]] = []
+    hops: list[tuple[object, list[str]]] = []
 
     async def _stub_run_async_fallback(*args, **kwargs):
-        hops.append(sorted(kwargs["fallback_model_group"][0]["_excluded_deployment_ids"]))
+        entry = kwargs["fallback_model_group"][0]
+        state = current_request_routing_state()
+        assert state is not None
+        hops.append((entry, sorted(state.failover_excluded_in(router.routable_model_group(entry["model"])))))
         return "ok"
 
     monkeypatch.setattr("litellm.router.run_async_fallback", _stub_run_async_fallback)
@@ -409,7 +413,7 @@ async def test_maybe_run_weighted_failover_shares_exclusions_between_an_alias_an
         other_group_result = await _fail_over("openai/sonnet", "B")
 
     assert (alias_result, group_result, other_group_result) == ("ok", None, "ok")
-    assert hops == [["A"], ["B"]]
+    assert hops == [({"model": "front"}, ["A"]), ({"model": "openai/sonnet"}, ["B"])]
 
 
 @pytest.mark.asyncio
@@ -436,10 +440,8 @@ async def test_weighted_failover_keys_its_exclusions_by_the_group_a_pre_routing_
 
     monkeypatch.setattr("litellm.router.run_async_fallback", _stub_run_async_fallback)
 
-    def _picked(model_group: str) -> dict:
-        kwargs: dict = {"metadata": {}}
-        record_pre_routing_selection(kwargs, model_group)
-        return kwargs
+    def _picked(model_group: str):
+        return routing_level_scope(RoutingLevel(selected_group=model_group))
 
     async def _fail_over(model_group: str, kwargs: dict, failed_id: str) -> object:
         exc = Exception("fail")
@@ -455,16 +457,20 @@ async def test_weighted_failover_keys_its_exclusions_by_the_group_a_pre_routing_
 
     state = RequestRoutingState()
     with request_routing_scope(state):
-        picked_result = await _fail_over("smart-router", _picked("openai/opus"), "A")
+        with _picked("openai/opus"):
+            picked_result = await _fail_over("smart-router", {"metadata": {}}, "A")
         direct_result = await _fail_over("openai/opus", {"metadata": {}}, "B")
-        other_pick_result = await _fail_over("smart-router", _picked("openai/sonnet"), "B")
+        with _picked("openai/sonnet"):
+            other_pick_result = await _fail_over("smart-router", {"metadata": {}}, "B")
         state.record_pick("B", "B")
-        picked_stream = await router._anthropic_messages_weighted_failover_can_take_over(
-            "smart-router", _picked("openai/opus")
-        )
-        other_pick_stream = await router._anthropic_messages_weighted_failover_can_take_over(
-            "smart-router", _picked("openai/sonnet")
-        )
+        with _picked("openai/opus"):
+            picked_stream = await router._anthropic_messages_weighted_failover_can_take_over(
+                "smart-router", {"metadata": {}}
+            )
+        with _picked("openai/sonnet"):
+            other_pick_stream = await router._anthropic_messages_weighted_failover_can_take_over(
+                "smart-router", {"metadata": {}}
+            )
 
     assert (picked_result, direct_result, other_pick_result) == ("ok", None, "ok")
     assert (picked_stream, other_pick_stream) == (False, True)
@@ -924,9 +930,12 @@ async def test_maybe_run_weighted_failover_skips_when_remaining_all_in_cooldown(
     monkeypatch.setattr("litellm.router.run_async_fallback", _should_not_be_called)
 
     # Patch cooldown so B and C appear in cooldown.
-    with patch(
-        "litellm.router.async_get_cooldown_deployments",
-        new=AsyncMock(return_value=["B", "C"]),
+    with (
+        patch(
+            "litellm.router.async_get_cooldown_deployments",
+            new=AsyncMock(return_value=["B", "C"]),
+        ),
+        request_routing_scope(RequestRoutingState()),
     ):
         result = await router._maybe_run_weighted_failover(
             exception=exc,
@@ -983,9 +992,12 @@ async def test_maybe_run_weighted_failover_proceeds_when_one_healthy_remains(
 
     monkeypatch.setattr("litellm.router.run_async_fallback", _stub_run_async_fallback)
 
-    with patch(
-        "litellm.router.async_get_cooldown_deployments",
-        new=AsyncMock(return_value=["B"]),
+    with (
+        patch(
+            "litellm.router.async_get_cooldown_deployments",
+            new=AsyncMock(return_value=["B"]),
+        ),
+        request_routing_scope(RequestRoutingState()),
     ):
         result = await router._maybe_run_weighted_failover(
             exception=exc,

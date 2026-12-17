@@ -220,23 +220,22 @@ from litellm.router_utils.fallback_event_handlers import (
     MID_STREAM_FALLBACK_CONTROLS_KEY,
     AttemptedFallbackTargets,
     attempted_retries_for_request,
-    carry_over_pre_routing_selection,
     carry_over_routed_deployment,
     check_non_standard_fallback_format,
-    clear_pre_routing_selection,
     clear_routed_deployment,
     committed_retry_budget_for_request,
+    current_pre_routing_selection,
     current_request_routing_state,
     fallback_entry_routing_scope,
     fallback_lookup_groups,
     fallbacks_disabled_for_request,
     get_fallback_model_group_for_lookup_groups,
-    get_pre_routing_selection,
     has_unattempted_fallback_target,
     mid_stream_fallback_hop_kwargs,
     mid_stream_fallback_snapshot_kwargs,
     mid_stream_retry_kwargs,
     per_request_fallback_controls,
+    pinned_routing_group,
     record_disable_fallbacks,
     record_pre_routing_selection,
     record_retry_attempt,
@@ -245,6 +244,7 @@ from litellm.router_utils.fallback_event_handlers import (
     routed_deployment_id,
     run_async_fallback,
     separate_request_routing_scope,
+    snapshot_routing_level,
     stream_in_request_routing_scope,
     sync_stream_in_request_routing_scope,
 )
@@ -3227,7 +3227,9 @@ class Router:
                             )
 
         wrapped_response: Final = FallbackStreamWrapper(
-            stream_in_request_routing_scope(stream_with_fallbacks(), current_request_routing_state())
+            stream_in_request_routing_scope(
+                stream_with_fallbacks(), current_request_routing_state(), snapshot_routing_level()
+            )
         )
         # weak, so the generator closing over it does not keep the wrapper out of
         # refcount teardown and delay the `finally` that releases the deployment slot
@@ -3621,7 +3623,9 @@ class Router:
                             )
 
         wrapper: Final = FallbackResponsesStreamWrapper(
-            stream_in_request_routing_scope(stream_with_fallbacks(), current_request_routing_state())
+            stream_in_request_routing_scope(
+                stream_with_fallbacks(), current_request_routing_state(), snapshot_routing_level()
+            )
         )
         return wrapper
 
@@ -3856,7 +3860,9 @@ class Router:
                         )
 
         wrapped_response: Final = SyncFallbackStreamWrapper(
-            sync_stream_in_request_routing_scope(stream_with_fallbacks(), current_request_routing_state())
+            sync_stream_in_request_routing_scope(
+                stream_with_fallbacks(), current_request_routing_state(), snapshot_routing_level()
+            )
         )
         # weak, for the same reason as the async twin
         wrapper_ref: Final = weakref.ref(wrapped_response)
@@ -5623,7 +5629,6 @@ class Router:
         response: Final = await self._ageneric_api_call_with_fallbacks_helper(
             model=model, original_generic_function=original_generic_function, **kwargs
         )
-        carry_over_pre_routing_selection(live_kwargs=kwargs, snapshot=hop_kwargs)
         carry_over_routed_deployment(live_kwargs=kwargs, snapshot=hop_kwargs)
         if kwargs.get("stream") and isinstance(response, BaseResponsesAPIStreamingIterator):
             return await self._aresponses_streaming_iterator(response=response, initial_kwargs=hop_kwargs)
@@ -5792,7 +5797,10 @@ class Router:
         # the generator body ever runs, so the reference resolves fine despite
         # being defined textually after the function that captures it.
         wrapper: Final = FallbackAwareAnthropicMessagesStream(
-            stream_in_request_routing_scope(stream_with_fallbacks(), current_request_routing_state()), source_iterator
+            stream_in_request_routing_scope(
+                stream_with_fallbacks(), current_request_routing_state(), snapshot_routing_level()
+            ),
+            source_iterator,
         )
         return wrapper
 
@@ -6158,7 +6166,6 @@ class Router:
         response: Final = await self._ageneric_api_call_with_fallbacks_helper(
             model=model, original_generic_function=original_generic_function, **kwargs
         )
-        carry_over_pre_routing_selection(live_kwargs=kwargs, snapshot=hop_kwargs)
         carry_over_routed_deployment(live_kwargs=kwargs, snapshot=hop_kwargs)
         if kwargs.get("stream") and hasattr(response, "__aiter__"):
             return await self._aanthropic_messages_streaming_iterator(
@@ -7632,9 +7639,14 @@ class Router:
         # client-credential failure whose dynamic id differs from the configured id must still keep the
         # re-pick off the just-failed configured deployment.
         configured_id: Final = routed_configured_deployment_id() or effective_id
-        selected_group: Final = get_pre_routing_selection(kwargs) or original_model_group  # pyright: ignore[reportUnknownArgumentType]  # **kwargs is untyped at this boundary
+        selected_group: Final = current_pre_routing_selection() or original_model_group
         failover_group: Final = self.routable_model_group(selected_group)
-        excluded: Final = _weighted_failover_tried_ids(failover_group) | {configured_id}
+        routing_state: Final = current_request_routing_state()
+        if routing_state is None:
+            return None
+        # Recorded before asking what remains, so a hop back into this group through an alias never re-picks it.
+        routing_state.exclude(failover_group, frozenset({configured_id}))
+        excluded: Final = _weighted_failover_tried_ids(failover_group)
 
         remaining: Final = await self._weighted_failover_remaining_ids(all_deployments, excluded)
         if not remaining:
@@ -7647,23 +7659,14 @@ class Router:
             original_model_group,
         )
 
-        routing_state: Final = current_request_routing_state()
-        if routing_state is not None:
-            routing_state.exclude(failover_group, excluded)
-
-        entry: Final = {
-            "model": selected_group,
-            "_excluded_deployment_ids": list(excluded),
-        }
-        # Build a local copy so the weighted-failover keys do not leak back to
-        # the caller's shared kwargs dict (any downstream fallback path reads
-        # the same dict and must not inherit our `_excluded_deployment_ids`
-        # entry).
+        # run_async_fallback pins this retry to the selected group by the entry's identity.
+        entry: Final = {"model": selected_group}
         failover_kwargs: Final = {
             **input_kwargs,
             "fallback_model_group": [entry],
             "original_model_group": original_model_group,
         }
+        routing_state.pin_weighted_retry(entry)
         try:
             return await run_async_fallback(*args, **failover_kwargs)
         except (openai.APIError, RouterRateLimitError, RouterRateLimitErrorBasic):
@@ -7675,6 +7678,8 @@ class Router:
             # errors (AttributeError, KeyError, TypeError, etc.) intentionally
             # propagate so they remain visible.
             return None
+        finally:
+            routing_state.release_weighted_retry(entry)
 
     async def async_function_with_fallbacks_common_utils(
         self,
@@ -7729,7 +7734,7 @@ class Router:
         _request_team_id: Final[str | None] = (kwargs.get("metadata", {}) or {}).get("user_api_key_team_id")
         # Use wildcard-aware lookup so order-based fallback also works for model
         # groups resolved via pattern routing (e.g. `openai/*` -> `openai/gpt-4.1-mini`).
-        order_model_group: Final = get_pre_routing_selection(kwargs) or original_model_group
+        order_model_group: Final = current_pre_routing_selection() or original_model_group
         all_deployments: Final = self.get_model_list(model_name=order_model_group, team_id=_request_team_id) or ()
         _order_set: Final[set] = {
             litellm.utils.get_deployment_order(d)
@@ -7961,7 +7966,6 @@ class Router:
             )
             if compaction_surface is not None:
                 kwargs["_context_compaction_state"] = initialize_compaction_state(kwargs, compaction_surface)
-            clear_pre_routing_selection(kwargs)  # pyright: ignore[reportUnknownArgumentType]  # **kwargs is untyped at this boundary
             if not isinstance(kwargs.get("attempted_targets"), AttemptedFallbackTargets):
                 _fallback_metadata_key: Final = get_router_metadata_variable_name(
                     function_name=getattr(kwargs.get("original_function"), "__name__", None)
@@ -8951,7 +8955,7 @@ class Router:
         pre-routing hook selected wins over the requested group.
         """
         request_team_id: Final[str | None] = (kwargs.get("metadata", {}) or {}).get("user_api_key_team_id")
-        order_model_group: Final = get_pre_routing_selection(kwargs) or model_group
+        order_model_group: Final = current_pre_routing_selection() or model_group
         return self.get_model_list(model_name=order_model_group, team_id=request_team_id) or ()
 
     def _anthropic_messages_order_levels(self, model_group: str, kwargs: Mapping[str, Any]) -> tuple[int, ...]:
@@ -8987,7 +8991,7 @@ class Router:
         if failed_id is None:
             return False
         tried: Final = _weighted_failover_tried_ids(
-            self.routable_model_group(get_pre_routing_selection(kwargs) or model_group)
+            self.routable_model_group(current_pre_routing_selection() or model_group)
         )
         remaining: Final = await self._weighted_failover_remaining_ids(
             self._anthropic_messages_group_deployments(model_group, kwargs), tried | {failed_id}
@@ -11045,6 +11049,18 @@ class Router:
         """
         target: Final = self.get_model_from_alias(model_name)
         return target if target is not None else model_name
+
+    def _pick_exclusions(self, requested_model: str, caller_excluded: object) -> tuple[str, ...]:
+        """
+        What a pick for requested_model leaves out: weighted failover's exclusions in that model group for this
+        request, plus any `_excluded_deployment_ids` the caller passed for this attempt alone.
+        """
+        caller_ids: Final = (
+            frozenset(item for item in caller_excluded if isinstance(item, str))
+            if isinstance(caller_excluded, (list, tuple, set, frozenset))
+            else frozenset()
+        )
+        return tuple(sorted(_weighted_failover_tried_ids(self.routable_model_group(requested_model)) | caller_ids))
 
     def _routable_deployments(self, model_name: str, team_id: str | None) -> tuple[DeploymentTypedDict, ...]:
         """
@@ -13578,6 +13594,7 @@ class Router:
         - Dict, if specific model chosen
         """
 
+        requested_model: Final = model
         model, healthy_deployments = self._common_checks_available_deployment(
             model=model,
             messages=messages,
@@ -13694,13 +13711,13 @@ class Router:
             cast(list[dict], healthy_deployments), target_order=_target_order
         )
 
-        ## WEIGHTED FAILOVER EXCLUSION ## -> drop deployments already tried in
-        ## this request via weighted-failover. Always honored, regardless of the
-        ## router-level flag, so a stale exclusion key on kwargs cannot escape.
-        _excluded_deployment_ids: Final = (request_kwargs or {}).pop("_excluded_deployment_ids", None)
+        ## WEIGHTED FAILOVER EXCLUSION ## -> drop deployments weighted failover already excluded for
+        ## this request in this model group, plus any the caller excluded for this attempt.
         healthy_deployments = litellm.utils.get_excluded_filtered_deployments(
             cast(list[dict], healthy_deployments),
-            excluded_deployment_ids=_excluded_deployment_ids,
+            excluded_deployment_ids=self._pick_exclusions(
+                requested_model, (request_kwargs or {}).pop("_excluded_deployment_ids", None)
+            ),
         )
 
         ## RETRY SKIP ## -> drop deployments that already refused this request with a
@@ -13898,17 +13915,22 @@ class Router:
             # this hook can modify the model, messages before the routing decision is made
             #########################################################
             responses_call: Final = input is not None and messages is None
-            pre_routing_hook_response: Final = await self.async_pre_routing_hook(
-                model=model,
-                request_kwargs=request_kwargs,
-                messages=messages,
-                input=input,
-                specific_deployment=specific_deployment,
+            # A weighted-failover retry stays in the group already selected, so it does not ask the hook again.
+            pre_routing_hook_response: Final = (
+                None
+                if pinned_routing_group() is not None
+                else await self.async_pre_routing_hook(
+                    model=model,
+                    request_kwargs=request_kwargs,
+                    messages=messages,
+                    input=input,
+                    specific_deployment=specific_deployment,
+                )
             )
             if pre_routing_hook_response is not None:
                 model = pre_routing_hook_response.model
                 messages = pre_routing_hook_response.messages
-                record_pre_routing_selection(request_kwargs, model)
+                record_pre_routing_selection(model)
             tier_pins_ceiling: Final = self._pin_tier_params_onto_request(
                 model=model,
                 tier_litellm_params=pre_routing_hook_response.litellm_params if pre_routing_hook_response else None,
@@ -14057,17 +14079,21 @@ class Router:
 
             # 1. Execute pre-routing hook
             responses_call: Final = input is not None and messages is None
-            pre_routing_hook_response: Final = await self.async_pre_routing_hook(
-                model=model,
-                request_kwargs=request_kwargs,
-                messages=messages,
-                input=input,
-                specific_deployment=specific_deployment,
+            pre_routing_hook_response: Final = (
+                None
+                if pinned_routing_group() is not None
+                else await self.async_pre_routing_hook(
+                    model=model,
+                    request_kwargs=request_kwargs,
+                    messages=messages,
+                    input=input,
+                    specific_deployment=specific_deployment,
+                )
             )
             if pre_routing_hook_response is not None:
                 model = pre_routing_hook_response.model
                 messages = pre_routing_hook_response.messages
-                record_pre_routing_selection(request_kwargs, model)
+                record_pre_routing_selection(model)
             tier_pins_ceiling: Final = self._pin_tier_params_onto_request(
                 model=model,
                 tier_litellm_params=pre_routing_hook_response.litellm_params if pre_routing_hook_response else None,
@@ -14814,6 +14840,7 @@ class Router:
         # users need to explicitly call a specific deployment, by setting `specific_deployment = True` as completion()/embedding() kwarg
         # When this was no explicit we had several issues with fallbacks timing out
 
+        requested_model: Final = model
         model, healthy_deployments = self._common_checks_available_deployment(
             model=model,
             messages=messages,
@@ -14877,13 +14904,12 @@ class Router:
             healthy_deployments, target_order=_target_order
         )
 
-        ## WEIGHTED FAILOVER EXCLUSION ## -> drop deployments already tried in
-        ## this request via weighted-failover. See async counterpart in
-        ## async_get_healthy_deployments for details.
-        _excluded_deployment_ids: Final = (request_kwargs or {}).pop("_excluded_deployment_ids", None)
+        ## WEIGHTED FAILOVER EXCLUSION ## -> see async counterpart in async_get_healthy_deployments.
         healthy_deployments = litellm.utils.get_excluded_filtered_deployments(
             healthy_deployments,
-            excluded_deployment_ids=_excluded_deployment_ids,
+            excluded_deployment_ids=self._pick_exclusions(
+                requested_model, (request_kwargs or {}).pop("_excluded_deployment_ids", None)
+            ),
         )
 
         ## RETRY SKIP ## -> see async counterpart in async_get_healthy_deployments.
