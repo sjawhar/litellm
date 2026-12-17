@@ -9168,10 +9168,15 @@ class Router:
     def log_retry(self, kwargs: dict, e: Exception) -> dict:
         """
         When a retry or fallback happens, record which model group, deployment and attempt just failed and why,
-        and count it toward the request-wide num_retries_per_request cap
+        and count it toward the request-wide num_retries_per_request cap. A stream failure that reaches the
+        fallback walk inside a MidStreamFallbackError is recorded as the provider error it carries, the error the
+        same-group retry records for it
         """
+        from litellm.exceptions import MidStreamFallbackError
         from litellm.litellm_core_utils.get_litellm_params import get_base_model_from_litellm_call_metadata
         from litellm.types.router import RetryAttemptRecord
+
+        failure: Final = _mid_stream_retry_trigger(e) if isinstance(e, MidStreamFallbackError) else e
 
         _metadata_var: Final = "litellm_metadata" if "litellm_metadata" in kwargs else "metadata"
         request_metadata: Final = cast("Mapping[str, object]", kwargs[_metadata_var])  # cast-ok: untyped kwargs
@@ -9188,8 +9193,8 @@ class Router:
             "deployment_id": deployment_id if isinstance(deployment_id, str) else None,
             "model": deployment_model if isinstance(deployment_model, str) else None,
             "base_model": base_model if isinstance(base_model, str) else None,
-            "exception_type": type(e).__name__,
-            "exception_string": str(e),
+            "exception_type": type(failure).__name__,
+            "exception_string": str(failure),
             "attempted_retries": attempted_retries if type(attempted_retries) is int else None,
         }
         earlier_breadcrumbs: Final = request_metadata.get("previous_models")
@@ -9209,7 +9214,7 @@ class Router:
                 {
                     "litellm.routing.router_model_name": router_name,
                     "litellm.retry.count": request_retry_count,
-                    "error.type": type(e).__name__,
+                    "error.type": type(failure).__name__,
                     **({"litellm.deployment.model_group": model_group} if isinstance(model_group, str) else {}),
                     **({"litellm.deployment.id": deployment_id} if isinstance(deployment_id, str) else {}),
                 },

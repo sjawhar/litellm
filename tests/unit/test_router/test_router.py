@@ -36,6 +36,7 @@ from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.otel.plumbing.context import set_request_root_span
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+from litellm.llms.anthropic.common_utils import anthropic_error_frame_exception
 from litellm.llms.anthropic.pass_through.messages.agentic_streaming_iterator import (
     SERVER_FULFILLED_TOOL_LEAK_ERROR_SSE_BYTES,
 )
@@ -16524,6 +16525,99 @@ async def test_anthropic_messages_error_frame_of_a_class_granted_no_retry_still_
     assert body == [_anthropic_messages_message_start_chunk(), _anthropic_messages_content_chunk("from fb")]
     assert [model in _ANTHROPIC_MESSAGES_RETRY_GROUP for model, _, _ in provider.calls] == [True, False]
     assert provider.calls[-1][0] == "anthropic/fb-model"
+
+
+class _AnthropicMessagesRecordingProvider(_AnthropicMessagesScriptedProvider):
+    """The scripted provider that also keeps the retry records (`previous_models`) each call's request carried."""
+
+    def __init__(self, *streams) -> None:
+        super().__init__(*streams)
+        self.records: list[tuple[Mapping[str, object], ...]] = []
+
+    async def __call__(self, **kwargs):
+        litellm_metadata = kwargs.get("litellm_metadata") or {}
+        self.records.append(tuple(litellm_metadata.get("previous_models") or ()))
+        return await super().__call__(**kwargs)
+
+
+def _rate_limit_frame_record() -> tuple[str, str]:
+    """The exception class and text a record of `_anthropic_messages_rate_limit_error_chunk` carries: the frame's own
+    error, as the router builds it from the frame's type and message and the 429 status it maps the type to."""
+    frame = json.loads(_anthropic_messages_rate_limit_error_chunk().split(b"data: ", 1)[1])["error"]
+    frame_error = anthropic_error_frame_exception(frame["type"], frame["message"], 429, "glm")
+    return type(frame_error).__name__, str(frame_error)
+
+
+_ANTHROPIC_MESSAGES_RATE_LIMIT_RECOVERIES: Final = (
+    pytest.param(
+        lambda: _anthropic_messages_retry_router(num_retries=0, fallbacks=[{"glm": ["fb"]}]), 1, id="fallback"
+    ),
+    pytest.param(
+        lambda: _anthropic_messages_retry_router(num_retries=1, fallbacks=[{"glm": ["fb"]}]),
+        2,
+        id="retry-then-fallback",
+    ),
+    pytest.param(_anthropic_messages_weighted_pool_router, 1, id="weighted-failover"),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("make_router,frames", _ANTHROPIC_MESSAGES_RATE_LIMIT_RECOVERIES)
+async def test_anthropic_messages_every_record_of_a_rate_limit_frame_names_the_frames_own_error(make_router, frames):
+    """A rate limit frame before content reaches the same-group retry and the fallback walk inside a
+    MidStreamFallbackError. The retry recorded the frame's own RateLimitError, while a fallback or a weighted
+    failover recorded the envelope, so a reader of `previous_models` saw no rate limit on the attempt a fallback
+    replaced."""
+    provider = _AnthropicMessagesRecordingProvider(
+        *(_anthropic_messages_rate_limited_stream,) * frames, _anthropic_messages_retried_stream
+    )
+
+    stream = await _anthropic_messages_stream_through_router(make_router(), provider)
+    body = [chunk async for chunk in stream]
+
+    assert body == [_anthropic_messages_message_start_chunk(), _anthropic_messages_content_chunk("pong")]
+    assert _rate_limit_frame_record()[0] == "RateLimitError"
+    assert [(record["exception_type"], record["exception_string"]) for record in provider.records[-1]] == [
+        _rate_limit_frame_record()
+    ] * frames
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_same_group_retry_records_the_rate_limit_frames_own_error():
+    """The control for the fallback rows: the same-group retry's record of the frame, which never held the envelope."""
+    provider = _AnthropicMessagesRecordingProvider(
+        _anthropic_messages_rate_limited_stream, _anthropic_messages_retried_stream
+    )
+
+    stream = await _anthropic_messages_stream_through_router(_anthropic_messages_retry_router(num_retries=1), provider)
+    body = [chunk async for chunk in stream]
+
+    assert body == [_anthropic_messages_message_start_chunk(), _anthropic_messages_content_chunk("pong")]
+    assert [(record["exception_type"], record["exception_string"]) for record in provider.records[-1]] == [
+        _rate_limit_frame_record()
+    ]
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_a_failure_raised_before_the_stream_opens_records_its_own_error():
+    """The control for the envelope: a provider call that raises before any stream opens reaches the fallback as
+    itself, and its record names it."""
+    refused = litellm.InternalServerError(message="upstream reset", llm_provider="anthropic", model="glm")
+
+    def raises_before_the_stream():
+        raise refused
+
+    provider = _AnthropicMessagesRecordingProvider(raises_before_the_stream, _anthropic_messages_retried_stream)
+
+    stream = await _anthropic_messages_stream_through_router(
+        _anthropic_messages_retry_router(num_retries=0, fallbacks=[{"glm": ["fb"]}]), provider
+    )
+    body = [chunk async for chunk in stream]
+
+    assert body == [_anthropic_messages_message_start_chunk(), _anthropic_messages_content_chunk("pong")]
+    assert [(record["exception_type"], record["exception_string"]) for record in provider.records[-1]] == [
+        ("InternalServerError", str(refused))
+    ]
 
 
 @pytest.mark.asyncio

@@ -10,6 +10,7 @@ from litellm import Router
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import DEFAULT_AUTO_ROUTER_MAX_INPUT_CHARS, ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY
+from litellm.exceptions import MidStreamFallbackError
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.types.router import Deployment, DeploymentTypedDict, LiteLLM_Params, ModelInfo
 from litellm.types.utils import (
@@ -669,6 +670,36 @@ def test_log_retry_reads_base_model_from_the_deployments_litellm_params() -> Non
     )
     record = new_kwargs["metadata"]["previous_models"][0]
     assert (record["model"], record["base_model"]) == ("azure/my-named-deployment", "azure/gpt-4o-mini")
+
+
+_RATE_LIMITED: Final = litellm.RateLimitError(message="slow down", llm_provider="anthropic", model="claude")
+_ENVELOPED: Final = MidStreamFallbackError(
+    message="slow down",
+    model="claude",
+    llm_provider="anthropic",
+    original_exception=_RATE_LIMITED,
+    is_pre_first_chunk=True,
+)
+_EMPTY_ENVELOPE: Final = MidStreamFallbackError(message="stream ended", model="claude", llm_provider="anthropic")
+
+
+@pytest.mark.parametrize(
+    "error,recorded",
+    [
+        pytest.param(_ENVELOPED, _RATE_LIMITED, id="an-envelope-records-the-provider-error-it-carries"),
+        pytest.param(_RATE_LIMITED, _RATE_LIMITED, id="a-provider-error-records-itself"),
+        pytest.param(_EMPTY_ENVELOPE, _EMPTY_ENVELOPE, id="an-envelope-that-carries-no-error-records-itself"),
+    ],
+)
+def test_log_retry_records_the_provider_error_a_mid_stream_envelope_carries(
+    model_list: list[DeploymentTypedDict], error: Exception, recorded: Exception
+) -> None:
+    """A stream that fails before content reaches the fallback walk inside a MidStreamFallbackError, and the
+    record of that attempt names the provider's error the envelope carries, as the same-group retry's does"""
+    router = Router(model_list=model_list)
+    new_kwargs = router.log_retry(kwargs={"model": "gpt-3.5-turbo", "litellm_metadata": {}}, e=error)
+    record = new_kwargs["litellm_metadata"]["previous_models"][0]
+    assert (record["exception_type"], record["exception_string"]) == (type(recorded).__name__, str(recorded))
 
 
 @pytest.mark.usefixtures("router_minute_pinned")
