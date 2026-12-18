@@ -6,7 +6,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Final, NoReturn, cast
 
 import httpx
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
@@ -288,6 +288,37 @@ DROP_UNSUPPORTED_ADAPTIVE_THINKING_WARNING: Final = (
 DROP_UNSUPPORTED_SPEED_WARNING: Final = (
     "Dropping unsupported `speed` for model=%s (drop_params=True). Fast mode is only supported on select Opus models."
 )
+
+CACHE_WRITE_FIELDS: Final = frozenset({"cache_creation_input_tokens", "cache_creation"})
+_CACHE_WRITE_TIERS: Final = ("ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens")
+_JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
+
+
+def _reported_tiers(split: object) -> Mapping[str, int]:
+    """The 5m/1h counts a cache-write split reports: a null or missing tier reports nothing"""
+    if not isinstance(split, Mapping):
+        return MappingProxyType({})
+    counts: Final = _JSON_OBJECT.validate_python(split)
+    return MappingProxyType({tier: count for tier in _CACHE_WRITE_TIERS if isinstance(count := counts.get(tier), int)})
+
+
+def merged_cache_writes(earlier: Mapping[str, object], usage: Mapping[str, object]) -> Mapping[str, object]:
+    """
+    The cache writes a stream has reported once one more event's usage is read. The flat total and each split tier
+    keep their last non-null count. message_delta restates the flat total without its split, so the split stays while
+    it sums to a total reported alone, and a total reported alone that it does not sum to clears it
+    """
+    reported_split: Final = _reported_tiers(usage.get("cache_creation"))
+    split: Final = MappingProxyType({**_reported_tiers(earlier.get("cache_creation")), **reported_split})
+    reported_total: Final = usage.get("cache_creation_input_tokens")
+    total: Final = reported_total if reported_total is not None else earlier.get("cache_creation_input_tokens")
+    keeps_split: Final = reported_total is None or bool(reported_split) or reported_total == sum(split.values())
+    return MappingProxyType(
+        {
+            **({} if total is None else {"cache_creation_input_tokens": total}),
+            **({"cache_creation": split} if split and keeps_split else {}),
+        }
+    )
 
 
 class AnthropicConfig(AnthropicModelInfo, BaseConfig):
@@ -2487,9 +2518,13 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             prompt_tokens += cache_creation_input_tokens + cache_read_input_tokens
 
         if not iterations:
-            if "cache_creation_input_tokens" in _usage and _usage["cache_creation_input_tokens"] is not None:
-                cache_creation_input_tokens = _usage["cache_creation_input_tokens"]
-                prompt_tokens += cache_creation_input_tokens
+            reported_cache_creation: Final = _usage.get("cache_creation_input_tokens")
+            cache_creation_input_tokens = (
+                reported_cache_creation
+                if reported_cache_creation is not None
+                else (cache_creation_token_details.tiers_total if cache_creation_token_details is not None else 0)
+            )
+            prompt_tokens += cache_creation_input_tokens
             if "cache_read_input_tokens" in _usage and _usage["cache_read_input_tokens"] is not None:
                 cache_read_input_tokens = _usage["cache_read_input_tokens"]
                 prompt_tokens += cache_read_input_tokens
@@ -2521,7 +2556,12 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         prompt_tokens_details: Final = PromptTokensDetailsWrapper(
             cached_tokens=cache_read_input_tokens,
             cache_creation_tokens=cache_creation_input_tokens,
-            cache_creation_token_details=cache_creation_token_details,
+            cache_creation_token_details=(
+                cache_creation_token_details
+                if cache_creation_token_details is not None
+                and cache_creation_token_details.tiers_total == cache_creation_input_tokens
+                else None
+            ),
             text_tokens=raw_input_tokens,
         )
         completion_token_details: Final = self._build_completion_token_details(

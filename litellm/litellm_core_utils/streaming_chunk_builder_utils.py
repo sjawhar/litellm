@@ -200,6 +200,9 @@ def attach_cache_creation_token_details(
     )
     if existing is not None:
         return prompt_tokens_details
+    reported_total: Final = prompt_tokens_details.cache_creation_tokens
+    if reported_total is not None and reported_total != cache_creation_token_details.tiers_total:
+        return prompt_tokens_details
     return prompt_tokens_details.model_copy(update={"cache_creation_token_details": cache_creation_token_details})
 
 

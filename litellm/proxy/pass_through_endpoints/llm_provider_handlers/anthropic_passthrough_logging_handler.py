@@ -2,6 +2,7 @@ import asyncio
 import json
 from collections.abc import Mapping, Sequence
 from datetime import datetime
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, cast
 
 import httpx
@@ -20,7 +21,7 @@ from litellm.llms.anthropic import get_anthropic_config
 from litellm.llms.anthropic.chat.handler import (
     ModelResponseIterator as AnthropicModelResponseIterator,
 )
-from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+from litellm.llms.anthropic.chat.transformation import AnthropicConfig, merged_cache_writes
 from litellm.proxy._types import PassThroughEndpointLoggingTypedDict
 from litellm.proxy.auth.auth_utils import get_end_user_id_from_request_body
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.batch_attribution import (
@@ -795,9 +796,7 @@ class AnthropicPassthroughLoggingHandler:
         """
         input_tokens = 0
         cache_read = 0
-        cache_creation = 0
-        cache_creation_5m: int | None = None
-        cache_creation_1h: int | None = None
+        cache_writes: Mapping[str, object] = MappingProxyType({})
         output_tokens = 0
         web_search_requests: int | None = None
         tool_search_requests: int | None = None
@@ -819,11 +818,7 @@ class AnthropicPassthroughLoggingHandler:
                     usage = message.get("usage") or {}
                     input_tokens = usage.get("input_tokens") or input_tokens
                     cache_read = usage.get("cache_read_input_tokens") or cache_read
-                    cache_creation = usage.get("cache_creation_input_tokens") or cache_creation
-                    _cc = usage.get("cache_creation")
-                    if isinstance(_cc, dict):
-                        cache_creation_5m = _cc.get("ephemeral_5m_input_tokens")
-                        cache_creation_1h = _cc.get("ephemeral_1h_input_tokens")
+                    cache_writes = merged_cache_writes(cache_writes, _JSON_OBJECT.validate_python(usage))
                     if usage.get("inference_geo") is not None:
                         inference_geo = usage.get("inference_geo")
                     if isinstance(usage.get("speed"), str):
@@ -846,6 +841,7 @@ class AnthropicPassthroughLoggingHandler:
                             tool_search_requests = _stu.get("tool_search_requests")
                     if usage.get("cache_read_input_tokens") is not None:
                         cache_read = usage.get("cache_read_input_tokens")
+                    cache_writes = merged_cache_writes(cache_writes, _JSON_OBJECT.validate_python(usage))
                     if usage.get("inference_geo") is not None:
                         inference_geo = usage.get("inference_geo")
                     if isinstance(usage.get("speed"), str):
@@ -853,25 +849,16 @@ class AnthropicPassthroughLoggingHandler:
                     found_usage = True
         if not found_usage:
             return None
-        # If only the 5m/1h split was provided, derive the cache_creation total from it.
-        if not cache_creation and (cache_creation_5m or cache_creation_1h):
-            cache_creation = (cache_creation_5m or 0) + (cache_creation_1h or 0)
         # build usage via the same AnthropicConfig.calculate_usage path the success
         # cases use, so prompt_tokens are cache-inclusive and cache / server_tool_use /
         # inference_geo tokens are priced instead of left at $0
         usage_object: Final[dict] = {
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
+            **cache_writes,
         }
         if cache_read:
             usage_object["cache_read_input_tokens"] = cache_read
-        if cache_creation:
-            usage_object["cache_creation_input_tokens"] = cache_creation
-        if cache_creation_5m is not None or cache_creation_1h is not None:
-            usage_object["cache_creation"] = {
-                "ephemeral_5m_input_tokens": cache_creation_5m or 0,
-                "ephemeral_1h_input_tokens": cache_creation_1h or 0,
-            }
         if web_search_requests is not None or tool_search_requests is not None:
             _server_tool_use: Final[dict] = {}
             if web_search_requests is not None:

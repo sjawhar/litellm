@@ -57,7 +57,12 @@ from litellm.types.utils import (
 
 from ...base import BaseLLM
 from ..common_utils import AnthropicError, process_anthropic_headers
-from .transformation import ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY, AnthropicConfig
+from .transformation import (
+    ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY,
+    CACHE_WRITE_FIELDS,
+    AnthropicConfig,
+    merged_cache_writes,
+)
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -634,15 +639,22 @@ class ModelResponseIterator:
 
     def _handle_usage(self, anthropic_usage_chunk: Mapping[str, object]) -> Usage:
         # message_delta usage is cumulative but may omit fields reported at message_start.
-        self._cumulative_usage = MappingProxyType({**self._cumulative_usage, **anthropic_usage_chunk})
+        reported: Final = MappingProxyType({**self._cumulative_usage, **anthropic_usage_chunk})
+        self._cumulative_usage = MappingProxyType(
+            {
+                **{field: count for field, count in reported.items() if field not in CACHE_WRITE_FIELDS},
+                **merged_cache_writes(self._cumulative_usage, anthropic_usage_chunk),
+            }
+        )
         reasoning_content: Final = "".join(self.reasoning_content_chunks) if self.reasoning_content_chunks else None
         usage: Final = AnthropicConfig().calculate_usage(
             usage_object=self._cumulative_usage,
             reasoning_content=reasoning_content,
             speed=self.speed,
         )
-        if usage.speed is not None:
-            self.speed = usage.speed
+        served_speed: Final = self._cumulative_usage.get("speed")
+        if isinstance(served_speed, str):
+            self.speed = served_speed
         return usage
 
     def _content_block_delta_helper(

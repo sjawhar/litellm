@@ -1,5 +1,6 @@
 import asyncio
 import json
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Any, Dict, Final, List
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -11,9 +12,11 @@ import pytest
 
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.anthropic_passthrough_logging_handler import (
     AnthropicPassthroughLoggingHandler,
 )
+from litellm.types.utils import Usage
 
 
 async def _drain_tasks():
@@ -2419,6 +2422,111 @@ class TestAnthropicUsageOnlyFallback:
 
         assert result["result"] is None
         assert result["kwargs"] == {}
+
+
+_CACHE_WRITE_MODEL: Final = "claude-sonnet-4-5"
+_CACHE_WRITE_SPLIT: Final = {"ephemeral_5m_input_tokens": 12, "ephemeral_1h_input_tokens": 8}
+
+
+def _billed_cache_writes(usage: object) -> tuple[object, ...]:
+    from litellm.llms.anthropic.cost_calculation import cost_per_token
+
+    assert isinstance(usage, Usage)
+    details: Final = usage.prompt_tokens_details
+    assert details is not None
+    return (
+        usage.prompt_tokens,
+        usage.completion_tokens,
+        details.text_tokens,
+        details.cache_creation_tokens,
+        getattr(details, "cache_creation_token_details", None),
+        sum(cost_per_token(model=_CACHE_WRITE_MODEL, usage=usage)),
+    )
+
+
+@pytest.mark.parametrize(
+    ("start_usage", "delta_usage", "one_event_usage"),
+    [
+        pytest.param(
+            {"cache_creation": _CACHE_WRITE_SPLIT},
+            {"cache_creation": None},
+            {"cache_creation_input_tokens": 20, "cache_creation": _CACHE_WRITE_SPLIT},
+            id="split_only_write_then_null_split",
+        ),
+        pytest.param(
+            {"cache_creation": _CACHE_WRITE_SPLIT},
+            {"cache_creation": {}},
+            {"cache_creation_input_tokens": 20, "cache_creation": _CACHE_WRITE_SPLIT},
+            id="split_only_write_then_empty_split",
+        ),
+        pytest.param(
+            {"cache_creation": _CACHE_WRITE_SPLIT},
+            {"cache_creation": {"ephemeral_5m_input_tokens": None, "ephemeral_1h_input_tokens": None}},
+            {"cache_creation_input_tokens": 20, "cache_creation": _CACHE_WRITE_SPLIT},
+            id="split_only_write_then_all_null_split",
+        ),
+        pytest.param(
+            {"cache_creation_input_tokens": 20, "cache_creation": _CACHE_WRITE_SPLIT},
+            {"cache_creation_input_tokens": 20},
+            {"cache_creation_input_tokens": 20, "cache_creation": _CACHE_WRITE_SPLIT},
+            id="equal_later_flat_total_keeps_the_split",
+        ),
+        pytest.param(
+            {"cache_creation_input_tokens": 20, "cache_creation": _CACHE_WRITE_SPLIT},
+            {"cache_creation_input_tokens": 35},
+            {"cache_creation_input_tokens": 35},
+            id="different_later_flat_total_clears_the_split",
+        ),
+        pytest.param(
+            {"cache_creation_input_tokens": 0, "cache_creation": _CACHE_WRITE_SPLIT},
+            {},
+            {"cache_creation_input_tokens": 0},
+            id="explicit_flat_zero_beats_the_split",
+        ),
+        pytest.param(
+            {"cache_creation_input_tokens": 30, "cache_creation": _CACHE_WRITE_SPLIT},
+            {},
+            {"cache_creation_input_tokens": 30},
+            id="split_that_does_not_sum_to_the_flat_total_does_not_price_it",
+        ),
+        pytest.param(
+            {"cache_creation_input_tokens": 20, "cache_creation": _CACHE_WRITE_SPLIT},
+            {"cache_creation_input_tokens": 20, "cache_creation": {"ephemeral_5m_input_tokens": 12}},
+            {"cache_creation_input_tokens": 20, "cache_creation": _CACHE_WRITE_SPLIT},
+            id="later_one_tier_split_keeps_the_earlier_other_tier",
+        ),
+    ],
+)
+def test_usage_only_fallback_bills_cache_writes_as_one_event_reporting_them_would(
+    start_usage: Mapping[str, object], delta_usage: Mapping[str, object], one_event_usage: Mapping[str, object]
+) -> None:
+    chunks: Final = [
+        _sse_bytes(
+            {
+                "type": "message_start",
+                "message": {
+                    "model": _CACHE_WRITE_MODEL,
+                    "usage": {"input_tokens": 10, "output_tokens": 1, **start_usage},
+                },
+            }
+        ),
+        _sse_bytes(
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn"},
+                "usage": {"output_tokens": 5, **delta_usage},
+            }
+        ),
+    ]
+    response: Final = AnthropicPassthroughLoggingHandler.build_usage_only_response_from_chunks(
+        all_chunks=chunks, model=_CACHE_WRITE_MODEL
+    )
+    one_event: Final = AnthropicConfig().calculate_usage(
+        usage_object={"input_tokens": 10, "output_tokens": 5, **one_event_usage}, reasoning_content=None
+    )
+
+    assert response is not None
+    assert _billed_cache_writes(response.get("usage")) == _billed_cache_writes(one_event)
 
 
 class TestAnthropicResponseCostRecordedOnModelCallDetails:

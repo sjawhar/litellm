@@ -113,6 +113,58 @@ def test_calculate_usage():
     assert usage._cache_read_input_tokens == 0
 
 
+_CACHE_WRITE_SPLIT: Final = {"ephemeral_5m_input_tokens": 12, "ephemeral_1h_input_tokens": 8}
+
+
+def _billed_cache_writes(usage: Usage) -> tuple[object, ...]:
+    from litellm.llms.anthropic.cost_calculation import cost_per_token
+
+    details: Final = usage.prompt_tokens_details
+    assert details is not None
+    return (
+        usage.prompt_tokens,
+        details.text_tokens,
+        details.cache_creation_tokens,
+        getattr(details, "cache_creation_token_details", None),
+        sum(cost_per_token(model="claude-sonnet-4-5", usage=usage)),
+    )
+
+
+@pytest.mark.parametrize(
+    ("reported", "equivalent"),
+    [
+        pytest.param(
+            {"cache_creation": _CACHE_WRITE_SPLIT},
+            {"cache_creation_input_tokens": 20, "cache_creation": _CACHE_WRITE_SPLIT},
+            id="split_only_write_is_billed_by_its_tiers",
+        ),
+        pytest.param(
+            {"cache_creation_input_tokens": 0, "cache_creation": _CACHE_WRITE_SPLIT},
+            {"cache_creation_input_tokens": 0},
+            id="explicit_flat_zero_beats_the_split",
+        ),
+        pytest.param(
+            {"cache_creation_input_tokens": 30, "cache_creation": _CACHE_WRITE_SPLIT},
+            {"cache_creation_input_tokens": 30},
+            id="split_that_does_not_sum_to_the_flat_total_does_not_price_it",
+        ),
+    ],
+)
+def test_calculate_usage_bills_cache_writes_as_their_consistent_report_would(
+    reported: dict[str, object], equivalent: dict[str, object]
+) -> None:
+    config: Final = AnthropicConfig()
+
+    usage: Final = config.calculate_usage(
+        usage_object={"input_tokens": 10, "output_tokens": 5, **reported}, reasoning_content=None
+    )
+    expected: Final = config.calculate_usage(
+        usage_object={"input_tokens": 10, "output_tokens": 5, **equivalent}, reasoning_content=None
+    )
+
+    assert _billed_cache_writes(usage) == _billed_cache_writes(expected)
+
+
 def test_calculate_usage_prefers_served_speed_from_response_usage():
     """
     Anthropic reports the speed a request was actually served at in the response

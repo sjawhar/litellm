@@ -492,6 +492,127 @@ def test_streaming_keeps_cache_creation_breakdown_from_final_chunk():
     assert usage.cache_creation_input_tokens == 50
 
 
+_CACHE_WRITE_MODEL: Final = "claude-sonnet-4-5"
+_CACHE_WRITE_SPLIT: Final = {"ephemeral_5m_input_tokens": 12, "ephemeral_1h_input_tokens": 8}
+
+
+def _billed_cache_writes(usage: object) -> tuple[object, ...]:
+    from litellm.llms.anthropic.cost_calculation import cost_per_token
+
+    assert isinstance(usage, Usage)
+    details: Final = usage.prompt_tokens_details
+    assert details is not None
+    return (
+        usage.prompt_tokens,
+        usage.completion_tokens,
+        details.text_tokens,
+        details.cache_creation_tokens,
+        getattr(details, "cache_creation_token_details", None),
+        sum(cost_per_token(model=_CACHE_WRITE_MODEL, usage=usage)),
+    )
+
+
+def _anthropic_stream_events(
+    start_usage: Mapping[str, object], delta_usage: Mapping[str, object]
+) -> tuple[dict[str, object], ...]:
+    return (
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_cache_writes",
+                "type": "message",
+                "role": "assistant",
+                "model": _CACHE_WRITE_MODEL,
+                "content": [],
+                "stop_reason": None,
+                "usage": {"input_tokens": 10, "output_tokens": 1, **start_usage},
+            },
+        },
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hi"}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 5, **delta_usage}},
+        {"type": "message_stop"},
+    )
+
+
+@pytest.mark.parametrize(
+    ("start_usage", "delta_usage", "one_event_usage"),
+    [
+        pytest.param(
+            {"cache_creation": _CACHE_WRITE_SPLIT},
+            {},
+            {"cache_creation_input_tokens": 20, "cache_creation": _CACHE_WRITE_SPLIT},
+            id="split_only_write_then_no_split",
+        ),
+        pytest.param(
+            {"cache_creation": _CACHE_WRITE_SPLIT},
+            {"cache_creation": None},
+            {"cache_creation_input_tokens": 20, "cache_creation": _CACHE_WRITE_SPLIT},
+            id="split_only_write_then_null_split",
+        ),
+        pytest.param(
+            {"cache_creation": _CACHE_WRITE_SPLIT},
+            {"cache_creation": {}},
+            {"cache_creation_input_tokens": 20, "cache_creation": _CACHE_WRITE_SPLIT},
+            id="split_only_write_then_empty_split",
+        ),
+        pytest.param(
+            {"cache_creation": _CACHE_WRITE_SPLIT},
+            {"cache_creation": {"ephemeral_5m_input_tokens": None, "ephemeral_1h_input_tokens": None}},
+            {"cache_creation_input_tokens": 20, "cache_creation": _CACHE_WRITE_SPLIT},
+            id="split_only_write_then_all_null_split",
+        ),
+        pytest.param(
+            {"cache_creation_input_tokens": 20, "cache_creation": _CACHE_WRITE_SPLIT},
+            {"cache_creation_input_tokens": 20},
+            {"cache_creation_input_tokens": 20, "cache_creation": _CACHE_WRITE_SPLIT},
+            id="equal_later_flat_total_keeps_the_split",
+        ),
+        pytest.param(
+            {"cache_creation_input_tokens": 20, "cache_creation": _CACHE_WRITE_SPLIT},
+            {"cache_creation_input_tokens": 35},
+            {"cache_creation_input_tokens": 35},
+            id="different_later_flat_total_clears_the_split",
+        ),
+        pytest.param(
+            {"cache_creation_input_tokens": 0, "cache_creation": _CACHE_WRITE_SPLIT},
+            {"cache_creation_input_tokens": 0},
+            {"cache_creation_input_tokens": 0},
+            id="explicit_flat_zero_beats_the_split",
+        ),
+        pytest.param(
+            {"cache_creation_input_tokens": 30, "cache_creation": _CACHE_WRITE_SPLIT},
+            {"cache_creation_input_tokens": 30},
+            {"cache_creation_input_tokens": 30},
+            id="split_that_does_not_sum_to_the_flat_total_does_not_price_it",
+        ),
+        pytest.param(
+            {"cache_creation_input_tokens": 20, "cache_creation": _CACHE_WRITE_SPLIT},
+            {"cache_creation_input_tokens": 20, "cache_creation": {"ephemeral_5m_input_tokens": 12}},
+            {"cache_creation_input_tokens": 20, "cache_creation": _CACHE_WRITE_SPLIT},
+            id="later_one_tier_split_keeps_the_earlier_other_tier",
+        ),
+    ],
+)
+def test_anthropic_stream_bills_cache_writes_as_one_event_reporting_them_would(
+    start_usage: Mapping[str, object], delta_usage: Mapping[str, object], one_event_usage: Mapping[str, object]
+) -> None:
+    from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+
+    iterator: Final = ModelResponseIterator(streaming_response=MagicMock(), sync_stream=True, json_mode=False)
+    response: Final = stream_chunk_builder(
+        chunks=[iterator.chunk_parser(event) for event in _anthropic_stream_events(start_usage, delta_usage)],
+        messages=[{"role": "user", "content": "hi"}],
+    )
+    one_event: Final = AnthropicConfig().calculate_usage(
+        usage_object={"input_tokens": 10, "output_tokens": 5, **one_event_usage}, reasoning_content=None
+    )
+
+    assert response is not None
+    assert _billed_cache_writes(response.get("usage")) == _billed_cache_writes(one_event)
+
+
 def test_cache_read_input_tokens_retained_genericstreamingchunk():
     chunk1 = GenericStreamingChunk(
         text="Test1",

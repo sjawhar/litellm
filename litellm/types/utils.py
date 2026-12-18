@@ -1783,6 +1783,10 @@ class CacheCreationTokenDetails(LiteLLMBaseModel):
     ephemeral_5m_input_tokens: int | None = None
     ephemeral_1h_input_tokens: int | None = None
 
+    @property
+    def tiers_total(self) -> int:
+        return (self.ephemeral_5m_input_tokens or 0) + (self.ephemeral_1h_input_tokens or 0)
+
 
 class PromptTokensDetailsWrapper(
     SafeAttributeModel, PromptTokensDetails
