@@ -5359,6 +5359,7 @@ class TestPriceDataReloadIntegration:
         dict. Counting after would inflate it by however many deployments and
         overrides this pod happens to be carrying"""
         from litellm import utils as litellm_utils
+        from litellm.litellm_core_utils.get_model_cost_map import ModelCostMapReloaded
         from litellm.proxy.proxy_server import _swap_in_model_cost_map
 
         original_model_cost = litellm.model_cost
@@ -5368,7 +5369,9 @@ class TestPriceDataReloadIntegration:
                 model_cost={"custom/deployment-model": {"litellm_provider": "custom", "max_input_tokens": 4321}}
             )
 
-            models_count = _swap_in_model_cost_map({"gpt-4o": {"litellm_provider": "openai", "mode": "chat"}})
+            models_count = _swap_in_model_cost_map(
+                ModelCostMapReloaded(model_cost_map={"gpt-4o": {"litellm_provider": "openai", "mode": "chat"}})
+            )
 
             assert models_count == 1
             assert litellm.model_cost["custom/deployment-model"]["max_input_tokens"] == 4321

@@ -12,8 +12,8 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock
-
 
 from litellm.litellm_core_utils.get_model_cost_map import get_model_cost_map_provenance
 
@@ -102,8 +102,11 @@ def test_reload_model_cost_map_surfaces_the_blob_id_of_the_bytes_served_on_every
 ):
     import httpx
 
-    import litellm
-    from litellm.litellm_core_utils.get_model_cost_map import _finalize_model_cost_map, git_blob_id
+    from litellm.litellm_core_utils.get_model_cost_map import (
+        ModelCostMapReloaded,
+        _prepare_loaded_model_cost_map,
+        git_blob_id,
+    )
     from litellm.proxy import proxy_server as ps
     from litellm.proxy._types import LitellmUserRoles
 
@@ -142,7 +145,55 @@ def test_reload_model_cost_map_surfaces_the_blob_id_of_the_bytes_served_on_every
     assert {key: status_response.json()[key] for key in expected} == expected
     assert public_response.status_code == 200
     assert "gpt-4o" in public_response.json()
-    assert reload_body["models_count"] == len(_finalize_model_cost_map(json.loads(body)))
+    prepared: Final = _prepare_loaded_model_cost_map(ModelCostMapReloaded(model_cost_map=json.loads(body)))
+    assert reload_body["models_count"] == len(prepared.model_cost_map)
+
+
+def test_reload_model_cost_map_answers_with_the_catalog_it_adopted_when_another_lands_right_after(
+    client, auth_as, monkeypatch, mock_prisma
+):
+    """The manual reload reports the revision and entity tag of the catalog it adopted. A startup retry or a scheduled
+    reload that publishes another catalog right after it must not relabel that answer"""
+    from litellm.litellm_core_utils import get_model_cost_map as module
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import LitellmUserRoles
+    from litellm.types.utils import CatalogProvenance
+
+    _attach_litellm_config(mock_prisma)
+    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+    monkeypatch.setattr("litellm.model_cost", {}, raising=False)
+
+    def catalog(revision: str) -> module.ModelCostMapReloaded:
+        return module.ModelCostMapReloaded(
+            model_cost_map={"gpt-4o": {"litellm_provider": "openai", "mode": "chat"}},
+            provenance=CatalogProvenance(revision=revision, etag=f'W/"{revision}"'),
+        )
+
+    adopt: Final = module.adopt_model_cost_map
+    landing_right_after: Final = catalog("landed-after")
+
+    def adopt_then_another_lands(reloaded: module.ModelCostMapReloaded) -> int:
+        count: Final = adopt(reloaded)
+        adopt(landing_right_after)
+        return count
+
+    monkeypatch.setattr(module, "refetch_model_cost_map", AsyncMock(return_value=catalog("adopted")))
+    monkeypatch.setattr(module, "adopt_model_cost_map", adopt_then_another_lands)
+
+    async def _fake_invalidate(name):
+        return None
+
+    monkeypatch.setattr(ps, "invalidate_config_param", _fake_invalidate)
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response = client.post("/reload/model_cost_map")
+
+    assert response.status_code == 200
+    assert get_model_cost_map_provenance() == {"source_revision": "landed-after", "etag": 'W/"landed-after"'}
+    assert {key: response.json()[key] for key in ("source_revision", "etag")} == {
+        "source_revision": "adopted",
+        "etag": 'W/"adopted"',
+    }
 
 
 def test_reload_model_cost_map_fetch_failure_502_keeps_map(
@@ -402,7 +453,6 @@ def test_get_model_cost_map_reload_status_no_config_not_scheduled(
     client, auth_as, monkeypatch, mock_prisma
 ):
     """A row left behind by a manual reload (interval_hours=None) → not scheduled."""
-    from datetime import datetime, timezone
 
     from litellm.proxy import proxy_server as ps
     from litellm.proxy._types import LitellmUserRoles
@@ -457,7 +507,7 @@ def test_get_model_cost_map_source_happy(client, auth_as, monkeypatch):
         "litellm.litellm_core_utils.get_model_cost_map.get_model_cost_map_source_info",
         lambda: fake_info,
     )
-    monkeypatch.setattr("litellm.model_cost", {"a": 1, "b": 2, "c": 3}, raising=False)
+    monkeypatch.setattr("litellm.model_cost", {"a": {}, "b": {}, "c": {}}, raising=False)
 
     with auth_as(LitellmUserRoles.PROXY_ADMIN):
         response = client.get("/model/cost_map/source")
@@ -489,7 +539,7 @@ def test_get_model_cost_map_source_admin_view_only_allowed(
         "litellm.litellm_core_utils.get_model_cost_map.get_model_cost_map_source_info",
         lambda: fake_info,
     )
-    monkeypatch.setattr("litellm.model_cost", {"a": 1}, raising=False)
+    monkeypatch.setattr("litellm.model_cost", {"a": {}}, raising=False)
 
     with auth_as(LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY):
         response = client.get("/model/cost_map/source")

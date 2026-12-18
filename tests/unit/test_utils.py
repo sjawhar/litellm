@@ -4421,7 +4421,7 @@ def test_reapply_runtime_registrations_replays_register_model_overrides(
     from litellm import utils as litellm_utils
     from litellm.utils import (
         _invalidate_model_cost_lowercase_map,
-        reapply_runtime_model_cost_registrations,
+        publish_model_cost_map,
     )
 
     monkeypatch.setattr(
@@ -4453,16 +4453,16 @@ def test_reapply_runtime_registrations_replays_register_model_overrides(
         )
         litellm.register_model({"openai/gpt-4o": {"supports_function_calling": False}})
 
-        litellm.model_cost = {
-            "openai/gpt-4o": {
-                "litellm_provider": "openai",
-                "mode": "chat",
-                "input_cost_per_token": 0.000999,
-                "max_input_tokens": 4242,
+        publish_model_cost_map(
+            {
+                "openai/gpt-4o": {
+                    "litellm_provider": "openai",
+                    "mode": "chat",
+                    "input_cost_per_token": 0.000999,
+                    "max_input_tokens": 4242,
+                }
             }
-        }
-        _invalidate_model_cost_lowercase_map()
-        reapply_runtime_model_cost_registrations()
+        )
 
         expected_rate: Final = rate if updated_rate is None else updated_rate
         assert litellm.model_cost["openai/gpt-4o"]["input_cost_per_token"] == expected_rate
@@ -4485,7 +4485,7 @@ def test_reapply_runtime_registrations_drops_request_scoped_registrations(monkey
     from litellm import utils as litellm_utils
     from litellm.utils import (
         _invalidate_model_cost_lowercase_map,
-        reapply_runtime_model_cost_registrations,
+        publish_model_cost_map,
     )
 
     monkeypatch.setattr(
@@ -4505,12 +4505,12 @@ def test_reapply_runtime_registrations_drops_request_scoped_registrations(monkey
             persist_across_reloads=False,
         )
 
-        litellm.model_cost = {
-            "openai/gpt-4o": {"litellm_provider": "openai", "input_cost_per_token": 0.000999},
-            "openai/gpt-4o-mini": {"litellm_provider": "openai", "input_cost_per_token": 0.000888},
-        }
-        _invalidate_model_cost_lowercase_map()
-        reapply_runtime_model_cost_registrations()
+        publish_model_cost_map(
+            {
+                "openai/gpt-4o": {"litellm_provider": "openai", "input_cost_per_token": 0.000999},
+                "openai/gpt-4o-mini": {"litellm_provider": "openai", "input_cost_per_token": 0.000888},
+            }
+        )
 
         assert litellm.model_cost["openai/gpt-4o"]["input_cost_per_token"] == 0.000111
         assert litellm.model_cost["openai/gpt-4o-mini"]["input_cost_per_token"] == 0.000888

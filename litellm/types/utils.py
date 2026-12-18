@@ -2,6 +2,8 @@ import json
 import re
 import time
 from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
 from enum import Enum
 from types import MappingProxyType
 from typing import (
@@ -4700,3 +4702,19 @@ class GenericGuardrailAPIInputs(TypedDict, total=False):
     stream_holdback_chars: list[
         int
     ]  # trailing chars to withhold from streaming emission per text (word-boundary safety)
+
+
+ModelCostMapSource: TypeAlias = Literal["remote", "bundled"]
+
+
+@dataclass(frozen=True, slots=True)
+class CatalogProvenance:
+    """Where a price catalog came from. It is published with the catalog, so what is reported is the serving one."""
+
+    source: ModelCostMapSource = "remote"
+    url: str | None = None
+    is_env_forced: bool = False
+    fallback_reason: str | None = None
+    loaded_at: datetime | None = None
+    revision: str | None = None
+    etag: str | None = None
