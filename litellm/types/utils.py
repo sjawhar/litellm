@@ -1900,6 +1900,7 @@ class Usage(SafeAttributeModel, CompletionUsage):
     _cache_read_input_tokens: int = PrivateAttr(
         0
     )  # hidden param for prompt caching. Might change, once openai introduces their equivalent.
+    _reports_stream_totals: bool = PrivateAttr(False)
 
     server_tool_use: ServerToolUse | None = None
     cost: float | None = None
@@ -2024,6 +2025,15 @@ class Usage(SafeAttributeModel, CompletionUsage):
 
         for k, v in params.items():
             setattr(self, k, v)
+
+    @property
+    def reports_stream_totals(self) -> bool:
+        """Whether these counts are the stream's cumulative totals so far, so each one, a 0 included, is a count"""
+        return self._reports_stream_totals
+
+    @reports_stream_totals.setter
+    def reports_stream_totals(self, reports: bool) -> None:
+        self._reports_stream_totals = reports
 
     def __contains__(self, key) -> bool:
         # Define custom behavior for the 'in' operator
@@ -2193,6 +2203,8 @@ class ModelResponseStream(ModelResponseBase):
                     kwargs["usage"].model_dump() if hasattr(kwargs["usage"], "model_dump") else kwargs["usage"].dict()
                 )
                 usage_to_set = Usage(**dump)
+                if isinstance(kwargs["usage"], Usage):
+                    usage_to_set.reports_stream_totals = kwargs["usage"].reports_stream_totals
                 kwargs["usage"] = usage_to_set
 
         kwargs["id"] = id

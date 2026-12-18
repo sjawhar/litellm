@@ -865,7 +865,8 @@ class ChunkProcessor:
         # None means no usage chunk reported the count, which is the only case
         # calculate_usage() estimates with the tokenizer. An explicit provider 0
         # is a reported count and stays 0; a reported count is never replaced by
-        # a later chunk's 0 (Ollama sends 0/0 on every chunk before the done one).
+        # a later chunk's 0 (Ollama sends 0/0 on every chunk before the done one),
+        # unless that chunk reports the stream's cumulative totals (Anthropic).
         prompt_tokens: int | None = None
         completion_tokens: int | None = None
         # Anthropic's `message_start` SSE event carries usage.output_tokens=1 as a
@@ -901,11 +902,13 @@ class ChunkProcessor:
             if usage_chunk is not None:
                 usage_chunk_dict = self._usage_chunk_calculation_helper(usage_chunk)
                 if usage_chunk_dict["prompt_tokens"] is not None and (
-                    usage_chunk_dict["prompt_tokens"] > 0 or prompt_tokens is None
+                    usage_chunk_dict["prompt_tokens"] > 0 or prompt_tokens is None or usage_chunk.reports_stream_totals
                 ):
                     prompt_tokens = usage_chunk_dict["prompt_tokens"]
                 if usage_chunk_dict["completion_tokens"] is not None and (
-                    usage_chunk_dict["completion_tokens"] > 0 or completion_tokens is None
+                    usage_chunk_dict["completion_tokens"] > 0
+                    or completion_tokens is None
+                    or usage_chunk.reports_stream_totals
                 ):
                     completion_tokens = usage_chunk_dict["completion_tokens"]
                 if usage_chunk_dict["completion_tokens"] is not None and usage_chunk_dict["completion_tokens"] > 0:
@@ -915,7 +918,9 @@ class ChunkProcessor:
                 ):
                     cache_creation_input_tokens = usage_chunk_dict["cache_creation_input_tokens"]
                 if usage_chunk_dict["cache_read_input_tokens"] is not None and (
-                    _reports_prompt_side_usage(usage_chunk_dict) or cache_read_input_tokens is None
+                    _reports_prompt_side_usage(usage_chunk_dict)
+                    or cache_read_input_tokens is None
+                    or usage_chunk.reports_stream_totals
                 ):
                     cache_read_input_tokens = usage_chunk_dict["cache_read_input_tokens"]
                 if usage_chunk_dict["completion_tokens_details"] is not None:

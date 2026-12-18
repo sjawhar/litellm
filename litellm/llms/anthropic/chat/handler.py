@@ -46,7 +46,6 @@ from litellm.types.responses.main import (
 )
 from litellm.types.utils import (
     Delta,
-    GenericStreamingChunk,
     LlmProviders,
     ModelResponse,
     ModelResponseStream,
@@ -67,6 +66,16 @@ if TYPE_CHECKING:
 
 def _loads_stream_chunk(payload: str) -> dict[str, object]:
     return json.loads(payload)
+
+
+def merge_usage_reports(earlier: Mapping[str, object], event_usage: Mapping[str, object]) -> Mapping[str, object]:
+    """
+    The usage a stream has reported once one more event's usage is read. message_delta's counts are the stream's
+    cumulative totals, so each one replaces the earlier count, a 0 included, while a count the event leaves out or
+    sends as null is unreported and keeps the earlier one
+    """
+    reported: Final = {field: count for field, count in event_usage.items() if count is not None}
+    return MappingProxyType({**earlier, **reported})
 
 
 async def make_call(
@@ -633,14 +642,14 @@ class ModelResponseIterator:
         return False
 
     def _handle_usage(self, anthropic_usage_chunk: Mapping[str, object]) -> Usage:
-        # message_delta usage is cumulative but may omit fields reported at message_start.
-        self._cumulative_usage = MappingProxyType({**self._cumulative_usage, **anthropic_usage_chunk})
+        self._cumulative_usage = merge_usage_reports(self._cumulative_usage, anthropic_usage_chunk)
         reasoning_content: Final = "".join(self.reasoning_content_chunks) if self.reasoning_content_chunks else None
         usage: Final = AnthropicConfig().calculate_usage(
             usage_object=self._cumulative_usage,
             reasoning_content=reasoning_content,
             speed=self.speed,
         )
+        usage.reports_stream_totals = True
         if usage.speed is not None:
             self.speed = usage.speed
         return usage
@@ -1194,15 +1203,6 @@ class ModelResponseIterator:
                     if result is not None:
                         return result
                     # If None, continue loop to get more chunks for accumulation
-                else:
-                    return GenericStreamingChunk(
-                        text="",
-                        is_finished=False,
-                        finish_reason="",
-                        usage=None,
-                        index=0,
-                        tool_use=None,
-                    )
             except StopIteration:
                 raise StopIteration
             except ValueError as e:
@@ -1240,15 +1240,6 @@ class ModelResponseIterator:
                     if result is not None:
                         return result
                     # If None, continue loop to get more chunks for accumulation
-                else:
-                    return GenericStreamingChunk(
-                        text="",
-                        is_finished=False,
-                        finish_reason="",
-                        usage=None,
-                        index=0,
-                        tool_use=None,
-                    )
             except StopAsyncIteration:
                 raise StopAsyncIteration
             except ValueError as e:

@@ -1,13 +1,16 @@
+import asyncio
+from collections.abc import Mapping
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Final
+from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
 
 import litellm
+from litellm.integrations.custom_logger import CustomLogger
 from litellm._uuid import uuid
 from litellm.constants import RESPONSE_FORMAT_TOOL_NAME
 from litellm.litellm_core_utils.prompt_templates.factory import anthropic_messages_pt
@@ -18,6 +21,7 @@ from litellm.types.llms.openai import (
     ChatCompletionToolCallFunctionChunk,
 )
 from litellm.types.responses.main import OutputCodeInterpreterCall
+from litellm.types.utils import StandardLoggingPayload
 
 
 @pytest.mark.asyncio
@@ -590,6 +594,127 @@ def test_message_delta_without_usage_returns_chunk_with_no_usage():
 
     assert model_response.choices[0].finish_reason == "stop"
     assert model_response.usage is None
+
+
+def _usage_stream_events(
+    start_usage: Mapping[str, object], *delta_usages: Mapping[str, object]
+) -> list[dict[str, object]]:
+    """An Anthropic text stream whose message_start reports start_usage and whose message_deltas report delta_usages"""
+    return [
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_usage",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-haiku-4-5",
+                "content": [],
+                "usage": start_usage,
+            },
+        },
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "epsilon"}},
+        {"type": "content_block_stop", "index": 0},
+        *(
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": usage}
+            for usage in delta_usages
+        ),
+        {"type": "message_stop"},
+    ]
+
+
+@pytest.mark.parametrize("count", ["input_tokens", "cache_read_input_tokens"])
+def test_a_later_events_null_count_keeps_the_count_an_earlier_event_reported(count: str) -> None:
+    start_usage: Final = {"input_tokens": 1234, "cache_read_input_tokens": 100, "output_tokens": 1}
+
+    def last_usage(delta_usage: Mapping[str, object]) -> tuple[int, int | None]:
+        iterator: Final = ModelResponseIterator(None, sync_stream=True)
+        parsed: Final = [iterator.chunk_parser(event) for event in _usage_stream_events(start_usage, delta_usage)]
+        usage: Final = [chunk.usage for chunk in parsed if chunk.usage is not None][-1]
+        return usage.prompt_tokens, usage.prompt_tokens_details.cached_tokens
+
+    assert last_usage({"output_tokens": 56, count: None}) == last_usage({"output_tokens": 56})
+
+
+class _RowRecorder(CustomLogger):
+    """Keeps the standard logging payload of each success LiteLLM logs"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.rows: list[StandardLoggingPayload] = []
+
+    def log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.rows.append(cast("StandardLoggingPayload", kwargs["standard_logging_object"]))
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.rows.append(cast("StandardLoggingPayload", kwargs["standard_logging_object"]))
+
+
+def _sse_body(events: list[dict[str, object]]) -> bytes:
+    """The SSE body Anthropic streams the events in, each with its event line"""
+    return "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events).encode()
+
+
+async def _logged_completion_tokens(recorder: _RowRecorder) -> int:
+    for _ in range(500):
+        if recorder.rows:
+            return recorder.rows[0]["completion_tokens"]
+        await asyncio.sleep(0.01)
+    pytest.fail("the stream logged no success row")
+
+
+@pytest.mark.parametrize("stream_options", [None, {"include_usage": True}], ids=["no_stream_options", "include_usage"])
+@pytest.mark.parametrize("call", ["sync", "async"])
+async def test_a_streamed_chat_completion_bills_the_last_cumulative_message_delta(
+    call: str, stream_options: dict[str, bool] | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cumulative_outputs: Final = (30, 56)
+    body: Final = _sse_body(
+        _usage_stream_events(
+            {"input_tokens": 1234, "output_tokens": 1}, *({"output_tokens": output} for output in cumulative_outputs)
+        )
+    )
+    transport: Final = httpx.MockTransport(
+        lambda request: httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+    )
+    recorder: Final = _RowRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    request: Final = {
+        "model": "anthropic/claude-haiku-4-5",
+        "messages": [{"role": "user", "content": "hi"}],
+        "api_key": "test",
+        "stream": True,
+        "stream_options": stream_options,
+    }
+
+    if call == "sync":
+        for _ in litellm.completion(**request, client=HTTPHandler(client=httpx.Client(transport=transport))):
+            pass
+    else:
+        async_client: Final = AsyncHTTPHandler()
+        async_client.client = httpx.AsyncClient(transport=transport)
+        async for _ in await litellm.acompletion(**request, client=async_client):
+            pass
+
+    assert await _logged_completion_tokens(recorder) == cumulative_outputs[-1]
+
+
+def test_the_assembled_chat_stream_bills_the_last_cumulative_message_delta() -> None:
+    cumulative_outputs: Final = (30, 56)
+    iterator: Final = ModelResponseIterator(None, sync_stream=True)
+    events: Final = _usage_stream_events(
+        {"input_tokens": 1234, "output_tokens": 1}, *({"output_tokens": output} for output in cumulative_outputs)
+    )
+
+    assembled: Final = litellm.stream_chunk_builder(
+        chunks=[iterator.chunk_parser(event) for event in events], messages=[{"role": "user", "content": "hi"}]
+    )
+
+    assert assembled.usage.completion_tokens == cumulative_outputs[-1]
 
 
 def test_streaming_thinking_deltas_count_reasoning_tokens_in_usage():

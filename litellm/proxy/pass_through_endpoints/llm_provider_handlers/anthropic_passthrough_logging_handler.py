@@ -2,6 +2,7 @@ import asyncio
 import json
 from collections.abc import Mapping, Sequence
 from datetime import datetime
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, cast
 
 import httpx
@@ -19,6 +20,9 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
 from litellm.llms.anthropic import get_anthropic_config
 from litellm.llms.anthropic.chat.handler import (
     ModelResponseIterator as AnthropicModelResponseIterator,
+)
+from litellm.llms.anthropic.chat.handler import (
+    merge_usage_reports,
 )
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.proxy._types import PassThroughEndpointLoggingTypedDict
@@ -50,6 +54,7 @@ else:
     EndpointType = Any
 
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
+_SEPARATELY_MERGED_USAGE_FIELDS: Final = frozenset({"cache_creation_input_tokens", "cache_creation", "server_tool_use"})
 
 
 class AnthropicPassthroughLoggingHandler:
@@ -789,20 +794,17 @@ class AnthropicPassthroughLoggingHandler:
         cost tracking when stream_chunk_builder cannot reassemble the stream.
 
         Anthropic emits usage in ``message_start`` (uncached input + cache tokens, and an
-        initial output_tokens) and the final ``message_delta`` (cumulative output_tokens)
+        initial output_tokens) and each ``message_delta`` (the stream's cumulative counts,
+        compaction iterations included), merged here as the chat stream parser merges them,
         regardless of the content/tool shape, so cost is recoverable even when full
         content assembly fails. Returns ``None`` if no usage event is found.
         """
-        input_tokens = 0
-        cache_read = 0
+        reported_usage: Mapping[str, object] = MappingProxyType({})
         cache_creation = 0
         cache_creation_5m: int | None = None
         cache_creation_1h: int | None = None
-        output_tokens = 0
         web_search_requests: int | None = None
         tool_search_requests: int | None = None
-        inference_geo: str | None = None
-        speed_from_stream: str | None = None
         stop_reason: str | None = None
         found_usage = False
         resolved_model = model
@@ -816,40 +818,26 @@ class AnthropicPassthroughLoggingHandler:
                     message = data.get("message") or {}
                     if not resolved_model or resolved_model == "unknown":
                         resolved_model = message.get("model") or resolved_model
-                    usage = message.get("usage") or {}
-                    input_tokens = usage.get("input_tokens") or input_tokens
-                    cache_read = usage.get("cache_read_input_tokens") or cache_read
-                    cache_creation = usage.get("cache_creation_input_tokens") or cache_creation
-                    _cc = usage.get("cache_creation")
+                    start_usage = _JSON_OBJECT.validate_python(message.get("usage") or {})
+                    reported_usage = merge_usage_reports(reported_usage, start_usage)
+                    cache_creation = start_usage.get("cache_creation_input_tokens") or cache_creation
+                    _cc = start_usage.get("cache_creation")
                     if isinstance(_cc, dict):
                         cache_creation_5m = _cc.get("ephemeral_5m_input_tokens")
                         cache_creation_1h = _cc.get("ephemeral_1h_input_tokens")
-                    if usage.get("inference_geo") is not None:
-                        inference_geo = usage.get("inference_geo")
-                    if isinstance(usage.get("speed"), str):
-                        speed_from_stream = usage.get("speed")
-                    if usage.get("output_tokens") is not None:
-                        output_tokens = usage.get("output_tokens")
                     found_usage = True
                 elif event_type == "message_delta":
                     _delta_stop = (data.get("delta") or {}).get("stop_reason")
                     if _delta_stop:
                         stop_reason = _delta_stop
-                    usage = data.get("usage") or {}
-                    if usage.get("output_tokens") is not None:
-                        output_tokens = usage.get("output_tokens")
-                    _stu = usage.get("server_tool_use")
+                    delta_usage = _JSON_OBJECT.validate_python(data.get("usage") or {})
+                    reported_usage = merge_usage_reports(reported_usage, delta_usage)
+                    _stu = delta_usage.get("server_tool_use")
                     if isinstance(_stu, dict):
                         if _stu.get("web_search_requests") is not None:
                             web_search_requests = _stu.get("web_search_requests")
                         if _stu.get("tool_search_requests") is not None:
                             tool_search_requests = _stu.get("tool_search_requests")
-                    if usage.get("cache_read_input_tokens") is not None:
-                        cache_read = usage.get("cache_read_input_tokens")
-                    if usage.get("inference_geo") is not None:
-                        inference_geo = usage.get("inference_geo")
-                    if isinstance(usage.get("speed"), str):
-                        speed_from_stream = usage.get("speed")
                     found_usage = True
         if not found_usage:
             return None
@@ -860,11 +848,8 @@ class AnthropicPassthroughLoggingHandler:
         # cases use, so prompt_tokens are cache-inclusive and cache / server_tool_use /
         # inference_geo tokens are priced instead of left at $0
         usage_object: Final[dict] = {
-            "input_tokens": input_tokens,
-            "output_tokens": output_tokens,
+            field: count for field, count in reported_usage.items() if field not in _SEPARATELY_MERGED_USAGE_FIELDS
         }
-        if cache_read:
-            usage_object["cache_read_input_tokens"] = cache_read
         if cache_creation:
             usage_object["cache_creation_input_tokens"] = cache_creation
         if cache_creation_5m is not None or cache_creation_1h is not None:
@@ -879,10 +864,6 @@ class AnthropicPassthroughLoggingHandler:
             if tool_search_requests is not None:
                 _server_tool_use["tool_search_requests"] = tool_search_requests
             usage_object["server_tool_use"] = _server_tool_use
-        if inference_geo is not None:
-            usage_object["inference_geo"] = inference_geo
-        if speed_from_stream is not None:
-            usage_object["speed"] = speed_from_stream
         usage_obj: Final = AnthropicConfig().calculate_usage(
             usage_object=usage_object, reasoning_content=None, speed=speed
         )

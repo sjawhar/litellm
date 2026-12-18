@@ -1,5 +1,6 @@
 import asyncio
 import json
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Any, Dict, Final, List
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -2161,6 +2162,47 @@ def _sse_bytes(data: dict) -> bytes:
     return f"event: {data['type']}\ndata: {json.dumps(data)}\n\n".encode()
 
 
+_USAGE_STREAM_MODEL: Final = "claude-haiku-4-5"
+
+
+def _usage_stream(start_usage: Mapping[str, object], *delta_usages: Mapping[str, object]) -> list[bytes]:
+    """A Messages text stream whose message_start reports start_usage and whose message_deltas report delta_usages"""
+    return [
+        _sse_bytes(
+            {
+                "type": "message_start",
+                "message": {
+                    "id": "msg_usage",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": _USAGE_STREAM_MODEL,
+                    "content": [],
+                    "usage": start_usage,
+                },
+            }
+        ),
+        _sse_bytes({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        _sse_bytes({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "epsilon"}}),
+        _sse_bytes({"type": "content_block_stop", "index": 0}),
+        *(
+            _sse_bytes({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": usage})
+            for usage in delta_usages
+        ),
+        _sse_bytes({"type": "message_stop"}),
+    ]
+
+
+def _billed_counts(response: litellm.ModelResponse | litellm.TextCompletionResponse | None) -> tuple[int, int, int]:
+    """The prompt tokens, completion tokens and cache reads a response is billed with"""
+    assert isinstance(response, litellm.ModelResponse)
+    assert response.usage.prompt_tokens_details is not None
+    return (
+        response.usage.prompt_tokens,
+        response.usage.completion_tokens,
+        response.usage.prompt_tokens_details.cached_tokens,
+    )
+
+
 class TestAnthropicUsageOnlyFallback:
     """When stream_chunk_builder cannot reassemble a large/agentic stream (returns
     None or raises), Anthropic still emits token usage in the message_start /
@@ -2419,6 +2461,53 @@ class TestAnthropicUsageOnlyFallback:
 
         assert result["result"] is None
         assert result["kwargs"] == {}
+
+    def _billed_by_both_paths(self, events: list[bytes]) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+        """The counts the assembled stream and the usage-only fallback bill the same stream with"""
+        assembled: Final = AnthropicPassthroughLoggingHandler.build_complete_streaming_response(
+            all_chunks=events, litellm_logging_obj=self._real_logging_obj(), model=_USAGE_STREAM_MODEL
+        )
+        recovered: Final = AnthropicPassthroughLoggingHandler.build_usage_only_response_from_chunks(
+            all_chunks=events, model=_USAGE_STREAM_MODEL
+        )
+        return _billed_counts(assembled), _billed_counts(recovered)
+
+    @pytest.mark.parametrize("count", ["input_tokens", "cache_read_input_tokens"])
+    def test_a_later_null_count_keeps_the_earlier_report_on_both_paths(self, count: str) -> None:
+        start_usage: Final = {"input_tokens": 1234, "cache_read_input_tokens": 100, "output_tokens": 1}
+
+        reported_null: Final = self._billed_by_both_paths(
+            _usage_stream(start_usage, {"output_tokens": 56, count: None})
+        )
+        left_out: Final = self._billed_by_both_paths(_usage_stream(start_usage, {"output_tokens": 56}))
+
+        assert reported_null == left_out, f"a null {count} is billed as (assembled, fallback) {reported_null}"
+        assert reported_null[0] == reported_null[1]
+
+    @pytest.mark.parametrize("placeholder", [1, 3])
+    def test_a_terminal_zero_output_replaces_the_message_start_placeholder_on_both_paths(
+        self, placeholder: int
+    ) -> None:
+        terminal_output: Final = 0
+
+        billed: Final = self._billed_by_both_paths(
+            _usage_stream({"input_tokens": 1234, "output_tokens": placeholder}, {"output_tokens": terminal_output})
+        )
+
+        assert [counts[1] for counts in billed] == [terminal_output, terminal_output], f"(assembled, fallback) {billed}"
+
+    def test_output_reported_only_in_iterations_is_billed_on_both_paths(self) -> None:
+        iterations: Final = (
+            {"type": "compaction", "input_tokens": 100, "output_tokens": 20},
+            {"type": "message", "input_tokens": 10, "output_tokens": 25},
+        )
+        reported_output: Final = sum(iteration["output_tokens"] for iteration in iterations)
+
+        billed: Final = self._billed_by_both_paths(
+            _usage_stream({"input_tokens": 100, "output_tokens": 1}, {"iterations": list(iterations)})
+        )
+
+        assert [counts[1] for counts in billed] == [reported_output, reported_output], f"(assembled, fallback) {billed}"
 
 
 class TestAnthropicResponseCostRecordedOnModelCallDetails:
