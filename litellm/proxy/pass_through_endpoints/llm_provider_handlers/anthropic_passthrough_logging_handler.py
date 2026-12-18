@@ -20,6 +20,9 @@ from litellm.llms.anthropic import get_anthropic_config
 from litellm.llms.anthropic.chat.handler import (
     ModelResponseIterator as AnthropicModelResponseIterator,
 )
+from litellm.llms.anthropic.chat.handler import (
+    merged_server_tool_use,
+)
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.proxy._types import PassThroughEndpointLoggingTypedDict
 from litellm.proxy.auth.auth_utils import get_end_user_id_from_request_body
@@ -799,8 +802,7 @@ class AnthropicPassthroughLoggingHandler:
         cache_creation_5m: int | None = None
         cache_creation_1h: int | None = None
         output_tokens = 0
-        web_search_requests: int | None = None
-        tool_search_requests: int | None = None
+        server_tool_use: Mapping[str, object] | None = None
         inference_geo: str | None = None
         speed_from_stream: str | None = None
         stop_reason: str | None = None
@@ -830,20 +832,16 @@ class AnthropicPassthroughLoggingHandler:
                         speed_from_stream = usage.get("speed")
                     if usage.get("output_tokens") is not None:
                         output_tokens = usage.get("output_tokens")
+                    server_tool_use = merged_server_tool_use(server_tool_use, usage.get("server_tool_use"))
                     found_usage = True
                 elif event_type == "message_delta":
                     _delta_stop = (data.get("delta") or {}).get("stop_reason")
-                    if _delta_stop:
+                    if isinstance(_delta_stop, str) and _delta_stop:
                         stop_reason = _delta_stop
                     usage = data.get("usage") or {}
                     if usage.get("output_tokens") is not None:
                         output_tokens = usage.get("output_tokens")
-                    _stu = usage.get("server_tool_use")
-                    if isinstance(_stu, dict):
-                        if _stu.get("web_search_requests") is not None:
-                            web_search_requests = _stu.get("web_search_requests")
-                        if _stu.get("tool_search_requests") is not None:
-                            tool_search_requests = _stu.get("tool_search_requests")
+                    server_tool_use = merged_server_tool_use(server_tool_use, usage.get("server_tool_use"))
                     if usage.get("cache_read_input_tokens") is not None:
                         cache_read = usage.get("cache_read_input_tokens")
                     if usage.get("inference_geo") is not None:
@@ -859,7 +857,7 @@ class AnthropicPassthroughLoggingHandler:
         # build usage via the same AnthropicConfig.calculate_usage path the success
         # cases use, so prompt_tokens are cache-inclusive and cache / server_tool_use /
         # inference_geo tokens are priced instead of left at $0
-        usage_object: Final[dict] = {
+        usage_object: Final[dict[str, object]] = {
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
         }
@@ -872,13 +870,8 @@ class AnthropicPassthroughLoggingHandler:
                 "ephemeral_5m_input_tokens": cache_creation_5m or 0,
                 "ephemeral_1h_input_tokens": cache_creation_1h or 0,
             }
-        if web_search_requests is not None or tool_search_requests is not None:
-            _server_tool_use: Final[dict] = {}
-            if web_search_requests is not None:
-                _server_tool_use["web_search_requests"] = web_search_requests
-            if tool_search_requests is not None:
-                _server_tool_use["tool_search_requests"] = tool_search_requests
-            usage_object["server_tool_use"] = _server_tool_use
+        if server_tool_use is not None:
+            usage_object["server_tool_use"] = server_tool_use
         if inference_geo is not None:
             usage_object["inference_geo"] = inference_geo
         if speed_from_stream is not None:

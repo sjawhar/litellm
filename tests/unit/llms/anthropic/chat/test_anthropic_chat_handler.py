@@ -18,6 +18,7 @@ from litellm.types.llms.openai import (
     ChatCompletionToolCallFunctionChunk,
 )
 from litellm.types.responses.main import OutputCodeInterpreterCall
+from litellm.types.utils import ServerToolUse
 
 
 @pytest.mark.asyncio
@@ -2367,3 +2368,53 @@ def test_served_model_reaches_assembled_stream_through_custom_stream_wrapper():
         assert chunk._hidden_params["provider_response_model"] == served_model
     assembled: Final = litellm.stream_chunk_builder(chunks=list(chunks), messages=[{"role": "user", "content": "hi"}])
     assert assembled._hidden_params["provider_response_model"] == served_model
+
+
+@pytest.mark.parametrize(
+    ("later_report", "expected"),
+    [
+        pytest.param(
+            {"tool_search_requests": 3},
+            ServerToolUse(web_search_requests=2, tool_search_requests=3),
+            id="web_searches_left_out",
+        ),
+        pytest.param(
+            {"web_search_requests": None, "tool_search_requests": 3},
+            ServerToolUse(web_search_requests=2, tool_search_requests=3),
+            id="web_searches_null",
+        ),
+        pytest.param(
+            {"web_search_requests": 0, "tool_search_requests": 3},
+            ServerToolUse(web_search_requests=0, tool_search_requests=3),
+            id="web_searches_explicit_zero",
+        ),
+    ],
+)
+def test_message_delta_usage_keeps_each_server_tool_counter_from_its_last_report(
+    later_report: dict[str, int | None], expected: ServerToolUse
+) -> None:
+    iterator: Final = ModelResponseIterator(None, sync_stream=True)
+    iterator.chunk_parser(
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_server_tools",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-4-5",
+                "content": [],
+                "stop_reason": None,
+                "usage": {"input_tokens": 10, "output_tokens": 1, "server_tool_use": {"web_search_requests": 2}},
+            },
+        }
+    )
+
+    delta_chunk: Final = iterator.chunk_parser(
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn"},
+            "usage": {"output_tokens": 5, "server_tool_use": later_report},
+        }
+    )
+
+    assert delta_chunk.usage.server_tool_use == expected

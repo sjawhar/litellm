@@ -18,7 +18,7 @@ from litellm.anthropic_beta_headers_manager import (
     update_request_with_filtered_beta,
 )
 from litellm.constants import RESPONSE_FORMAT_TOOL_NAME
-from litellm.litellm_core_utils.core_helpers import map_finish_reason
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, map_finish_reason
 from litellm.litellm_core_utils.json_fragment_accumulator import JSONFragmentAccumulator
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
@@ -67,6 +67,19 @@ if TYPE_CHECKING:
 
 def _loads_stream_chunk(payload: str) -> dict[str, object]:
     return json.loads(payload)
+
+
+def merged_server_tool_use(earlier: object, reported: object) -> Mapping[str, object] | None:
+    """
+    Each server tool counter's last non-null report across an Anthropic stream's usage events: a later event that
+    leaves a counter out or sends it as null keeps the earlier count
+    """
+    earlier_counts: Final = as_str_mapping(earlier) or {}
+    reported_counts: Final = {
+        counter: count for counter, count in (as_str_mapping(reported) or {}).items() if count is not None
+    }
+    merged: Final = {**earlier_counts, **reported_counts}
+    return MappingProxyType(merged) if merged else None
 
 
 async def make_call(
@@ -634,7 +647,15 @@ class ModelResponseIterator:
 
     def _handle_usage(self, anthropic_usage_chunk: Mapping[str, object]) -> Usage:
         # message_delta usage is cumulative but may omit fields reported at message_start.
-        self._cumulative_usage = MappingProxyType({**self._cumulative_usage, **anthropic_usage_chunk})
+        self._cumulative_usage = MappingProxyType(
+            {
+                **self._cumulative_usage,
+                **anthropic_usage_chunk,
+                "server_tool_use": merged_server_tool_use(
+                    self._cumulative_usage.get("server_tool_use"), anthropic_usage_chunk.get("server_tool_use")
+                ),
+            }
+        )
         reasoning_content: Final = "".join(self.reasoning_content_chunks) if self.reasoning_content_chunks else None
         usage: Final = AnthropicConfig().calculate_usage(
             usage_object=self._cumulative_usage,

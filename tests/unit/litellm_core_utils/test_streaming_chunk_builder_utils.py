@@ -5,7 +5,7 @@ from unittest.mock import MagicMock
 import pytest
 
 
-from litellm import ChatCompletionUsageBlock, stream_chunk_builder
+from litellm import ChatCompletionUsageBlock, completion_cost, stream_chunk_builder
 from litellm.types.utils import GenericStreamingChunk
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import ChunkProcessor
 from litellm.llms.anthropic.chat.handler import ModelResponseIterator
@@ -14,6 +14,7 @@ from litellm.types.utils import (
     ChatCompletionMessageToolCall,
     Delta,
     Function,
+    ModelResponse,
     ModelResponseStream,
     PromptTokensDetails,
     ServerToolUse,
@@ -1851,3 +1852,111 @@ def test_stream_chunk_builder_omits_service_tier_when_no_chunk_carried_one():
 
     assert response is not None
     assert "service_tier" not in response.model_dump()
+
+
+_LATER_SERVER_TOOL_REPORTS: Final = (
+    pytest.param(
+        {"tool_search_requests": 3},
+        {"web_search_requests": 2, "tool_search_requests": 3},
+        id="web_searches_left_out",
+    ),
+    pytest.param(
+        {"web_search_requests": None, "tool_search_requests": 3},
+        {"web_search_requests": 2, "tool_search_requests": 3},
+        id="web_searches_null",
+    ),
+    pytest.param(
+        {"web_search_requests": 0, "tool_search_requests": 3},
+        {"web_search_requests": 0, "tool_search_requests": 3},
+        id="web_searches_explicit_zero",
+    ),
+)
+
+
+def _server_tool_usage_chunk(
+    server_tool_use: Mapping[str, int | None], finish_reason: str | None = None
+) -> ModelResponseStream:
+    return ModelResponseStream(
+        id="chatcmpl-server-tools",
+        created=1,
+        model="claude-sonnet-4-5",
+        object="chat.completion.chunk",
+        choices=[StreamingChoices(finish_reason=finish_reason, index=0, delta=Delta(content="hi", role=None))],
+        usage=Usage(
+            prompt_tokens=10,
+            completion_tokens=5,
+            total_tokens=15,
+            server_tool_use=ServerToolUse(**server_tool_use),
+        ),
+    )
+
+
+@pytest.mark.parametrize(("later_report", "expected"), _LATER_SERVER_TOOL_REPORTS)
+def test_calculate_usage_keeps_each_server_tool_counter_from_its_last_report(
+    later_report: Mapping[str, int | None], expected: Mapping[str, int]
+) -> None:
+    chunks: Final = [
+        _server_tool_usage_chunk({"web_search_requests": 2}),
+        _server_tool_usage_chunk(later_report, finish_reason="stop"),
+    ]
+
+    usage: Final = ChunkProcessor(chunks=chunks).calculate_usage(
+        chunks=chunks, model="claude-sonnet-4-5", completion_output="hihi"
+    )
+
+    assert usage.server_tool_use == ServerToolUse(**expected)
+
+
+def _anthropic_server_tool_stream(
+    start_server_tool_use: Mapping[str, int] | None, delta_server_tool_use: Mapping[str, int | None]
+) -> ModelResponse:
+    iterator: Final = ModelResponseIterator(streaming_response=MagicMock(), sync_stream=True, json_mode=False)
+    start_usage: Final = {"input_tokens": 10, "output_tokens": 1}
+    events: Final = (
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_server_tools",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-4-5",
+                "content": [],
+                "stop_reason": None,
+                "usage": (
+                    start_usage
+                    if start_server_tool_use is None
+                    else {**start_usage, "server_tool_use": dict(start_server_tool_use)}
+                ),
+            },
+        },
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hi"}},
+        {"type": "content_block_stop", "index": 0},
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn"},
+            "usage": {"output_tokens": 5, "server_tool_use": dict(delta_server_tool_use)},
+        },
+        {"type": "message_stop"},
+    )
+    response: Final = stream_chunk_builder(
+        chunks=[iterator.chunk_parser(event) for event in events],
+        messages=[{"role": "user", "content": "hi"}],
+    )
+    assert isinstance(response, ModelResponse)
+    return response
+
+
+@pytest.mark.parametrize(("later_report", "expected"), _LATER_SERVER_TOOL_REPORTS)
+def test_anthropic_stream_bills_each_server_tool_counter_from_its_last_report(
+    later_report: Mapping[str, int | None], expected: Mapping[str, int]
+) -> None:
+    response: Final = _anthropic_server_tool_stream({"web_search_requests": 2}, later_report)
+    reported_on_last_event: Final = _anthropic_server_tool_stream(None, expected)
+
+    assert response.usage.server_tool_use == ServerToolUse(**expected)
+    assert completion_cost(
+        completion_response=response, model="claude-sonnet-4-5", custom_llm_provider="anthropic"
+    ) == completion_cost(
+        completion_response=reported_on_last_event, model="claude-sonnet-4-5", custom_llm_provider="anthropic"
+    )

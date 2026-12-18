@@ -188,6 +188,18 @@ def capture_cache_creation_token_details(
     return current
 
 
+def _merged_server_tool_use(earlier: ServerToolUse | None, reported: object) -> ServerToolUse:
+    """
+    Each server tool counter's last non-null report: a chunk that leaves a counter out or sends it as null keeps the
+    earlier count. Some stream paths leave a chunk's server_tool_use a plain dict, which cost calculation cannot read
+    by attribute
+    """
+    chunk_counts: Final = reported if isinstance(reported, ServerToolUse) else ServerToolUse.model_validate(reported)
+    if earlier is None:
+        return chunk_counts
+    return earlier.model_copy(update=chunk_counts.model_dump(exclude_none=True))
+
+
 def attach_cache_creation_token_details(
     prompt_tokens_details: PromptTokensDetailsWrapper | None,
     cache_creation_token_details: CacheCreationTokenDetails | None,
@@ -921,16 +933,7 @@ class ChunkProcessor:
                 if usage_chunk_dict["completion_tokens_details"] is not None:
                     completion_tokens_details = usage_chunk_dict["completion_tokens_details"]
                 if hasattr(usage_chunk, "server_tool_use") and usage_chunk.server_tool_use is not None:
-                    # Coerce dict to ServerToolUse so downstream cost-calc code
-                    # (which accesses .web_search_requests as an attribute)
-                    # doesn't raise AttributeError. Some providers / streaming
-                    # paths leave server_tool_use as a plain dict on the chunk.
-                    if isinstance(usage_chunk.server_tool_use, dict):
-                        server_tool_use = ServerToolUse(**usage_chunk.server_tool_use)
-                    elif isinstance(usage_chunk.server_tool_use, ServerToolUse):
-                        server_tool_use = usage_chunk.server_tool_use
-                    else:
-                        server_tool_use = ServerToolUse.model_validate(usage_chunk.server_tool_use)
+                    server_tool_use = _merged_server_tool_use(server_tool_use, usage_chunk.server_tool_use)
                 if usage_chunk_dict["prompt_tokens_details"] is not None:
                     chunk_web_search_requests: int | None = getattr(
                         usage_chunk_dict["prompt_tokens_details"],

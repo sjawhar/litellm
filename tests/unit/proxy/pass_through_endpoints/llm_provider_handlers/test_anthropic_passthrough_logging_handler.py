@@ -14,6 +14,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.anthropic_passthrough_logging_handler import (
     AnthropicPassthroughLoggingHandler,
 )
+from litellm.types.utils import ServerToolUse
 
 
 async def _drain_tasks():
@@ -2274,6 +2275,73 @@ class TestAnthropicUsageOnlyFallback:
         assert usage._cache_read_input_tokens == 5
         assert usage.server_tool_use.web_search_requests == 1
         assert usage.server_tool_use.tool_search_requests == 3
+
+    @staticmethod
+    def _server_tool_stream(
+        start_server_tool_use: dict[str, int] | None, delta_server_tool_use: dict[str, int | None]
+    ) -> list[bytes]:
+        start_usage: Final = {"input_tokens": 80, "output_tokens": 1}
+        return [
+            _sse_bytes(
+                {
+                    "type": "message_start",
+                    "message": {
+                        "model": "claude-sonnet-4-5",
+                        "usage": (
+                            start_usage
+                            if start_server_tool_use is None
+                            else {**start_usage, "server_tool_use": start_server_tool_use}
+                        ),
+                    },
+                }
+            ),
+            _sse_bytes(
+                {
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn"},
+                    "usage": {"output_tokens": 40, "server_tool_use": delta_server_tool_use},
+                }
+            ),
+        ]
+
+    @pytest.mark.parametrize(
+        ("later_report", "expected"),
+        [
+            pytest.param(
+                {"tool_search_requests": 3},
+                {"web_search_requests": 2, "tool_search_requests": 3},
+                id="web_searches_left_out",
+            ),
+            pytest.param(
+                {"web_search_requests": None, "tool_search_requests": 3},
+                {"web_search_requests": 2, "tool_search_requests": 3},
+                id="web_searches_null",
+            ),
+            pytest.param(
+                {"web_search_requests": 0, "tool_search_requests": 3},
+                {"web_search_requests": 0, "tool_search_requests": 3},
+                id="web_searches_explicit_zero",
+            ),
+        ],
+    )
+    def test_build_usage_only_keeps_each_server_tool_counter_from_its_last_report(
+        self, later_report: dict[str, int | None], expected: dict[str, int]
+    ) -> None:
+        response: Final = AnthropicPassthroughLoggingHandler.build_usage_only_response_from_chunks(
+            all_chunks=self._server_tool_stream({"web_search_requests": 2}, later_report), model="claude-sonnet-4-5"
+        )
+        reported_on_last_event: Final = AnthropicPassthroughLoggingHandler.build_usage_only_response_from_chunks(
+            all_chunks=self._server_tool_stream(None, expected), model="claude-sonnet-4-5"
+        )
+
+        assert response is not None
+        assert reported_on_last_event is not None
+        assert response.usage.server_tool_use == ServerToolUse(**expected)
+        assert litellm.completion_cost(
+            completion_response=response, model="claude-sonnet-4-5", custom_llm_provider="anthropic"
+        ) == litellm.completion_cost(
+            completion_response=reported_on_last_event, model="claude-sonnet-4-5", custom_llm_provider="anthropic"
+        )
 
     @pytest.mark.parametrize(
         "event_str,expected",
