@@ -4568,3 +4568,38 @@ def test_the_beta_check_reads_no_token_of_a_value_without_the_prefix(monkeypatch
     with_the_token: Final = {"x-other": "1", "anthropic-beta": _A_MILLION_COMMAS + _SERVER_SIDE_FALLBACK_BETA}
     assert common_utils.anthropic_beta_opts_into_server_side_fallback(with_the_token) is True
     assert read == [len(_A_MILLION_COMMAS) + len(_SERVER_SIDE_FALLBACK_BETA)]
+
+
+def test_a_reload_derives_a_registered_rows_parameters_from_the_new_catalogs_capability_flags(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A registered Anthropic row is rebuilt on reload, and the parameters it lists come from the capability flags of
+    the catalog it is rebuilt into, as a lookup against that catalog reports them"""
+    import litellm
+    from litellm.litellm_core_utils.get_model_cost_map import ModelCostMapReloaded, adopt_model_cost_map
+    from litellm.utils import get_supported_openai_params
+
+    monkeypatch.setattr(litellm, "anthropic_models", set(litellm.anthropic_models))
+
+    model: Final = "zz-reload-model-20990101"
+    alias: Final = "zz-reload-model"
+
+    def catalog(adaptive_thinking: bool) -> dict[str, dict[str, object]]:
+        return {
+            model: {
+                "litellm_provider": "anthropic",
+                "mode": "chat",
+                "input_cost_per_token": 1e-06,
+                "output_cost_per_token": 2e-06,
+            },
+            alias: {"litellm_provider": "anthropic", "mode": "chat", "supports_adaptive_thinking": adaptive_thinking},
+        }
+
+    adopt_model_cost_map(ModelCostMapReloaded(model_cost_map=catalog(True)))
+    litellm.register_model({model: {"input_cost_per_token": 5e-06}}, custom_llm_provider="anthropic")
+    assert "thinking" in litellm.model_cost[model]["supported_openai_params"]
+    adopt_model_cost_map(ModelCostMapReloaded(model_cost_map=catalog(False)))
+    assert litellm.model_cost[model]["supported_openai_params"] == get_supported_openai_params(
+        model=model, custom_llm_provider="anthropic"
+    )
+    assert "thinking" not in litellm.model_cost[model]["supported_openai_params"]

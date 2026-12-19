@@ -7828,7 +7828,7 @@ def test_completion_cost_model_response_cost(response_model, custom_llm_provider
 
 def test_select_model_name_for_cost_calc():
     from litellm.cost_calculator import select_model_name_for_cost_calc
-    from litellm.types.utils import ModelResponse, Choices, Usage, Message
+    from litellm.types.utils import Choices, Message, ModelResponse, Usage
 
     args = {
         "model": "Mistral-large-nmefg",
@@ -8353,9 +8353,7 @@ def test_bedrock_converse_profile_preserves_registered_price_override(
         optional_params={"model_id": f"us.{model}"},
     ) == pytest.approx(10 * updated_rate + 5 * rate)
 
-    monkeypatch.setattr(litellm, "model_cost", catalog)
-    model_utils._invalidate_model_cost_lowercase_map()
-    model_utils.reapply_runtime_model_cost_registrations()
+    model_utils.publish_model_cost_map(catalog)
     profile_prices: Final = litellm.get_model_info(f"us.{model}", custom_llm_provider="bedrock")
     expected_after_reload: Final = (
         10 * updated_rate + 5 * rate
@@ -8479,9 +8477,7 @@ def test_bedrock_converse_profile_preserves_cache_only_registered_prices(
     assert entry[1][cache_field] == rate
     assert litellm.model_cost[profile] == profile_before
 
-    monkeypatch.setattr(litellm, "model_cost", dict(catalog))
-    model_utils._invalidate_model_cost_lowercase_map()
-    model_utils.reapply_runtime_model_cost_registrations()
+    model_utils.publish_model_cost_map(dict(catalog))
     expected_after_reload: Final = (
         10 * 0.02 + 3 * 0.04 + 5 * (rate if persist_across_reloads else catalog[profile][cache_field])
     )

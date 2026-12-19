@@ -806,11 +806,11 @@ class AnthropicModelInfo(BaseLLMModelInfo):
     def _get_model_capability(model: str, key: str) -> bool | None:
         """Read boolean capability ``key`` from the model map, or None when
         no entry declares it."""
-        from litellm.utils import get_bundled_model_cost_map
+        from litellm.utils import current_model_cost, get_bundled_model_cost_map
 
         try:
             candidates: Final = AnthropicModelInfo._model_map_lookup_candidates(model)
-            for model_cost in (litellm.model_cost, get_bundled_model_cost_map()):
+            for model_cost in (current_model_cost(), get_bundled_model_cost_map()):
                 for cand in candidates:
                     value = model_cost.get(cand, {}).get(key)
                     if isinstance(value, bool):
@@ -826,7 +826,9 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         Unlike ``_get_model_capability``, does not walk stripped provider aliases.
         Use when a feature is tied to a specific host (e.g. Anthropic API fast mode).
         """
-        value: Final = litellm.model_cost.get(model, {}).get(key)
+        from litellm.utils import current_model_cost
+
+        value: Final = current_model_cost().get(model, {}).get(key)
         return value if isinstance(value, bool) else None
 
     @staticmethod

@@ -18,11 +18,10 @@ import sys
 import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from importlib.resources import files
 from pathlib import Path
-from types import MappingProxyType
 from typing import Final, Protocol
 
 import httpx
@@ -35,11 +34,12 @@ from litellm.constants import (
     MODEL_COST_MAP_MIN_MODEL_COUNT,
 )
 from litellm.litellm_core_utils.fallback_generalizations import (
-    set_fallback_generalizations,
+    FallbackGeneralizations,
+    install_fallback_generalizations,
 )
+from litellm.types.utils import CatalogProvenance
 
 FALLBACK_GENERALIZATIONS_KEY: Final = "fallback_generalizations"
-_CATALOG_ADAPTER: Final = TypeAdapter(dict[str, dict[str, object]])
 _BUNDLED_CATALOG_ADAPTER: Final = TypeAdapter(dict[str, object], config=ConfigDict(hide_input_in_errors=True))
 _CLI_ENTRYPOINT_NAMES: Final = frozenset({"lite", "litellm-proxy"})
 
@@ -85,24 +85,21 @@ class GetModelCostMap:
     def load_local_model_cost_map_with_revision() -> "ModelCostMapReloaded":
         body: Final = GetModelCostMap.read_local_model_cost_map_bytes()
         content: Final = _BUNDLED_CATALOG_ADAPTER.validate_python(json.loads(body))
-        return ModelCostMapReloaded(model_cost_map=content, revision=git_blob_id(body))
+        return ModelCostMapReloaded(
+            model_cost_map=content, provenance=CatalogProvenance(source="bundled", revision=git_blob_id(body))
+        )
 
     @staticmethod
     def load_local_model_cost_map() -> dict:
         """Load the local backup model cost map bundled with the package."""
         return GetModelCostMap.load_local_model_cost_map_with_revision().model_cost_map
 
-    _loaded_catalog: Mapping[str, Mapping[str, object]] = MappingProxyType({})
+    @staticmethod
+    def loaded_model_cost_map() -> Mapping[str, Mapping[str, object]]:
+        """The serving catalog as it was fetched, untouched by ``register_model`` or router registrations."""
+        from litellm import utils
 
-    @classmethod
-    def loaded_model_cost_map(cls) -> Mapping[str, Mapping[str, object]]:
-        """The catalog as last loaded (bundled or remote), untouched by ``register_model`` or router registrations."""
-        return cls._loaded_catalog
-
-    @classmethod
-    def _snapshot_loaded_catalog(cls, model_cost: Mapping[str, object]) -> None:
-        raw: Final = _CATALOG_ADAPTER.validate_python(model_cost)
-        cls._loaded_catalog = MappingProxyType({key: MappingProxyType(entry) for key, entry in raw.items()})
+        return utils.published_fetched_catalog()
 
     @classmethod
     def get_backup_model_count(cls) -> int:
@@ -214,8 +211,8 @@ def mark_litellm_import_complete() -> None:
 @dataclass(frozen=True, slots=True)
 class ModelCostMapReloaded:
     model_cost_map: dict  # mutable-ok: adopted as litellm.model_cost, whose consumer contract is a plain mutable dict
-    revision: str | None = None
-    etag: str | None = None
+    fallback_generalizations: FallbackGeneralizations | None = None
+    provenance: CatalogProvenance = field(default_factory=CatalogProvenance)
 
 
 @dataclass(frozen=True, slots=True)
@@ -305,7 +302,10 @@ def _classify_fetch_response(response: httpx.Response, url: str) -> _FetchAttemp
     if not isinstance(parsed, dict):
         return ModelCostMapReloadUnavailable(reason=f"expected a JSON object from {url}, got {type(parsed).__name__}")
     return ModelCostMapReloaded(
-        model_cost_map=parsed, revision=git_blob_id(response.content), etag=response.headers.get("etag")
+        model_cost_map=parsed,
+        provenance=CatalogProvenance(
+            url=url, revision=git_blob_id(response.content), etag=response.headers.get("etag")
+        ),
     )
 
 
@@ -381,12 +381,14 @@ async def refetch_model_cost_map(
     map they already have.
     """
     if os.getenv("LITELLM_LOCAL_MODEL_COST_MAP", "").lower() == "true":
-        _cost_map_source_info.loaded_at = datetime.now(timezone.utc)
-        _cost_map_source_info.source = "local"
-        _cost_map_source_info.url = None
-        _cost_map_source_info.is_env_forced = True
-        _cost_map_source_info.fallback_reason = None
-        return _finalize_loaded_model_cost_map(GetModelCostMap.load_local_model_cost_map_with_revision())
+        return _prepare_loaded_model_cost_map(
+            _stamped(
+                GetModelCostMap.load_local_model_cost_map_with_revision(),
+                datetime.now(timezone.utc),
+                url=None,
+                is_env_forced=True,
+            )
+        )
 
     result: Final = await _fetch_remote_model_cost_map_with_retry(
         url=url,
@@ -407,28 +409,7 @@ async def refetch_model_cost_map(
         backup_model_count=GetModelCostMap.get_backup_model_count(),
     ):
         return ModelCostMapReloadUnavailable(reason=f"model cost map from {url} failed integrity validation")
-    _cost_map_source_info.loaded_at = datetime.now(timezone.utc)
-    _cost_map_source_info.source = "remote"
-    _cost_map_source_info.url = url
-    _cost_map_source_info.is_env_forced = False
-    _cost_map_source_info.fallback_reason = None
-    return _finalize_loaded_model_cost_map(result)
-
-
-class ModelCostMapSourceInfo:
-    """Tracks the source of the currently loaded model cost map."""
-
-    source: str = "local"  # "local" or "remote"
-    url: str | None = None
-    is_env_forced: bool = False
-    fallback_reason: str | None = None
-    loaded_at: "datetime | None" = None
-    source_revision: str | None = None
-    etag: str | None = None
-
-
-# Module-level singleton tracking the source of the current cost map
-_cost_map_source_info: Final = ModelCostMapSourceInfo()
+    return _prepare_loaded_model_cost_map(_stamped(result, datetime.now(timezone.utc), url=url))
 
 
 class CostMapProvenance(TypedDict):
@@ -444,41 +425,45 @@ class CostMapSourceInfo(CostMapProvenance):
     loaded_at: ReadOnly[str | None]
 
 
+def _serving_provenance() -> CatalogProvenance:
+    from litellm import utils
+
+    return utils.published_catalog_provenance()
+
+
 def get_model_cost_map_provenance() -> CostMapProvenance:
-    return {
-        "source_revision": _cost_map_source_info.source_revision,
-        "etag": _cost_map_source_info.etag,
-    }
+    provenance: Final = _serving_provenance()
+    return {"source_revision": provenance.revision, "etag": provenance.etag}
 
 
 def get_model_cost_map_source_info() -> CostMapSourceInfo:
     """
-    Return metadata about where the current model cost map was loaded from.
+    Return metadata about where the serving model cost map was loaded from.
 
     Returns a dict with:
     - source: "local" or "remote"
     - url: the remote URL attempted (or None for local-only)
     - is_env_forced: True if LITELLM_LOCAL_MODEL_COST_MAP=True forced local usage
     - fallback_reason: human-readable reason if remote failed and local was used
-    - loaded_at: ISO 8601 time this process last loaded the map
+    - loaded_at: ISO 8601 time the serving map was loaded
     - source_revision: git blob id of the loaded file's bytes
     - etag: the ETag of the remote fetch (None for the bundled backup)
     """
-    loaded_at: Final = _cost_map_source_info.loaded_at
+    provenance: Final = _serving_provenance()
     return {
-        "source": _cost_map_source_info.source,
-        "url": _cost_map_source_info.url,
-        "is_env_forced": _cost_map_source_info.is_env_forced,
-        "fallback_reason": _cost_map_source_info.fallback_reason,
-        "loaded_at": loaded_at.isoformat() if loaded_at is not None else None,
-        "source_revision": _cost_map_source_info.source_revision,
-        "etag": _cost_map_source_info.etag,
+        "source": "local" if provenance.source == "bundled" else "remote",
+        "url": provenance.url,
+        "is_env_forced": provenance.is_env_forced,
+        "fallback_reason": provenance.fallback_reason,
+        "loaded_at": provenance.loaded_at.isoformat() if provenance.loaded_at is not None else None,
+        "source_revision": provenance.revision,
+        "etag": provenance.etag,
     }
 
 
 def get_model_cost_map_loaded_at() -> "datetime | None":
-    """When this process last loaded its cost map, stamped at the start of every load"""
-    return _cost_map_source_info.loaded_at
+    """When the serving cost map was loaded"""
+    return _serving_provenance().loaded_at
 
 
 def _expand_model_aliases(model_cost: dict) -> dict:
@@ -536,41 +521,103 @@ def _expand_model_aliases(model_cost: dict) -> dict:
     return model_cost
 
 
-def _finalize_model_cost_map(model_cost: dict) -> dict:
-    """Extract fallback generalizations out of the raw map, then expand aliases.
-
-    The ``fallback_generalizations`` block is installed into the generalizations
-    module and removed from the map so it is never treated as a model entry.
-    """
+def _take_fallback_generalizations(model_cost: dict[str, object]) -> FallbackGeneralizations | None:
+    """Remove the ``fallback_generalizations`` block from the raw map, so it is never treated as a model entry, and
+    compile its rules. ``None`` when the catalog states none, so the rules a caller installed stay in use."""
     raw: Final = model_cost.pop(FALLBACK_GENERALIZATIONS_KEY, None)
-    rules: Final = raw.get("rules") if isinstance(raw, dict) else None
-    set_fallback_generalizations(rules)
-    return _expand_model_aliases(model_cost)
+    return FallbackGeneralizations(raw.get("rules")) if isinstance(raw, dict) else None
 
 
-def _finalize_loaded_model_cost_map(loaded: ModelCostMapReloaded) -> ModelCostMapReloaded:
-    _cost_map_source_info.source_revision = loaded.revision
-    _cost_map_source_info.etag = loaded.etag
-    finalized: Final = _finalize_model_cost_map(loaded.model_cost_map)
-    GetModelCostMap._snapshot_loaded_catalog(finalized)  # pyright: ignore[reportPrivateUsage]  # same module
-    return replace(loaded, model_cost_map=finalized)
+def _prepare_loaded_model_cost_map(loaded: ModelCostMapReloaded) -> ModelCostMapReloaded:
+    """Finalize a read catalog for adoption. Its rules and provenance travel with it instead of being recorded now,
+    so preparing one catalog never changes what the serving one reports."""
+    rules: Final = _take_fallback_generalizations(loaded.model_cost_map)
+    prepared: Final = _expand_model_aliases(loaded.model_cost_map)
+    return replace(loaded, model_cost_map=prepared, fallback_generalizations=rules)
 
 
-def adopt_model_cost_map(
-    new_model_cost_map: dict,  # mutable-ok: public API preserves the mutable cost-map contract
-) -> int:
-    import litellm
+def _stamped(
+    loaded: ModelCostMapReloaded,
+    loaded_at: datetime,
+    *,
+    url: str | None,
+    is_env_forced: bool = False,
+    fallback_reason: str | None = None,
+) -> ModelCostMapReloaded:
+    """``loaded`` with when and from where it was loaded, whether the environment forced the bundled catalog, and why a
+    fetch fell back to it."""
+    return replace(
+        loaded,
+        provenance=replace(
+            loaded.provenance,
+            url=url,
+            loaded_at=loaded_at,
+            is_env_forced=is_env_forced,
+            fallback_reason=fallback_reason,
+        ),
+    )
+
+
+@dataclass(slots=True)
+class _BootCatalog:
+    """The provenance of the catalog ``litellm.model_cost`` was assigned at import, read when a pricing state is first
+    built for a directly assigned catalog."""
+
+    provenance: CatalogProvenance = field(default_factory=lambda: CatalogProvenance(source="bundled"))
+
+
+_boot_catalog: Final = _BootCatalog()
+
+
+def boot_model_cost_map_provenance() -> CatalogProvenance:
+    return _boot_catalog.provenance
+
+
+def adopt_boot_model_cost_map(read: ModelCostMapReloaded) -> dict:  # mutable-ok: becomes litellm.model_cost
+    """Adopt the catalog ``litellm`` assigns at import: install the fallback generalization rules it came with,
+    and record its provenance."""
+    if read.fallback_generalizations is not None:
+        install_fallback_generalizations(read.fallback_generalizations)
+    _boot_catalog.provenance = read.provenance
+    return read.model_cost_map
+
+
+def adopt_model_cost_map(reloaded: ModelCostMapReloaded) -> int:
+    """Publish ``reloaded`` with its rules and provenance in one swap, and return how many entries it was fetched with."""
     from litellm import utils
 
-    litellm.model_cost = new_model_cost_map
-    utils._invalidate_model_cost_lowercase_map()  # pyright: ignore[reportPrivateUsage]  # required cache invalidation
-    litellm.add_known_models(model_cost_map=new_model_cost_map)
-    fetched_model_count: Final = len(new_model_cost_map) if new_model_cost_map else 0
-    utils.reapply_runtime_model_cost_registrations()
+    fetched_model_count: Final = len(reloaded.model_cost_map)
+    utils.publish_model_cost_map(
+        reloaded.model_cost_map, reloaded.fallback_generalizations, provenance=reloaded.provenance
+    )
     return fetched_model_count
 
 
-def _retry_remote_fetch_in_background(
+def _retry_remote_fetch(
+    url: str,
+    timeout: int,
+    max_attempts: int,
+    sleep: Callable[[float], None],
+    rng: random.Random,
+    client: _SyncGetClient,
+    first_outcome: _FetchAttemptRetryable,
+) -> ModelCostMapReloadResult:
+    """Fetch again until a fetch succeeds or ``max_attempts`` are spent."""
+    first_wait: Final = _next_retry_wait(outcome=first_outcome, attempt=1, max_attempts=max_attempts, rng=rng)
+    if isinstance(first_wait, ModelCostMapReloadUnavailable):
+        return first_wait
+    sleep(first_wait)
+    return _fetch_remote_model_cost_map_with_retry_sync(
+        url=url,
+        timeout=timeout,
+        attempts=range(2, max_attempts + 1),
+        sleep=sleep,
+        rng=rng,
+        client=client,
+    )
+
+
+def _adopt_a_retried_fetch_in_background(
     url: str,
     timeout: int,
     max_attempts: int,
@@ -579,19 +626,9 @@ def _retry_remote_fetch_in_background(
     client: _SyncGetClient,
     first_outcome: _FetchAttemptRetryable,
 ) -> None:
+    """Fetch again after a transient failure, and adopt what a successful retry fetched."""
     try:
-        first_wait: Final = _next_retry_wait(outcome=first_outcome, attempt=1, max_attempts=max_attempts, rng=rng)
-        if isinstance(first_wait, ModelCostMapReloadUnavailable):
-            return
-        sleep(first_wait)
-        result: Final = _fetch_remote_model_cost_map_with_retry_sync(
-            url=url,
-            timeout=timeout,
-            attempts=range(2, max_attempts + 1),
-            sleep=sleep,
-            rng=rng,
-            client=client,
-        )
+        result: Final = _retry_remote_fetch(url, timeout, max_attempts, sleep, rng, client, first_outcome)
         if isinstance(result, ModelCostMapReloadUnavailable):
             verbose_logger.warning(
                 "LiteLLM: Failed to fetch remote model cost map from %s after %d attempts; keeping local backup",
@@ -609,56 +646,48 @@ def _retry_remote_fetch_in_background(
                 url,
             )
             return
-        finalized: Final = _finalize_loaded_model_cost_map(result).model_cost_map
-        _cost_map_source_info.source = "remote"
-        _cost_map_source_info.fallback_reason = None
-        _cost_map_source_info.loaded_at = datetime.now(timezone.utc)
-        adopt_model_cost_map(finalized)
+        adopt_model_cost_map(_prepare_loaded_model_cost_map(_stamped(result, datetime.now(timezone.utc), url=url)))
     except Exception as e:  # noqa: BLE001  # a failed background retry must not kill the task; the backup stays
         verbose_logger.warning("LiteLLM: Background model cost map retry failed: %s", e)
 
 
-def get_model_cost_map(
+def load_model_cost_map(
     url: str,
     timeout: int = 5,
     max_attempts: int = MODEL_COST_MAP_FETCH_MAX_ATTEMPTS,
     sleep: Callable[[float], None] = time.sleep,
     rng: random.Random | None = None,
     client: "_SyncGetClient | None" = None,
-) -> dict:
+) -> ModelCostMapReloaded:
     """
-    Public entry point — returns the model cost map dict.
+    Read the model cost map, with its fallback generalization rules and its provenance.
 
     1. If ``LITELLM_LOCAL_MODEL_COST_MAP`` is set or this is a ``lite`` /
        ``litellm-proxy`` CLI process, uses the local backup only.
-    2. Otherwise fetches from ``url``, retrying transient HTTP errors
-       (429/5xx/transport) with Retry-After-aware backoff in a background
-       thread, validates integrity, and falls back to the local backup on any
-       failure.
+    2. Otherwise fetches from ``url``, validates integrity, and falls back to
+       the local backup on any failure. A transient HTTP error
+       (429/5xx/transport) returns the local backup at once and is retried with
+       Retry-After-aware backoff in a background thread, which adopts the
+       catalog it fetches through the staged publish.
 
     Only the backup model count is cached (a single int) for validation.
     The full backup dict is only parsed when it must be *returned* as a
     fallback — it is never held in memory long-term.
     """
-    _cost_map_source_info.loaded_at = datetime.now(timezone.utc)
+    loaded_at: Final = datetime.now(timezone.utc)
     # Note: can't use get_secret_bool here — this runs during litellm.__init__
     # before litellm._key_management_settings is set.
     if os.getenv("LITELLM_LOCAL_MODEL_COST_MAP", "").lower() == "true" or _is_cli_process():
-        _cost_map_source_info.source = "local"
-        _cost_map_source_info.url = None
-        _cost_map_source_info.is_env_forced = True
-        _cost_map_source_info.fallback_reason = None
-        return _finalize_loaded_model_cost_map(GetModelCostMap.load_local_model_cost_map_with_revision()).model_cost_map
-
-    _cost_map_source_info.url = url
-    _cost_map_source_info.is_env_forced = False
+        return _prepare_loaded_model_cost_map(
+            _stamped(GetModelCostMap.load_local_model_cost_map_with_revision(), loaded_at, url=None, is_env_forced=True)
+        )
 
     fetch_client: Final = client if client is not None else httpx
     fetch_rng: Final = rng if rng is not None else random.Random()
     outcome: Final = _attempt_fetch_sync(client=fetch_client, url=url, timeout=timeout)
     if isinstance(outcome, _FetchAttemptRetryable) and max_attempts > 1:
         threading.Thread(
-            target=_retry_remote_fetch_in_background,
+            target=_adopt_a_retried_fetch_in_background,
             kwargs={
                 "url": url,
                 "timeout": timeout,
@@ -677,24 +706,42 @@ def get_model_cost_map(
             url,
             outcome.reason,
         )
-        _cost_map_source_info.source = "local"
-        _cost_map_source_info.fallback_reason = f"Remote fetch failed: {outcome.reason}"
-        return _finalize_loaded_model_cost_map(GetModelCostMap.load_local_model_cost_map_with_revision()).model_cost_map
-    content: Final = outcome.model_cost_map
+        return _prepare_loaded_model_cost_map(
+            _stamped(
+                GetModelCostMap.load_local_model_cost_map_with_revision(),
+                loaded_at,
+                url=url,
+                fallback_reason=f"Remote fetch failed: {outcome.reason}",
+            )
+        )
 
     # Validate using cached count (cheap int comparison, no file I/O)
     if not GetModelCostMap.validate_model_cost_map(
-        fetched_map=content,
+        fetched_map=outcome.model_cost_map,
         backup_model_count=GetModelCostMap.get_backup_model_count(),
     ):
         verbose_logger.warning(
             "LiteLLM: Fetched model cost map failed integrity check. Using local backup instead. url=%s",
             url,
         )
-        _cost_map_source_info.source = "local"
-        _cost_map_source_info.fallback_reason = "Remote data failed integrity validation"
-        return _finalize_loaded_model_cost_map(GetModelCostMap.load_local_model_cost_map_with_revision()).model_cost_map
+        return _prepare_loaded_model_cost_map(
+            _stamped(
+                GetModelCostMap.load_local_model_cost_map_with_revision(),
+                loaded_at,
+                url=url,
+                fallback_reason="Remote data failed integrity validation",
+            )
+        )
+    return _prepare_loaded_model_cost_map(_stamped(outcome, loaded_at, url=url))
 
-    _cost_map_source_info.source = "remote"
-    _cost_map_source_info.fallback_reason = None
-    return _finalize_loaded_model_cost_map(outcome).model_cost_map
+
+def get_model_cost_map(
+    url: str,
+    timeout: int = 5,
+    max_attempts: int = MODEL_COST_MAP_FETCH_MAX_ATTEMPTS,
+    sleep: Callable[[float], None] = time.sleep,
+    rng: random.Random | None = None,
+    client: "_SyncGetClient | None" = None,
+) -> dict:
+    """Public entry point: the model cost map dict ``load_model_cost_map`` reads."""
+    return load_model_cost_map(url, timeout, max_attempts, sleep, rng, client).model_cost_map

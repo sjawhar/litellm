@@ -2,7 +2,6 @@
 
 from typing import ClassVar, Final
 
-import litellm
 from litellm.llms.openai.chat.gpt_5_transformation import (
     OpenAIGPT5Config,
     is_gpt_reasoning_series_name,
@@ -43,7 +42,9 @@ class AzureOpenAIGPT5Config(AzureOpenAIConfig, OpenAIGPT5Config):
         if model.startswith("azure/"):
             return model
         if model.startswith("azure_ai/"):
-            return model if model in litellm.model_cost else "azure/" + model.removeprefix("azure_ai/")
+            from litellm.utils import current_model_cost
+
+            return model if model in current_model_cost() else "azure/" + model.removeprefix("azure_ai/")
         return "azure/" + model
 
     @classmethod

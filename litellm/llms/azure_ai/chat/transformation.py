@@ -28,7 +28,7 @@ from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import ModelResponse, ProviderField
-from litellm.utils import add_path_to_api_base, supports_tool_choice
+from litellm.utils import add_path_to_api_base, current_model_cost, supports_tool_choice
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
@@ -74,7 +74,7 @@ class AzureAIGPT5Config(OpenAIGPT5Config):
         resolver instead.
         """
         prefixed: Final = model if model.startswith("azure_ai/") else f"azure_ai/{model}"
-        return prefixed if prefixed in litellm.model_cost else super()._model_map_lookup_name(model)
+        return prefixed if prefixed in current_model_cost() else super()._model_map_lookup_name(model)
 
 
 azureAIGPT5Config: Final = AzureAIGPT5Config()

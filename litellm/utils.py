@@ -89,8 +89,10 @@ from litellm.litellm_core_utils.core_helpers import (
     unbind_budget_reservation_from_callbacks,
 )
 from litellm.litellm_core_utils.fallback_generalizations import (
+    FallbackGeneralizations,
     match_capability_generalizations,
     match_fill_missing_generalizations,
+    set_bound_fallback_generalizations_source,
 )
 from litellm.litellm_core_utils.sensitive_data_masker import redact_credentials_in_payload
 from litellm.litellm_core_utils.tokenizer import strip_special_tokens
@@ -230,6 +232,7 @@ from litellm.types.utils import (
     ABOVE_THRESHOLD_COST_KEY_PATTERN,
     OPENAI_RESPONSE_HEADERS,
     CallTypes,
+    CatalogProvenance,
     ChatCompletionDeltaToolCall,
     ChatCompletionMessageToolCall,
     Choices,
@@ -293,7 +296,8 @@ except (ImportError, AttributeError, TypeError):
 claude_json_str = json.dumps(json_data)
 import importlib.metadata
 from collections.abc import AsyncIterator, Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Protocol, TypeVar, cast, runtime_checkable
+from contextlib import AbstractContextManager
+from typing import TYPE_CHECKING, Any, Final, Literal, ParamSpec, Protocol, TypeVar, cast, runtime_checkable
 
 from typing_extensions import assert_never
 
@@ -2871,7 +2875,7 @@ def supports_factory(model: str, custom_llm_provider: str | None, key: str) -> b
             # which may carry the complete metadata.  See #20885.
             bare_model_key: Final = get_model_cost_key(model)
             if bare_model_key is not None:
-                bare_entry: Final = litellm.model_cost.get(bare_model_key) or {}
+                bare_entry: Final = current_model_cost().get(bare_model_key) or {}
                 if bare_entry.get(key, False) is True:
                     return True
 
@@ -2922,7 +2926,7 @@ def declared_value_factory(model: str, custom_llm_provider: str | None, key: str
         if isinstance(declared, str):
             return declared
         bare_model_key: Final = get_model_cost_key(resolved_model)
-        bare_entry: Final = litellm.model_cost.get(bare_model_key) if bare_model_key is not None else None
+        bare_entry: Final = current_model_cost().get(bare_model_key) if bare_model_key is not None else None
         if isinstance(bare_entry, dict):
             bare_declared: Final = bare_entry.get(key)
             if isinstance(bare_declared, str):
@@ -2970,7 +2974,7 @@ def is_explicitly_disabled_factory(model: str, custom_llm_provider: str | None, 
         if val is None:
             bare_model_key: Final = get_model_cost_key(model)
             if bare_model_key is not None:
-                bare_entry: Final = litellm.model_cost.get(bare_model_key) or {}
+                bare_entry: Final = current_model_cost().get(bare_model_key) or {}
                 if bare_entry.get(key) is False:
                     return True
         return False
@@ -3247,6 +3251,139 @@ _CACHE_PRICING_FIELDS: Final = (
 )
 
 
+_PRICING_REVISIONS: Final = itertools.count(1)
+
+
+def _next_pricing_revision() -> int:
+    return next(_PRICING_REVISIONS)
+
+
+_UNLABELED_CATALOG: Final = CatalogProvenance()
+
+
+@dataclass(slots=True, eq=False)
+class PricingState:
+    """One revision of the price data: the catalog, the catalog as fetched, its provenance, the rates registered into
+    it, the fallback generalization rules it came with, and the case-insensitive key index built from it."""
+
+    cost_map: dict[str, dict[str, object]]  # mutable-ok: register_model writes into the catalog it describes
+    fetched: Mapping[str, Mapping[str, object]] = MappingProxyType({})
+    provenance: CatalogProvenance = _UNLABELED_CATALOG
+    pricing_fields: dict[str, dict[str, object]] = field(default_factory=dict)  # mutable-ok: register_model fills it
+    fallback_rules: FallbackGeneralizations | None = None
+    revision: int = field(default_factory=_next_pricing_revision)
+    lowercase_keys: tuple[int, Mapping[str, str]] | None = None
+
+    def mark_written(self) -> None:
+        self.revision = _next_pricing_revision()
+
+    def remember_key_index(self, revision: int, index: Mapping[str, str]) -> None:
+        self.lowercase_keys = (revision, index)
+
+
+class _PricingStates:
+    """The published pricing state and the lock every write to the price data holds. ``pending`` holds a state while
+    its catalog is being assigned to ``litellm.model_cost``."""
+
+    writes: Final = threading.RLock()
+    live: PricingState = PricingState(cost_map={})
+    pending: PricingState | None = None
+
+
+def _running_task() -> asyncio.Task[object] | None:
+    try:
+        return asyncio.current_task()
+    except RuntimeError:
+        return None
+
+
+def _pristine_copy(cost_map: Mapping[str, Mapping[str, object]]) -> Mapping[str, Mapping[str, object]]:
+    """A copy of ``cost_map`` no later write can reach, so the catalog as fetched stays readable. Keys that
+    share one entry, such as a model and its aliases, share one copy."""
+    copies: Final = {id(entry): MappingProxyType(dict(entry)) for entry in cost_map.values()}
+    return MappingProxyType({key: copies[id(entry)] for key, entry in cost_map.items()})
+
+
+@dataclass(frozen=True, slots=True)
+class _Staging:
+    """The state a publish replays into, with the asyncio task (``None`` outside one) that publishes it."""
+
+    state: PricingState
+    task: asyncio.Task[object] | None
+
+
+class _BoundPricingState(threading.local):
+    """The state a publish on this thread replays into, read only by the task that publishes it, so work scheduled
+    during the replay never reads a catalog that is not published."""
+
+    staging: _Staging | None = None
+
+    def staged(self) -> PricingState | None:
+        staging: Final = self.staging
+        return staging.state if staging is not None and staging.task is _running_task() else None
+
+
+_bound_pricing_state: Final = _BoundPricingState()
+
+
+def _published_pricing_state() -> PricingState:
+    published: Final = litellm.model_cost
+    live: Final = _PricingStates.live
+    if live.cost_map is published:
+        return live
+    pending: Final = _PricingStates.pending
+    if pending is not None and pending.cost_map is published:
+        return pending
+    with _PricingStates.writes:
+        assigned: Final = litellm.model_cost
+        if _PricingStates.live.cost_map is not assigned:
+            from litellm.litellm_core_utils.get_model_cost_map import boot_model_cost_map_provenance
+
+            _PricingStates.live = PricingState(
+                cost_map=assigned, fetched=_pristine_copy(assigned), provenance=boot_model_cost_map_provenance()
+            )
+        return _PricingStates.live
+
+
+def current_pricing_state() -> PricingState:
+    """The pricing state lookups on this thread read: the one a publish replays into, else the published one."""
+    staged: Final = _bound_pricing_state.staged()
+    return staged if staged is not None else _published_pricing_state()
+
+
+def _bound_fallback_generalizations() -> FallbackGeneralizations | None:
+    return current_pricing_state().fallback_rules
+
+
+set_bound_fallback_generalizations_source(_bound_fallback_generalizations)
+
+
+def current_model_cost() -> dict[str, dict[str, object]]:  # mutable-ok: register_model writes through it
+    """The catalog lookups on this thread read, from ``current_pricing_state``."""
+    return current_pricing_state().cost_map
+
+
+def model_cost_writes() -> AbstractContextManager[bool]:
+    """The lock every write to the price data holds, so a write never lands in a catalog a publish is replacing.
+    Reentrant, since publishing replays registrations through the same writers."""
+    return _PricingStates.writes
+
+
+_Params = ParamSpec("_Params")
+_Result = TypeVar("_Result")
+
+
+def holding_model_cost_writes(writer: Callable[_Params, _Result]) -> Callable[_Params, _Result]:
+    """Run ``writer`` holding ``model_cost_writes``."""
+
+    @wraps(writer)
+    def holding(*args: _Params.args, **kwargs: _Params.kwargs) -> _Result:  # kwargs-ok: ParamSpec keeps the signature
+        with _PricingStates.writes:
+            return writer(*args, **kwargs)
+
+    return holding
+
+
 def _resolve_builtin_model_cost_entry(key: str, provider: str) -> dict[str, object] | None:
     """Best-effort lookup of a built-in ``model_cost`` entry for a custom key
     whose shape ``get_model_info`` cannot resolve (repeated provider prefixes
@@ -3274,8 +3411,9 @@ def _resolve_builtin_model_cost_entry(key: str, provider: str) -> dict[str, obje
         if stripped != base:
             candidates.append(stripped)
 
+    cost_map: Final = current_model_cost()
     for candidate in candidates:
-        entry = litellm.model_cost.get(candidate)
+        entry = cost_map.get(candidate)
         if entry is not None and entry.get("litellm_provider") is not None:
             return dict(entry)
     return None
@@ -3292,7 +3430,7 @@ def is_generalized_model_info(model_info: ModelInfo) -> bool:
     key: Final = cast("Mapping[str, object]", model_info).get("key")  # cast-ok: partial dicts may omit "key"
     if not isinstance(key, str):
         return False
-    return key not in litellm.model_cost and match_capability_generalizations(key) is not None
+    return key not in current_model_cost() and match_capability_generalizations(key) is not None
 
 
 def _get_builtin_model_info_for_registration(model: str, custom_llm_provider: str | None) -> ModelInfo | None:
@@ -3310,22 +3448,27 @@ def _get_builtin_model_info_for_registration(model: str, custom_llm_provider: st
     return None if is_generalized_model_info(info) else info
 
 
-_runtime_registered_model_cost: Final[dict[str, dict[str, object]]] = {}  # mutable-ok: replayed on reload
+_runtime_registered_model_cost: Final[dict[tuple[str | None, str], dict[str, object]]] = {}  # mutable-ok: replayed
 
 
-class _RegisteredPricingFields:
-    """Explicitly registered rates per cost-map key, tied to the ``litellm.model_cost`` object they were
-    registered on so a replaced catalog starts without them, as the entries they describe do."""
+def _record_runtime_registration(custom_llm_provider: str | None, key: str, fields: Mapping[str, object]) -> None:
+    """Merge a durable ``register_model`` call into the entry of its model key under the provider it named, so two
+    scopes that write one key keep their own rates, and a repeat of either keeps the key's place in the replay."""
+    recorded: Final = _runtime_registered_model_cost.get((custom_llm_provider, key), {})
+    _runtime_registered_model_cost[(custom_llm_provider, key)] = update_dictionary(
+        dict(recorded), _RATE_TABLE.validate_python(fields)
+    )
 
-    cost_map: object = None
-    fields: ClassVar[dict[str, dict[str, object]]] = {}  # mutable-ok: rebuilt whenever litellm.model_cost is replaced
 
-
-def _registered_pricing_fields() -> dict[str, dict[str, object]]:
-    if _RegisteredPricingFields.cost_map is not litellm.model_cost:
-        _RegisteredPricingFields.cost_map = litellm.model_cost
-        _RegisteredPricingFields.fields = {}
-    return _RegisteredPricingFields.fields
+def _replay_runtime_registrations() -> None:
+    """Re-apply every durable ``register_model`` call, by provider scope and model key, in the order those were
+    first registered."""
+    for (custom_llm_provider, key), fields in tuple(_runtime_registered_model_cost.items()):
+        register_model(
+            model_cost={key: dict(fields)},
+            persist_across_reloads=False,
+            custom_llm_provider=custom_llm_provider,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -3435,7 +3578,7 @@ def runtime_model_cost_registrations(
         names["split_model"],
         names["stripped_model_name"],
     )
-    registered_fields: Final = _registered_pricing_fields()
+    registered_fields: Final = current_pricing_state().pricing_fields
     registered: Final = ((key, registered_fields.get(key)) for key in dict.fromkeys(candidates))
     return tuple(
         (key, MappingProxyType({name: value for name, value in entry.items() if value is not None}))
@@ -3445,48 +3588,56 @@ def runtime_model_cost_registrations(
 
 
 class _LiveDeploymentReplay:
-    """Single-slot holder for the callback that rebuilds live router deployments.
+    """Single-slot holder for the callback that rebuilds live router deployments."""
 
-    A class attribute rather than a module global so there is one writer and one
-    reader, and neither needs a ``global`` statement.
-    """
-
-    callback: Callable[[], None] | None = None
+    callback: Callable[[], Callable[[], None]] | None = None
 
 
-def set_live_deployment_replay(replay: Callable[[], None]) -> None:
-    """Install the callback that re-asserts live router deployments after a refresh.
-
-    ``litellm.router`` installs this at import time. The seam exists because the
-    deployment metadata a refresh has to restore belongs to whichever Router
-    objects are alive at that moment, which this module cannot see, and importing
-    the router here would be circular.
-    """
+def set_live_deployment_replay(replay: Callable[[], Callable[[], None]]) -> None:
+    """Install the callback that prices live router deployments into a cost map being published and returns the step
+    that finishes the routers' side once that map is live. ``litellm.router`` installs it at import, because the
+    live Router objects are not visible from here and importing the router would be circular."""
     _LiveDeploymentReplay.callback = replay
 
 
-def reapply_runtime_model_cost_registrations() -> None:
-    """Re-apply runtime model metadata on top of a freshly adopted cost map.
+def publish_model_cost_map(
+    cost_map: dict[str, dict[str, object]],  # mutable-ok: replayed into, then adopted as litellm.model_cost
+    fallback_generalizations: FallbackGeneralizations | None = None,
+    *,
+    provenance: CatalogProvenance = _UNLABELED_CATALOG,
+) -> None:
+    """Make ``cost_map`` the live ``litellm.model_cost``, with ``fallback_generalizations`` as the rules it carries."""
+    with _PricingStates.writes:
+        previous: Final = _published_pricing_state()
+        rules: Final = fallback_generalizations or previous.fallback_rules
+        fetched: Final = _pristine_copy(cost_map)
+        staged: Final = PricingState(cost_map=cost_map, fetched=fetched, provenance=provenance, fallback_rules=rules)
+        litellm.add_known_models(model_cost_map=cost_map)
+        _bound_pricing_state.staging = _Staging(state=staged, task=_running_task())
+        try:
+            replay_routers: Final = _LiveDeploymentReplay.callback
+            finish_router_replay: Final = replay_routers() if replay_routers is not None else None
+            _replay_runtime_registrations()
+        finally:
+            _bound_pricing_state.staging = None
+        _PricingStates.pending = staged
+        litellm.model_cost = staged.cost_map
+        _PricingStates.live = staged
+        _PricingStates.pending = None
+        if finish_router_replay is not None:
+            finish_router_replay()
 
-    Adopting a new catalog replaces ``litellm.model_cost`` wholesale, which on
-    its own discards everything registered at runtime: the deployment
-    ``model_info`` the Router registers from ``model_list``, and pricing
-    overrides passed to ``register_model``. Both are re-applied here so a price
-    data reload only updates pricing rather than erasing operator-supplied model
-    metadata.
 
-    The two are restored differently, and the difference is what keeps this
-    bounded. Deployment metadata is re-derived from the routers that are alive
-    right now, so a deployment that has been deleted or repointed, and a router
-    that has been discarded, are simply not part of the rebuild; nothing has to
-    withdraw them and nothing accumulates. Only ``register_model`` calls that
-    have no such owner are recorded and replayed, and a registration describing
-    a single request opts out of even that.
-    """
-    if _LiveDeploymentReplay.callback is not None:
-        _LiveDeploymentReplay.callback()
-    if _runtime_registered_model_cost:
-        register_model(model_cost=dict(_runtime_registered_model_cost))
+def published_catalog_provenance() -> CatalogProvenance:
+    """Where the serving catalog came from, read from its pricing state the way a price lookup reads it, so a read
+    that crosses a publish reports one of the catalogs it crossed. A catalog assigned to ``litellm.model_cost``
+    directly reports the boot catalog's provenance."""
+    return _published_pricing_state().provenance
+
+
+def published_fetched_catalog() -> Mapping[str, Mapping[str, object]]:
+    """The serving catalog as it was fetched, before any registration was written into it."""
+    return _published_pricing_state().fetched
 
 
 def cost_map_omits_token_price(*keys: object) -> bool:
@@ -3497,7 +3648,7 @@ def cost_map_omits_token_price(*keys: object) -> bool:
     """
     entries: Final = tuple(
         entry
-        for entry in (litellm.model_cost.get(key) for key in keys if isinstance(key, str))
+        for entry in (current_model_cost().get(key) for key in keys if isinstance(key, str))
         if isinstance(entry, dict)
     )
     return len(entries) > 0 and not any(
@@ -3505,6 +3656,7 @@ def cost_map_omits_token_price(*keys: object) -> bool:
     )
 
 
+@holding_model_cost_writes
 def register_model(
     model_cost: str | dict,
     *,
@@ -3551,13 +3703,12 @@ def register_model(
     if persist_across_reloads:
         _registrations: Final[Mapping[str, Mapping[str, object]]] = loaded_model_cost
         for _registered_key, _registered_value in _registrations.items():
-            _runtime_registered_model_cost[_registered_key] = update_dictionary(
-                dict(_runtime_registered_model_cost.get(_registered_key, {})),
-                _RATE_TABLE.validate_python(_registered_value),
-            )
+            _record_runtime_registration(custom_llm_provider, str(_registered_key), _registered_value)
 
     _skip_get_model_info_providers: Final = PROVIDERS_THAT_AUTHENTICATE_ON_PROVIDER_INFO
 
+    pricing: Final = current_pricing_state()
+    cost_map: Final = pricing.cost_map
     for key, value in loaded_model_cost.items():
         ## get model info ##
         provider = value.get("litellm_provider", "")
@@ -3565,7 +3716,7 @@ def register_model(
         if provider in _skip_get_model_info_providers or any(
             _key_str.startswith(f"{p}/") for p in _skip_get_model_info_providers
         ):
-            existing_model = litellm.model_cost.get(key, {})
+            existing_model = cost_map.get(key, {})
             model_cost_key = key
         else:
             builtin_model_info = _get_builtin_model_info_for_registration(
@@ -3611,9 +3762,9 @@ def register_model(
         # to "cost keys = 0" (free), which makes
         # ``_is_cost_explicitly_configured`` return True and silently
         # disables budget enforcement on the next re-registration.
-        _raw_entry = litellm.model_cost.get(model_cost_key)
+        _raw_entry = cost_map.get(model_cost_key)
         if _raw_entry is None:
-            _raw_entry = litellm.model_cost.get(key)
+            _raw_entry = cost_map.get(key)
         if _raw_entry is None:
             _raw_entry = {}
         for _cost_field in ("input_cost_per_token", "output_cost_per_token"):
@@ -3621,11 +3772,11 @@ def register_model(
                 existing_model.pop(_cost_field, None)
         ## override / add new keys to the existing model cost dictionary
         updated_dictionary = update_dictionary(existing_model, value)
-        litellm.model_cost.setdefault(model_cost_key, {}).update(updated_dictionary)
-        _registered_pricing_fields().update(
+        cost_map.setdefault(model_cost_key, {}).update(updated_dictionary)
+        pricing.pricing_fields.update(
             {
                 name: {
-                    **_registered_pricing_fields().get(name, {}),
+                    **pricing.pricing_fields.get(name, {}),
                     **{field: field_value for field, field_value in value.items() if field_value is not None},
                 }
                 for name in dict.fromkeys((str(model_cost_key), _key_str))
@@ -5800,82 +5951,21 @@ def _strip_model_name(model: str, custom_llm_provider: str | None) -> str:
         return _strip_dated_snapshot_suffix(model_name=model)
 
 
-# Global case-insensitive lookup map for model_cost (built eagerly at module import)
-_model_cost_lowercase_map: dict[str, str] | None = None
-
-# Monotonic counter bumped on every model_cost mutation. Consumers that
-# memoize derived state (e.g. provider-specific indices) can include this
-# value in their cache key so they invalidate even when key add+remove or
-# in-place value replacement leaves len/id unchanged.
-_model_cost_mutation_generation: int = 0
-
-
-def get_model_cost_mutation_generation() -> int:
-    return _model_cost_mutation_generation
-
-
 def _invalidate_model_cost_lowercase_map() -> None:
-    """Invalidate the case-insensitive lookup map for model_cost.
-
-    Call this whenever litellm.model_cost is modified to ensure the map is rebuilt.
-    Also clears related LRU caches that depend on model_cost data.
+    """Mark the price data as written: the state registrations write into gets a new revision, so its key index
+    and every lookup cached under the old revision stop answering. Call this whenever ``litellm.model_cost`` is
+    modified in place. For the published state the lookup caches are emptied as well, to free them.
     """
-    global _model_cost_lowercase_map, _model_cost_mutation_generation
-    _model_cost_lowercase_map = None
-    _model_cost_mutation_generation += 1
-
-    # Clear LRU caches that depend on model_cost data
-    _cached_get_model_info.cache_clear()
-    cached_get_model_info_helper.cache_clear()
+    written: Final = current_pricing_state()
+    written.mark_written()
+    if written is _PricingStates.live:
+        _cached_get_model_info.cache_clear()
+        _cached_model_info_helper.cache_clear()
 
 
-def _rebuild_model_cost_lowercase_map() -> dict[str, str]:
-    """Rebuild the case-insensitive lookup map from the current model_cost.
-
-    Returns:
-        The rebuilt map (guaranteed to be not None).
-    """
-    global _model_cost_lowercase_map
-    _model_cost_lowercase_map = {k.lower(): k for k in litellm.model_cost}
-    return _model_cost_lowercase_map
-
-
-def _handle_stale_map_entry_rebuild(
-    potential_key_lower: str,
-) -> str | None:
-    """
-    Handle stale _model_cost_lowercase_map entry (key was popped).
-
-    Rebuilds the map and retries the lookup.
-
-    Returns:
-        The matched key if found after rebuild, None otherwise.
-    """
-    global _model_cost_lowercase_map
-    _model_cost_lowercase_map = _rebuild_model_cost_lowercase_map()
-    matched_key: Final = _model_cost_lowercase_map.get(potential_key_lower)
-    if matched_key is not None and matched_key in litellm.model_cost:
-        return matched_key
-    return None
-
-
-def _handle_new_key_with_scan(
-    potential_key_lower: str,
-) -> str | None:
-    """
-    Handle new key added to model_cost without invalidating _model_cost_lowercase_map.
-
-    Scans model_cost for case-insensitive match and rebuilds the map if found.
-
-    Returns:
-        The matched key if found, None otherwise.
-    """
-    global _model_cost_lowercase_map
-    for key in litellm.model_cost:
-        if key.lower() == potential_key_lower:
-            _model_cost_lowercase_map = _rebuild_model_cost_lowercase_map()
-            return key
-    return None
+def _rebuild_model_cost_lowercase_map(cost_map: Mapping[str, object]) -> Mapping[str, str]:
+    """The case-insensitive index of ``cost_map``'s keys."""
+    return {key.lower(): key for key in cost_map}
 
 
 def get_model_cost_key(potential_key: str) -> str | None:
@@ -5886,44 +5976,36 @@ def get_model_cost_key(potential_key: str) -> str | None:
     CPU overhead. This function is called frequently during router operations.
 
     ALLOWED HELPER FUNCTIONS (conditionally called, O(n) operations are acceptable):
-    - _rebuild_model_cost_lowercase_map: Rebuilds the lookup map (only when map is None)
-    - _handle_stale_map_entry_rebuild: Rebuilds map when stale entry detected (rare case)
+    - _rebuild_model_cost_lowercase_map: Rebuilds the index when the price data changed or an
+      indexed key was popped (rare case)
 
     If you need to add a new helper function with O(n) operations that is conditionally
     called and confirmed not to cause performance issues, add it to the allowed_helpers
     list in: tests/code_coverage_tests/check_get_model_cost_key_performance.py
     """
-    global _model_cost_lowercase_map
-
-    # Exact match (O(1))
-    if potential_key in litellm.model_cost:
+    pricing: Final = current_pricing_state()
+    if potential_key in pricing.cost_map:
         return potential_key
 
-    # Case-insensitive lookup via map (O(1))
-    if _model_cost_lowercase_map is None:
-        _model_cost_lowercase_map = _rebuild_model_cost_lowercase_map()
-
     potential_key_lower: Final = potential_key.lower()
-    matched_key = _model_cost_lowercase_map.get(potential_key_lower)
+    revision: Final = pricing.revision
+    indexed: Final = pricing.lowercase_keys
+    if indexed is not None and indexed[0] == revision:
+        indexed_key: Final = indexed[1].get(potential_key_lower)
+        if indexed_key is None or indexed_key in pricing.cost_map:
+            return indexed_key
 
-    # Verify key exists (O(1) - handles model_cost.pop() case)
-    if matched_key is not None and matched_key in litellm.model_cost:
-        return matched_key
-
-    # Rebuild map if stale entry detected (O(n) rebuild, but only when stale entry found)
-    if matched_key is not None:
-        matched_key = _handle_stale_map_entry_rebuild(potential_key_lower)
-        if matched_key is not None:
-            return matched_key
-
-    return None
+    rebuilt: Final = _rebuild_model_cost_lowercase_map(pricing.cost_map)
+    pricing.remember_key_index(revision, rebuilt)
+    rebuilt_key: Final = rebuilt.get(potential_key_lower)
+    return rebuilt_key if rebuilt_key is not None and rebuilt_key in pricing.cost_map else None
 
 
 _get_model_cost_key = get_model_cost_key
 
 
 def _get_model_info_from_model_cost(key: str) -> dict[str, Any]:
-    return litellm.model_cost[key]
+    return current_model_cost()[key]
 
 
 def _check_provider_match(model_info: dict, custom_llm_provider: str | None) -> bool:
@@ -6143,21 +6225,30 @@ def _get_max_position_embeddings(model_name: str) -> int | None:
 
 
 @lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)
+def _cached_model_info_helper(
+    _revision: int,
+    model: str,
+    custom_llm_provider: str | None,
+    api_base: str | None,
+) -> ModelInfoBase:
+    return get_model_info_helper(model=model, custom_llm_provider=custom_llm_provider, api_base=api_base)
+
+
 def cached_get_model_info_helper(
     model: str,
     custom_llm_provider: str | None,
     api_base: str | None = None,
 ) -> ModelInfoBase:
     """
-    _get_model_info_helper wrapped with lru_cache
+    _get_model_info_helper through an lru_cache keyed by the pricing revision the lookup reads, so an answer from
+    one catalog never serves another
 
     Speed Optimization to hit high RPS
     """
-    return get_model_info_helper(
-        model=model,
-        custom_llm_provider=custom_llm_provider,
-        api_base=api_base,
-    )
+    pricing: Final = current_pricing_state()
+    if pricing is _bound_pricing_state.staged():
+        return get_model_info_helper(model=model, custom_llm_provider=custom_llm_provider, api_base=api_base)
+    return _cached_model_info_helper(pricing.revision, model, custom_llm_provider, api_base)
 
 
 _cached_get_model_info_helper = cached_get_model_info_helper
@@ -6646,6 +6737,7 @@ def _build_model_info(
 
 @lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)
 def _cached_get_model_info(
+    _revision: int,
     model: str,
     custom_llm_provider: str | None = None,
     api_base: str | None = None,
@@ -6733,10 +6825,13 @@ def get_model_info(
         }
     """
     # api_key is a per-caller credential, not part of the model identity, so it is
-    # kept out of the cache key; explicit keys are resolved without the cache.
-    if api_key is not None:
+    # kept out of the cache key; explicit keys are resolved without the cache, and so
+    # are the replay's lookups, which would only evict live answers. The cache is keyed
+    # by the revision of the pricing state the lookup reads.
+    pricing: Final = current_pricing_state()
+    if api_key is not None or pricing is _bound_pricing_state.staged():
         return _build_model_info(model, custom_llm_provider, api_base, api_key)
-    return _cached_get_model_info(model, custom_llm_provider, api_base)
+    return _cached_get_model_info(pricing.revision, model, custom_llm_provider, api_base)
 
 
 get_model_info.cache_clear = _cached_get_model_info.cache_clear

@@ -842,7 +842,9 @@ _MODEL_COST_ENTRY_ADAPTER: Final = TypeAdapter(dict[str, object])
 
 
 def _model_cost_entry(key: str) -> Mapping[str, object] | None:
-    raw: Final = litellm.model_cost.get(key)
+    from litellm.utils import current_model_cost
+
+    raw: Final = current_model_cost().get(key)
     return None if raw is None else _MODEL_COST_ENTRY_ADAPTER.validate_python(raw)
 
 

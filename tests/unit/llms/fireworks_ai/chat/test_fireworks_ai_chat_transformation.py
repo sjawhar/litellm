@@ -2131,3 +2131,31 @@ def test_completion_forwards_litellm_user_id_when_streaming() -> None:
     request_body: Final = json.loads(client.post.call_args.kwargs["data"])
     assert request_body["user"] == "dev-alice"
     assert request_body["stream"] is True
+
+
+def test_a_reload_derives_a_registered_rows_parameters_from_the_new_catalog() -> None:
+    """A registered Fireworks row is rebuilt on reload, and the parameters it lists come from the catalog it is
+    rebuilt into, not the one it replaces"""
+    from litellm.utils import publish_model_cost_map
+
+    model: Final = "fireworks_ai/accounts/fireworks/models/qwen3-8b"
+
+    def catalog(tool_choice: bool) -> dict[str, dict[str, object]]:
+        return {
+            model: {
+                "litellm_provider": "fireworks_ai",
+                "mode": "chat",
+                "supports_tool_choice": tool_choice,
+                "input_cost_per_token": 0.01,
+                "output_cost_per_token": 0.01,
+            }
+        }
+
+    publish_model_cost_map(catalog(True))
+    litellm.register_model({model: {"input_cost_per_token": 0.05}})
+    assert "tool_choice" in litellm.model_cost[model]["supported_openai_params"]
+    publish_model_cost_map(catalog(False))
+    assert litellm.model_cost[model]["supported_openai_params"] == get_supported_openai_params(
+        model=model, custom_llm_provider="fireworks_ai"
+    )
+    assert "tool_choice" not in litellm.model_cost[model]["supported_openai_params"]
