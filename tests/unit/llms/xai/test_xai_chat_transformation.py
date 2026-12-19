@@ -12,6 +12,7 @@ from litellm.llms.xai.chat.transformation import (
     XAIChatConfig,
 )
 from litellm.llms.xai.cost_calculator import cost_per_token
+from litellm.types.llms.xai import XAIUsage
 from litellm.types.utils import (
     CompletionTokensDetailsWrapper,
     ModelResponse,
@@ -20,78 +21,74 @@ from litellm.types.utils import (
 
 
 class TestXAIReasoningTokenFolding:
-    """``fold_reasoning_tokens_into_completion`` re-aligns xAI Usage to the OpenAI invariant."""
+    """``folded_reasoning_usage`` re-aligns xAI Usage to the OpenAI invariant."""
 
     @staticmethod
-    def _make_response(
+    def _make_usage(
         prompt_tokens: int,
         completion_tokens: int,
         total_tokens: int,
         reasoning_tokens: int = 0,
-    ) -> ModelResponse:
+    ) -> Usage:
         details = CompletionTokensDetailsWrapper(reasoning_tokens=reasoning_tokens) if reasoning_tokens else None
-        usage = Usage(
+        return Usage(
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             total_tokens=total_tokens,
             completion_tokens_details=details,
         )
-        response = ModelResponse()
-        setattr(response, "usage", usage)
-        return response
 
     def test_should_fold_when_total_explained_by_reasoning_gap(self):
         # xAI live shape: 14 + 10 + 312 == 336.
-        response = self._make_response(
-            prompt_tokens=14,
-            completion_tokens=10,
-            total_tokens=336,
-            reasoning_tokens=312,
+        usage = XAIChatConfig.folded_reasoning_usage(
+            self._make_usage(
+                prompt_tokens=14,
+                completion_tokens=10,
+                total_tokens=336,
+                reasoning_tokens=312,
+            )
         )
 
-        XAIChatConfig.fold_reasoning_tokens_into_completion(response)
-
-        usage = response.usage
         assert usage.completion_tokens == 322
         assert usage.total_tokens == usage.prompt_tokens + usage.completion_tokens
 
     def test_should_not_fold_when_already_normalised(self):
-        response = self._make_response(
-            prompt_tokens=14,
-            completion_tokens=322,
-            total_tokens=336,
-            reasoning_tokens=312,
+        usage = XAIChatConfig.folded_reasoning_usage(
+            self._make_usage(
+                prompt_tokens=14,
+                completion_tokens=322,
+                total_tokens=336,
+                reasoning_tokens=312,
+            )
         )
 
-        XAIChatConfig.fold_reasoning_tokens_into_completion(response)
-
-        assert response.usage.completion_tokens == 322
+        assert usage.completion_tokens == 322
 
     def test_should_skip_when_no_reasoning_tokens(self):
-        response = self._make_response(
-            prompt_tokens=14,
-            completion_tokens=10,
-            total_tokens=24,
-            reasoning_tokens=0,
+        usage = XAIChatConfig.folded_reasoning_usage(
+            self._make_usage(
+                prompt_tokens=14,
+                completion_tokens=10,
+                total_tokens=24,
+                reasoning_tokens=0,
+            )
         )
 
-        XAIChatConfig.fold_reasoning_tokens_into_completion(response)
-
-        assert response.usage.completion_tokens == 10
+        assert usage.completion_tokens == 10
 
     def test_should_skip_when_gap_does_not_match_reasoning(self):
         # Refuse to fold if xAI accounting changes (gap != reasoning_tokens).
-        response = self._make_response(
-            prompt_tokens=14,
-            completion_tokens=10,
-            total_tokens=999,
-            reasoning_tokens=312,
+        usage = XAIChatConfig.folded_reasoning_usage(
+            self._make_usage(
+                prompt_tokens=14,
+                completion_tokens=10,
+                total_tokens=999,
+                reasoning_tokens=312,
+            )
         )
 
-        XAIChatConfig.fold_reasoning_tokens_into_completion(response)
-
-        assert response.usage.completion_tokens == 10
-        assert response.usage.total_tokens == 999
+        assert usage.completion_tokens == 10
+        assert usage.total_tokens == 999
 
 
 def test_max_completion_tokens_is_accepted_and_mapped_to_max_tokens() -> None:
@@ -153,18 +150,77 @@ class TestXAIChatWebSearchOptions:
 
 class TestXAIUsageNormalization:
     def test_preserves_reasoning_tokens_in_total_usage(self):
-        usage = Usage(prompt_tokens=100, completion_tokens=50, total_tokens=200)
-
-        XAIChatConfig.normalize_openai_compatible_usage_totals(usage)
+        usage = XAIChatConfig.usage_with_whole_total(Usage(prompt_tokens=100, completion_tokens=50, total_tokens=200))
 
         assert usage.total_tokens == 200
 
     def test_preserves_reasoning_tokens_in_streaming_usage(self):
-        usage = {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 200}
+        usage: Final[XAIUsage] = {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 200}
 
         XAIChatConfig.normalize_openai_compatible_usage_totals(usage)
 
         assert usage["total_tokens"] == 200
+
+    def test_streamed_usage_keeps_the_fields_it_does_not_fold(self):
+        handler: Final = XAIChatCompletionStreamingHandler(streaming_response=iter([]), sync_stream=True)
+
+        parsed: Final = handler.chunk_parser(
+            {
+                "id": "chatcmpl-xai",
+                "object": "chat.completion.chunk",
+                "created": 0,
+                "model": "grok-4-latest",
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": 14,
+                    "completion_tokens": 10,
+                    "total_tokens": 336,
+                    "completion_tokens_details": {"reasoning_tokens": 312, "audio_tokens": 0},
+                    "prompt_tokens_details": {"cached_tokens": 6},
+                    "num_sources_used": 2,
+                },
+            }
+        )
+
+        usage: Final = parsed.usage
+        assert isinstance(usage, Usage)
+        assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (14, 322, 336)
+        assert usage.completion_tokens_details is not None
+        assert usage.completion_tokens_details.audio_tokens == 0
+        assert usage.prompt_tokens_details is not None
+        assert usage.prompt_tokens_details.cached_tokens == 6
+        assert getattr(usage, "num_sources_used", None) == 2
+
+    def test_streamed_usage_with_malformed_fields_parses_as_it_arrived(self):
+        """
+        A field that does not hold its type, such as a fractional price in ticks, is not a report: the chunk parses,
+        keeps the field as xAI sent it, and restates no price from it, as v1.106.3 does
+        """
+        handler: Final = XAIChatCompletionStreamingHandler(streaming_response=iter([]), sync_stream=True)
+
+        parsed: Final = handler.chunk_parser(
+            {
+                "id": "chatcmpl-xai",
+                "object": "chat.completion.chunk",
+                "created": 0,
+                "model": "grok-4-latest",
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 50,
+                    "total_tokens": 150,
+                    "cost_in_usd_ticks": 37756000.5,
+                    "server_side_tool_usage_details": {"web_search_calls": "1"},
+                },
+            }
+        )
+
+        usage: Final = parsed.usage
+        assert isinstance(usage, Usage)
+        assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (100, 50, 150)
+        assert getattr(usage, "cost_in_usd_ticks", None) == 37756000.5
+        assert getattr(usage, "server_side_tool_usage_details", None) == {"web_search_calls": "1"}
+        assert getattr(usage, "cost", None) is None
 
 
 class TestXAIChatWebSearchBilling:
