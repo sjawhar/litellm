@@ -5338,22 +5338,30 @@ async def _send_conversation_with_thinking_history() -> object:
         ],
         num_retries=0,
     )
-    return await router.aanthropic_messages(
-        model="thinking-group",
-        max_tokens=2048,
-        thinking={"type": "enabled", "budget_tokens": 1024},
-        messages=[
-            {"role": "user", "content": "first question"},
-            {
-                "role": "assistant",
-                "content": [
-                    {"type": "thinking", "thinking": "earlier reasoning", "signature": "from-another-account"},
-                    {"type": "text", "text": "first answer"},
-                ],
-            },
-            {"role": "user", "content": "second question"},
-        ],
-    )
+    client: Final = AsyncHTTPHandler()
+    await client.close()
+    async with httpx.AsyncClient() as upstream:
+        client.client = upstream
+        litellm.in_memory_llm_clients_cache.set_cache(
+            key="async_httpx_client" + litellm.LlmProviders.ANTHROPIC,
+            value=client,
+        )
+        return await router.aanthropic_messages(
+            model="thinking-group",
+            max_tokens=2048,
+            thinking={"type": "enabled", "budget_tokens": 1024},
+            messages=[
+                {"role": "user", "content": "first question"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "earlier reasoning", "signature": "from-another-account"},
+                        {"type": "text", "text": "first answer"},
+                    ],
+                },
+                {"role": "user", "content": "second question"},
+            ],
+        )
 
 
 def _sent_content_blocks(request: httpx.Request) -> Iterator[object]:
