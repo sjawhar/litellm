@@ -3363,6 +3363,14 @@ class StandardLoggingZeroCostDiagnostic(TypedDict):
     missing_pricing_keys: ReadOnly[tuple[str, ...]]
 
 
+class StandardLoggingRecoveredProviderError(TypedDict):
+    attempt: ReadOnly[int]
+    status_code: ReadOnly[int]
+    trigger: ReadOnly[str]
+    error_type: ReadOnly[str | None]
+    error_message: ReadOnly[str]
+
+
 class StandardLoggingPayloadErrorInformation(TypedDict, total=False):
     error_code: str | None
     error_class: str | None
@@ -3711,6 +3719,7 @@ class StandardLoggingPayload(ClassifierAudit):
     response: str | list | dict | None
     error_str: str | None
     error_information: StandardLoggingPayloadErrorInformation | None
+    recovered_provider_errors: NotRequired[ReadOnly[Sequence[StandardLoggingRecoveredProviderError] | None]]
     model_parameters: dict
     hidden_params: StandardLoggingHiddenParams
     guardrail_information: list[StandardLoggingGuardrailInformation] | None
