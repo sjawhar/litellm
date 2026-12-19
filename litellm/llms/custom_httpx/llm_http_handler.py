@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import inspect
 import json
 import ssl
@@ -27,6 +28,7 @@ import httpx
 from httpx import USE_CLIENT_DEFAULT
 from httpx._types import FileContent
 from openai.types.file_deleted import FileDeleted
+from pydantic import BaseModel, ConfigDict, ValidationError
 from typing_extensions import ReadOnly
 
 import litellm
@@ -163,6 +165,7 @@ from litellm.types.utils import (
     EmbeddingResponse,
     FileTypes,
     LiteLLMBatch,
+    StandardLoggingRecoveredProviderError,
     TranscriptionResponse,
 )
 from litellm.types.vector_store_files import (
@@ -503,6 +506,19 @@ def _collect_ws_project_quota_callbacks() -> tuple[ProjectQuotaCallback, ...]:
         for callback in callbacks
         if callable(getattr(callback, "enforce_project_io_token_quota_for_frame", None))
     )
+
+
+class _RecoveredProviderErrorDetail(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+    type: str | None = None
+    message: str | None = None
+
+
+class _RecoveredProviderErrorPayload(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+    error: _RecoveredProviderErrorDetail | None = None
+    type: str | None = None
+    message: str | None = None
 
 
 class BaseLLMHTTPHandler:
@@ -2084,6 +2100,96 @@ class BaseLLMHTTPHandler:
             optional_params=optional_params,
         )
 
+    @staticmethod
+    def _anthropic_messages_recovery_trigger(status_code: int, error_text: str) -> str:
+        from litellm.llms.anthropic.common_utils import is_anthropic_invalid_thinking_block_error
+
+        if status_code == 400 and is_anthropic_invalid_thinking_block_error(error_text):
+            return "thinking_strip"
+        return "http_error_retry"
+
+    @staticmethod
+    def _parse_recovered_provider_error_payload(raw_text: str) -> _RecoveredProviderErrorPayload:
+        try:
+            return _RecoveredProviderErrorPayload.model_validate_json(raw_text)
+        except ValidationError:
+            return _RecoveredProviderErrorPayload()
+
+    @staticmethod
+    def _build_recovered_provider_error(
+        *,
+        attempt: int,
+        status_code: int,
+        raw_text: str,
+        trigger: str,
+    ) -> StandardLoggingRecoveredProviderError:
+        payload: Final = BaseLLMHTTPHandler._parse_recovered_provider_error_payload(raw_text)
+        nested: Final = payload.error
+        error_type: Final[str | None] = (
+            (nested.type or None)
+            if nested is not None
+            else (payload.type if payload.type and payload.type != "error" else None)
+        )
+        error_message: Final[str] = (
+            (nested.message or raw_text) if nested is not None else (payload.message or raw_text)
+        )
+        return StandardLoggingRecoveredProviderError(
+            attempt=attempt,
+            status_code=status_code,
+            trigger=trigger,
+            error_type=error_type,
+            error_message=redact_string(error_message)[:1000],
+        )
+
+    @staticmethod
+    def _snapshot_original_request_before_retry(
+        logging_obj: LiteLLMLoggingObj,
+        request_body: Mapping[str, object],
+    ) -> None:
+        details: Final = logging_obj.model_call_details
+        if "messages" in request_body and details.get("messages") is request_body["messages"]:
+            details.update({"messages": copy.deepcopy(request_body["messages"])})
+        additional_args: Final[object] = details.get("additional_args")
+        if (
+            isinstance(additional_args, dict)
+            and "complete_input_dict" in additional_args
+            and additional_args["complete_input_dict"] is request_body
+        ):
+            additional_args["complete_input_dict"] = copy.deepcopy(request_body)
+
+    def _record_anthropic_messages_recovery_attempt(
+        self,
+        *,
+        error: httpx.HTTPStatusError,
+        model: str,
+        failed_attempt: int,
+        max_attempts: int,
+        logging_obj: LiteLLMLoggingObj,
+        request_body: Mapping[str, object],
+    ) -> StandardLoggingRecoveredProviderError:
+        raw_status: Final[object] = getattr(error.response, "status_code", 0)
+        status_code: Final[int] = raw_status if isinstance(raw_status, int) else 0
+        raw_text_attr: Final[object] = getattr(error.response, "text", None)
+        raw_text: Final[str] = raw_text_attr if isinstance(raw_text_attr, str) else str(error)
+        trigger: Final[str] = self._anthropic_messages_recovery_trigger(status_code, raw_text)
+        verbose_logger.warning(
+            "Anthropic /v1/messages: retrying after a recoverable HTTP error "
+            "(status=%s, trigger=%s, model=%s, attempt=%s/%s).",
+            status_code,
+            trigger,
+            model,
+            failed_attempt + 1,
+            max_attempts,
+        )
+        if failed_attempt == 1:
+            self._snapshot_original_request_before_retry(logging_obj, request_body)
+        return self._build_recovered_provider_error(
+            attempt=failed_attempt,
+            status_code=status_code,
+            raw_text=raw_text,
+            trigger=trigger,
+        )
+
     async def _async_post_anthropic_messages_with_http_error_retry(
         self,
         async_httpx_client: AsyncHTTPHandler,
@@ -2104,6 +2210,7 @@ class BaseLLMHTTPHandler:
         max_attempts: Final = max(provider_config.max_retry_on_anthropic_messages_http_error, 1)
         litellm_params_dict: Final = dict(litellm_params)
         optional_params_dict: Final = dict(litellm_params)
+        recovered_records: tuple[StandardLoggingRecoveredProviderError, ...] = ()  # rebind-ok: per-attempt records
         for attempt_idx in range(max_attempts):
             try:
                 response = await async_httpx_client.post(
@@ -2124,11 +2231,16 @@ class BaseLLMHTTPHandler:
                 if should_retry and not hit_max_attempt:
                     if logging_obj.baseline_cache_context is not None:
                         await logging_obj.invalidate_baseline_cache_estimate("retried_request")
-                    verbose_logger.debug(
-                        "Anthropic /v1/messages: invalid thinking signature; "
-                        "stripping thinking blocks and retrying (attempt %s/%s).",
-                        attempt_idx + 2,
-                        max_attempts,
+                    recovered_records = (
+                        *recovered_records,
+                        self._record_anthropic_messages_recovery_attempt(
+                            error=e,
+                            model=model,
+                            failed_attempt=len(recovered_records) + 1,
+                            max_attempts=max_attempts,
+                            logging_obj=logging_obj,
+                            request_body=request_body,
+                        ),
                     )
                     provider_config.transform_anthropic_messages_request_on_http_error(e=e, request_data=request_body)
                     headers, signed_json_body = await sign_request_off_loop_if_aws(
@@ -2143,7 +2255,10 @@ class BaseLLMHTTPHandler:
                         fake_stream=False,
                         model=model,
                     )
-                    logging_obj.model_call_details.update(request_body)
+                    logging_obj.record_recovered_provider_errors(
+                        recovered_records,
+                        retried_request_body=request_body,
+                    )
                     continue
                 raise self._handle_error(e=e, provider_config=provider_config)
             except Exception as e:

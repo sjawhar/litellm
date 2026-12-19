@@ -3,7 +3,7 @@ import contextlib
 import json
 import logging
 import math
-from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping, Sequence, Sized
 from datetime import datetime
 from functools import lru_cache
 from types import MappingProxyType
@@ -1833,6 +1833,21 @@ class ProxyBaseLLMRequestProcessing:
 
         model_name: Final = ProxyBaseLLMRequestProcessing._get_deployment_model_name(litellm_logging_obj)
         classifier_cost: Final = _classifier_cost_from_request_data(request_data)
+        raw_recovered: Final[object] = (
+            getattr(litellm_logging_obj, "recovered_provider_errors", None)
+            or (
+                litellm_logging_obj.model_call_details.get("recovered_provider_errors")
+                if isinstance(getattr(litellm_logging_obj, "model_call_details", None), Mapping)
+                else None
+            )
+            if litellm_logging_obj is not None
+            else None
+        )
+        recovered_provider_error_count: Final = (
+            len(raw_recovered)
+            if isinstance(raw_recovered, Sized) and not isinstance(raw_recovered, (str, bytes, Mapping))
+            else 0
+        )
 
         headers: Final = {
             "x-litellm-call-id": resolved_call_id,
@@ -1876,6 +1891,9 @@ class ProxyBaseLLMRequestProcessing:
                 str(cost_breakdown.tool_usage_cost) if cost_breakdown.tool_usage_cost is not None else None
             ),
             "x-litellm-classifier-cost": (str(classifier_cost) if classifier_cost is not None else None),
+            "x-litellm-recovered-provider-errors": (
+                str(recovered_provider_error_count) if recovered_provider_error_count > 0 else None
+            ),
             "x-litellm-key-tpm-limit": str(user_api_key_dict.tpm_limit),
             "x-litellm-key-rpm-limit": str(user_api_key_dict.rpm_limit),
             "x-litellm-key-max-budget": str(user_api_key_dict.max_budget),
