@@ -941,7 +941,7 @@ def _estimate_dispatched_failure_usage(model: str, request_input: object, system
         return None
     if input_tokens <= 0:
         return None
-    return Usage(prompt_tokens=input_tokens, completion_tokens=0, total_tokens=input_tokens)
+    return Usage(prompt_tokens=input_tokens, completion_tokens=0, total_tokens=input_tokens).as_estimate()
 
 
 _INPUT_ESTIMABLE_CALL_TYPES: Final = frozenset(
