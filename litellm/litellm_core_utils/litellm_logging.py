@@ -106,6 +106,7 @@ from litellm.litellm_core_utils.logging_utils import (
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
+    recovered_provider_errors_for_logging,
     redact_message_input_output_from_custom_logger,
     redact_message_input_output_from_logging,
     redact_streaming_responses_for_custom_logger,
@@ -148,6 +149,7 @@ from litellm.types.utils import (
     DEPLOYMENT_SCOPED_PRICING_FIELDS,
     CachingDetails,
     CallTypes,
+    ClassifierAudit,
     CostBreakdown,
     CustomPricingLiteLLMParams,
     DynamicPromptManagementParamLiteral,
@@ -174,6 +176,7 @@ from litellm.types.utils import (
     StandardLoggingPayloadStatus,
     StandardLoggingPayloadStatusFields,
     StandardLoggingPromptManagementMetadata,
+    StandardLoggingRecoveredProviderError,
     StandardLoggingVectorStoreRequest,
     StandardLoggingZeroCostDiagnostic,
     TextCompletionResponse,
@@ -653,6 +656,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.message_copy_duration_ms: float = (time.time() - _copy_start) * 1000
         self.callback_duration_ms: float = 0.0
         self.stream = stream
+        self.recovered_provider_errors: Sequence[StandardLoggingRecoveredProviderError] | None = None
         self.start_time = start_time  # log the call start time
         self.call_type = call_type
         self.litellm_call_id = litellm_call_id
@@ -948,6 +952,22 @@ class Logging(LiteLLMLoggingBaseClass):
         return deployment_pricing_model_info(
             model_id=self.get_router_model_id(),
             deployment_model=self.get_deployment_model_for_cost(),
+        )
+
+    def record_recovered_provider_errors(
+        self,
+        errors: Sequence[StandardLoggingRecoveredProviderError],
+        retried_request_body: Mapping[str, object] | None = None,
+    ) -> None:
+        recorded: Final = list(errors)
+        self.recovered_provider_errors = recorded
+        self.model_call_details.update(
+            {"recovered_provider_errors": recorded}
+            if retried_request_body is None
+            else {
+                "recovered_provider_errors": recorded,
+                "retried_request_body": copy.deepcopy(retried_request_body),
+            }
         )
 
     def update_environment_variables(
@@ -6832,7 +6852,7 @@ def get_standard_logging_object_payload(
                     )
                 )
                 if is_classifier_call(call_type or "", litellm_params) and not should_redact_message_logging(kwargs)
-                else EMPTY_MAPPING
+                else ClassifierAudit()
             ),
             id=str(id),
             litellm_call_id=kwargs.get("litellm_call_id") or litellm_params.get("litellm_call_id"),
@@ -6920,6 +6940,14 @@ def get_standard_logging_object_payload(
         )
         # emit_standard_logging_payload(payload) - Moved to success_handler to prevent double emitting
 
+        if logging_obj.recovered_provider_errors:
+            with_recovered: Final[StandardLoggingPayload] = {
+                **payload,
+                "recovered_provider_errors": recovered_provider_errors_for_logging(
+                    logging_obj.recovered_provider_errors, redact=should_redact_message_logging(kwargs)
+                ),
+            }
+            return with_recovered
         return payload
     except Exception as e:
         verbose_logger.exception("Error creating standard logging object - %s", e)
