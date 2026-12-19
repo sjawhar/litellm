@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import math
 import os
 import sys
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -82,6 +84,7 @@ from litellm.types.utils import (
     StandardLoggingGuardrailInformation,
     StandardLoggingPayload,
     StandardLoggingZeroCostDiagnostic,
+    ThinkingStripLedger,
 )
 
 if TYPE_CHECKING:
@@ -174,6 +177,23 @@ class _CustomerBudgetRow(Protocol):
 
 def _customer_budget_metrics_enabled() -> bool:
     return litellm.enable_end_user_cost_tracking_prometheus_only is True and not litellm.disable_end_user_cost_tracking
+
+
+class _PayloadModelGroup(BaseModel, frozen=True, extra="ignore"):
+    model_group: str | None = None
+
+
+def _payload_model_group(standard_logging_object: object) -> str:
+    try:
+        model_group: Final = _PayloadModelGroup.model_validate(standard_logging_object).model_group
+    except ValidationError:
+        return ""
+    return model_group or ""
+
+
+class _StripLedger(BaseModel, frozen=True, extra="ignore"):
+    thinking_strip_ledger: object = None
+    standard_logging_object: object = None
 
 
 _MetricT: Final = TypeVar("_MetricT", bound="MetricWrapperBase")
@@ -372,6 +392,7 @@ class PrometheusLogger(CustomLogger):
     # Class variables or attributes
 
     _ADDITIVE_GUARDRAIL_MODES = frozenset((GuardrailEventHooks.pre_call.value, GuardrailEventHooks.post_call.value))
+    _thinking_strip_ledger_cap: int = 10_000
 
     @staticmethod
     def get_instance() -> PrometheusLogger | None:
@@ -387,6 +408,8 @@ class PrometheusLogger(CustomLogger):
         self,
         **kwargs,
     ):
+        self._thinking_strips_claimed: Final[OrderedDict[int, int]] = OrderedDict()  # mutable-ok: capped claim marks
+        self._thinking_strips_evicted_through: int = 0
         try:
             from prometheus_client import Counter, Gauge, Histogram
 
@@ -856,6 +879,13 @@ class PrometheusLogger(CustomLogger):
                 name="litellm_callback_logging_failures_metric",
                 documentation="Total number of failures when emitting logs to callbacks (e.g. s3_v2, langfuse, etc)",
                 labelnames=["callback_name"],
+            )
+
+            self.litellm_thinking_strip_retries = self._counter_factory(
+                name="litellm_thinking_strip_retries_total",
+                documentation="Strip-and-retry attempts by the /v1/messages handler after the provider refused a "
+                "thinking block, counted at most once each whatever the request's outcome",
+                labelnames=self.get_labels_for_metric("litellm_thinking_strip_retries_total"),
             )
 
             self.litellm_llm_api_failed_requests_metric = self._counter_factory(
@@ -1530,6 +1560,7 @@ class PrometheusLogger(CustomLogger):
         )
 
         # unpack kwargs
+        self._count_thinking_strips(_StripLedger.model_validate(kwargs))
         standard_logging_payload: Final[StandardLoggingPayload | None] = kwargs.get("standard_logging_object")
 
         if standard_logging_payload is None or not isinstance(standard_logging_payload, dict):
@@ -2629,6 +2660,7 @@ class PrometheusLogger(CustomLogger):
             list(kwargs.keys()) if isinstance(kwargs, dict) else type(kwargs).__name__,
         )
 
+        self._count_thinking_strips(_StripLedger.model_validate(kwargs))
         standard_logging_payload: Final[StandardLoggingPayload] = kwargs.get("standard_logging_object", {})
 
         if self._should_skip_metrics_for_invalid_key(kwargs=kwargs, standard_logging_payload=standard_logging_payload):
@@ -3882,6 +3914,39 @@ class PrometheusLogger(CustomLogger):
         Increment metric when logging to a callback fails (e.g., s3_v2, langfuse, etc.)
         """
         self.litellm_callback_logging_failures_metric.labels(callback_name=callback_name).inc()
+
+    def _claim_thinking_strips(self, ledger: int, recorded: int) -> int:
+        claimed: Final = self._thinking_strips_claimed.pop(ledger, None)
+        if claimed is None and ledger <= self._thinking_strips_evicted_through:
+            return 0
+        self._thinking_strips_claimed[ledger] = max(recorded, claimed or 0)
+        if len(self._thinking_strips_claimed) > self._thinking_strip_ledger_cap:
+            evicted, _ = self._thinking_strips_claimed.popitem(last=False)
+            self._thinking_strips_evicted_through = max(self._thinking_strips_evicted_through, evicted)
+        return max(recorded - (claimed or 0), 0)
+
+    def _count_thinking_strips(self, ledger: _StripLedger) -> None:
+        try:
+            ledger_value: Final = ledger.thinking_strip_ledger
+            if not isinstance(ledger_value, ThinkingStripLedger):
+                return
+            strips: Final = self._claim_thinking_strips(ledger_value.number, ledger_value.strips)
+            if strips <= 0:
+                return
+            labels: Final = prometheus_label_factory(
+                supported_enum_labels=self.get_labels_for_metric("litellm_thinking_strip_retries_total"),
+                enum_values=UserAPIKeyLabelValues(
+                    model=_payload_model_group(ledger.standard_logging_object), route="messages"
+                ),
+            )
+            counter: Final = self.litellm_thinking_strip_retries
+            if isinstance(counter, _LabeledMetric):
+                counter.labels(**labels).inc(strips)
+            else:
+                (counter.labels(**labels) if labels else counter).inc(strips)
+        except Exception as e:  # noqa: BLE001  # counting must never break the event it rides on
+            with contextlib.suppress(Exception):
+                verbose_logger.exception("prometheus Layer Error(): litellm_thinking_strip_retries - %s", e)
 
     def track_provider_remaining_budget(self, provider: str, spend: float, budget_limit: float):
         """
