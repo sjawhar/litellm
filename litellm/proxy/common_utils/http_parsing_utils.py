@@ -17,6 +17,7 @@ from litellm.constants import (
     MAX_REQUEST_BODY_SIZE_TO_REPAIR_MB,
 )
 from litellm.integrations.otel.runtime import phase_event
+from litellm.litellm_core_utils.core_helpers import string_tags
 from litellm.proxy._types import ProxyException
 from litellm.proxy.common_utils.callback_utils import (
     get_metadata_variable_name_from_kwargs,
@@ -692,17 +693,7 @@ def get_tags_from_request_body(request_body: Mapping[str, object]) -> list[str]:
         metadata = {}
     tags_in_metadata: Final[object] = metadata.get("tags", [])
     tags_in_request_body: Final[object] = request_body.get("tags", [])
-    combined_tags: Final[list[str]] = []
-
-    ######################################
-    # Only combine tags if they are lists
-    ######################################
-    if isinstance(tags_in_metadata, list):
-        combined_tags.extend(tags_in_metadata)
-    if isinstance(tags_in_request_body, list):
-        combined_tags.extend(tags_in_request_body)
-    ######################################
-    return [tag for tag in combined_tags if isinstance(tag, str)]
+    return [*string_tags(tags_in_metadata), *string_tags(tags_in_request_body)]
 
 
 def populate_request_with_path_params(request_data: dict, request: Request) -> dict:

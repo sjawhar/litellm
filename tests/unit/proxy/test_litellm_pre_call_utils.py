@@ -41,6 +41,8 @@ from litellm.proxy.litellm_pre_call_utils import (
 )
 from litellm.litellm_core_utils.core_helpers import get_litellm_metadata_from_kwargs
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+from litellm.proxy.db.daily_spend_bulk_upsert import daily_spend_entity_ids
+from litellm.router_strategy.tag_based_routing import _tags_in_metadata
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
 from litellm.litellm_core_utils.redact_messages import _get_turn_off_message_logging_from_dynamic_params
 from litellm.litellm_core_utils.get_provider_specific_headers import (
@@ -7690,6 +7692,199 @@ async def test_add_litellm_data_to_request_caller_tags_empty_when_caller_sends_n
 
     assert updated["metadata"]["tags"] == ["key-supplied"]
     assert updated["metadata"]["caller_tags"] == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key_metadata", "team_metadata", "project_metadata", "expected_inherited_tags"),
+    [
+        pytest.param(
+            {"tags": ["key-tag"]},
+            {"tags": ["team-tag"]},
+            {"tags": ["project-tag"]},
+            ("key-tag", "team-tag", "project-tag"),
+            id="string-tags",
+        ),
+        pytest.param({"tags": 7}, {"tags": ["team-tag"]}, {}, ("team-tag",), id="key-tags-number"),
+        pytest.param({"tags": "key-tag"}, {}, {}, (), id="key-tags-string"),
+        pytest.param({"tags": {"key-tag": True}}, {}, {}, (), id="key-tags-object"),
+        pytest.param({"tags": ["key-tag", {"env": "prod"}, 7]}, {}, {}, ("key-tag",), id="key-tags-non-string-members"),
+        pytest.param({}, {"tags": 7}, {}, (), id="team-tags-number"),
+        pytest.param({}, {"tags": ["team-tag", {"env": "prod"}]}, {}, ("team-tag",), id="team-tags-object-member"),
+        pytest.param(
+            {}, {}, {"tags": ["project-tag", {"env": "prod"}]}, ("project-tag",), id="project-tags-object-member"
+        ),
+        pytest.param(
+            {"tags": ["shared-tag", "key-tag"]},
+            {"tags": ["shared-tag", {"env": "prod"}]},
+            {"tags": ["key-tag"]},
+            ("shared-tag", "key-tag"),
+            id="repeated-across-sources",
+        ),
+    ],
+)
+async def test_add_litellm_data_to_request_inherited_tags_keeps_only_string_tags(
+    key_metadata: dict[str, object],
+    team_metadata: dict[str, object],
+    project_metadata: dict[str, object],
+    expected_inherited_tags: tuple[str, ...],
+):
+    assert (
+        await add_litellm_data_to_request(
+            data={"model": "gpt-3.5-turbo"},
+            request=_make_request_mock("/v1/chat/completions", {"Content-Type": "application/json"}),
+            user_api_key_dict=UserAPIKeyAuth(
+                api_key="hashed-key",
+                metadata=key_metadata,
+                team_metadata=team_metadata,
+                project_metadata=project_metadata,
+            ),
+            proxy_config=MagicMock(),
+            general_settings={},
+            version="test-version",
+        )
+    )["metadata"]["inherited_tags"] == expected_inherited_tags
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "body", "metadata_key", "expected_caller_tags"),
+    [
+        pytest.param(
+            "/v1/chat/completions",
+            {"tags": ["zeta-tag", "alpha-tag"]},
+            "metadata",
+            ("zeta-tag", "alpha-tag"),
+            id="string-tags",
+        ),
+        pytest.param(
+            "/v1/chat/completions",
+            {"tags": ["zeta-tag", {"env": "prod"}, 7, "alpha-tag"]},
+            "metadata",
+            ("zeta-tag", "alpha-tag"),
+            id="body-tags-non-string-members",
+        ),
+        pytest.param(
+            "/v1/messages",
+            {"metadata": {"tags": ["zeta-tag", {"env": "prod"}, 7, "alpha-tag"]}},
+            "litellm_metadata",
+            ("zeta-tag", "alpha-tag"),
+            id="metadata-tags-non-string-members",
+        ),
+        pytest.param(
+            "/v1/messages",
+            {"tags": ["zeta-tag", 7, "alpha-tag"], "metadata": {"tags": ["zeta-tag", {"env": "prod"}, "mid-tag"]}},
+            "litellm_metadata",
+            ("zeta-tag", "alpha-tag", "mid-tag"),
+            id="repeated-across-body-and-metadata",
+        ),
+    ],
+)
+async def test_add_litellm_data_to_request_caller_tags_keeps_only_string_tags(
+    path: str, body: dict[str, object], metadata_key: str, expected_caller_tags: tuple[str, ...]
+):
+    assert (
+        await add_litellm_data_to_request(
+            data={"model": "gpt-3.5-turbo", **body},
+            request=_make_request_mock(path, {"Content-Type": "application/json"}),
+            user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+            proxy_config=MagicMock(),
+            general_settings={},
+            version="test-version",
+        )
+    )[metadata_key]["caller_tags"] == expected_caller_tags
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        pytest.param(path, {"tags": ["zeta-tag", {"env": "prod"}, 7, "alpha-tag", "zeta-tag"]}, id=f"{path}-mixed-list")
+        for path in ("/v1/chat/completions", "/v1/messages", "/v1/responses")
+    ]
+    + [
+        pytest.param("/v1/messages", {"tags": [{"env": "prod"}, 7]}, id="no-string-entries"),
+        pytest.param("/v1/messages", {"tags": ["zeta-tag", {"env": "prod"}], "adapter_id": None}, id="body-adapter-id"),
+        pytest.param("/v1/messages", {"tags": "zeta-tag"}, id="string"),
+        pytest.param("/v1/messages", {"tags": 7}, id="number"),
+        pytest.param("/v1/chat/completions", {"tags": {"topic": "finance"}}, id="object"),
+        pytest.param("/v1/messages", {"tags": None}, id="null"),
+        pytest.param("/v1/messages", {}, id="missing"),
+    ],
+)
+async def test_add_litellm_data_to_request_leaves_the_body_tags_field_as_sent(path: str, body: dict[str, object]):
+    updated: Final = await add_litellm_data_to_request(
+        data={"model": "gpt-3.5-turbo", **copy.deepcopy(body)},
+        request=_make_request_mock(path, {"Content-Type": "application/json"}),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+    assert ("tags" in updated, updated.get("tags")) == ("tags" in body, body.get("tags"))
+
+
+@pytest.mark.asyncio
+async def test_add_litellm_data_to_request_body_tags_that_are_not_a_list_keep_the_header_tags():
+    updated: Final = await add_litellm_data_to_request(
+        data={"model": "gpt-3.5-turbo", "tags": "zeta-tag"},
+        request=_make_request_mock(
+            "/v1/chat/completions", {"Content-Type": "application/json", "x-litellm-tags": "header-tag"}
+        ),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+    assert ("tags" in updated, updated["metadata"]["caller_tags"]) == (True, ("header-tag",))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "metadata_key"),
+    [
+        pytest.param("/v1/chat/completions", "metadata", id="chat"),
+        pytest.param("/v1/messages", "litellm_metadata", id="messages"),
+        pytest.param("/v1/responses", "litellm_metadata", id="responses"),
+    ],
+)
+async def test_add_litellm_data_to_request_merged_metadata_tags_get_only_string_body_tags(path: str, metadata_key: str):
+    assert (
+        await add_litellm_data_to_request(
+            data={"model": "gpt-3.5-turbo", "tags": ["zeta-tag", {"env": "prod"}, 7, "alpha-tag", "zeta-tag"]},
+            request=_make_request_mock(path, {"Content-Type": "application/json"}),
+            user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+            proxy_config=MagicMock(),
+            general_settings={},
+            version="test-version",
+        )
+    )[metadata_key]["tags"] == ["zeta-tag", "alpha-tag"]
+
+
+@pytest.mark.asyncio
+async def test_add_litellm_data_to_request_inherited_non_string_tags_never_reach_routing_or_spend():
+    metadata: Final = (
+        await add_litellm_data_to_request(
+            data={"model": "gpt-3.5-turbo"},
+            request=_make_request_mock("/v1/chat/completions", {"Content-Type": "application/json"}),
+            user_api_key_dict=UserAPIKeyAuth(
+                api_key="hashed-key",
+                metadata={"tags": ["key-tag", {"env": "prod"}, 7]},
+                team_metadata={"tags": ["team-tag", {"env": "prod"}]},
+            ),
+            proxy_config=MagicMock(),
+            general_settings={},
+            version="test-version",
+        )
+    )["metadata"]
+
+    assert (
+        metadata["inherited_tags"],
+        _tags_in_metadata(metadata),
+        daily_spend_entity_ids({"request_tags": metadata["tags"]}, "tag"),
+    ) == (("key-tag", "team-tag"), ["key-tag", "team-tag"], ("key-tag", "team-tag"))
 
 
 OAUTH_TOKEN = "Bearer sk-ant-oat01-fake-subscription-token-for-testing-0123456789"

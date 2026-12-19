@@ -71,6 +71,7 @@ from litellm.proxy.common_utils.callback_utils import (
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
     _safe_get_request_headers,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     safe_get_request_headers,
+    string_tags,
 )
 from litellm.proxy.spend_tracking.carried_budget_state import carried_budget_metadata
 from litellm.types.integrations.anthropic_cache_control_hook import GATEWAY_INJECTED_CACHE_METADATA_KEY
@@ -2469,9 +2470,9 @@ async def add_litellm_data_to_request(
     # final merged set) so a caller can't strip an inherited "!"/"&"
     # constraint's protection just by resubmitting its exact value alongside a
     # conflicting one.
-    _key_tags: Final = (key_metadata or MappingProxyType({})).get("tags") or ()
-    _team_tags: Final = team_metadata.get("tags") or ()
-    _project_tags: Final = project_metadata.get("tags") or ()
+    _key_tags: Final = string_tags((key_metadata or MappingProxyType({})).get("tags"))
+    _team_tags: Final = string_tags(team_metadata.get("tags"))
+    _project_tags: Final = string_tags(project_metadata.get("tags"))
     data[_metadata_variable_name]["inherited_tags"] = tuple(  # rebind-ok: matches this file's data[...] mutation idiom
         dict.fromkeys((*_key_tags, *_team_tags, *_project_tags))
     )
@@ -2578,10 +2579,13 @@ async def add_litellm_data_to_request(
 
     # Merge caller-supplied tags (x-litellm-tags header, data["tags"] root-level)
     # into request metadata for tag-based routing and spend attribution.
+    _request_fields: Final = cast(Mapping[str, object], data)  # cast-ok: str-keyed JSON request body
+    _request_tags: Final = _request_fields.get("tags")
+    _request_string_tags: Final = list(string_tags(_request_tags))
     tags: Final = LiteLLMProxyRequestSetup.add_request_tag_to_metadata(
         llm_router=llm_router,
         headers=_headers,
-        data=data,
+        data={**_request_fields, "tags": _request_string_tags} if isinstance(_request_tags, list) else data,
     )
 
     if tags is not None:
@@ -2610,7 +2614,7 @@ async def add_litellm_data_to_request(
     # "tags" list, which a pre-auth pass (apply_client_tag_policy_pre_auth) may
     # have already merged caller header tags into before this function runs.
     data[_metadata_variable_name]["caller_tags"] = tuple(  # rebind-ok: matches file idiom
-        dict.fromkeys((*(tags or ()), *(_caller_body_tags or ())))
+        dict.fromkeys((*string_tags(tags), *string_tags(_caller_body_tags)))
     )
 
     # Team Callbacks controls

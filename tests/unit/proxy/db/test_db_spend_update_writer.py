@@ -21,7 +21,7 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm._service_logger import ServiceTypes
 from litellm.constants import SPEND_ROLLUP_LOCK_TIMEOUT_MS
-from litellm.proxy._types import DailyTagSpendTransaction, Litellm_EntityType, SpendUpdateQueueItem
+from litellm.proxy._types import DailyTagSpendTransaction, Litellm_EntityType, SpendLogsPayload, SpendUpdateQueueItem
 from litellm.proxy.db.db_spend_update_writer import (
     _TEAM_ADVISORY_LOCK_SQL,
     _TEAM_MEMBER_SPEND_SQL,
@@ -1487,6 +1487,57 @@ async def test_add_spend_log_transaction_to_daily_tag_transaction_with_request_i
             assert transaction["request_id"] == request_id, (
                 f"request_id should be {request_id} but got {transaction.get('request_id')}"
             )
+
+
+@pytest.mark.asyncio
+async def test_add_spend_log_transaction_to_daily_tag_transaction_writes_only_the_string_tags():
+    writer: Final = DBSpendUpdateWriter()
+    prisma_client: Final = MagicMock()
+    prisma_client.get_request_status = MagicMock(return_value="success")
+
+    await writer.add_spend_log_transaction_to_daily_tag_transaction(
+        payload=SpendLogsPayload(
+            request_id="request-with-a-non-string-tag",
+            call_type="acompletion",
+            api_key="test-key",
+            spend=0.05,
+            total_tokens=150,
+            prompt_tokens=100,
+            completion_tokens=50,
+            startTime="2024-01-01T00:00:00",
+            endTime="2024-01-01T00:00:01",
+            completionStartTime=None,
+            model="gpt-4",
+            model_id=None,
+            model_group="gpt-4-group",
+            mcp_namespaced_tool_name=None,
+            agent_id=None,
+            api_base="",
+            user="test-user",
+            metadata='{"usage_object": {}}',
+            cache_hit="False",
+            cache_key="",
+            request_tags='["team-tag", {"env": "prod"}, 7, "prod-tag", "team-tag"]',
+            team_id=None,
+            organization_id=None,
+            end_user=None,
+            requester_ip_address=None,
+            custom_llm_provider="openai",
+            messages=None,
+            response=None,
+            proxy_server_request=None,
+            session_id=None,
+            request_duration_ms=None,
+            status="success",
+            litellm_call_id=None,
+        ),
+        prisma_client=prisma_client,
+    )
+
+    queued: Final = await writer.daily_tag_spend_update_queue.flush_and_get_aggregated_daily_spend_update_transactions()
+    assert [
+        (dict(transaction)["tag"], transaction["api_requests"], transaction["spend"]) for transaction in queued.values()
+    ] == [("team-tag", 1, 0.05), ("prod-tag", 1, 0.05)]
 
 
 @pytest.mark.asyncio
