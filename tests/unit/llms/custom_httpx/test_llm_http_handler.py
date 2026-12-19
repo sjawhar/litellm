@@ -5,15 +5,18 @@ import json
 import logging
 import threading
 import time
+from collections.abc import Iterator
 from typing import Final
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
+import respx
 from botocore.credentials import RefreshableCredentials
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.code_interpreter_interception.handler import (
     CodeInterpreterInterceptionLogger,
     LITELLM_CODE_EXECUTION_TOOL_NAME,
@@ -59,7 +62,7 @@ from litellm.responses.streaming_iterator import (
 )
 from litellm.types.llms.openai import HttpxBinaryResponseContent, ResponsesAPIResponse
 from litellm.types.router import GenericLiteLLMParams
-from litellm.types.utils import ImageObject, ImageResponse, ModelResponse, TranscriptionResponse
+from litellm.types.utils import ImageObject, ImageResponse, ModelResponse, StandardLoggingPayload, TranscriptionResponse
 from tests.unit.llms.bedrock.event_loop_probe import EventLoopProbe
 
 _ACTIVE_KEY = "_code_interpreter_interception_active"
@@ -5224,3 +5227,257 @@ async def test_anthropic_messages_dropped_safeguards_send_neither_the_field_nor_
     sent: Final = received[0]
     assert "safeguards" not in json.loads(sent.content)
     assert "dangerous-tool-use-2026-09-03" not in sent.headers.get("anthropic-beta", ""), dict(sent.headers)
+
+
+@pytest.mark.asyncio
+async def test_anthropic_post_retry_logs_warning_records_error_and_preserves_caller_request(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import copy as _copy
+    from datetime import datetime as _datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging, get_standard_logging_object_payload
+    from litellm.llms.anthropic.pass_through.messages.transformation import AnthropicMessagesConfig
+
+    request_body: Final[dict[str, object]] = {
+        "model": "claude-fable-5-2",
+        "max_tokens": 1024,
+        "thinking": {"type": "adaptive"},
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "...", "signature": "sig-from-another-prefix"},
+                    {"type": "text", "text": "hello"},
+                ],
+            },
+            {"role": "user", "content": "continue"},
+        ],
+    }
+    original_body: Final = _copy.deepcopy(request_body)
+    working_body: Final = _copy.deepcopy(request_body)
+    logging_obj: Final = Logging(
+        model="claude-fable-5-2",
+        messages=working_body["messages"],
+        stream=False,
+        call_type="anthropic_messages",
+        start_time=_datetime(2026, 1, 1),
+        litellm_call_id="retry-visibility-test",
+        function_id="retry-visibility-test",
+    )
+    logging_obj.model_call_details.update(working_body)
+    logging_obj.model_call_details["additional_args"] = {"complete_input_dict": working_body}
+
+    url: Final = "https://api.anthropic.com/v1/messages"
+    req: Final = httpx.Request("POST", url)
+    http_client: Final = Mock()
+    http_client.post = AsyncMock(
+        side_effect=[
+            httpx.Response(400, request=req, text=_BOUND_THINKING_ERROR),
+            httpx.Response(200, request=req, json={"id": "msg_1", "type": "message", "content": []}),
+        ]
+    )
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        resp: Final = await BaseLLMHTTPHandler()._async_post_anthropic_messages_with_http_error_retry(
+            async_httpx_client=http_client,
+            request_url=url,
+            headers={"x-api-key": "test-key"},
+            signed_json_body=None,
+            request_body=working_body,
+            stream=False,
+            logging_obj=logging_obj,
+            provider_config=AnthropicMessagesConfig(),
+            litellm_params=GenericLiteLLMParams(),
+            api_key="test-key",
+            model="claude-fable-5-2",
+        )
+
+    assert resp.status_code == 200
+    assert http_client.post.await_count == 2
+
+    warning_messages: Final = [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == logging.WARNING and "retrying after a recoverable HTTP error" in r.getMessage()
+    ]
+    assert len(warning_messages) == 1
+    assert "status=400" in warning_messages[0]
+    assert "trigger=thinking_strip" in warning_messages[0]
+    assert "model=claude-fable-5-2" in warning_messages[0]
+
+    recorded: Final = logging_obj.model_call_details["recovered_provider_errors"]
+    assert recorded == [
+        {
+            "attempt": 1,
+            "status_code": 400,
+            "trigger": "thinking_strip",
+            "error_type": "invalid_request_error",
+            "error_message": (
+                "messages.1.content.0: Invalid `signature` in `thinking` block. "
+                "The block is bound to a different conversation."
+            ),
+        }
+    ]
+
+    assert logging_obj.model_call_details["messages"] == original_body["messages"]
+    assert logging_obj.model_call_details["additional_args"]["complete_input_dict"] == original_body
+    assert logging_obj.model_call_details["retried_request_body"] == working_body
+    assert logging_obj.model_call_details["retried_request_body"] != original_body
+
+    payload: Final = get_standard_logging_object_payload(
+        kwargs=logging_obj.model_call_details,
+        init_response_obj={"id": "msg_1", "type": "message", "content": []},
+        start_time=_datetime(2026, 1, 1),
+        end_time=_datetime(2026, 1, 1),
+        logging_obj=logging_obj,
+        status="success",
+    )
+    assert payload is not None
+    assert payload["recovered_provider_errors"] == recorded
+    assert payload["messages"] == original_body["messages"]
+
+
+_INVALID_THINKING_SIGNATURE: Final = "messages.1.content.0: Invalid `signature` in `thinking` block"
+_STUB_ANTHROPIC_MESSAGES: Final = "https://api.anthropic.com/v1/messages"
+
+
+class _StandardLoggingPayloadRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.payloads: asyncio.Queue[StandardLoggingPayload] = asyncio.Queue()
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        await self.payloads.put(kwargs["standard_logging_object"])
+
+    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        await self.payloads.put(kwargs["standard_logging_object"])
+
+    async def next_payload(self) -> StandardLoggingPayload:
+        return await asyncio.wait_for(self.payloads.get(), timeout=20)
+
+
+def _stub_anthropic_error(message: str) -> httpx.Response:
+    return httpx.Response(400, json={"type": "error", "error": {"type": "invalid_request_error", "message": message}})
+
+
+def _stub_anthropic_answer() -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "msg_accepted",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-opus-5-5",
+            "content": [{"type": "text", "text": "ok"}],
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 3, "output_tokens": 1},
+        },
+    )
+
+
+async def _send_conversation_with_thinking_history() -> object:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "thinking-group",
+                "litellm_params": {"model": "anthropic/claude-opus-5-5", "api_key": "<API_KEY>"},
+            }
+        ],
+        num_retries=0,
+    )
+    return await router.aanthropic_messages(
+        model="thinking-group",
+        max_tokens=2048,
+        thinking={"type": "enabled", "budget_tokens": 1024},
+        messages=[
+            {"role": "user", "content": "first question"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "earlier reasoning", "signature": "from-another-account"},
+                    {"type": "text", "text": "first answer"},
+                ],
+            },
+            {"role": "user", "content": "second question"},
+        ],
+    )
+
+
+def _sent_content_blocks(request: httpx.Request) -> Iterator[object]:
+    for message in json.loads(request.content)["messages"]:
+        yield from message["content"] if isinstance(message["content"], list) else ()
+
+
+def _sent_thinking_blocks(request: httpx.Request) -> int:
+    return sum(
+        1 for block in _sent_content_blocks(request) if isinstance(block, dict) and block.get("type") == "thinking"
+    )
+
+
+@pytest.fixture
+def payload_recorder(monkeypatch: pytest.MonkeyPatch) -> _StandardLoggingPayloadRecorder:
+    from litellm.caching.llm_caching_handler import LLMClientCache
+
+    recorder: Final = _StandardLoggingPayloadRecorder()
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    return recorder
+
+
+@pytest.mark.asyncio
+async def test_a_refused_thinking_signature_is_recorded_once_in_the_logging_payload(
+    payload_recorder: _StandardLoggingPayloadRecorder,
+) -> None:
+    with respx.mock(assert_all_called=True) as upstream:
+        route: Final = upstream.post(_STUB_ANTHROPIC_MESSAGES).mock(
+            side_effect=(_stub_anthropic_error(_INVALID_THINKING_SIGNATURE), _stub_anthropic_answer())
+        )
+        await _send_conversation_with_thinking_history()
+        payload: Final = await payload_recorder.next_payload()
+
+    assert [_sent_thinking_blocks(call.request) for call in route.calls] == [1, 0]
+    assert payload["status"] == "success"
+    assert payload["recovered_provider_errors"] == [
+        {
+            "attempt": 1,
+            "status_code": 400,
+            "trigger": "thinking_strip",
+            "error_type": "invalid_request_error",
+            "error_message": _INVALID_THINKING_SIGNATURE,
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_accepted_messages_request_records_no_recovered_provider_error(
+    payload_recorder: _StandardLoggingPayloadRecorder,
+) -> None:
+    with respx.mock(assert_all_called=True) as upstream:
+        route: Final = upstream.post(_STUB_ANTHROPIC_MESSAGES).mock(return_value=_stub_anthropic_answer())
+        await _send_conversation_with_thinking_history()
+        payload: Final = await payload_recorder.next_payload()
+
+    assert route.call_count == 1
+    assert payload["status"] == "success"
+    assert "recovered_provider_errors" not in payload
+
+
+@pytest.mark.asyncio
+async def test_another_bad_request_records_no_recovered_provider_error(
+    payload_recorder: _StandardLoggingPayloadRecorder,
+) -> None:
+    with respx.mock(assert_all_called=True) as upstream:
+        route: Final = upstream.post(_STUB_ANTHROPIC_MESSAGES).mock(
+            return_value=_stub_anthropic_error("max_tokens: Input should be a valid integer")
+        )
+        with pytest.raises(litellm.BadRequestError):
+            await _send_conversation_with_thinking_history()
+        payload: Final = await payload_recorder.next_payload()
+
+    assert route.call_count == 1
+    assert payload["status"] == "failure"
+    assert "recovered_provider_errors" not in payload
