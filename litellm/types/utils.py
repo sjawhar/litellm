@@ -3373,6 +3373,14 @@ class StandardLoggingRecoveredProviderError(TypedDict):
     error_message: ReadOnly[str]
 
 
+@dataclass(frozen=True, slots=True)
+class ThinkingStripLedger:
+    """One logging object's strips so far. ``number`` is unique within the process and only grows."""
+
+    number: int
+    strips: int
+
+
 class StandardLoggingPayloadErrorInformation(TypedDict, total=False):
     error_code: str | None
     error_class: str | None
