@@ -25105,3 +25105,235 @@ async def test_responses_fallback_wrapper_disconnect_billing_keeps_the_primary_s
     wrapped.adopt_fallback_headers(fallback)
 
     assert wrapped.partial_response_on_disconnect().response.usage.output_tokens == primary_tokens + fallback_tokens
+
+
+_SHARED_PROMPT: Final = "say hello"
+_SHARED_TEXT_DELTA: Final = {"item_id": "msg_x", "output_index": 0, "content_index": 0}
+_SHARED_SERVER_ERROR: Final = {"code": "server_error", "message": "terminated"}
+
+
+def _shared_response_body(status: str, output: list, usage: Mapping[str, int] | None) -> dict:
+    return {
+        "id": "resp_fallback",
+        "object": "response",
+        "created_at": 0,
+        "status": status,
+        "model": "gpt-4o-mini",
+        "output": output,
+        "usage": None if usage is None else dict(usage),
+    }
+
+
+def _shared_sse(relayed: str, terminal: Mapping[str, object]) -> httpx.Response:
+    """A Responses stream that relays `relayed` after its 200 and then sends `terminal`"""
+    events: Final = (
+        {"type": "response.created", "sequence_number": 0, "response": _shared_response_body("in_progress", [], None)},
+        {"type": "response.output_text.delta", "sequence_number": 1, "delta": relayed, **_SHARED_TEXT_DELTA},
+        {"sequence_number": 2, **terminal},
+    )
+    body: Final = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+    return httpx.Response(200, content=body, headers={"content-type": "text/event-stream"})
+
+
+def _shared_error_event() -> Mapping[str, object]:
+    return {"type": "error", "error": {"type": "server_error", "param": None, **_SHARED_SERVER_ERROR}}
+
+
+def _shared_failed_event(usage: Mapping[str, int]) -> Mapping[str, object]:
+    return {
+        "type": "response.failed",
+        "response": {**_shared_response_body("failed", [], usage), "error": dict(_SHARED_SERVER_ERROR)},
+    }
+
+
+class _SharedRowCollector(CustomLogger):
+    """The (prompt, completion, total, usage_source) of the success and failure rows the callbacks write"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.rows: dict[str, tuple[object, ...]] = {}  # mutable-ok: the callbacks fill it as the request runs
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+        self.rows["success"] = self._row(kwargs, response_obj, start_time, end_time)
+
+    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+        self.rows["failure"] = self._row(kwargs, response_obj, start_time, end_time)
+
+    @staticmethod
+    def _row(kwargs, response_obj, start_time, end_time) -> tuple[object, ...]:
+        from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+
+        row: Final = get_logging_payload(kwargs=kwargs, response_obj=response_obj, start_time=start_time, end_time=end_time)
+        source: Final = json.loads(row["metadata"])["usage_source"]
+        return row["prompt_tokens"], row["completion_tokens"], row["total_tokens"], source
+
+
+async def _run_on_a_shared_logging_object(
+    monkeypatch: pytest.MonkeyPatch, collector: _SharedRowCollector, want_rows: int
+) -> tuple[tuple[str, ...] | str, LiteLLMLogging]:
+    """
+    A Responses stream request to group-a with group-b as its fallback, on the one logging object the proxy hands
+    every attempt: the event types the client read, or the class of the error that ended the request, and that object
+    """
+    from litellm.utils import Rules, function_setup
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [collector])
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": f"group-{name}",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_base": f"https://{host}.example/v1", "api_key": "k"},
+                "model_info": {"id": f"dep-{name}"},
+            }
+            for name, host in (("a", "primary"), ("b", "fallback"))
+        ],
+        fallbacks=[{"group-a": ["group-b"]}],
+        num_retries=0,
+    )
+    request: Final = {"model": "group-a", "input": _SHARED_PROMPT, "stream": True, "litellm_call_id": "call-shared"}
+    logging_obj, request_data = function_setup(
+        original_function="aresponses", rules_obj=Rules(), start_time=datetime.now(), **request
+    )
+
+    async def read() -> tuple[str, ...] | str:
+        try:
+            stream: Final = await router.aresponses(**request_data, litellm_logging_obj=logging_obj)
+            return tuple([event.type async for event in stream])
+        except Exception as error:  # noqa: BLE001  # the request failing is one of the cases under test
+            return type(error).__name__
+
+    outcome: Final = await read()
+    for _ in range(50):
+        if len(collector.rows) >= want_rows:
+            break
+        await asyncio.sleep(0.05)
+    return outcome, logging_obj
+
+
+def _shared_counted(text: str, request_input: str = _SHARED_PROMPT) -> tuple[int, int]:
+    """The counts the Responses stream makes for an attempt: its own request input, and the text it relayed"""
+    from litellm.responses.litellm_completion_transformation.transformation import (
+        LiteLLMCompletionResponsesConfig,
+    )
+
+    return (
+        litellm.token_counter(
+            model="gpt-4o-mini",
+            messages=LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+                input=request_input, responses_api_request={}
+            ),
+        ),
+        litellm.token_counter(model="gpt-4o-mini", text=text, count_response_tokens=True),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("primary_end", ["error-event", "failed-with-usage"])
+async def test_responses_mid_stream_fallback_bills_each_attempt_its_own_usage_on_a_shared_logging_object(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, primary_end: str
+):
+    """
+    The proxy hands every attempt of a request one logging object. A primary that relays text and then gets an
+    `error` event, or a `response.failed` that reports 77/5/82, writes a failure row with its estimate or its usage,
+    and the fallback that completes with 1234/56/1290 bills its own usage as the provider's, never the dead attempt's
+    """
+    relayed: Final = "hello primary"
+    respx_mock.post("https://primary.example/v1/responses").mock(
+        return_value=_shared_sse(
+            relayed,
+            _shared_error_event()
+            if primary_end == "error-event"
+            else _shared_failed_event({"input_tokens": 77, "output_tokens": 5, "total_tokens": 82}),
+        )
+    )
+    answer: Final = {
+        "id": "msg_x",
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "hello world", "annotations": []}],
+    }
+    usage: Final = {"input_tokens": 1234, "output_tokens": 56, "total_tokens": 1290}
+    completed: Final = {"type": "response.completed", "response": _shared_response_body("completed", [answer], usage)}
+    respx_mock.post("https://fallback.example/v1/responses").mock(return_value=_shared_sse("hello world", completed))
+    collector: Final = _SharedRowCollector()
+
+    events, _ = await _run_on_a_shared_logging_object(monkeypatch, collector, want_rows=2)
+
+    prompt, relayed_tokens = _shared_counted(relayed)
+    assert events[-1] == "response.completed"
+    assert collector.rows["failure"] == (
+        (prompt, relayed_tokens, prompt + relayed_tokens, "estimated")
+        if primary_end == "error-event"
+        else (77, 5, 82, "provider")
+    )
+    assert collector.rows["success"] == (1234, 56, 1290, "provider")
+
+
+_FALLBACK_TEXT: Final = "a considerably longer relayed answer from the second deployment " * 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fallback_end", ["relays-then-error-event", "relays-then-failed-with-usage", "fails-before-output"]
+)
+async def test_responses_request_whose_attempts_all_fail_after_text_bills_one_attempt(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, fallback_end: str
+):
+    """
+    Every attempt of a request on one shared logging object fails, so the request writes one failure row. It bills the
+    last attempt that relayed output, under that attempt's own deployment: the fallback when it relayed text before
+    failing, the primary when the fallback failed before any output. Its usage, cost, logged payload and stored row
+    agree, and the row bills the price of its own tokens
+    """
+    from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+    from litellm.proxy.utils import _failure_fields_to_lift
+
+    primary_text: Final = "hi"
+    respx_mock.post("https://primary.example/v1/responses").mock(
+        return_value=_shared_sse(primary_text, _shared_error_event())
+    )
+    fallback_response: Final = {
+        "relays-then-error-event": lambda: _shared_sse(_FALLBACK_TEXT, _shared_error_event()),
+        "relays-then-failed-with-usage": lambda: _shared_sse(
+            _FALLBACK_TEXT, _shared_failed_event({"input_tokens": 1234, "output_tokens": 56, "total_tokens": 1290})
+        ),
+        "fails-before-output": lambda: httpx.Response(
+            500, json={"error": {"message": "overloaded", "type": "server_error", "code": "server_error"}}
+        ),
+    }[fallback_end]
+    respx_mock.post("https://fallback.example/v1/responses").mock(return_value=fallback_response())
+    collector: Final = _SharedRowCollector()
+
+    outcome, logging_obj = await _run_on_a_shared_logging_object(monkeypatch, collector, want_rows=1)
+    lifted: Final = _failure_fields_to_lift({"litellm_logging_obj": logging_obj})
+    now: Final = datetime.now()
+    row: Final = get_logging_payload(
+        kwargs={**logging_obj.model_call_details, **lifted}, response_obj=None, start_time=now, end_time=now
+    )
+
+    lifted_usage: Final = lifted["combined_usage_object"]
+    logged: Final = lifted["standard_logging_object"]
+    tokens: Final = (row["prompt_tokens"], row["completion_tokens"], row["total_tokens"])
+    billed_sides: Final = {
+        "relays-then-error-event": _shared_counted(
+            _FALLBACK_TEXT, Router._build_responses_continuation_input(_SHARED_PROMPT, primary_text)
+        ),
+        "relays-then-failed-with-usage": (1234, 56),
+        "fails-before-output": _shared_counted(primary_text),
+    }[fallback_end]
+    billed_deployment, billed_group = (
+        ("dep-a", "group-a") if fallback_end == "fails-before-output" else ("dep-b", "group-b")
+    )
+    prompt_price, completion_price = litellm.cost_per_token(
+        model="gpt-4o-mini", prompt_tokens=tokens[0], completion_tokens=tokens[1]
+    )
+    assert isinstance(outcome, str)
+    assert tokens == (*billed_sides, sum(billed_sides))
+    assert (lifted_usage.prompt_tokens, lifted_usage.completion_tokens) == tokens[:2]
+    assert (logged["prompt_tokens"], logged["completion_tokens"]) == tokens[:2]
+    assert lifted["response_cost"] == pytest.approx(logged["response_cost"])
+    assert row["spend"] == pytest.approx(prompt_price + completion_price)
+    assert (row["model_id"], row["model_group"]) == (billed_deployment, billed_group)
+    assert (logged["model_id"], logged["model_group"]) == (billed_deployment, billed_group)

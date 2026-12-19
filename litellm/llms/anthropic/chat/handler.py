@@ -45,6 +45,7 @@ from litellm.types.responses.main import (
     build_web_search_call,
 )
 from litellm.types.utils import (
+    USAGE_COUNTS,
     Delta,
     GenericStreamingChunk,
     LlmProviders,
@@ -52,7 +53,9 @@ from litellm.types.utils import (
     ModelResponseStream,
     StreamingChoices,
     Usage,
+    UsageCount,
     generate_id,
+    reports_a_usage_count,
 )
 
 from ...base import BaseLLM
@@ -558,6 +561,7 @@ class ModelResponseIterator:
         self.json_mode = json_mode
         self.speed = speed
         self._cumulative_usage: Mapping[str, object] = MappingProxyType({})
+        self._message_delta_arrived = False
         # rewritten-name -> caller's original. Built per-request from the
         # forward map in AnthropicConfig._build_request_tool_name_maps; only
         # contains entries we actually rewrote, so a tool legitimately named
@@ -643,7 +647,23 @@ class ModelResponseIterator:
         )
         if usage.speed is not None:
             self.speed = usage.speed
-        return usage
+        unreported: Final = self._unreported_counts()
+        if "completion_tokens" in unreported:
+            return usage.model_copy(update={"completion_tokens_details": None}).with_unreported(unreported)
+        return usage.with_unreported(unreported) if unreported else usage
+
+    def _unreported_counts(self) -> frozenset[UsageCount]:
+        """
+        The counts no event reported: every count of a usage that carries none, and, until message_delta arrives, the
+        output, whose message_start value is a placeholder, and an input message_start left out. A stream cut there
+        counts them; message_delta's usage is the stream's own.
+        """
+        if not reports_a_usage_count(self._cumulative_usage):
+            return frozenset(USAGE_COUNTS)
+        if self._message_delta_arrived:
+            return frozenset()
+        input_unreported: Final = self._cumulative_usage.get("input_tokens") is None
+        return frozenset(("completion_tokens", "prompt_tokens") if input_unreported else ("completion_tokens",))
 
     def _content_block_delta_helper(
         self, chunk: dict
@@ -998,8 +1018,9 @@ class ModelResponseIterator:
                 start_message: Final = message_start_block["message"]
                 if "model" in start_message:
                     self.served_model = start_message["model"]
-                if "usage" in message_start_block["message"]:
-                    usage = self._handle_usage(anthropic_usage_chunk=message_start_block["message"]["usage"])
+                start_usage: Final = start_message.get("usage")
+                if start_usage is not None:
+                    usage = self._handle_usage(anthropic_usage_chunk=start_usage)
             elif type_chunk == "error":
                 """
                 {"type":"error","error":{"details":null,"type":"api_error","message":"Internal server error"}      }
@@ -1099,9 +1120,9 @@ class ModelResponseIterator:
         # (matches OpenAI behavior and non-streaming Anthropic implementation)
         if self.converted_response_format_tool:
             finish_reason = "stop"
-        usage: Final = (
-            self._handle_usage(anthropic_usage_chunk=message_delta["usage"]) if "usage" in message_delta else None
-        )
+        delta_usage: Final = message_delta.get("usage")
+        self._message_delta_arrived = True
+        usage: Final = None if delta_usage is None else self._handle_usage(anthropic_usage_chunk=delta_usage)
         container: Final = message_delta["delta"].get("container")
         return finish_reason, usage, container
 

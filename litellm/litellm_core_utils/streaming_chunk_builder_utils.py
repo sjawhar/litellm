@@ -14,6 +14,7 @@ from litellm.types.llms.openai import (
     ChatCompletionAudioDelta,
 )
 from litellm.types.utils import (
+    USAGE_COUNTS,
     CacheCreationTokenDetails,
     ChatCompletionAudioResponse,
     ChatCompletionCustomToolCallPayload,
@@ -34,6 +35,7 @@ from litellm.types.utils import (
     ServerToolUse,
     StreamingChoices,
     Usage,
+    UsageCount,
 )
 from litellm.utils import print_verbose, token_counter
 
@@ -779,9 +781,19 @@ class ChunkProcessor:
             id=id,
         )
 
-    def _usage_chunk_calculation_helper(self, usage_chunk: Usage) -> "_UsageSummary":
-        prompt_tokens = 0
-        completion_tokens = 0
+    @staticmethod
+    def _reports_count(usage_chunk: Usage, count: UsageCount, stream_was_cut: bool) -> bool:
+        """
+        A usage that reports no count is no usage. A stream cut after its 200 counts a side no event reported yet, such
+        as Anthropic's message_start output placeholder, where a stream that ended keeps the 0 a usage holds for it.
+        """
+        if all(usage_chunk.is_unreported(reported) for reported in USAGE_COUNTS):
+            return False
+        return not (stream_was_cut and usage_chunk.is_unreported(count))
+
+    def _usage_chunk_calculation_helper(self, usage_chunk: Usage, stream_was_cut: bool) -> "_UsageSummary":
+        prompt_tokens: int | None = None
+        completion_tokens: int | None = None
         ## anthropic prompt caching information ##
         cache_creation_input_tokens: int | None = None
         cache_read_input_tokens: int | None = None
@@ -789,9 +801,9 @@ class ChunkProcessor:
         prompt_tokens_details: PromptTokensDetailsWrapper | None = None
         cost: float | None = None
 
-        if "prompt_tokens" in usage_chunk:
+        if self._reports_count(usage_chunk, "prompt_tokens", stream_was_cut):
             prompt_tokens = usage_chunk.get("prompt_tokens", 0) or 0
-        if "completion_tokens" in usage_chunk:
+        if self._reports_count(usage_chunk, "completion_tokens", stream_was_cut):
             completion_tokens = usage_chunk.get("completion_tokens", 0) or 0
         if "cache_creation_input_tokens" in usage_chunk:
             cache_creation_input_tokens = usage_chunk.get("cache_creation_input_tokens")
@@ -857,6 +869,7 @@ class ChunkProcessor:
     def _calculate_usage_per_chunk(
         self,
         chunks: Sequence["_UsageBearingChunk | ModelResponse"],
+        stream_was_cut: bool = False,
     ) -> "UsagePerChunk":
         from litellm.types.litellm_core_utils.streaming_chunk_builder_utils import (
             UsagePerChunk,
@@ -899,7 +912,7 @@ class ChunkProcessor:
             usage_chunk = self._extract_usage_chunk(chunk)
 
             if usage_chunk is not None:
-                usage_chunk_dict = self._usage_chunk_calculation_helper(usage_chunk)
+                usage_chunk_dict = self._usage_chunk_calculation_helper(usage_chunk, stream_was_cut)
                 if usage_chunk_dict["prompt_tokens"] is not None and (
                     usage_chunk_dict["prompt_tokens"] > 0 or prompt_tokens is None
                 ):
@@ -1069,6 +1082,7 @@ class ChunkProcessor:
         messages: Sequence | None = None,
         reasoning_tokens: int | None = None,
         count_prompt_tokens: Callable[[], int] | None = None,
+        stream_was_cut: bool = False,
     ) -> Usage:
         """
         Calculate usage for the given chunks.
@@ -1076,7 +1090,9 @@ class ChunkProcessor:
         returned_usage = Usage()
         # # Update usage information if needed
 
-        calculated_usage_per_chunk: Final = self._calculate_usage_per_chunk(chunks=chunks)
+        calculated_usage_per_chunk: Final = self._calculate_usage_per_chunk(
+            chunks=chunks, stream_was_cut=stream_was_cut
+        )
         prompt_tokens: Final = calculated_usage_per_chunk["prompt_tokens"]
         completion_tokens: Final = calculated_usage_per_chunk["completion_tokens"]
         ## anthropic prompt caching information ##
@@ -1174,9 +1190,10 @@ class ChunkProcessor:
             if value is not None
         }
 
-        returned_usage = Usage(**returned_usage.model_dump(), **provider_pricing_fields)
-
-        return returned_usage
+        billed_usage: Final = Usage(**returned_usage.model_dump(), **provider_pricing_fields)
+        if prompt_tokens is None or completion_tokens is None:
+            return billed_usage.as_estimate()
+        return billed_usage
 
 
 def concatenate_base64_list(base64_strings: list[str]) -> str:

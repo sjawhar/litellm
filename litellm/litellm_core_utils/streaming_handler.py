@@ -39,6 +39,7 @@ from litellm.types.utils import (
     PromptTokensDetailsWrapper,
     StreamingChoices,
     Usage,
+    UsageCount,
 )
 from litellm.types.utils import GenericStreamingChunk as GChunk
 
@@ -1395,9 +1396,9 @@ class CustomStreamWrapper:
                         model_response,
                         "usage",
                         litellm.Usage(
-                            prompt_tokens=response_obj["usage"].get("prompt_tokens", None) or None,
-                            completion_tokens=response_obj["usage"].get("completion_tokens", None) or None,
-                            total_tokens=response_obj["usage"].get("total_tokens", None) or None,
+                            prompt_tokens=response_obj["usage"].get("prompt_tokens"),
+                            completion_tokens=response_obj["usage"].get("completion_tokens"),
+                            total_tokens=response_obj["usage"].get("total_tokens"),
                         ),
                     )
                 elif isinstance(response_obj["usage"], Usage):
@@ -2274,6 +2275,7 @@ class CustomStreamWrapper:
                 messages=self.messages if isinstance(self.messages, list) else None,
                 logging_obj=self.logging_obj,
                 count_prompt_tokens=self.count_prompt_tokens,
+                stream_was_cut=True,
             )
             if partial_response is None:
                 return
@@ -2283,9 +2285,8 @@ class CustomStreamWrapper:
             if self.model:
                 partial_response.model = self.model
             backfill_missing_cache_usage_fields(usage)
-            self.logging_obj.model_call_details["combined_usage_object"] = usage
-            self.logging_obj.model_call_details["response_cost"] = (
-                self.logging_obj.response_cost_calculator(result=partial_response) or 0.0
+            self.logging_obj.record_partial_usage_for_failure(
+                usage, self.logging_obj.response_cost_calculator(result=partial_response) or 0.0
             )
         except Exception as recover_error:
             verbose_logger.debug(
@@ -2468,6 +2469,15 @@ def _coerce_token_details(
     return details_type(**(raw if isinstance(raw, dict) else raw.model_dump()))
 
 
+def _reported_count(usage: object, count: UsageCount) -> int | None:
+    if isinstance(usage, Usage):
+        return None if usage.is_unreported(count) else getattr(usage, count)
+    if not isinstance(usage, dict):
+        return None
+    reported: Final = cast("dict[str, object]", usage).get(count)  # cast-ok: a chunk's usage is a JSON object
+    return reported if isinstance(reported, int) else None
+
+
 def calculate_total_usage(chunks: list[ModelResponse]) -> Usage:
     """Assume most recent usage chunk has total usage uptil then."""
     from litellm.litellm_core_utils.streaming_chunk_builder_utils import (
@@ -2475,8 +2485,8 @@ def calculate_total_usage(chunks: list[ModelResponse]) -> Usage:
         capture_cache_creation_token_details,
     )
 
-    prompt_tokens: int = 0
-    completion_tokens: int = 0
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
     latest_usage_chunk: Usage | Mapping[str, int] | None = None
     prompt_tokens_details: PromptTokensDetailsWrapper | None = None
     completion_tokens_details: CompletionTokensDetailsWrapper | None = None
@@ -2486,10 +2496,14 @@ def calculate_total_usage(chunks: list[ModelResponse]) -> Usage:
         if "usage" in chunk and chunk["usage"] is not None:
             usage = chunk["usage"]
             latest_usage_chunk = usage
-            if "prompt_tokens" in usage:
-                prompt_tokens = usage.get("prompt_tokens", 0) or 0
-            if "completion_tokens" in usage:
-                completion_tokens = usage.get("completion_tokens", 0) or 0
+            if (
+                reported_prompt := _reported_count(cast(object, usage), "prompt_tokens")  # cast-ok: untyped usage
+            ) is not None:
+                prompt_tokens = reported_prompt
+            if (
+                reported_completion := _reported_count(cast(object, usage), "completion_tokens")  # cast-ok: untyped
+            ) is not None:
+                completion_tokens = reported_completion
             incoming_prompt_tokens_details = _coerce_token_details(
                 usage, "prompt_tokens_details", PromptTokensDetailsWrapper
             )
@@ -2505,7 +2519,9 @@ def calculate_total_usage(chunks: list[ModelResponse]) -> Usage:
     returned_usage_chunk: Final = Usage(
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
-        total_tokens=prompt_tokens + completion_tokens,
+        total_tokens=(
+            None if prompt_tokens is None and completion_tokens is None else (prompt_tokens or 0) + (completion_tokens or 0)
+        ),
         prompt_tokens_details=attach_cache_creation_token_details(prompt_tokens_details, cache_creation_token_details),
         completion_tokens_details=completion_tokens_details,
     )
