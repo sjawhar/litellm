@@ -309,6 +309,7 @@ DEFINED_PROMETHEUS_METRICS = Literal[
     "litellm_project_model_rate_limit_used_metric",
     "litellm_llm_api_failed_requests_metric",
     "litellm_callback_logging_failures_metric",
+    "litellm_thinking_strip_retries_total",
     "litellm_in_flight_requests",
     # Managed batch metrics
     "litellm_managed_batch_created_total",
@@ -786,6 +787,11 @@ class PrometheusMetricLabels:
         UserAPIKeyLabelNames.CALLBACK_NAME.value,
     ]
 
+    litellm_thinking_strip_retries_total: ClassVar[tuple[str, ...]] = (
+        UserAPIKeyLabelNames.v1_LITELLM_MODEL_NAME.value,
+        UserAPIKeyLabelNames.ROUTE.value,
+    )
+
     # Add deployment metrics
     litellm_deployment_failure_responses = [
         UserAPIKeyLabelNames.MODEL_GROUP.value,
@@ -982,6 +988,8 @@ class PrometheusMetricLabels:
             metric_name=label_name,
             labels=getattr(PrometheusMetricLabels, label_name),
         )
+        if label_name == "litellm_thinking_strip_retries_total":
+            return default_labels
         custom_labels: Final = []
 
         # Add custom metadata labels

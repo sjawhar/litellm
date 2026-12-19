@@ -4,6 +4,7 @@
 import copy
 import datetime
 import functools
+import itertools
 import json
 import os
 import re
@@ -179,6 +180,7 @@ from litellm.types.utils import (
     StandardLoggingVectorStoreRequest,
     StandardLoggingZeroCostDiagnostic,
     TextCompletionResponse,
+    ThinkingStripLedger,
     TranscriptionResponse,
     Usage,
 )
@@ -418,6 +420,13 @@ _INPUT_PRICING_KEY_PREFIXES: Final = (
 )
 _OUTPUT_PRICING_KEY_PREFIXES: Final = ("output_cost_per_token",)
 _BATCH_PRICING_KEY_SUFFIX: Final = "_batches"
+_THINKING_STRIP_LEDGERS: Final = itertools.count(1)
+
+
+def _already_counted(
+    entry: StandardLoggingRecoveredProviderError, counted: tuple[StandardLoggingRecoveredProviderError, ...]
+) -> bool:
+    return any(entry is earlier for earlier in counted)
 
 
 _NO_CARRIED_RATES: Final[Mapping[str, object]] = MappingProxyType({})
@@ -656,6 +665,8 @@ class Logging(LiteLLMLoggingBaseClass):
         self.callback_duration_ms: float = 0.0
         self.stream = stream
         self.recovered_provider_errors: Sequence[StandardLoggingRecoveredProviderError] | None = None
+        self._counted_thinking_strips: tuple[StandardLoggingRecoveredProviderError, ...] = ()
+        self.thinking_strip_ledger: ThinkingStripLedger | None = None
         self.start_time = start_time  # log the call start time
         self.call_type = call_type
         self.litellm_call_id = litellm_call_id
@@ -959,13 +970,28 @@ class Logging(LiteLLMLoggingBaseClass):
         retried_request_body: Mapping[str, object] | None = None,
     ) -> None:
         recorded: Final = list(errors)
+        new_strips: Final = tuple(
+            error
+            for error in recorded
+            if error["trigger"] == "thinking_strip" and not _already_counted(error, self._counted_thinking_strips)
+        )
+        self._counted_thinking_strips = (*self._counted_thinking_strips, *new_strips)
+        self.thinking_strip_ledger = ThinkingStripLedger(
+            number=self.thinking_strip_ledger.number
+            if self.thinking_strip_ledger is not None
+            else next(_THINKING_STRIP_LEDGERS),
+            strips=len(self._counted_thinking_strips),
+        )
         self.recovered_provider_errors = recorded
         self.model_call_details.update(
-            {"recovered_provider_errors": recorded}
-            if retried_request_body is None
-            else {
+            {
                 "recovered_provider_errors": recorded,
-                "retried_request_body": copy.deepcopy(retried_request_body),
+                "thinking_strip_ledger": self.thinking_strip_ledger,
+                **(
+                    {}
+                    if retried_request_body is None
+                    else {"retried_request_body": copy.deepcopy(retried_request_body)}
+                ),
             }
         )
 
