@@ -1,6 +1,5 @@
 import asyncio
 import importlib
-from typing import List
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -97,151 +96,75 @@ async def test_send_llm_exception_alert_when_proxy_server_request_in_kwargs():
     mock_router.slack_alerting_logger.send_alert.assert_not_called()
 
 
+def _router_for_no_deployment_refusals(enable_pre_call_checks: bool) -> litellm.Router:
+    """A router whose cooldown clock is stopped, so a refusal's retry delay does not depend on how long the test ran."""
+    from litellm.router_utils.cooldown_cache import CooldownCache
+
+    router = litellm.Router(
+        model_list=[
+            {
+                "model_name": model_name,
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "fake"},
+                "model_info": {"id": deployment_id},
+            }
+            for model_name, deployment_id in (
+                ("gpt-5-mini", "deployment-1"),
+                ("gpt-5-mini", "deployment-2"),
+                ("other", "deployment-3"),
+            )
+        ],
+        cooldown_time=15,
+        enable_pre_call_checks=enable_pre_call_checks,
+    )
+    router.cooldown_cache = CooldownCache(
+        cache=router.cache, default_cooldown_time=router.cooldown_time, clock=MagicMock(return_value=1_000.0)
+    )
+    return router
+
+
 @pytest.mark.asyncio
 async def test_async_raise_no_deployment_exception():
-    """
-    Test that async_raise_no_deployment_exception returns a RouterRateLimitError
-    with cooldown_list containing just IDs (not tuples with debug info).
-    """
-    from unittest.mock import patch
-
+    """The refusal names the candidates that are cooling, by id, and waits for the soonest of them."""
     from litellm.router_utils.handle_error import async_raise_no_deployment_exception
     from litellm.types.router import RouterRateLimitError
 
-    # Create a mock LitellmRouter instance
-    mock_router = MagicMock()
-    mock_router.get_model_ids.return_value = ["deployment-1", "deployment-2"]
-    mock_router.cooldown_cache.get_min_cooldown.return_value = 30.0
-    mock_router.enable_pre_call_checks = True
+    router = _router_for_no_deployment_refusals(enable_pre_call_checks=True)
+    for deployment_id, seconds in (("deployment-1", 30.0), ("deployment-2", 45.0), ("deployment-3", 10.0)):
+        router.cooldown_cache.add_deployment_to_cooldown(deployment_id, Exception("limit"), 429, seconds)
 
-    # Mock the _async_get_cooldown_deployments_with_debug_info function
-    # It should return a list of tuples where each tuple contains (model_id, debug_info)
-    mock_cooldown_list = [
-        ("deployment-1", {"error": "rate_limit", "time": "2024-01-01"}),
-        ("deployment-2", {"error": "server_error", "time": "2024-01-01"}),
-        ("deployment-3", {"error": "timeout", "time": "2024-01-01"}),
-    ]
-
-    with patch(
-        "litellm.router_utils.handle_error.async_get_cooldown_deployments_with_debug_info",
-        return_value=mock_cooldown_list,
-    ):
-        # Call the function
-        result = await async_raise_no_deployment_exception(
-            litellm_router_instance=mock_router,
-            model="gpt-5-mini",
-            parent_otel_span=None,
-        )
-
-    # Assert that the function returns a RouterRateLimitError
-    assert isinstance(result, RouterRateLimitError)
-
-    # Assert that the error has the correct properties
-    assert result.model == "gpt-5-mini"
-    assert result.cooldown_time == 30.0
-    assert result.enable_pre_call_checks is True
-
-    # Assert that cooldown_list contains only IDs (extracted from tuples)
-    expected_cooldown_list = ["deployment-1", "deployment-2", "deployment-3"]
-    assert result.cooldown_list == expected_cooldown_list
-
-    # Verify that cooldown_list contains only strings (IDs), not tuples
-    for item in result.cooldown_list:
-        assert isinstance(item, str), f"Expected string ID, got {type(item)}: {item}"
-
-    # Verify mock calls
-    mock_router.get_model_ids.assert_called_once_with(model_name="gpt-5-mini")
-    mock_router.cooldown_cache.get_min_cooldown.assert_called_once_with(
-        model_ids=["deployment-1", "deployment-2"], parent_otel_span=None
+    result = await async_raise_no_deployment_exception(
+        litellm_router_instance=router,
+        model="gpt-5-mini",
+        parent_otel_span=None,
+        deployments=router.get_model_list(model_name="gpt-5-mini") or [],
     )
+
+    assert isinstance(result, RouterRateLimitError)
+    assert (result.model, result.cooldown_time, result.enable_pre_call_checks) == ("gpt-5-mini", 30.0, True)
+    assert result.cooldown_list == ["deployment-1", "deployment-2"]
+    assert result.all_deployments_in_cooldown is True
 
 
 @pytest.mark.asyncio
 async def test_async_raise_no_deployment_exception_empty_cooldown_list():
-    """
-    Test that async_raise_no_deployment_exception handles empty cooldown list correctly.
-    """
-    from unittest.mock import patch
-
+    """With no candidate cooling, the refusal lists none and gives the router's cooldown time."""
     from litellm.router_utils.handle_error import async_raise_no_deployment_exception
     from litellm.types.router import RouterRateLimitError
 
-    # Create a mock LitellmRouter instance
-    mock_router = MagicMock()
-    mock_router.get_model_ids.return_value = ["deployment-1", "deployment-2"]
-    mock_router.cooldown_cache.get_min_cooldown.return_value = 15.0
-    mock_router.enable_pre_call_checks = False
+    router = _router_for_no_deployment_refusals(enable_pre_call_checks=False)
+    router.cooldown_cache.add_deployment_to_cooldown("deployment-3", Exception("limit"), 429, 10.0)
 
-    # Mock empty cooldown list
-    mock_cooldown_list: List = []
+    result = await async_raise_no_deployment_exception(
+        litellm_router_instance=router,
+        model="gpt-5-mini",
+        parent_otel_span=None,
+        deployments=router.get_model_list(model_name="gpt-5-mini") or [],
+    )
 
-    with patch(
-        "litellm.router_utils.handle_error.async_get_cooldown_deployments_with_debug_info",
-        return_value=mock_cooldown_list,
-    ):
-        # Call the function
-        result = await async_raise_no_deployment_exception(
-            litellm_router_instance=mock_router,
-            model="claude-3-sonnet",
-            parent_otel_span=None,
-        )
-
-    # Assert that the function returns a RouterRateLimitError
     assert isinstance(result, RouterRateLimitError)
-
-    # Assert that the error has the correct properties
-    assert result.model == "claude-3-sonnet"
-    assert result.cooldown_time == 15.0
-    assert result.enable_pre_call_checks is False
-
-    # Assert that cooldown_list is an empty list when no cooldowns exist
+    assert (result.model, result.cooldown_time, result.enable_pre_call_checks) == ("gpt-5-mini", 15.0, False)
     assert result.cooldown_list == []
-    assert isinstance(result.cooldown_list, list)
-
-
-@pytest.mark.asyncio
-async def test_async_raise_no_deployment_exception_none_cooldown_list():
-    """
-    Test that async_raise_no_deployment_exception handles None cooldown list correctly.
-    Note: In practice, _async_get_cooldown_deployments_with_debug_info should never return None
-    based on the implementation, but this tests defensive programming.
-    """
-    from unittest.mock import patch
-
-    from litellm.router_utils.handle_error import async_raise_no_deployment_exception
-    from litellm.types.router import RouterRateLimitError
-
-    # Create a mock LitellmRouter instance
-    mock_router = MagicMock()
-    mock_router.get_model_ids.return_value = []
-    mock_router.cooldown_cache.get_min_cooldown.return_value = 45.0
-    mock_router.enable_pre_call_checks = True
-
-    # Mock None cooldown list (though this shouldn't happen in practice)
-    mock_cooldown_list = None
-
-    with patch(
-        "litellm.router_utils.handle_error.async_get_cooldown_deployments_with_debug_info",
-        return_value=mock_cooldown_list,
-    ):
-        # After the defensive fix, this should handle None gracefully and return empty list
-        result = await async_raise_no_deployment_exception(
-            litellm_router_instance=mock_router,
-            model="gpt-5.5",
-            parent_otel_span=None,
-        )
-
-    # Assert that the function returns a RouterRateLimitError
-    assert isinstance(result, RouterRateLimitError)
-
-    # Assert that the error has the correct properties
-    assert result.model == "gpt-5.5"
-    assert result.cooldown_time == 45.0
-    assert result.enable_pre_call_checks is True
-
-    # Assert that cooldown_list is an empty list when cooldown_list is None
-    assert result.cooldown_list == []
-    assert isinstance(result.cooldown_list, list)
+    assert result.all_deployments_in_cooldown is False
 
 
 @pytest.fixture(autouse=True)

@@ -1272,7 +1272,7 @@ async def test_generic_resource_not_found_does_not_count_as_deployment_failure()
 
     router: Final = _pool_router(("pool-a",), allowed_fails=10, num_retries=1)
     logger: Final = SimpleNamespace(model_call_details={"exception": None})
-    request: Final = {"litellm_logging_obj": logger, "original_generic_function": lambda: None}
+    request: Final = {"litellm_logging_obj": logger, "original_generic_function": litellm.aget_responses}
     error: Final = litellm.NotFoundError(message="missing resource", model="pool", llm_provider="openai")
 
     await router._areport_failed_attempt(error, "pool-a", request)
@@ -1281,6 +1281,12 @@ async def test_generic_resource_not_found_does_not_count_as_deployment_failure()
     control: Final = litellm.NotFoundError(message="missing model", model="pool", llm_provider="openai")
     await router._areport_failed_attempt(control, "pool-a", {"litellm_logging_obj": logger})
     assert get_deployment_failures_for_current_minute(litellm_router_instance=router, deployment_id="pool-a") == 1
+
+    model_call: Final = litellm.NotFoundError(message="missing model", model="pool", llm_provider="openai")
+    await router._areport_failed_attempt(
+        model_call, "pool-a", {"litellm_logging_obj": logger, "original_generic_function": litellm.aresponses}
+    )
+    assert get_deployment_failures_for_current_minute(litellm_router_instance=router, deployment_id="pool-a") == 2
 
 
 @pytest.mark.asyncio

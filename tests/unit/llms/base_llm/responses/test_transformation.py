@@ -975,52 +975,39 @@ async def test_aresponses_with_streaming_fallbacks_non_streaming_passthrough():
     async def fake_original(**_kwargs):
         return plain_response
 
-    with patch.object(
-        router,
-        "_ageneric_api_call_with_fallbacks_helper",
-        new=AsyncMock(return_value=plain_response),
-    ):
-        out = await router._aresponses_with_streaming_fallbacks(
-            original_function=fake_original,
-            model="primary",
-            stream=False,
-        )
+    out = await router._aresponses_with_streaming_fallbacks(
+        original_function=fake_original,
+        model="primary",
+        stream=False,
+    )
     assert out is plain_response
 
 @pytest.mark.usefixtures("_vcr_outcome_gate_router_unit", "setup_and_teardown_router_unit")
 @pytest.mark.asyncio
 async def test_aresponses_with_streaming_fallbacks_wraps_streaming_iterator():
-    """Streaming response is wrapped via _aresponses_streaming_iterator."""
-    from litellm.responses.streaming_iterator import (
-        BaseResponsesAPIStreamingIterator,
-    )
-
+    """A streaming response comes back wrapped for mid-stream failover: the primary's stream failing before its first
+    event hands the request to the fallback group, whose events are all the caller reads."""
     router = _make_router()
-    streaming_iter = MagicMock(spec=BaseResponsesAPIStreamingIterator)
-    wrapped = MagicMock(spec=BaseResponsesAPIStreamingIterator)
+    completed_event = _make_completed_event(1, 1, 2)
+    calls: list = []
 
-    async def fake_original(**_kwargs):
-        return streaming_iter
+    async def fake_original(**kwargs):
+        calls.append(kwargs["model"])
+        if kwargs["model"] == "openai/gpt-4o-mini":
+            return _scripted_responses_stream([], _mid_stream_failure("openai/gpt-4o-mini"))
+        return _scripted_responses_stream([completed_event])
 
-    with (
-        patch.object(
-            router,
-            "_ageneric_api_call_with_fallbacks_helper",
-            new=AsyncMock(return_value=streaming_iter),
-        ),
-        patch.object(
-            router,
-            "_aresponses_streaming_iterator",
-            new=AsyncMock(return_value=wrapped),
-        ) as mock_wrap,
-    ):
-        out = await router._aresponses_with_streaming_fallbacks(
-            original_function=fake_original,
-            model="primary",
-            stream=True,
-        )
-    assert out is wrapped
-    mock_wrap.assert_awaited_once()
+    out = await router._aresponses_with_streaming_fallbacks(
+        original_function=fake_original,
+        model="primary",
+        stream=True,
+        input="hi",
+        fallbacks=[{"primary": ["fallback"]}],
+    )
+    collected = [event async for event in out]
+
+    assert calls == ["openai/gpt-4o-mini", "openai/gpt-4o"]
+    assert collected == [completed_event]
 
 def _make_three_tier_router(**router_kwargs) -> Router:
     return Router(

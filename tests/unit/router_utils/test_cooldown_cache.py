@@ -3,6 +3,7 @@ Unit tests for CooldownCache exception masking functionality
 """
 
 import time
+from collections.abc import Sequence
 from unittest.mock import MagicMock
 
 import pytest
@@ -12,7 +13,13 @@ from litellm._internal_context import current_service_target
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
-from litellm.router_utils.cooldown_cache import CooldownCache, CooldownCacheValue
+from litellm.router_utils.cooldown_cache import (
+    CooldownCache,
+    CooldownCacheValue,
+    CooldownId,
+    ModelCooldownId,
+    soonest_retry,
+)
 
 
 class TestCooldownCacheExceptionMasking:
@@ -624,6 +631,49 @@ class TestCooldownStoreCallsDeclareTheirKeyFamily:
         cc = self._cooldown_cache_with_recording_store(seen)
 
         assert cc.get_active_cooldowns(["dep-1"], parent_otel_span=None) == []
-        assert cc.get_min_cooldown(["dep-1"], parent_otel_span=None) == 60.0
 
-        assert seen == [("mget", "router_cooldowns"), ("mget", "router_cooldowns")]
+        assert seen == [("mget", "router_cooldowns")]
+
+
+def _soonest_retry(cc: CooldownCache, cooldown_ids: Sequence[CooldownId]) -> float:
+    return soonest_retry(
+        cc.get_active_cooldowns(cooldown_ids, parent_otel_span=None), cc.default_cooldown_time, cc.clock()
+    )
+
+
+def test_soonest_retry_waits_for_every_cooldown_a_deployment_carries():
+    """A wildcard deployment cooling whole for 60s and for one model for 5s serves that model again only after 60s,
+    while a group waits for its soonest deployment."""
+    cc = CooldownCache(
+        cache=DualCache(in_memory_cache=InMemoryCache()),
+        default_cooldown_time=73.0,
+        clock=MagicMock(return_value=1_000.0),
+    )
+    model_scoped = ModelCooldownId("wild", "anthropic/claude-a")
+    for cooldown_id, seconds in (("wild", 60.0), (model_scoped, 5.0), ("named", 30.0)):
+        cc.add_deployment_to_cooldown(cooldown_id, Exception("limit"), 429, seconds)
+
+    assert (
+        _soonest_retry(cc, ["wild", model_scoped]),
+        _soonest_retry(cc, ["wild", model_scoped, "named"]),
+        _soonest_retry(cc, ["idle"]),
+    ) == (60.0, 30.0, 73.0)
+
+
+def test_soonest_retry_counts_down_to_the_soonest_deployments_last_expiry():
+    """The delay is the time left until the soonest deployment's last cooldown expires, not a configured duration:
+    rounded up to whole seconds, and never below 1 while a deployment still cools."""
+    clock = MagicMock(return_value=1_000.0)
+    cc = CooldownCache(cache=DualCache(in_memory_cache=InMemoryCache()), default_cooldown_time=73.0, clock=clock)
+    model_scoped = ModelCooldownId("wild", "anthropic/claude-a")
+    cc.add_deployment_to_cooldown("wild", Exception("limit"), 429, 60.0)
+    cc.add_deployment_to_cooldown("named", Exception("limit"), 429, 55.0)
+    clock.return_value = 1_050.0
+    cc.add_deployment_to_cooldown(model_scoped, Exception("limit"), 429, 20.0)
+
+    at_1050 = (_soonest_retry(cc, ["wild", model_scoped]), _soonest_retry(cc, ["wild", model_scoped, "named"]))
+    clock.return_value = 1_069.6
+    at_1069 = _soonest_retry(cc, ["wild", model_scoped, "named"])
+    clock.return_value = 1_070.0
+
+    assert (*at_1050, at_1069, _soonest_retry(cc, ["wild", model_scoped])) == (20, 5, 1, 73.0)
