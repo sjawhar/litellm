@@ -1488,6 +1488,24 @@ def test_calculate_total_usage_with_dict_usage_cost():
     assert getattr(usage, "cost", None) == 0.00025
 
 
+def test_calculate_total_usage_keeps_a_count_a_later_dict_usage_left_out():
+    """
+    A later dict-shaped usage that leaves a count out does not erase the count an earlier chunk reported, and a count
+    it reports, 0 included, replaces it
+    """
+    from litellm.litellm_core_utils.streaming_handler import calculate_total_usage
+
+    usage = calculate_total_usage(
+        [
+            {"usage": {"prompt_tokens": 10, "completion_tokens": 5}},
+            {"usage": {"prompt_tokens": 12}},
+            {"usage": {"prompt_tokens": 0}},
+        ]
+    )
+
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (0, 5, 5)
+
+
 def test_calculate_total_usage_preserves_prompt_cache_token_details():
     """Regression for #34801: dropping `prompt_tokens_details` here re-prices OpenAI
     cache-read tokens at the uncached input rate, overstating spend."""

@@ -2853,6 +2853,34 @@ def test_a_dispatched_failure_lifts_the_fields_the_spend_log_needs():
     assert lifted["standard_logging_object"] == {"id": "log-1"}
 
 
+def test_a_dispatched_failure_row_says_its_prompt_was_estimated():
+    """The input-only usage a dispatched failure is billed with is LiteLLM's count, and its row says so"""
+    import json
+    from datetime import datetime, timezone
+
+    from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+    from litellm.proxy.utils import _failure_fields_to_lift
+
+    lifted = _failure_fields_to_lift(
+        {
+            "litellm_logging_obj": _LoggingObj(
+                {
+                    "first_api_call_start_time": 1700000000.0,
+                    "call_type": "acompletion",
+                    "model": FAILURE_USAGE_MODEL,
+                    "messages": ONE_USER_MESSAGE,
+                }
+            )
+        }
+    )
+    now = datetime.now(timezone.utc)
+
+    row = get_logging_payload({**lifted, "litellm_params": {"metadata": {}}}, {}, now, now)
+
+    assert row["prompt_tokens"] == lifted["combined_usage_object"].prompt_tokens > 0
+    assert json.loads(row["metadata"])["usage_source"] == "estimated"
+
+
 @pytest.mark.asyncio
 async def test_a_dispatched_failure_is_counted_off_the_event_loop():
     from unittest.mock import AsyncMock, patch

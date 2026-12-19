@@ -2,6 +2,7 @@ import json
 import re
 import time
 from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
 from enum import Enum
 from types import MappingProxyType
 from typing import (
@@ -41,10 +42,13 @@ from pydantic import (
     JsonValue,
     PrivateAttr,
     SkipValidation,
+    TypeAdapter,
+    ValidationError,
     field_serializer,
     field_validator,
 )
 from pydantic.main import IncEx
+from pydantic_core import PydanticSerializationError, to_jsonable_python
 from typing_extensions import NotRequired, ReadOnly, Required, TypedDict
 
 from litellm._logging import verbose_logger
@@ -1893,6 +1897,28 @@ class ServerToolUse(LiteLLMBaseModel):
         return getattr(self, key)
 
 
+UsageSource: TypeAlias = Literal["provider", "estimated", "none"]
+"""Where a row's token counts came from: the provider's usage, LiteLLM's count (a stream that reported no usage, or a
+failure after the provider's 200), or nowhere (no usage was reported and nothing was counted, so the row holds 0)."""
+
+UsageCount: TypeAlias = Literal["prompt_tokens", "completion_tokens", "total_tokens"]
+USAGE_COUNTS: Final[tuple[UsageCount, ...]] = ("prompt_tokens", "completion_tokens", "total_tokens")
+
+
+@dataclass(frozen=True, slots=True)
+class FailedAttempt:
+    """The attempt a usage was recovered for: its place in the request's attempts, and the deployment it ran on."""
+
+    attempt: int
+    model_id: str | None
+    model_group: str | None
+    api_base: str | None
+    model: str | None
+
+
+NO_FAILED_ATTEMPT: Final = FailedAttempt(attempt=0, model_id=None, model_group=None, api_base=None, model=None)
+
+
 class Usage(SafeAttributeModel, CompletionUsage):
     _cache_creation_input_tokens: int = PrivateAttr(
         0
@@ -1900,6 +1926,9 @@ class Usage(SafeAttributeModel, CompletionUsage):
     _cache_read_input_tokens: int = PrivateAttr(
         0
     )  # hidden param for prompt caching. Might change, once openai introduces their equivalent.
+    _unreported_counts: frozenset[UsageCount] = PrivateAttr(frozenset())
+    _estimated: bool = PrivateAttr(False)
+    _failed_attempt: FailedAttempt | None = PrivateAttr(None)
 
     server_tool_use: ServerToolUse | None = None
     cost: float | None = None
@@ -1997,6 +2026,11 @@ class Usage(SafeAttributeModel, CompletionUsage):
             completion_tokens_details=_completion_tokens_details or None,
             prompt_tokens_details=_prompt_tokens_details or None,
         )
+        self._unreported_counts = frozenset(
+            count
+            for count, reported in zip(USAGE_COUNTS, (prompt_tokens, completion_tokens, total_tokens), strict=True)
+            if reported is None
+        )
 
         if isinstance(server_tool_use, dict):
             server_tool_use = ServerToolUse(**server_tool_use)
@@ -2025,6 +2059,49 @@ class Usage(SafeAttributeModel, CompletionUsage):
         for k, v in params.items():
             setattr(self, k, v)
 
+    def __setattr__(self, name: str, value: object) -> None:
+        super().__setattr__(name, value)
+        if name in USAGE_COUNTS and value is not None:
+            self._unreported_counts = self._unreported_counts - {name}
+
+    def is_unreported(self, count: UsageCount) -> bool:
+        """Whether the provider left this count out, so the 0 it holds stands for a count nobody reported."""
+        return count in self._unreported_counts
+
+    @property
+    def usage_source(self) -> UsageSource:
+        if self._estimated:
+            return "estimated"
+        if self._unreported_counts.issuperset(USAGE_COUNTS):
+            return "none"
+        return "provider"
+
+    def with_unreported(self, counts: frozenset[UsageCount]) -> "Usage":
+        """A copy that marks these counts unreported, for a parser that knows a count it holds is a placeholder."""
+        marked: Final = self.model_copy()
+        marked._unreported_counts = self._unreported_counts | counts
+        return marked
+
+    def as_estimate(self) -> "Usage":
+        """A copy whose source is `estimated`: LiteLLM counted some or all of it."""
+        estimate: Final = self.model_copy()
+        estimate._estimated = True
+        return estimate
+
+    def is_recovered_for_failure(self) -> bool:
+        """Whether a failure path recovered this usage for its own failure row, which no success payload bills."""
+        return self._failed_attempt is not None
+
+    def failed_attempt(self) -> FailedAttempt | None:
+        """The attempt whose failure recovered this usage, None for a usage no failure path recovered."""
+        return self._failed_attempt
+
+    def for_failure(self, attempt: FailedAttempt) -> "Usage":
+        """A copy only a failure payload bills, under the attempt that recovered it, never a later success."""
+        recovered: Final = self.model_copy()
+        recovered._failed_attempt = attempt
+        return recovered
+
     def __contains__(self, key) -> bool:
         # Define custom behavior for the 'in' operator
         return hasattr(self, key)
@@ -2040,6 +2117,39 @@ class Usage(SafeAttributeModel, CompletionUsage):
     def __setitem__(self, key, value) -> None:
         # Allow dictionary-style assignment of attributes
         setattr(self, key, value)
+
+
+_JSON_VALUE: Final = TypeAdapter(JsonValue)
+
+
+def _json_reports_a_count(value: JsonValue) -> bool:
+    match value:
+        case bool() | str() | None:
+            return False
+        case int() | float():
+            return True
+        case dict():
+            return any(map(_json_reports_a_count, value.values()))
+        case list():
+            return any(map(_json_reports_a_count, value))
+
+
+def reports_a_usage_count(usage: object) -> bool:
+    """Whether a provider's usage object carries a count: a number anywhere in it, 0 included."""
+    jsonable: Final = dict(usage) if isinstance(usage, Mapping) else usage
+    try:
+        return _json_reports_a_count(_JSON_VALUE.validate_python(to_jsonable_python(jsonable)))
+    except (ValidationError, PydanticSerializationError):
+        return False
+
+
+def response_usage(usage: dict | BaseModel) -> Usage:  # mutable-ok: a provider's usage arrives as a JSON dict
+    """The Usage a response holds: a copy of a Usage, which keeps which counts were reported, else one built."""
+    if isinstance(usage, Usage):
+        return usage.model_copy(deep=True)
+    if isinstance(usage, dict):
+        return Usage(**usage)
+    return Usage(**(usage.model_dump() if hasattr(usage, "model_dump") else usage.dict()))
 
 
 class StreamingChoices(OpenAIObject):
@@ -2184,16 +2294,9 @@ class ModelResponseStream(ModelResponseBase):
             created = created
 
         usage_to_set = None
-        if "usage" in kwargs and kwargs["usage"] is not None:
-            if isinstance(kwargs["usage"], dict):
-                usage_to_set = Usage(**kwargs["usage"])
-                kwargs["usage"] = usage_to_set
-            elif isinstance(kwargs["usage"], BaseModel):
-                dump: Final = (
-                    kwargs["usage"].model_dump() if hasattr(kwargs["usage"], "model_dump") else kwargs["usage"].dict()
-                )
-                usage_to_set = Usage(**dump)
-                kwargs["usage"] = usage_to_set
+        if "usage" in kwargs and isinstance(kwargs["usage"], (dict, BaseModel)):
+            usage_to_set = response_usage(kwargs["usage"])
+            kwargs["usage"] = usage_to_set
 
         kwargs["id"] = id
         kwargs["created"] = created
@@ -2271,16 +2374,8 @@ class ModelResponse(ModelResponseBase):
         else:
             created = created
         model = model
-        if usage is not None:
-            if isinstance(usage, dict):
-                usage = Usage(**usage)
-            elif isinstance(usage, BaseModel):
-                dump = usage.model_dump() if hasattr(usage, "model_dump") else usage.dict()
-                usage = Usage(**dump)
-            else:
-                usage = usage
-        elif stream is None or stream is False:
-            usage = None  # avoid constructing throwaway Usage; set by convert_to_model_response_object
+        if isinstance(usage, (dict, BaseModel)):
+            usage = response_usage(usage)
         if hidden_params:
             self._hidden_params = hidden_params
 
@@ -3295,6 +3390,7 @@ class StandardLoggingMetadata(StandardLoggingUserAPIKeyMetadata):
     routing_decision: StandardLoggingRoutingDecision | None
     applied_guardrails: list[str] | None
     usage_object: dict | None
+    usage_source: ReadOnly[UsageSource | None]
     cold_storage_object_key: str | None  # S3/GCS object key for cold storage retrieval
     team_alias: str | None
     team_id: str | None

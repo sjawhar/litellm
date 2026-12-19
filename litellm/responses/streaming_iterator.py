@@ -32,6 +32,10 @@ from litellm.litellm_core_utils.core_helpers import (
     process_response_headers,
     report_router_stream_failure,
 )
+from litellm.litellm_core_utils.hidden_params import (
+    USAGE_SOURCE_HIDDEN_PARAM,
+    set_hidden_param,
+)
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.llm_response_utils.get_api_base import get_api_base
 from litellm.litellm_core_utils.llm_response_utils.response_metadata import (
@@ -53,7 +57,7 @@ from litellm.types.llms.openai import (
     ResponsesAPIStreamingResponse,
 )
 from litellm.types.responses.main import GenericResponseOutputItem, OutputText
-from litellm.types.utils import CallTypes
+from litellm.types.utils import CallTypes, reports_a_usage_count
 from litellm.utils import async_post_call_success_deployment_hook
 
 if TYPE_CHECKING:
@@ -339,9 +343,11 @@ class BaseResponsesAPIStreamingIterator:
         self._output_started = False
         self._generated_content = ""
         self._generated_tool_arguments = ""
+        self._failure_usage_recorded = False
         self._created_response: ResponsesAPIResponse | None = None
         self._completed_response_cached = False
         self._completed_response_logged = False
+        self._terminal_usage_estimated = False
         self._completed_response_cache_hit: bool | None = None
         self._persist_completed_response_before_logging = True
         self._stream_created_time: float = time.time()
@@ -513,20 +519,8 @@ class BaseResponsesAPIStreamingIterator:
                         openai_types.ResponsesAPIStreamEvents.RESPONSE_COMPLETED,
                         openai_types.ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE,
                     )
-                    _billed_response: Final[ResponsesAPIResponse | None] = _billed_terminal_response(
-                        _response_obj,
-                        (
-                            lambda: (
-                                _estimate_usage_safely(
-                                    self.model or "",
-                                    self.request_data.get("input"),
-                                    self.request_data,
-                                    self._generated_content + self._generated_tool_arguments,
-                                )
-                                if _estimate_wanted
-                                else None
-                            )
-                        ),
+                    _billed_response, _terminal_usage_estimated = _billed_terminal_response(
+                        _response_obj, self._estimate_relayed_usage if _estimate_wanted else None
                     )
                     _terminal_chunk: Final = (
                         openai_responses_api_chunk
@@ -534,6 +528,7 @@ class BaseResponsesAPIStreamingIterator:
                         else openai_responses_api_chunk.model_copy(update={"response": _billed_response})
                     )
                     self.completed_response = _terminal_chunk
+                    self._terminal_usage_estimated = _terminal_usage_estimated
                     stamp_responses_usage_cost(_billed_response, self.logging_obj)
 
                     if _chunk_type == openai_types.ResponsesAPIStreamEvents.RESPONSE_FAILED:
@@ -622,10 +617,11 @@ class BaseResponsesAPIStreamingIterator:
         headers: Final[Mapping[str, object]] = processed if isinstance(processed, Mapping) else EMPTY_MAPPING
         raw_headers: Final[Mapping[str, object]] = raw if isinstance(raw, Mapping) else EMPTY_MAPPING
         # rebuild by value and let existing keys win: sharing the source dicts would alias what the proxy
-        # splats into the client's HTTP headers, and copying non-header keys would carry response_cost
+        # splats into the client's HTTP headers, and copying other keys would carry response_cost
         target.hidden_params = {
             "additional_headers": {**headers},
             "headers": {**raw_headers},
+            **({USAGE_SOURCE_HIDDEN_PARAM: "estimated"} if self._terminal_usage_estimated else {}),
             **existing,
         }
 
@@ -655,18 +651,17 @@ class BaseResponsesAPIStreamingIterator:
         if usage_obj is None:
             return
         try:
-            self.logging_obj.model_call_details["combined_usage_object"] = (
-                ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage_obj)
-            )
+            chat_usage: Final = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage_obj)
         except (TypeError, ValueError) as usage_error:
             verbose_logger.debug(
                 "could not record usage for failed responses stream: %s",
                 usage_error,
             )
             return
-        self.logging_obj.model_call_details["response_cost"] = (
-            self.logging_obj.response_cost_calculator(result=response_obj) or 0.0
+        self.logging_obj.record_partial_usage_for_failure(
+            chat_usage, self.logging_obj.response_cost_calculator(result=response_obj) or 0.0
         )
+        self._failure_usage_recorded = True
 
     def _map_error_event_exception(self, error_obj: object) -> Exception:
         return _map_stream_error_to_exception(error_obj, self.model or "", self.custom_llm_provider or "")
@@ -916,6 +911,7 @@ class BaseResponsesAPIStreamingIterator:
         if self._failure_handled:
             return
         self._failure_handled = True
+        self._record_relayed_usage_for_failure()
 
         traceback_exception: Final = traceback.format_exc()
         end_time: Final = datetime.now()
@@ -1002,13 +998,24 @@ class BaseResponsesAPIStreamingIterator:
         usage since the provider never sent any. None when nothing was relayed yet
         or the stream already reached its terminal event and billed itself.
         """
-        created: Final = self._created_response
-        generated: Final = self._generated_content + self._generated_tool_arguments
-        if self.completed_response is not None or created is None or not generated:
+        if self.completed_response is not None:
             return None
-        usage: Final = _estimate_usage_safely(
-            self.model or "", self.request_data.get("input"), self.request_data, generated
+        return self._relayed_partial_event()
+
+    def _estimate_relayed_usage(self) -> ResponseAPIUsage | None:
+        """LiteLLM's count of the prompt and of the text and tool arguments this stream relayed"""
+        return _estimate_usage_safely(
+            self.model or "",
+            self.request_data.get("input"),
+            self.request_data,
+            self._generated_content + self._generated_tool_arguments,
         )
+
+    def _relayed_partial_event(self) -> ResponseIncompleteEvent | None:
+        created: Final = self._created_response
+        if created is None or not (self._generated_content or self._generated_tool_arguments):
+            return None
+        usage: Final = self._estimate_relayed_usage()
         if usage is None:
             return None
         partial: Final = created.model_copy(
@@ -1018,8 +1025,27 @@ class BaseResponsesAPIStreamingIterator:
                 "output": _partial_output_items(self._generated_content),
             }
         )
-        stamp_responses_usage_cost(partial, self.logging_obj)
+        stamp_responses_usage_cost(_as_estimated(partial), self.logging_obj)
         return ResponseIncompleteEvent(type=ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE, response=partial)
+
+    def _record_relayed_usage_for_failure(self) -> None:
+        """
+        Every failure after a 200 bills the prompt and what the stream relayed, counted by LiteLLM, unless this stream
+        reported its own usage (a `response.failed` that carries usage) or already ended and billed itself. An attempt
+        that relayed nothing leaves the usage an earlier attempt of the request recorded.
+        """
+        if getattr(self.completed_response, "type", None) not in (None, ResponsesAPIStreamEvents.RESPONSE_FAILED):
+            return
+        if self._failure_usage_recorded:
+            return
+        partial: Final = self._relayed_partial_event()
+        usage: Final = None if partial is None else partial.response.usage
+        if partial is None or usage is None:
+            return
+        self.logging_obj.record_partial_usage_for_failure(
+            ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage).as_estimate(),
+            self.logging_obj.response_cost_calculator(result=partial.response) or 0.0,
+        )
 
     def _note_yielded_event(self, event: ResponsesAPIStreamingResponse) -> None:
         self._yielded_first_chunk = True
@@ -1574,20 +1600,30 @@ def _partial_output_items(generated_text: str) -> Sequence[GenericResponseOutput
     ]
 
 
+def _as_estimated(response: ResponsesAPIResponse) -> ResponsesAPIResponse:
+    set_hidden_param(response, USAGE_SOURCE_HIDDEN_PARAM, "estimated")
+    return response
+
+
 def _billed_terminal_response(
     response_obj: object, estimate: Callable[[], ResponseAPIUsage | None] | None
-) -> ResponsesAPIResponse | None:
+) -> tuple[ResponsesAPIResponse | None, bool]:
+    """The terminal response with the usage it bills, and whether LiteLLM counted it because the stream reported none"""
     if isinstance(response_obj, ResponsesAPIResponse):
+        counted: Final = None if reports_a_usage_count(response_obj.usage) or estimate is None else estimate()
         return (
-            response_obj
-            if response_obj.usage is not None or estimate is None
-            else response_obj.model_copy(update={"usage": estimate()})
+            response_obj if counted is None else response_obj.model_copy(update={"usage": counted}),
+            counted is not None,
         )
-    if not isinstance(response_obj, dict):
-        return None
-    usage: Final[object] = response_obj.get("usage")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # a model_constructed terminal event leaves response as an untyped dict
-    return ResponsesAPIResponse.model_construct(
-        **{**response_obj, "usage": usage if usage is not None or estimate is None else estimate()}  # pyright: ignore[reportArgumentType]  # same untyped dict spread
+    if not _is_json_object(response_obj):
+        return None, False
+    usage: Final = response_obj.get("usage")
+    counted_dict_usage: Final = None if reports_a_usage_count(usage) or estimate is None else estimate()
+    return (
+        ResponsesAPIResponse.model_construct(
+            **{**response_obj, "usage": usage if counted_dict_usage is None else counted_dict_usage}  # pyright: ignore[reportArgumentType]  # a model_constructed terminal event leaves response as an untyped dict
+        ),
+        counted_dict_usage is not None,
     )
 
 

@@ -2,6 +2,7 @@ import asyncio
 import json
 from collections.abc import Mapping, Sequence
 from datetime import datetime
+from itertools import chain
 from typing import TYPE_CHECKING, Any, Final, cast
 
 import httpx
@@ -39,6 +40,7 @@ from litellm.types.utils import (
     ModelResponse,
     TextCompletionResponse,
     Usage,
+    reports_a_usage_count,
 )
 
 if TYPE_CHECKING:
@@ -50,6 +52,28 @@ else:
     EndpointType = Any
 
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
+
+
+def _json_object(value: object) -> Mapping[str, object] | None:
+    return _JSON_OBJECT.validate_python(value) if isinstance(value, Mapping) else None
+
+
+def _event_usage(event: Mapping[str, object]) -> object:
+    """The usage a message_start or message_delta event carries, None for any other event"""
+    match event.get("type"):
+        case "message_start":
+            message: Final = _json_object(event.get("message"))
+            return None if message is None else message.get("usage")
+        case "message_delta":
+            return event.get("usage")
+        case _:
+            return None
+
+
+def _relayed_text(event: Mapping[str, object]) -> str:
+    delta: Final = _json_object(event.get("delta")) if event.get("type") == "content_block_delta" else None
+    text: Final = None if delta is None or delta.get("type") != "text_delta" else delta.get("text")
+    return text if isinstance(text, str) else ""
 
 
 class AnthropicPassthroughLoggingHandler:
@@ -224,10 +248,111 @@ class AnthropicPassthroughLoggingHandler:
         recovered_usage: Final = AnthropicPassthroughLoggingHandler._recover_interrupted_stream_output_tokens(
             response=response, all_chunks=all_chunks, model=model
         )
-        if recovered_usage is None:
+        if recovered_usage is not None:
+            AnthropicPassthroughLoggingHandler._clear_placeholder_cost(response=response, usage=recovered_usage)
+        counted_usage: Final = AnthropicPassthroughLoggingHandler._counted_usage(
+            response=response, request_body=request_body, all_chunks=all_chunks, model=model
+        )
+        if counted_usage is None:
             return response
-        AnthropicPassthroughLoggingHandler._clear_placeholder_cost(response=response, usage=recovered_usage)
-        return response
+        billed: Final = response.model_copy(update={"usage": counted_usage})
+        AnthropicPassthroughLoggingHandler._clear_placeholder_cost(response=billed, usage=counted_usage)
+        return billed
+
+    @staticmethod
+    def _request_prompt(request_body: Mapping[str, object]) -> Sequence[Mapping[str, object]]:
+        """A Messages request's system prompt and turns as the chat messages the prompt counter reads"""
+        system: Final = request_body.get("system")
+        messages: Final = request_body.get("messages")
+        turns: Final = (
+            cast("Sequence[Mapping[str, object]]", messages)  # cast-ok: Messages turns are JSON objects
+            if isinstance(messages, list)
+            else ()
+        )
+        return (*(({"role": "system", "content": system},) if system else ()), *turns)
+
+    @staticmethod
+    def _parsed_event(event_str: str) -> Mapping[str, object] | None:
+        """One SSE event's JSON object, None where the event carries none"""
+        return _json_object(AnthropicPassthroughLoggingHandler._extract_sse_data(event_str))
+
+    @staticmethod
+    def _counted_usage(
+        response: ModelResponse,
+        request_body: Mapping[str, object],
+        all_chunks: Sequence[str | bytes],
+        model: str,
+    ) -> Usage | None:
+        """
+        LiteLLM's count of a stream that left its usage to LiteLLM, with `model` the request's model as the client sent
+        it: a stream whose events report no count bills the request and the relayed text counted. None for a stream
+        that reported its usage and was not cut, or a count the counter could not make.
+        """
+        events: Final[tuple[Mapping[str, object], ...]] = tuple(
+            event
+            for event in map(
+                AnthropicPassthroughLoggingHandler._parsed_event,
+                chain.from_iterable(map(AnthropicPassthroughLoggingHandler._split_sse_chunk_into_events, all_chunks)),
+            )
+            if event is not None
+        )
+        usages: Final = tuple(map(_event_usage, events))
+        if any(map(reports_a_usage_count, usages)):
+            return AnthropicPassthroughLoggingHandler._cut_stream_usage(
+                response, request_body, all_chunks, model, usages
+            )
+        try:
+            prompt_tokens: Final[int] = int(
+                litellm.token_counter(  # pyright: ignore[reportUnknownMemberType]  # token_counter's public signature is untyped
+                    model=model, messages=list(AnthropicPassthroughLoggingHandler._request_prompt(request_body))
+                )
+            )
+            reply_tokens: Final[int] = int(
+                litellm.token_counter(  # pyright: ignore[reportUnknownMemberType]  # token_counter's public signature is untyped
+                    model=model, text="".join(map(_relayed_text, events)), count_response_tokens=True
+                )
+            )
+        except Exception as e:  # noqa: BLE001  # a count the counter cannot make keeps the stream's own numbers
+            verbose_proxy_logger.warning("Anthropic passthrough: could not count the stream (model=%s): %s", model, e)
+            return None
+        return Usage(
+            prompt_tokens=prompt_tokens, completion_tokens=reply_tokens, total_tokens=prompt_tokens + reply_tokens
+        ).as_estimate()
+
+    @staticmethod
+    def _cut_stream_usage(
+        response: ModelResponse,
+        request_body: Mapping[str, object],
+        all_chunks: Sequence[str | bytes],
+        model: str,
+        usages: Sequence[object],
+    ) -> Usage | None:
+        """
+        A stream cut before message_delta bills its output as `_recover_interrupted_stream_output_tokens` counted it,
+        beside the input an event reported, else the request counted. None for a stream that was not cut.
+        """
+        streamed_usage: Final = getattr(response, "usage", None)
+        if not isinstance(streamed_usage, Usage) or not AnthropicPassthroughLoggingHandler._stream_was_interrupted(
+            all_chunks
+        ):
+            return None
+        input_reported: Final = any(
+            isinstance(fields.get("input_tokens"), int) for fields in map(_json_object, usages) if fields is not None
+        )
+        if input_reported:
+            return streamed_usage.as_estimate()
+        try:
+            prompt_tokens: Final[int] = int(
+                litellm.token_counter(  # pyright: ignore[reportUnknownMemberType]  # token_counter's public signature is untyped
+                    model=model, messages=list(AnthropicPassthroughLoggingHandler._request_prompt(request_body))
+                )
+            )
+        except Exception as e:  # noqa: BLE001  # a count the counter cannot make keeps the stream's own numbers
+            verbose_proxy_logger.warning("Anthropic passthrough: could not count the request (model=%s): %s", model, e)
+            return streamed_usage.as_estimate()
+        return streamed_usage.model_copy(
+            update={"prompt_tokens": prompt_tokens, "total_tokens": prompt_tokens + streamed_usage.completion_tokens}
+        ).as_estimate()
 
     @staticmethod
     def record_partial_usage_for_failure(

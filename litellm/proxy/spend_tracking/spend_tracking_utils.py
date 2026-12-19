@@ -2,7 +2,7 @@ import json
 import os
 import re
 import secrets
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from datetime import datetime as dt
 from functools import reduce
@@ -39,6 +39,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call
 from litellm.litellm_core_utils.litellm_logging import (
+    StandardLoggingPayloadSetup,
     coerce_model_access_groups,
     is_valid_sha256_hash,
     request_model_access_groups_from_litellm_params,
@@ -58,7 +59,9 @@ from litellm.proxy.spend_tracking.spend_log_error_logger import spend_log_error
 from litellm.proxy.utils import PrismaClient, hash_token
 from litellm.types.router import DeploymentTypedDict, LiteLLM_Params
 from litellm.types.utils import (
+    NO_FAILED_ATTEMPT,
     PROMPT_CARRYING_GUARDRAIL_FIELDS,
+    USAGE_COUNTS,
     AzureSpillover,
     CallTypes,
     CostBreakdown,
@@ -69,6 +72,8 @@ from litellm.types.utils import (
     StandardLoggingPayload,
     StandardLoggingPayloadErrorInformation,
     StandardLoggingVectorStoreRequest,
+    Usage,
+    UsageSource,
     VectorStoreSearchResponse,
 )
 from litellm.utils import get_end_user_id_for_cost_tracking
@@ -167,6 +172,7 @@ _STAMPED_METADATA_KEYS: Final = frozenset(
         "autorouter_baseline_observation",
         "used_client_oauth_token",
         "litellm_roi_estimator",
+        "usage_source",
     )
 )
 
@@ -181,6 +187,7 @@ def _get_spend_logs_metadata(
     vector_store_request_metadata: list[StandardLoggingVectorStoreRequest] | None = None,
     guardrail_information: list[StandardLoggingGuardrailInformation] | None = None,
     usage_object: dict | None = None,
+    usage_source: UsageSource | None = None,
     model_map_information: StandardLoggingModelInformation | None = None,
     cold_storage_object_key: str | None = None,
     litellm_overhead_time_ms: float | None = None,
@@ -218,6 +225,7 @@ def _get_spend_logs_metadata(
             vector_store_request_metadata=None,
             model_map_information=None,
             usage_object=None,
+            usage_source=usage_source,
             guardrail_information=None,
             internal_call_origin=None,
             litellm_roi_estimator=False,
@@ -254,6 +262,7 @@ def _get_spend_logs_metadata(
         router_metadata=router_metadata,
         azure_spillover=azure_spillover,
         used_client_oauth_token=used_client_oauth_token,
+        usage_source=usage_source,
         litellm_roi_estimator=metadata.get("litellm_roi_estimator") is True,
     )
     _raw_key: Final = clean_metadata.get("user_api_key")
@@ -506,6 +515,60 @@ def _scrub_raw_model_from_error_information(
     )
 
 
+def _reported_row_tokens(usage: Mapping[str, object]) -> tuple[int, int, int]:
+    """The prompt, completion and total counts of a raw usage dict, 0 where it holds no integer"""
+    prompt_tokens, completion_tokens, total_tokens = (usage.get(count) for count in USAGE_COUNTS)
+    return (
+        prompt_tokens if isinstance(prompt_tokens, int) else 0,
+        completion_tokens if isinstance(completion_tokens, int) else 0,
+        total_tokens if isinstance(total_tokens, int) else 0,
+    )
+
+
+def _logged_usage_source(standard_logging_payload: StandardLoggingPayload | None) -> UsageSource | None:
+    if standard_logging_payload is None:
+        return None
+    match standard_logging_payload["metadata"].get("usage_source"):
+        case "provider":
+            return "provider"
+        case "estimated":
+            return "estimated"
+        case "none":
+            return "none"
+        case _:
+            return None
+
+
+def _row_usage(
+    standard_logging_payload: StandardLoggingPayload | None,
+    billed_usage: Callable[[], Usage | None],
+    raw_usage: Mapping[str, object],
+) -> tuple[tuple[int, int, int], UsageSource]:
+    """
+    The row's counts and source: the logged payload's, which logging already normalized; the raw or recovered usage is
+    normalized only for what no payload carries
+    """
+    logged_source: Final = _logged_usage_source(standard_logging_payload)
+    logged_tokens: Final = (
+        None
+        if standard_logging_payload is None
+        else (
+            standard_logging_payload.get("prompt_tokens", 0),
+            standard_logging_payload.get("completion_tokens", 0),
+            standard_logging_payload.get("total_tokens", 0),
+        )
+    )
+    if logged_tokens is not None and logged_source is not None:
+        return logged_tokens, logged_source
+    billed: Final = billed_usage()
+    source: Final[UsageSource] = logged_source or ("none" if billed is None else billed.usage_source)
+    if logged_tokens is not None:
+        return logged_tokens, source
+    if billed is not None:
+        return (billed.prompt_tokens, billed.completion_tokens, billed.total_tokens), source
+    return _reported_row_tokens(raw_usage), source
+
+
 def get_logging_payload(
     kwargs: dict | None,
     response_obj: object,
@@ -536,11 +599,14 @@ def get_logging_payload(
     else:
         response_obj_dict = {}
 
+    bills_response_usage: Final = not is_unbilled_non_inference_call(call_type, metadata, response_obj_dict)
+    response_fields: Final = cast("Mapping[str, object]", response_obj_dict)  # cast-ok: the response as JSON
+    response_value: Final = cast(object, response_obj)  # cast-ok: get_billed_usage reads only its usage attribute
     # Handle OCR responses which use usage_info instead of usage
     usage: dict = {}
     if call_type in ["ocr", "aocr"]:
         usage = _extract_usage_for_ocr_call(response_obj, response_obj_dict)
-    elif not is_unbilled_non_inference_call(call_type, metadata, response_obj_dict):
+    elif bills_response_usage:
         # Use response_obj_dict instead of response_obj to avoid calling .get() on Pydantic models
         _usage: Final = response_obj_dict.get("usage", None) or {}
         if isinstance(_usage, litellm.Usage):
@@ -562,13 +628,15 @@ def get_logging_payload(
 
     api_key = metadata.get("user_api_key", "")
 
-    standard_logging_prompt_tokens: int = 0
-    standard_logging_completion_tokens: int = 0
-    standard_logging_total_tokens: int = 0
-    if standard_logging_payload is not None:
-        standard_logging_prompt_tokens = standard_logging_payload.get("prompt_tokens", 0)
-        standard_logging_completion_tokens = standard_logging_payload.get("completion_tokens", 0)
-        standard_logging_total_tokens = standard_logging_payload.get("total_tokens", 0)
+    row_tokens, row_usage_source = _row_usage(
+        standard_logging_payload,
+        lambda: StandardLoggingPayloadSetup.get_billed_usage(
+            init_response_obj=response_value if bills_response_usage else None,
+            response_obj=response_fields if bills_response_usage else None,
+            combined_usage_object=_combined_usage if isinstance(_combined_usage, litellm.Usage) else None,
+        ),
+        cast("Mapping[str, object]", usage),  # cast-ok: a usage dict is a JSON object
+    )
     _trusted_hash = metadata.get("user_api_key_hash")
     _key_alias = metadata.get("user_api_key_alias")
     _key_already_redacted = (
@@ -597,14 +665,26 @@ def get_logging_payload(
     ):  # use 'tags' from standard logging payload instead
         request_tags = safe_dumps(standard_logging_payload["request_tags"])
 
-    _model_id: Final = metadata.get("model_info", {}).get("id", "") or _sl_attribution_fallback(
-        standard_logging_payload, "model_id"
+    billed_attempt: Final = (
+        _combined_usage.failed_attempt()
+        if isinstance(_combined_usage, litellm.Usage)
+        and (standard_logging_payload is None or standard_logging_payload.get("status") == "failure")
+        else None
+    ) or NO_FAILED_ATTEMPT
+    _model_id: Final = (
+        billed_attempt.model_id
+        or metadata.get("model_info", {}).get("id", "")
+        or _sl_attribution_fallback(standard_logging_payload, "model_id")
     )
-    _model_group: Final = metadata.get("model_group", "") or _sl_attribution_fallback(
-        standard_logging_payload, "model_group"
+    _model_group: Final = (
+        billed_attempt.model_group
+        or metadata.get("model_group", "")
+        or _sl_attribution_fallback(standard_logging_payload, "model_group")
     )
-    _api_base: Final = litellm_params.get("api_base", "") or _sl_attribution_fallback(
-        standard_logging_payload, "api_base"
+    _api_base: Final = (
+        billed_attempt.api_base
+        or litellm_params.get("api_base", "")
+        or _sl_attribution_fallback(standard_logging_payload, "api_base")
     )
 
     # Extract overhead from hidden_params if available
@@ -689,6 +769,7 @@ def get_logging_payload(
             if standard_logging_payload is not None
             else None
         ),
+        usage_source=row_usage_source,
         usage_object=(
             standard_logging_payload["metadata"].get("usage_object", None)
             if standard_logging_payload is not None
@@ -806,9 +887,9 @@ def get_logging_payload(
             metadata=safe_dumps(clean_metadata),
             cache_key=cache_key,
             spend=kwargs.get("response_cost", 0),
-            total_tokens=usage.get("total_tokens", standard_logging_total_tokens),
-            prompt_tokens=usage.get("prompt_tokens", standard_logging_prompt_tokens),
-            completion_tokens=usage.get("completion_tokens", standard_logging_completion_tokens),
+            total_tokens=row_tokens[2],
+            prompt_tokens=row_tokens[0],
+            completion_tokens=row_tokens[1],
             request_tags=request_tags,
             end_user=end_user_id or "",
             api_base=_api_base,
