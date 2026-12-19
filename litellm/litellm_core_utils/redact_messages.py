@@ -10,9 +10,11 @@
 import asyncio
 import copy
 import inspect
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Final
+
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm.constants import REDACTED_BY_LITELLM
@@ -28,7 +30,7 @@ from litellm.llms.vertex_ai.common_utils import (
 )
 from litellm.secret_managers.main import str_to_bool
 from litellm.types.router import BaselineRouteStamp
-from litellm.types.utils import StandardCallbackDynamicParams
+from litellm.types.utils import StandardCallbackDynamicParams, StandardLoggingRecoveredProviderError
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import (
@@ -185,12 +187,45 @@ def redacted_standard_logging_payload(payload: Mapping[str, object]) -> Mapping[
     return _redact_standard_logging_object(payload)
 
 
+_RECOVERED_PROVIDER_ERRORS: Final = TypeAdapter(tuple[StandardLoggingRecoveredProviderError, ...])
+
+
+class _RetriedRequestFields(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+    recovered_provider_errors: object = None
+    retried_request_body: object = None
+
+
+def recovered_provider_errors_for_logging(
+    errors: Sequence[StandardLoggingRecoveredProviderError], *, redact: bool
+) -> Sequence[StandardLoggingRecoveredProviderError]:
+    if not redact:
+        return errors
+    return [{**error, "error_message": REDACTED_BY_LITELLM} for error in errors]
+
+
+def _redacted_recovered_provider_errors(entries: object) -> Sequence[StandardLoggingRecoveredProviderError] | None:
+    if entries is None:
+        return None
+    try:
+        errors: Final = _RECOVERED_PROVIDER_ERRORS.validate_python(entries)
+    except ValidationError:
+        return None
+    return recovered_provider_errors_for_logging(errors, redact=True)
+
+
 def _redact_standard_logging_object(payload: Mapping[str, object]) -> dict[str, object]:
     standard_logging_object: Final = copy.deepcopy(without_classifier_audit(payload))
     redacted_str: Final = REDACTED_BY_LITELLM
 
     if standard_logging_object.get("messages") is not None:
         standard_logging_object["messages"] = [{"role": "user", "content": redacted_str}]
+
+    recovered_errors: Final = _redacted_recovered_provider_errors(
+        standard_logging_object.get("recovered_provider_errors")
+    )
+    if recovered_errors is not None:
+        standard_logging_object["recovered_provider_errors"] = recovered_errors
 
     response: Final = standard_logging_object.get("response")
     if response is not None:
@@ -289,6 +324,12 @@ def perform_redaction(model_call_details: dict, result, redact_streaming_respons
     model_call_details["messages"] = [{"role": "user", "content": REDACTED_BY_LITELLM}]
     model_call_details["prompt"] = ""
     model_call_details["input"] = ""
+    details: Final = _RetriedRequestFields.model_validate(model_call_details)
+    recovered_errors: Final = _redacted_recovered_provider_errors(details.recovered_provider_errors)
+    if recovered_errors is not None:
+        model_call_details["recovered_provider_errors"] = recovered_errors  # rebind-ok: redacts in place, as above
+    if details.retried_request_body is not None:
+        model_call_details["retried_request_body"] = REDACTED_BY_LITELLM  # rebind-ok: redacts in place, as above
     model_call_details.pop(SERVED_OUTPUT_TEXTS_KEY, None)
     standard_logging_object: Final = model_call_details.get("standard_logging_object")
     if isinstance(standard_logging_object, Mapping):
