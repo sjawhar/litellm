@@ -2,6 +2,7 @@ import json
 import re
 import time
 from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
 from enum import Enum
 from types import MappingProxyType
 from typing import (
@@ -3369,6 +3370,14 @@ class StandardLoggingRecoveredProviderError(TypedDict):
     trigger: ReadOnly[str]
     error_type: ReadOnly[str | None]
     error_message: ReadOnly[str]
+
+
+@dataclass(frozen=True, slots=True)
+class ThinkingStripLedger:
+    """One logging object's strips so far. ``number`` is unique within the process and only grows."""
+
+    number: int
+    strips: int
 
 
 class StandardLoggingPayloadErrorInformation(TypedDict, total=False):
