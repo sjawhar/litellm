@@ -449,6 +449,399 @@ def test_get_tags_from_request_kwargs_reads_no_tags_from_a_non_dict_shape(reques
     assert get_tags_from_request_kwargs(request_kwargs) == []
 
 
+@pytest.mark.parametrize(
+    "modern_metadata, expected",
+    [
+        ({"user_api_key_user_id": "auth-user"}, ["region-b"]),
+        ({}, ["region-b"]),
+        ({"tags": ["region-a"]}, ["region-a"]),
+        ({"tags": []}, []),
+        ({"tags": None}, []),
+        ({"tags": "region-a"}, []),
+        ({"inherited_tags": [], "user_agent": "client"}, []),
+        (None, []),
+        ([], []),
+    ],
+)
+def test_auth_metadata_does_not_hide_legacy_tags(modern_metadata: object, expected: list[str]) -> None:
+    from litellm.router_strategy.tag_based_routing import get_tags_from_request_kwargs
+
+    request_kwargs: Final = {
+        "metadata": {"tags": ["region-b"], "inherited_tags": []},
+        "litellm_metadata": modern_metadata,
+    }
+
+    assert get_tags_from_request_kwargs(request_kwargs) == expected
+    assert get_tags_from_request_kwargs(request_kwargs, metadata_variable_name="metadata") == ["region-b"]
+    assert get_tags_from_request_kwargs(request_kwargs, metadata_variable_name="litellm_metadata") == (
+        expected if isinstance(modern_metadata, dict) and "tags" in modern_metadata else []
+    )
+
+
+def _region_router(**router_settings: object) -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": "chat",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "tags": ["default", "region-a"], "order": 1},
+                "model_info": {"id": "deployment-a"},
+            },
+            {
+                "model_name": "chat",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "tags": ["default", "region-b"], "order": 2},
+                "model_info": {"id": "deployment-b"},
+            },
+        ],
+        enable_tag_filtering=True,
+        **router_settings,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tags", [["region-b"], ["&region-b"], ["!region-a"]])
+@pytest.mark.parametrize("inherited", [False, True])
+async def test_tag_filter_uses_policy_metadata_after_guardrail_enrichment(tags: list[str], inherited: bool) -> None:
+    router: Final = _region_router()
+    deployment: Final = await router.async_get_available_deployment(
+        model="chat",
+        request_kwargs={
+            "metadata": {"tags": tags, "inherited_tags": tags if inherited else []},
+            "litellm_metadata": {"user_api_key_user_id": "auth-user"},
+        },
+        messages=[{"role": "user", "content": "hello"}],
+    )
+
+    assert deployment["model_info"]["id"] == "deployment-b"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tags", [["region-b"], ["&region-b"], ["!region-a"]])
+async def test_generic_path_routes_by_the_tags_a_proxy_request_holds_in_metadata(tags: list[str]) -> None:
+    router: Final = _region_router()
+    served: Final[list[str]] = []
+
+    async def _serve(**kwargs: object) -> str:
+        bucket: Final = kwargs.get("litellm_metadata")
+        served.append(str(bucket["model_info"]["id"]) if isinstance(bucket, dict) else "no-bucket")
+        return "ok"
+
+    await router._ageneric_api_call_with_fallbacks(
+        model="chat",
+        original_function=_serve,
+        metadata={"tags": tags, "inherited_tags": []},
+    )
+
+    assert served == ["deployment-b"]
+
+
+def _serve_failing_first_attempt(served: list[str], failures: int = 1):
+    async def _serve(**kwargs: object) -> str:
+        bucket: Final = kwargs.get("litellm_metadata")
+        served.append(str(bucket["model_info"]["id"]) if isinstance(bucket, dict) else "no-bucket")
+        if len(served) <= failures:
+            raise litellm.InternalServerError(message="attempt fails", llm_provider="openai", model="gpt-4o-mini")
+        return "ok"
+
+    return _serve
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tags", [["region-b"], ["&region-b"], ["!region-a"]])
+@pytest.mark.parametrize("bucket", ["metadata", "litellm_metadata"])
+async def test_generic_path_retry_routes_by_the_tags_of_the_first_attempt(tags: list[str], bucket: str) -> None:
+    router: Final = _region_router(num_retries=1, retry_after=0, disable_cooldowns=True)
+    served: Final[list[str]] = []
+
+    await router._ageneric_api_call_with_fallbacks(
+        model="chat",
+        original_function=_serve_failing_first_attempt(served),
+        **{bucket: {"tags": tags, "inherited_tags": []}},
+    )
+
+    assert served == ["deployment-b", "deployment-b"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tags", [["region-b"], ["&region-b"], ["!region-a"]])
+async def test_generic_path_fallback_routes_by_the_tags_of_the_first_attempt(tags: list[str]) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "chat",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "tags": ["default", "region-b"]},
+                "model_info": {"id": "chat-b"},
+            },
+            {
+                "model_name": "backup",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "tags": ["default", "region-a"], "order": 1},
+                "model_info": {"id": "backup-a"},
+            },
+            {
+                "model_name": "backup",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "tags": ["default", "region-b"], "order": 2},
+                "model_info": {"id": "backup-b"},
+            },
+        ],
+        enable_tag_filtering=True,
+        fallbacks=[{"chat": ["backup"]}],
+        num_retries=0,
+        disable_cooldowns=True,
+    )
+    served: Final[list[str]] = []
+
+    await router._ageneric_api_call_with_fallbacks(
+        model="chat",
+        original_function=_serve_failing_first_attempt(served),
+        metadata={"tags": tags, "inherited_tags": []},
+    )
+
+    assert served == ["chat-b", "backup-b"]
+
+
+@pytest.mark.asyncio
+async def test_generic_path_retry_refuses_rather_than_fail_open_past_an_inherited_requirement() -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "chat",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "tags": ["region-b"]},
+                "model_info": {"id": "deployment-b", "allow_fail_open": True},
+            },
+            {
+                "model_name": "chat",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "tags": ["default", "region-a"]},
+                "model_info": {"id": "deployment-default", "allow_fail_open": True},
+            },
+        ],
+        enable_tag_filtering=True,
+        num_retries=1,
+        retry_after=0,
+    )
+    served: Final[list[str]] = []
+
+    async def _serve_then_cool(**kwargs: object) -> str:
+        bucket: Final = kwargs.get("litellm_metadata")
+        served.append(str(bucket["model_info"]["id"]) if isinstance(bucket, dict) else "no-bucket")
+        failure: Final = litellm.InternalServerError(
+            message="first attempt fails", llm_provider="openai", model="gpt-4o-mini"
+        )
+        router.cooldown_cache.add_deployment_to_cooldown(
+            model_id="deployment-b", original_exception=failure, exception_status=500, cooldown_time=60
+        )
+        raise failure
+
+    with pytest.raises(Exception, match=r"Not allowed to access model due to tags configuration\."):
+        await router._ageneric_api_call_with_fallbacks(
+            model="chat",
+            original_function=_serve_then_cool,
+            metadata={"tags": ["&region-b"], "inherited_tags": ["&region-b"]},
+        )
+
+    assert served == ["deployment-b"], "the retry must not fall open to the default deployment"
+
+
+_CLAUDE_CODE_METADATA: Final = {"tags": [], "inherited_tags": [], "user_agent": "claude-code/1.2.3"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "metadata, router_bucket, router_settings, expected",
+    [
+        pytest.param(_CLAUDE_CODE_METADATA, {}, {}, "claude-code-deployment", id="carried"),
+        pytest.param(
+            _CLAUDE_CODE_METADATA,
+            {"litellm_metadata": {"user_agent": "curl/8.0"}},
+            {},
+            "claude-code-deployment",
+            id="router_bucket_holds_another",
+        ),
+        pytest.param(
+            _CLAUDE_CODE_METADATA,
+            {},
+            {"default_litellm_params": {"metadata": {"user_agent": "curl/8.0"}}},
+            "claude-code-deployment",
+            id="router_default_holds_another",
+        ),
+        pytest.param(
+            {"tags": [], "inherited_tags": []},
+            {"litellm_metadata": {"user_agent": "claude-code/1.2.3"}},
+            {},
+            "regular-deployment",
+            id="first_attempt_had_none",
+        ),
+    ],
+)
+async def test_generic_path_retry_routes_by_the_user_agent_of_the_first_attempt(
+    metadata: dict[str, object], router_bucket: dict[str, object], router_settings: dict[str, object], expected: str
+) -> None:
+    from tests.unit.router_strategy.test_router_tag_regex_routing import ALL_DEPLOYMENTS
+
+    router: Final = litellm.Router(
+        model_list=ALL_DEPLOYMENTS,
+        enable_tag_filtering=True,
+        num_retries=2,
+        retry_after=0,
+        disable_cooldowns=True,
+        **router_settings,
+    )
+    served: Final[list[str]] = []
+
+    await router._ageneric_api_call_with_fallbacks(
+        model="claude-sonnet",
+        original_function=_serve_failing_first_attempt(served, failures=2),
+        metadata=dict(metadata),
+        **router_bucket,
+    )
+
+    assert served == [expected, expected, expected]
+
+
+@pytest.mark.asyncio
+async def test_generic_path_retry_keeps_an_inherited_requirement_a_router_default_would_empty() -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "chat",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "tags": ["region-b"]},
+                "model_info": {"id": "deployment-b", "allow_fail_open": True},
+            },
+            {
+                "model_name": "chat",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "tags": ["default", "region-a"]},
+                "model_info": {"id": "deployment-default", "allow_fail_open": True},
+            },
+        ],
+        enable_tag_filtering=True,
+        num_retries=1,
+        retry_after=0,
+        default_litellm_params={"metadata": {"inherited_tags": []}},
+    )
+    served: Final[list[str]] = []
+
+    async def _serve_then_cool(**kwargs: object) -> str:
+        bucket: Final = kwargs.get("litellm_metadata")
+        served.append(str(bucket["model_info"]["id"]) if isinstance(bucket, dict) else "no-bucket")
+        failure: Final = litellm.InternalServerError(
+            message="first attempt fails", llm_provider="openai", model="gpt-4o-mini"
+        )
+        router.cooldown_cache.add_deployment_to_cooldown(
+            model_id="deployment-b", original_exception=failure, exception_status=500, cooldown_time=60
+        )
+        raise failure
+
+    with pytest.raises(Exception, match=r"Not allowed to access model due to tags configuration\."):
+        await router._ageneric_api_call_with_fallbacks(
+            model="chat",
+            original_function=_serve_then_cool,
+            metadata={"tags": ["&region-b"], "inherited_tags": ["&region-b"]},
+        )
+
+    assert served == ["deployment-b"], "a default inherited_tags must not empty the request's own requirement"
+
+
+@pytest.mark.asyncio
+async def test_a_router_tags_default_does_not_replace_the_tags_a_requests_budgets_are_read_by() -> None:
+    router: Final = _region_router(
+        num_retries=1, retry_after=0, disable_cooldowns=True, default_litellm_params={"metadata": {"tags": ["billing"]}}
+    )
+    served: Final[list[str]] = []
+    dispatched: Final[list[list[str]]] = []
+
+    async def _serve(**kwargs: object) -> str:
+        bucket: Final = kwargs.get("litellm_metadata")
+        assert isinstance(bucket, dict)
+        served.append(str(bucket["model_info"]["id"]))
+        dispatched.append(list(bucket["tags"]))
+        if len(served) == 1:
+            raise litellm.InternalServerError(message="attempt fails", llm_provider="openai", model="gpt-4o-mini")
+        return "ok"
+
+    await router._ageneric_api_call_with_fallbacks(
+        model="chat",
+        original_function=_serve,
+        metadata={"tags": ["region-b"], "inherited_tags": []},
+    )
+
+    assert served == ["deployment-b", "deployment-b"]
+    assert all("region-b" in tags and "billing" in tags for tags in dispatched), dispatched
+
+
+def test_chat_deployment_update_keeps_an_sdk_callers_own_metadata_tags_and_user_agent() -> None:
+    router: Final = _region_router()
+    kwargs: Final[dict[str, object]] = {
+        "model": "chat",
+        "metadata": {"tags": ["team-x"], "user_agent": "sdk-ua"},
+        "litellm_metadata": {"trace_id": "t"},
+    }
+
+    router._update_kwargs_with_deployment(deployment=router.model_list[0], kwargs=kwargs, function_name="acompletion")
+
+    metadata: Final = kwargs["metadata"]
+    assert isinstance(metadata, dict)
+    assert (metadata["tags"][0], metadata["user_agent"]) == ("team-x", "sdk-ua")
+
+
+@pytest.mark.asyncio
+async def test_generic_path_fallback_refuses_a_confirmed_tag_no_fallback_deployment_carries() -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "chat",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "tags": ["default", "region-b"]},
+                "model_info": {"id": "chat-b"},
+            },
+            {
+                "model_name": "backup",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "tags": ["default", "region-a"]},
+                "model_info": {"id": "backup-a"},
+            },
+        ],
+        enable_tag_filtering=True,
+        tag_routing_prefix="account:",
+        fallbacks=[{"chat": ["backup"]}],
+        num_retries=0,
+        disable_cooldowns=True,
+    )
+    served: Final[list[str]] = []
+
+    with pytest.raises(Exception, match=r"Not allowed to access model due to tags configuration\."):
+        await router._ageneric_api_call_with_fallbacks(
+            model="chat",
+            original_function=_serve_failing_first_attempt(served),
+            metadata={"tags": ["account:region-b"], "inherited_tags": []},
+        )
+
+    assert served == ["chat-b"]
+
+
+def test_metadata_without_inherited_tags_does_not_replace_litellm_metadata() -> None:
+    from litellm.router_strategy.tag_based_routing import get_tags_from_request_kwargs
+
+    request_kwargs: Final = {
+        "metadata": {"tags": ["region-b"]},
+        "litellm_metadata": {"user_api_key_user_id": "auth-user"},
+    }
+
+    assert get_tags_from_request_kwargs(request_kwargs) == []
+
+
+@pytest.mark.asyncio()
+async def test_modern_route_keeps_header_regex_metadata_separate_from_provider_metadata():
+    from tests.unit.router_strategy.test_router_tag_regex_routing import ALL_DEPLOYMENTS
+
+    router: Final = litellm.Router(model_list=ALL_DEPLOYMENTS, enable_tag_filtering=True)
+    deployment: Final = await router.async_get_available_deployment(
+        model="claude-sonnet",
+        request_kwargs={
+            "metadata": {"user_id": "provider-user", "tags": ["wrong"], "inherited_tags": ["wrong"]},
+            "litellm_metadata": {"user_agent": "claude-code/1.2.3", "inherited_tags": []},
+        },
+        messages=[{"role": "user", "content": "hello"}],
+    )
+
+    assert deployment["model_info"]["id"] == "claude-code-deployment"
+
+
 def test_get_tags_from_request_kwargs_keeps_only_string_tags():
     from litellm.router_strategy.tag_based_routing import get_tags_from_request_kwargs
 
@@ -2904,7 +3297,8 @@ async def test_router_selecting_tag_is_not_reapplied_to_the_routed_tier():
 
 
 @pytest.mark.asyncio()
-async def test_router_selecting_tag_is_consumed_on_litellm_metadata_shaped_requests():
+@pytest.mark.parametrize("shadowed", [False, True])
+async def test_router_selecting_tag_is_consumed_on_litellm_metadata_shaped_requests(shadowed: bool):
     # /v1/messages (and other litellm_metadata endpoints) store proxy metadata,
     # including x-litellm-tags header tags, under "litellm_metadata"; consumption
     # must read and stamp that same bucket instead of only "metadata".
@@ -2912,11 +3306,105 @@ async def test_router_selecting_tag_is_consumed_on_litellm_metadata_shaped_reque
 
     deployment = await router.async_get_available_deployment(
         model="gpt4o",
-        request_kwargs={"litellm_metadata": {"tags": ["route"], "inherited_tags": []}},
+        request_kwargs=(
+            {
+                "metadata": {"tags": ["route"], "inherited_tags": []},
+                "litellm_metadata": {"user_api_key_user_id": "auth-user"},
+            }
+            if shadowed
+            else {"litellm_metadata": {"tags": ["route"], "inherited_tags": []}}
+        ),
         messages=[{"role": "user", "content": "What is the capital of France?"}],
     )
 
     assert deployment["model_info"]["id"] == "tier-gemini-flash"
+
+
+@pytest.mark.asyncio()
+async def test_retry_chooses_the_pre_routing_strategy_by_the_tags_of_the_first_attempt():
+    from litellm.types.router import TaggedPreRoutingStrategy
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "gpt4o",
+                "litellm_params": {"model": "openai/gpt-4o"},
+                "model_info": {"id": "plain-gpt4o"},
+            },
+            {
+                "model_name": "gemini-flash",
+                "litellm_params": {"model": "gemini/gemini-3.6-flash", "tags": ["region-b"]},
+                "model_info": {"id": "tier-gemini-flash"},
+            },
+            {
+                "model_name": "region-tier",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "tags": ["region-b"]},
+                "model_info": {"id": "tier-region"},
+            },
+        ],
+        enable_tag_filtering=True,
+        num_retries=1,
+        retry_after=0,
+        disable_cooldowns=True,
+    )
+    router.auto_routers = {
+        "gpt4o": [
+            TaggedPreRoutingStrategy(tags=("region-b",), strategy=_RewriteToTierStrategy("region-tier")),
+            TaggedPreRoutingStrategy(tags=("route",), strategy=_RewriteToTierStrategy("gemini-flash")),
+        ]
+    }
+    served: Final[list[str]] = []
+
+    await router._ageneric_api_call_with_fallbacks(
+        model="gpt4o",
+        original_function=_serve_failing_first_attempt(served),
+        metadata={"tags": ["route"], "inherited_tags": []},
+    )
+
+    assert served == ["tier-gemini-flash", "tier-gemini-flash"], "the served tier's own tag must not pick a strategy"
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize("bucket", ["metadata", "litellm_metadata"])
+async def test_retry_keeps_the_selecting_tag_consumed_when_every_request_tag_must_match(bucket: str) -> None:
+    from litellm.types.router import TaggedPreRoutingStrategy
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "gpt4o",
+                "litellm_params": {"model": "openai/gpt-4o"},
+                "model_info": {"id": "plain-gpt4o"},
+            },
+            {
+                "model_name": "gemini-flash",
+                "litellm_params": {"model": "gemini/gemini-3.6-flash", "tags": ["default", "t"]},
+                "model_info": {"id": "tier-default"},
+            },
+            {
+                "model_name": "gemini-flash",
+                "litellm_params": {"model": "gemini/gemini-3.6-flash", "tags": ["route"]},
+                "model_info": {"id": "tier-route"},
+            },
+        ],
+        enable_tag_filtering=True,
+        tag_filtering_match_any=False,
+        num_retries=1,
+        retry_after=0,
+        disable_cooldowns=True,
+    )
+    router.auto_routers = {
+        "gpt4o": [TaggedPreRoutingStrategy(tags=("route",), strategy=_RewriteToTierStrategy("gemini-flash"))]
+    }
+    served: Final[list[str]] = []
+
+    await router._ageneric_api_call_with_fallbacks(
+        model="gpt4o",
+        original_function=_serve_failing_first_attempt(served),
+        **{bucket: {"tags": ["route"], "inherited_tags": []}},
+    )
+
+    assert served == ["tier-default", "tier-default"], "the spent selecting tag must not constrain the routed tier"
 
 
 def test_consumed_request_tags_stamp_names_the_routed_group_and_spent_tags_only_on_a_tag_match():

@@ -153,9 +153,14 @@ from litellm.router_strategy.lowest_tpm_rpm import LowestTPMLoggingHandler
 from litellm.router_strategy.lowest_tpm_rpm_v2 import LowestTPMLoggingHandler_v2, PrefetchedUsage
 from litellm.router_strategy.simple_shuffle import simple_shuffle
 from litellm.router_strategy.tag_based_routing import (
+    TAG_ROUTING_INPUT_KEYS,
+    carried_tag_routing_inputs,
     get_deployments_for_tag,
+    get_tag_metadata_variable_name_from_kwargs,
     get_tags_from_request_kwargs,
     is_valid_deployment_tag,
+    metadata_defaults_under_routing_inputs,
+    routing_request_tags,
 )
 from litellm.router_utils.access_windows import access_windows_config_error, filter_reserved_deployments
 from litellm.router_utils.add_retry_fallback_headers import (
@@ -4130,7 +4135,8 @@ class Router:
             kwargs.setdefault(key, value)
 
         # 3) merge in metadata, this handles inserting this as either "metadata" or "litellm_metadata"
-        kwargs.setdefault(metadata_variable_name, {}).update(metadata_defaults)
+        bucket: Final = kwargs.setdefault(metadata_variable_name, {})
+        bucket.update(metadata_defaults_under_routing_inputs(defaults=metadata_defaults, bucket=bucket))
 
     def _handle_clientside_credential(
         self,
@@ -4193,6 +4199,15 @@ class Router:
             kwargs["tools"] = merged
         if "tool_choice" not in kwargs and dep_params.get("tool_choice") is not None:
             kwargs["tool_choice"] = dep_params["tool_choice"]
+
+    @staticmethod
+    def _replace_metadata_keys(
+        bucket: dict[str, object], replacement: Mapping[str, object], keys: tuple[str, ...]
+    ) -> None:
+        """Make `bucket` hold exactly `replacement`'s value for each of `keys`, and no value where it has none"""
+        for key in keys:
+            bucket.pop(key, None)
+        bucket.update({key: replacement[key] for key in keys if key in replacement})
 
     def _update_kwargs_with_deployment(
         self,
@@ -4279,6 +4294,11 @@ class Router:
         refund_stale_reservation_before_retry(self.cache, kwargs)
         set_io_token_rate_limit_request_kwargs(kwargs, store_in_context=deployment_has_io_token_limits(deployment))
 
+        carried_routing_inputs: Final = carried_tag_routing_inputs(kwargs, target_bucket=metadata_variable_name)
+        if carried_routing_inputs is not None:
+            self._replace_metadata_keys(
+                kwargs[metadata_variable_name], carried_routing_inputs, keys=TAG_ROUTING_INPUT_KEYS
+            )
         kwargs[metadata_variable_name].setdefault(
             ROUTING_REQUEST_TAGS_METADATA_KEY,
             tuple(get_tags_from_request_kwargs(kwargs, metadata_variable_name=metadata_variable_name)),
@@ -13639,7 +13659,7 @@ class Router:
             model=model,
             request_kwargs=request_kwargs,
             healthy_deployments=healthy_deployments,
-            metadata_variable_name=self._get_metadata_variable_name_from_kwargs(request_kwargs),
+            metadata_variable_name=get_tag_metadata_variable_name_from_kwargs(request_kwargs),
         )
 
         # narrow to whatever `self.routing_plugins` left in candidate_models
@@ -14247,7 +14267,7 @@ class Router:
         if not candidates:
             return None
 
-        request_tags: Final = get_tags_from_request_kwargs(request_kwargs)
+        request_tags: Final = routing_request_tags(request_kwargs)
         if request_tags:
             for tagged in candidates:
                 if tagged.tags and is_valid_deployment_tag(
@@ -14529,7 +14549,7 @@ class Router:
             value=self._consumed_request_tags_stamp(
                 selected_strategy=selected_strategy,
                 pre_routing_hook_response=pre_routing_hook_response,
-                request_tags=get_tags_from_request_kwargs(request_kwargs),
+                request_tags=routing_request_tags(request_kwargs),
             ),
         )
 
@@ -14712,6 +14732,11 @@ class Router:
                     bucket.pop(key, None)
             return
 
+        if key == CONSUMED_REQUEST_TAGS_METADATA_KEY:
+            selected_metadata: Final = request_kwargs.get(get_tag_metadata_variable_name_from_kwargs(request_kwargs))
+            if isinstance(selected_metadata, dict):
+                selected_metadata[key] = value
+                return
         _, metadata_bucket = get_or_create_metadata_bucket(request_kwargs)
         metadata_bucket[key] = value
 

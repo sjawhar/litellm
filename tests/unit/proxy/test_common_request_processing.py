@@ -878,6 +878,44 @@ class TestProxyBaseLLMRequestProcessing:
         assert "guardrail-tag" in exc_info.value.message
 
     @pytest.mark.asyncio
+    async def test_enforce_guardrail_added_tag_budgets_refuses_a_tag_the_router_reads_beside_a_tagless_litellm_metadata(
+        self, monkeypatch
+    ):
+        from litellm.proxy.common_request_processing import _enforce_guardrail_added_tag_budgets
+
+        monkeypatch.setattr(
+            litellm.proxy.common_request_processing,
+            "tag_max_budget_check_for_tags",
+            AsyncMock(
+                side_effect=litellm.BudgetExceededError(
+                    current_cost=2.0,
+                    max_budget=1.0,
+                    message="Budget has been exceeded! Tag=guardrail-tag Current cost: 2.0, Max budget: 1.0",
+                    entity_type="tag",
+                    entity_id="guardrail-tag",
+                )
+            ),
+        )
+        monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock())
+        monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", MagicMock())
+
+        with pytest.raises(ProxyException) as exc_info:
+            await _enforce_guardrail_added_tag_budgets(
+                data={
+                    "metadata": {"tags": ["guardrail-tag"], "inherited_tags": []},
+                    "litellm_metadata": {"user_api_key_user_id": "auth-user"},
+                },
+                tags_before_guardrails=frozenset(),
+                route="/v1/chat/completions",
+                llm_router=None,
+                user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test"),
+                proxy_logging_obj=MagicMock(spec=ProxyLogging),
+            )
+
+        assert exc_info.value.type == ProxyErrorTypes.budget_exceeded
+        assert "guardrail-tag" in exc_info.value.message
+
+    @pytest.mark.asyncio
     async def test_enforce_guardrail_added_tag_budgets_still_checks_when_model_is_unparseable(self, monkeypatch):
         from litellm.proxy.common_request_processing import _enforce_guardrail_added_tag_budgets
 

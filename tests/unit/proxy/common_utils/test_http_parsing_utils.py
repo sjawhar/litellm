@@ -712,6 +712,25 @@ def test_get_tags_from_request_body_with_litellm_metadata_tags():
     assert result == ["tag1", "tag2", "tag3"]
 
 
+@pytest.mark.parametrize(
+    "litellm_metadata, expected",
+    [
+        ({"user_api_key_user_id": "auth-user"}, ["region-b"]),
+        ({"inherited_tags": [], "user_api_key_user_id": "auth-user"}, []),
+        ({"tags": ["region-a"]}, ["region-a"]),
+    ],
+)
+def test_get_tags_from_request_body_reads_the_bucket_the_tag_filter_reads(
+    litellm_metadata: dict[str, object], expected: list[str]
+) -> None:
+    request_body: Final = {
+        "metadata": {"tags": ["region-b"], "inherited_tags": []},
+        "litellm_metadata": litellm_metadata,
+    }
+
+    assert get_tags_from_request_body(request_body=request_body) == expected
+
+
 def test_get_tags_from_request_body_with_root_tags():
     """
     Test that tags are correctly extracted from root level of request body.

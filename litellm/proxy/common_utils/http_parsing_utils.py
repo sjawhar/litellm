@@ -18,9 +18,7 @@ from litellm.constants import (
 )
 from litellm.integrations.otel.runtime import phase_event
 from litellm.proxy._types import ProxyException
-from litellm.proxy.common_utils.callback_utils import (
-    get_metadata_variable_name_from_kwargs,
-)
+from litellm.router_strategy.tag_based_routing import get_tag_metadata_variable_name_from_kwargs
 from litellm.types.router import Deployment
 
 _FORM_CONTENT_TYPES: Final[frozenset[str]] = frozenset({"application/x-www-form-urlencoded", "multipart/form-data"})
@@ -679,7 +677,7 @@ def get_tags_from_request_body(request_body: Mapping[str, object]) -> list[str]:
     Returns:
         List of tag names (strings), empty list if no valid tags found
     """
-    metadata_variable_name: Final = get_metadata_variable_name_from_kwargs(request_body)
+    metadata_variable_name: Final = get_tag_metadata_variable_name_from_kwargs(request_body)
     metadata = request_body.get(metadata_variable_name)
     # metadata can arrive as a JSON string from multipart/form-data or extra_body;
     # coerce defensively so .get() below never raises AttributeError.
