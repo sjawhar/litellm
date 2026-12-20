@@ -251,9 +251,7 @@ def get_complete_model_list(
         team_id=team_id,
     )
 
-    complete_model_list: Final = unique_models + all_wildcard_models
-
-    return complete_model_list
+    return list(dict.fromkeys(unique_models + all_wildcard_models))
 
 
 _DiscoveryWorkParams = ParamSpec("_DiscoveryWorkParams")
