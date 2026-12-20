@@ -2003,3 +2003,11 @@ model LiteLLM_LensTraceSignal {
 
   @@id([trace_id, trace_ref])
 }
+
+model LiteLLM_RollupBatchLedger {
+  id          String   @id
+  backend_pid Int?
+  created_at  DateTime @default(now())
+
+  @@index([created_at])
+}

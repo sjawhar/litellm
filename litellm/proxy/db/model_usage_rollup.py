@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -17,6 +18,7 @@ from litellm.constants import (
     MODEL_INSIGHTS_TASK_TAG_PREFIX,
 )
 from litellm.proxy._types import DB_RETRY_SAFE_ERROR_TYPES, SpendLogsPayload
+from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.model_insights_tasks import load_model_insight_tasks
 from litellm.proxy.db.rollup_lock_timeout import ROLLUP_LOCK_TIMEOUT_SQL, rollup_lock_timeout_setting
 
@@ -128,15 +130,22 @@ async def flush_model_usage_transactions(
     n_retry_times: int = 3,
 ) -> None:
     """One upsert per rollup row for the whole drained batch, in a single transaction and in key order so
-    concurrent pods take row locks in the same order. Only ConnectError is retried: it proves nothing reached
-    the database, while a retry after an ambiguous post-send failure could double-count the increments."""
+    concurrent pods take row locks in the same order. A ledger row written in the same transaction settles
+    an unknown COMMIT outcome: if the row is present the batch committed and is not requeued."""
     if not transactions:
         return
     ordered: Final = sorted(transactions, key=_sort_key)
     for attempt in range(n_retry_times + 1):
+        batch_id = str(uuid.uuid4())
         try:
-            async with _model_usage_batch(prisma_client) as batcher:
+            async with (
+                db_span("commit_daily_model_usage", "LiteLLM_DailyModelUsage"),
+                _model_usage_batch(prisma_client) as batcher,
+            ):
                 batcher.execute_raw(ROLLUP_LOCK_TIMEOUT_SQL, rollup_lock_timeout_setting())
+                from litellm.proxy.db.rollup_commit import LEDGER_INSERT_SQL
+
+                batcher.execute_raw(LEDGER_INSERT_SQL, batch_id)
                 for key, grouped in groupby(ordered, key=lambda transaction: transaction.key):
                     entries = tuple(grouped)
                     spend = sum(entry.spend for entry in entries)
@@ -178,3 +187,20 @@ async def flush_model_usage_transactions(
             if attempt >= n_retry_times:
                 raise
             await asyncio.sleep(2.0**attempt + random.uniform(0, 1))
+        except Exception as flush_err:  # noqa: BLE001  # settles any ambiguous COMMIT via the ledger
+            import prisma.errors
+
+            from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler, db_write_never_sent
+            from litellm.proxy.db.rollup_commit import settle_ambiguous_rollup
+
+            if (
+                db_write_never_sent(flush_err)
+                or PrismaDBExceptionHandler.is_database_capacity_error(flush_err)
+                or PrismaDBExceptionHandler.is_lock_timeout_error(flush_err)
+                or isinstance(flush_err, prisma.errors.DataError)
+            ):
+                raise
+            await settle_ambiguous_rollup(
+                prisma_client, batch_id, "model usage", len(transactions), flush_err
+            )
+            return
