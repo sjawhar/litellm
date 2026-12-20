@@ -4,13 +4,17 @@ Tests for the LoggingWorker class to ensure graceful shutdown handling.
 
 import asyncio
 import contextvars
+import inspect
 import io
+import json
 import logging
-from typing import Final
-from unittest.mock import AsyncMock, patch
+from collections.abc import Coroutine
+from typing import Final, cast
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 
+from litellm._logging import JsonFormatter
 from litellm.constants import LOGGING_WORKER_AGGRESSIVE_CLEAR_COOLDOWN_SECONDS
 from litellm.litellm_core_utils.logging_worker import LoggingWorker
 
@@ -834,3 +838,182 @@ class TestLoggingWorker:
             assert worker._timeout_burst_count == 0, "stale burst count must reset on loop change"
 
         asyncio.run(rebind_on_second_loop())
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "item",
+        (pytest.param(MagicMock(), id="mock-dispatch-result"), pytest.param(None, id="sync-handler-result")),
+    )
+    async def test_non_awaitable_item_is_logged_and_does_not_stall_flush(self, item: object):
+        """A queued item that is not a coroutine, such as what a mocked logging object's dispatch returns, must
+        be refused where it is queued, with one error that shows the caller's stack. ``flush()`` must still
+        return, and the callback queued after it must still run.
+        """
+        worker: Final = LoggingWorker(timeout=5.0, max_queue_size=10)
+        delivered: Final = AsyncMock()
+
+        logger: Final = logging.getLogger("LiteLLM")
+        collector: Final = _RecordCollector()
+        previous_level: Final = logger.level
+        logger.addHandler(collector)
+        logger.setLevel(logging.DEBUG)
+        try:
+            worker.start()
+            worker.enqueue(cast(Coroutine[object, None, object], item))
+            errors_at_enqueue: Final = [r for r in collector.records if r.levelno >= logging.ERROR]
+            worker.enqueue(delivered())
+
+            await asyncio.wait_for(worker.flush(), timeout=5)
+            await worker.stop()
+        finally:
+            logger.removeHandler(collector)
+            logger.setLevel(previous_level)
+
+        errors: Final = [r for r in collector.records if r.levelno >= logging.ERROR]
+        assert len(errors_at_enqueue) == 1, "the item must be refused, with one error, where it is queued"
+        assert errors == errors_at_enqueue, "nothing else may fail once the item is refused"
+        assert errors[0].getMessage().endswith(f"not a coroutine: {type(item).__qualname__}")
+        assert "test_non_awaitable_item_is_logged_and_does_not_stall_flush" in (errors[0].stack_info or "")
+        stacktrace: Final = json.loads(JsonFormatter().format(errors[0])).get("stacktrace", "")
+        assert "test_non_awaitable_item_is_logged_and_does_not_stall_flush" in stacktrace, (
+            "JSON logs must keep the stack"
+        )
+        assert delivered.await_count == 1, "a callback queued after the bad item must still run"
+
+    def test_non_coroutine_item_queued_before_the_worker_starts_is_refused(self):
+        """An item that is not a coroutine, queued before the worker has a queue, must be reported with the
+        caller's stack instead of being dropped without a word.
+        """
+        worker: Final = LoggingWorker(timeout=1.0, max_queue_size=10)
+
+        logger: Final = logging.getLogger("LiteLLM")
+        collector: Final = _RecordCollector()
+        previous_level: Final = logger.level
+        logger.addHandler(collector)
+        logger.setLevel(logging.DEBUG)
+        try:
+            worker.enqueue(cast(Coroutine[object, None, object], None))
+        finally:
+            logger.removeHandler(collector)
+            logger.setLevel(previous_level)
+
+        errors: Final = [r for r in collector.records if r.levelno >= logging.ERROR]
+        assert len(errors) == 1, "the item must be refused with one error"
+        assert errors[0].getMessage().endswith("not a coroutine: NoneType")
+        assert "test_non_coroutine_item_queued_before_the_worker_starts_is_refused" in (errors[0].stack_info or "")
+        stacktrace: Final = json.loads(JsonFormatter().format(errors[0])).get("stacktrace", "")
+        assert "test_non_coroutine_item_queued_before_the_worker_starts_is_refused" in stacktrace, (
+            "JSON logs must keep the stack"
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("dispatch", ("worker", "extracted", "clear_queue"))
+    async def test_callback_cancelled_before_it_starts_is_closed(self, dispatch: str):
+        """A callback whose task the zero timeout cancels before its first step must end closed, never left
+        unawaited, so it cannot warn "coroutine was never awaited" when it is garbage collected.
+        """
+        worker: Final = LoggingWorker(timeout=0, max_queue_size=10)
+        ran: Final = asyncio.Event()
+
+        async def callback() -> None:
+            ran.set()
+
+        coroutine: Final = callback()
+        if dispatch == "worker":
+            worker.start()
+            worker.enqueue(coroutine)
+            await asyncio.wait_for(worker.flush(), timeout=5)
+            await worker.stop()
+        else:
+            worker._ensure_queue()
+            worker.enqueue(coroutine)
+            assert worker._queue is not None
+            if dispatch == "extracted":
+                await worker._process_single_task(worker._queue.get_nowait())
+            else:
+                await worker.clear_queue()
+
+        assert not ran.is_set(), "precondition: the callback was cancelled before it started"
+        assert inspect.getcoroutinestate(coroutine) == inspect.CORO_CLOSED
+
+    def test_exit_flush_rescues_a_callback_dequeued_next_to_a_non_awaitable_item(self):
+        """A non-coroutine item queued next to a real callback in a short-lived script must not stop the
+        exit flush from running that callback.
+        """
+        worker: Final = LoggingWorker(timeout=1.0, max_queue_size=10, concurrency=2)
+        fired: Final = AsyncMock()
+
+        async def short_lived_script() -> None:
+            worker.ensure_initialized_and_enqueue(cast(Coroutine[object, None, None], None))
+            worker.ensure_initialized_and_enqueue(fired())
+
+        asyncio.run(short_lived_script())
+
+        assert worker._queue is not None
+        assert worker._queue.qsize() == 0, "precondition: the worker loop dequeued everything before loop close"
+        assert fired.await_count == 0, "precondition: the callback never ran before loop close"
+
+        try:
+            worker._flush_on_exit()
+        finally:
+            asyncio.set_event_loop(None)
+
+        assert fired.await_count == 1
+
+    @pytest.mark.parametrize(
+        "refusal_type",
+        (
+            pytest.param(RuntimeError, id="exception"),
+            pytest.param(asyncio.CancelledError, id="base-exception"),
+        ),
+    )
+    def test_flush_returns_after_a_callback_the_loop_refuses_to_start(self, refusal_type: type[BaseException]):
+        """When the event loop refuses to start a queued callback, with an ``Exception`` or with a cancellation,
+        which is a ``BaseException`` but not an ``Exception``, its item must still be counted done, so ``flush()``
+        returns and the callback queued after it runs. The refused callback never runs, and both it and what the
+        loop refused are closed instead of being left unawaited.
+        """
+        worker: Final = LoggingWorker(timeout=1.0, max_queue_size=10)
+        delivered: Final = AsyncMock()
+        ran: Final = asyncio.Event()
+        refuse: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar("refuse_callback_start", default=False)
+        refusal: Final = Mock(side_effect=refusal_type("the loop refused to start this callback"))
+
+        async def refused_callback() -> None:
+            ran.set()
+
+        refused: Final = refused_callback()
+
+        def refuse_marked_callbacks(
+            loop: asyncio.AbstractEventLoop, coro: Coroutine[object, None, object], **kwargs: object
+        ) -> asyncio.Task[object]:
+            if refuse.get():
+                refusal(coro)
+            return asyncio.Task(coro, loop=loop, **kwargs)
+
+        def enqueue_refused() -> None:
+            refuse.set(True)
+            worker.enqueue(refused)
+
+        async def enqueue_then_flush() -> None:
+            loop: Final = asyncio.get_running_loop()
+            loop.set_task_factory(refuse_marked_callbacks)
+            try:
+                worker.start()
+                contextvars.copy_context().run(enqueue_refused)
+                worker.enqueue(delivered())
+                await asyncio.wait_for(worker.flush(), timeout=5)
+                await worker.stop()
+            finally:
+                loop.set_task_factory(None)
+
+        asyncio.run(enqueue_then_flush())
+
+        assert delivered.await_count == 1
+        assert refusal.call_count == 1, "precondition: the loop refused exactly the marked callback"
+        assert not ran.is_set(), "precondition: the refused callback never ran"
+        assert inspect.getcoroutinestate(refused) == inspect.CORO_CLOSED
+        refused_task_coroutine: Final = refusal.call_args.args[0]
+        assert inspect.getcoroutinestate(refused_task_coroutine) == inspect.CORO_CLOSED, (
+            "what the loop refused must be closed, not left to warn that it was never awaited"
+        )

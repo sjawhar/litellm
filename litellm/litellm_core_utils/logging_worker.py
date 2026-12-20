@@ -37,6 +37,10 @@ def optional_callback_budget(maximum: float, *, fraction: float = 0.25) -> float
     )
 
 
+async def _run_callback(coroutine: Coroutine[object, None, object]) -> object:
+    return await coroutine
+
+
 def _coroutine_name(coroutine: Coroutine) -> str:
     return getattr(coroutine, "__qualname__", None) or getattr(coroutine, "__name__", None) or type(coroutine).__name__
 
@@ -47,7 +51,7 @@ class LoggingTask(TypedDict):
     the original task's context.
     """
 
-    coroutine: Coroutine
+    coroutine: Coroutine[object, None, object]
     context: contextvars.Context
 
 
@@ -100,6 +104,12 @@ class LoggingWorker:
             if inspect.getcoroutinestate(task["coroutine"]) == inspect.CORO_CREATED
         )
 
+    @staticmethod
+    def _close_if_unstarted(task: LoggingTask) -> None:
+        coroutine: Final[Coroutine[object, None, object]] = task["coroutine"]
+        if inspect.getcoroutinestate(coroutine) == inspect.CORO_CREATED:
+            coroutine.close()
+
     def _requeue_unstarted_dequeued(self, new_queue: "asyncio.Queue[LoggingTask]") -> int:
         revived: Final = self._unstarted_dequeued_tasks()
         self._dequeued_tasks.clear()
@@ -125,7 +135,12 @@ class LoggingWorker:
     def _create_callback_task(self, task: LoggingTask) -> asyncio.Task[object]:
         context: Final = task["context"].copy()
         context.run(_CALLBACK_DEADLINE.set, asyncio.get_running_loop().time() + self.timeout)
-        return context.run(asyncio.create_task, task["coroutine"])
+        callback: Final = _run_callback(task["coroutine"])
+        try:
+            return context.run(asyncio.create_task, callback)
+        except BaseException:
+            callback.close()
+            raise
 
     @staticmethod
     def _drain_pending(queue: "asyncio.Queue[LoggingTask]") -> tuple[LoggingTask, ...]:
@@ -192,18 +207,20 @@ class LoggingWorker:
         """Runs the logging task and handles cleanup. Releases semaphore when done."""
         try:
             if self._queue is not None:
-                # Run the coroutine in its original context
-                callback_task: Final = self._create_callback_task(task)
                 try:
-                    await asyncio.wait_for(callback_task, timeout=self.timeout)
-                except asyncio.TimeoutError as e:
-                    if callback_task.cancelled():
-                        self._record_callback_timeout(task["coroutine"])
-                    else:
-                        verbose_logger.exception("LoggingWorker error: %s", e)
+                    # Run the coroutine in its original context
+                    callback_task: Final = self._create_callback_task(task)
+                    try:
+                        await asyncio.wait_for(callback_task, timeout=self.timeout)
+                    except asyncio.TimeoutError as e:
+                        if callback_task.cancelled():
+                            self._record_callback_timeout(task["coroutine"])
+                        else:
+                            verbose_logger.exception("LoggingWorker error: %s", e)
                 except Exception as e:
                     verbose_logger.exception("LoggingWorker error: %s", e)
                 finally:
+                    self._close_if_unstarted(task)
                     self._untrack_dequeued(task)
                     queue.task_done()
         finally:
@@ -267,11 +284,20 @@ class LoggingWorker:
             # Attempt to clear remaining items to prevent "never awaited" warnings
             await self.clear_queue()
 
-    def enqueue(self, coroutine: Coroutine) -> None:
+    def enqueue(self, coroutine: Coroutine[object, None, object]) -> None:
         """
         Add a coroutine to the logging queue.
         Hot path: never blocks, aggressively clears queue if full.
         """
+        item: Final[object] = coroutine
+        if not inspect.iscoroutine(item):
+            verbose_logger.error(
+                "LoggingWorker: refused a logging callback that is not a coroutine: %s",
+                type(item).__qualname__,
+                stack_info=True,
+            )
+            return
+
         if self._queue is None:
             return
 
@@ -452,6 +478,7 @@ class LoggingWorker:
             # Suppress errors during processing to ensure we keep going
             pass
         finally:
+            self._close_if_unstarted(task)
             self._untrack_dequeued(task)
             self._queue.task_done()
 
@@ -466,7 +493,7 @@ class LoggingWorker:
         # Process all tasks concurrently for maximum speed
         await asyncio.gather(*[self._process_single_task(task) for task in tasks])
 
-    def ensure_initialized_and_enqueue(self, async_coroutine: Coroutine):
+    def ensure_initialized_and_enqueue(self, async_coroutine: Coroutine[object, None, object]):
         """
         Ensure the logging worker is initialized and enqueue the coroutine.
         """
@@ -545,6 +572,7 @@ class LoggingWorker:
                     # Suppress errors during cleanup
                     pass
                 finally:
+                    self._close_if_unstarted(task)
                     # Clear reference to prevent memory leaks
                     task = None
                 queue.task_done()
