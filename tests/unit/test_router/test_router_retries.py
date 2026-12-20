@@ -11,6 +11,7 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm import Router
+from litellm.constants import INITIAL_RETRY_DELAY, JITTER, MAX_RETRY_DELAY
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.router import AllowedFailsPolicy, RetryPolicy
 import os
@@ -533,6 +534,84 @@ def test_timeout_for_rate_limit_error_with_no_healthy_deployments():
     )
 
     assert _timeout > 0.0
+
+
+def _lone_deployment_router(num_retries: int) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "lone",
+                "litellm_params": {"model": "openai/lone", "api_key": "sk-test", "max_retries": 0},
+                "model_info": {
+                    "id": "lone-a",
+                    "allowed_fails_policy": {
+                        "RateLimitErrorAllowedFails": 100,
+                        "InternalServerErrorAllowedFails": 100,
+                    },
+                },
+            }
+        ],
+        num_retries=num_retries,
+    )
+
+
+@pytest.mark.parametrize("sync_mode", [False, True], ids=["async", "sync"])
+@pytest.mark.parametrize("num_retries", [1, 2])
+@pytest.mark.parametrize(
+    ("status", "retry_after", "raised"),
+    [
+        (429, "2", litellm.RateLimitError),
+        (500, "2", litellm.InternalServerError),
+        (429, None, litellm.RateLimitError),
+    ],
+    ids=["429-retry-after", "500-retry-after", "429-exponential-backoff"],
+)
+@pytest.mark.asyncio
+async def test_the_last_failed_retry_raises_without_another_backoff(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    sync_mode: bool,
+    num_retries: int,
+    status: int,
+    retry_after: str | None,
+    raised: type[Exception],
+) -> None:
+    """Each permitted retry waits its backoff first. Once the last one has failed the error is raised at once,
+    since a wait after it only delays the answer the caller gets"""
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    events: Final[list[tuple[str, float]]] = []
+
+    async def _record_sleep(seconds: float) -> None:
+        events.append(("sleep", seconds))
+
+    def _provider_refuses(request: httpx.Request) -> httpx.Response:
+        events.append(("attempt", 0.0))
+        return httpx.Response(
+            status,
+            headers={} if retry_after is None else {"retry-after": retry_after},
+            json={"error": {"message": "try again later", "type": "server_error"}},
+        )
+
+    monkeypatch.setattr(asyncio, "sleep", _record_sleep)
+    respx_mock.post("https://api.openai.com/v1/chat/completions").mock(side_effect=_provider_refuses)
+    router: Final = _lone_deployment_router(num_retries)
+    messages: Final = [{"role": "user", "content": "hi"}]
+
+    with pytest.raises(raised):
+        if sync_mode:
+            router.completion(model="lone", messages=messages)
+        else:
+            await router.acompletion(model="lone", messages=messages)
+
+    backoffs: Final = (
+        [float(retry_after)] * num_retries
+        if retry_after is not None
+        else [min(INITIAL_RETRY_DELAY * 2**retry, MAX_RETRY_DELAY) for retry in range(num_retries)]
+    )
+    assert [kind for kind, _ in events] == ["attempt", *["sleep", "attempt"] * num_retries]
+    assert [seconds for kind, seconds in events if kind == "sleep"] == [
+        pytest.approx(backoff + JITTER / 2, abs=JITTER / 2) for backoff in backoffs
+    ]
 
 
 def test_no_retry_for_not_found_error_404():
