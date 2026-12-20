@@ -17,7 +17,7 @@ use crate::{
     health_routing::WhenAllUnhealthy,
     host::{RouterHost, RouterRequest, RoutingContext, SelectStage},
     precall::PreCallFacts,
-    registry::{Deployment, Registry, ResolveKind},
+    registry::{Deployment, Registry, Resolution, ResolveKind},
     resolve::{Caller, resolve_request},
     strategy::{StrategyScope, request_override, routing_context},
 };
@@ -86,6 +86,11 @@ pub struct Candidates {
     /// The group the host stamped the pick as served for when a pre-routing hook rewrote the name
     /// (a Claude Code subagent's bound router): a fallback lookup key.
     pub served_as: Option<String>,
+    /// The `model_name` every deployment a wildcard route matched for the name shares, read
+    /// before any filter: the `model_group_retry_policy` key a failure on one of them falls back
+    /// to. `None` when the route matched several names, or the name or the level's own name is a
+    /// `model_group_alias`.
+    pub wildcard_group: Option<Arc<str>>,
     pub pre_call: PreCallFacts,
 }
 
@@ -308,6 +313,27 @@ fn without_batch_only_deployments(
         .collect()
 }
 
+/// [`Candidates::wildcard_group`] of `resolution`, for a pick of `name` on a level that serves
+/// `requested`.
+fn wildcard_group_of(
+    registry: &Registry,
+    resolution: &Resolution,
+    name: &str,
+    requested: Option<&str>,
+) -> Option<Arc<str>> {
+    let aliased = [Some(name), requested]
+        .into_iter()
+        .flatten()
+        .any(|name| registry.alias_of(name).is_some());
+    if resolution.kind != ResolveKind::Wildcard || aliased {
+        return None;
+    }
+    let (first, rest) = resolution.deployments.split_first()?;
+    rest.iter()
+        .all(|d| d.model_name == first.model_name)
+        .then(|| Arc::from(first.model_name.as_str()))
+}
+
 impl<H: RouterHost> Call<'_, H> {
     fn context<'a>(
         &'a self,
@@ -403,6 +429,8 @@ impl<H: RouterHost> Call<'_, H> {
             .deployments
             .first()
             .map(|d| d.params.model.clone());
+        let wildcard_group =
+            wildcard_group_of(registry, &resolution, name, inputs.requested.as_deref());
         let team_id = request.team_id.as_deref();
         let usable = filter_team_based(resolution.deployments.clone(), request)?;
         // `_filter_reserved_deployments`: PTU shares keep holders to their share and everyone
@@ -589,6 +617,7 @@ impl<H: RouterHost> Call<'_, H> {
                 skips_batch_only: skip_batch_only,
                 wildcard_request,
                 served_as: None,
+                wildcard_group,
                 pre_call: PreCallFacts::default(),
             });
         }
@@ -638,6 +667,7 @@ impl<H: RouterHost> Call<'_, H> {
                 skips_batch_only: skip_batch_only,
                 wildcard_request,
                 served_as: None,
+                wildcard_group,
                 pre_call,
             });
         }
@@ -834,6 +864,7 @@ impl<H: RouterHost> Call<'_, H> {
             skips_batch_only: skip_batch_only,
             wildcard_request,
             served_as: None,
+            wildcard_group,
             pre_call,
         })
     }

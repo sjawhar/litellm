@@ -12,14 +12,20 @@ use crate::{
 };
 
 /// `resolve_retry_policy`: the group's own policy when `model_group_retry_policy` has one, else
-/// the router's `retry_policy`.
+/// the policy of the wildcard group that served it, else the router's `retry_policy`. The group's
+/// own entry wins whole, an empty one included: the two are never merged.
 pub fn resolve_retry_policy<'a>(
     retry_policy: Option<&'a RetryPolicy>,
     model_group: &str,
+    wildcard_group: Option<&str>,
     model_group_retry_policy: Option<&'a BTreeMap<String, RetryPolicy>>,
 ) -> Option<&'a RetryPolicy> {
     model_group_retry_policy
-        .and_then(|policies| policies.get(model_group))
+        .and_then(|policies| {
+            policies
+                .get(model_group)
+                .or_else(|| policies.get(wildcard_group?))
+        })
         .or(retry_policy)
 }
 

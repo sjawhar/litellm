@@ -326,6 +326,9 @@ pub struct Attempt {
     pub model_group_size: usize,
     pub refused_ids: Vec<String>,
     pub provider_refused_window: bool,
+    /// [`crate::select::Candidates::wildcard_group`] of the pick, which a stream the attempt
+    /// returns hands back in its origin for the stream's retry policy.
+    pub wildcard_group: Option<Arc<str>>,
 }
 
 /// What a successful attempt returns: the host's own response, which the core hands back

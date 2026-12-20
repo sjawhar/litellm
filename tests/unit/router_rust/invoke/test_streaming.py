@@ -971,6 +971,55 @@ async def test_messages_text_deltas_reach_the_client_as_they_arrive_while_a_retr
     assert sent_when_delta_relayed == {delta: frames.index(delta) + 1 for delta in deltas}, relayed
 
 
+@pytest.mark.parametrize(
+    ("wildcard_group", "ran_as", "budget"),
+    [
+        pytest.param("anthropic/*", "wildcard-deployment", (1, True), id="picked-through-the-wildcard"),
+        pytest.param(None, "wildcard-deployment", (0, False), id="no-wildcard-group"),
+        pytest.param("anthropic/*", "callers-own-credentials", (0, False), id="ran-on-the-callers-own-credentials"),
+    ],
+)
+def test_a_stream_picked_through_a_wildcard_takes_the_wildcards_retry_policy_entry(
+    wildcard_group: str | None, ran_as: str, budget: tuple[int, bool]
+) -> None:
+    core: Final = RustCore.build(
+        build_router_config(
+            MappingProxyType(
+                {
+                    "model_list": [
+                        {
+                            "model_name": "anthropic/*",
+                            "litellm_params": {"model": "anthropic/*"},
+                            "model_info": {"id": "wildcard-deployment"},
+                        }
+                    ],
+                    "num_retries": 0,
+                    "model_group_retry_policy": {"anthropic/*": {"RateLimitErrorRetries": 1}},
+                }
+            )
+        ),
+        python_host,
+    )
+    attempt: Final = StreamAttempt(
+        core=core,
+        op="anthropic_messages",
+        request=MappingProxyType({"model": "anthropic/claude-x"}),
+        kwargs=MappingProxyType({"stream": True, "model_info": {"id": ran_as}}),
+        group="anthropic/claude-x",
+        order=None,
+        depth=0,
+        level=0,
+        deployment_id="wildcard-deployment",
+        attempted_retries=0,
+        wildcard_group=wildcard_group,
+    )
+    rate_limited: Final = litellm.RateLimitError(message="rate limited", llm_provider="anthropic", model="claude-x")
+    try:
+        assert attempt.retry_budget(rate_limited) == budget
+    finally:
+        core.retire()
+
+
 _CACHED_USAGE: Final = MappingProxyType(
     {"input_tokens": 45, "input_tokens_details": {"cached_tokens": 30}, "output_tokens": 5, "total_tokens": 50}
 )

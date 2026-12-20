@@ -11,7 +11,7 @@ use serde::Deserialize;
 
 use super::{
     Failed, FallbackChain, FallbackHop, Level, Lists, Target, Tried, context_window_refusal,
-    counting, ends_call, fallback_lookup, group_members, refused_by_provider,
+    counting, ends_call, fallback_lookup, group_members, held_wildcard_group, refused_by_provider,
     retry_deployment_count,
 };
 use crate::{
@@ -43,6 +43,8 @@ pub struct StreamOrigin {
     committed_budget: Option<u32>,
     refused_ids: Vec<String>,
     provider_refused_window: bool,
+    /// [`Attempt::wildcard_group`] of the attempt.
+    wildcard_group: Option<Arc<str>>,
 }
 
 /// A [`StreamOrigin`] as the Python host hands it back. It names the level without the params
@@ -63,6 +65,9 @@ struct Document {
     routed: Option<String>,
     refused_ids: Vec<String>,
     provider_refused_window: bool,
+    /// The `model_name` of the wildcard route the attempt was picked from
+    /// ([`Attempt::wildcard_group`]).
+    wildcard_group: Option<String>,
 }
 
 impl From<Document> for StreamOrigin {
@@ -81,6 +86,7 @@ impl From<Document> for StreamOrigin {
             committed_budget: document.committed_budget,
             refused_ids: document.refused_ids,
             provider_refused_window: document.provider_refused_window,
+            wildcard_group: document.wildcard_group.map(Arc::from),
         }
     }
 }
@@ -139,6 +145,7 @@ impl StreamOrigin {
             committed_budget: None,
             refused_ids: attempt.refused_ids.clone(),
             provider_refused_window: attempt.provider_refused_window,
+            wildcard_group: attempt.wildcard_group.clone(),
         }
     }
 
@@ -162,6 +169,7 @@ impl StreamOrigin {
             deployment_id: self.deployment_id.clone(),
             routed: self.target.routed.clone(),
             served_as: None,
+            wildcard_group: self.wildcard_group.clone(),
             raised_while_picking: false,
         }
     }
@@ -260,7 +268,8 @@ impl Router {
             can_fall_back: stream_can_fall_back(&snapshot, request, origin),
             refusal_fallback: refusal_fallback_available(&snapshot, request, origin),
             context_window_fallback: context_window_fallback_available(&snapshot, request, origin),
-            retry_budget: kind.map(|kind| stream_retry_budget(&snapshot, request, origin, kind)),
+            retry_budget: kind
+                .map(|kind| stream_retry_budget(&snapshot, request, origin, kind, None)),
         }
     }
 
@@ -325,11 +334,11 @@ impl Router {
         {
             return None;
         }
-        let policy = self.stream_policy(request, origin, Some(failure.kind));
-        let retries = policy
-            .retry_budget
-            .is_some_and(|(budget, _)| budget > origin.attempted_retries);
-        (retries || policy.can_fall_back).then(|| TakeOver {
+        let snapshot = self.core.snapshot.load_full();
+        let failed_on = failure.failed_deployment_id.as_deref();
+        let (budget, _) = stream_retry_budget(&snapshot, request, origin, failure.kind, failed_on);
+        let retries = budget > origin.attempted_retries;
+        (retries || stream_can_fall_back(&snapshot, request, origin)).then(|| TakeOver {
             router: self,
             request: request.clone(),
             origin: origin.clone(),
@@ -419,7 +428,9 @@ impl<H: RouterHost> Call<'_, H> {
             refuse_uncertain: level.refuses_uncertain(),
             ..SelectInputs::default()
         };
-        let (budget, policy_applies) = stream_retry_budget(snapshot, request, origin, failure.kind);
+        let failed_on = failure.failed_deployment_id.as_deref();
+        let (budget, policy_applies) =
+            stream_retry_budget(snapshot, request, origin, failure.kind, failed_on);
         let refuses =
             |failure: &AttemptError| !policy_applies && failure.is_a("ContextWindowExceededError");
         let mut refusal = refuses(&failure).then(|| origin.to_failed(failure.clone()));
@@ -592,20 +603,24 @@ fn plain_retry_budget(
 
 /// The retry policy for the request's model group (`_anthropic_messages_resolved_retry_policy`),
 /// unless the request opted out with `num_retries=0`. A policy that does not read as one governs
-/// nothing here, with no fall through to the router's `retry_policy`.
+/// nothing here, with no fall through to the router's `retry_policy`. `failed_on` is the
+/// deployment the failure names, when it names one: else the stream's own.
 fn retry_policy<'a>(
     snapshot: &'a RouterStateSnapshot,
     request: &'a RouterRequest,
     origin: &StreamOrigin,
+    failed_on: Option<&str>,
 ) -> Option<&'a crate::config::RetryPolicy> {
     if request.num_retries == Some(0) || request.retry_policy_raises.contains(&origin.target.group)
     {
         return None;
     }
     let settings = &snapshot.settings;
+    let failed_on = failed_on.or(origin.deployment_id.as_deref());
     crate::retry::resolve_retry_policy(
         settings.retry_policy.as_ref(),
         &origin.target.group,
+        held_wildcard_group(snapshot, origin.wildcard_group.as_deref(), failed_on),
         Some(
             request
                 .model_group_retry_policy
@@ -620,10 +635,11 @@ fn stream_retry_budget(
     request: &RouterRequest,
     origin: &StreamOrigin,
     kind: FailureKind,
+    failed_on: Option<&str>,
 ) -> (u32, bool) {
     let failure = AttemptError::new(kind, None);
     let policy_retries =
-        retry_policy(snapshot, request, origin).and_then(|p| p.retries_for(&failure));
+        retry_policy(snapshot, request, origin, failed_on).and_then(|p| p.retries_for(&failure));
     if origin.attempted_retries > 0
         && let Some(committed) = origin.committed_budget
     {
@@ -648,7 +664,7 @@ fn stream_can_retry(
     }
     let plain = plain_retry_budget(snapshot, request, origin);
     // `_retry_policy_ceiling`: every field the policy dumps.
-    let ceiling = retry_policy(snapshot, request, origin).map_or(plain, |policy| {
+    let ceiling = retry_policy(snapshot, request, origin, None).map_or(plain, |policy| {
         let granted = [
             policy.BadRequestErrorRetries,
             policy.AuthenticationErrorRetries,

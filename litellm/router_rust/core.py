@@ -5536,6 +5536,7 @@ class _Driver:
         order: Final = step.get("target_order")
         deployment_id: Final = step.get("deployment_id")
         routed: Final = step.get("routed")
+        wildcard_group: Final = step.get("wildcard_group")
         return StreamAttempt(
             core=self._core,
             op=self._op,
@@ -5550,6 +5551,7 @@ class _Driver:
             routed=routed if isinstance(routed, str) else None,
             refused_ids=_strings(step.get("refused_ids")),
             provider_refused_window=step.get("provider_refused_window") is True,
+            wildcard_group=wildcard_group if isinstance(wildcard_group, str) else None,
             slot=slot,
             pod_lease=pod_lease,
             explain_failure=self._hop_failure_explainer(step),

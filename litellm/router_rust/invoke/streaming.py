@@ -165,6 +165,7 @@ class StreamAttempt:
     routed: str | None = None
     refused_ids: tuple[str, ...] = ()
     provider_refused_window: bool = False
+    wildcard_group: str | None = None
     slot: contextlib.ExitStack | None = None
     explain_failure: "Callable[[BaseException], tuple[str, str] | None] | None" = None
     # Set by the wrapper that reports the stream's outcome when it ends; the attempt's answer is then
@@ -212,6 +213,12 @@ class StreamAttempt:
     def model_group(self) -> str:
         return self.group
 
+    def _held_wildcard_group(self) -> str | None:
+        if self.wildcard_group is None:
+            return None
+        ran_as: Final = (as_str_mapping(self.kwargs.get("model_info")) or {}).get("id")
+        return None if self.core.ran_as_request_deployment(ran_as, self.deployment_id) else self.wildcard_group
+
     def origin(self) -> Mapping[str, object]:
         return {
             "group": self.group,
@@ -224,6 +231,7 @@ class StreamAttempt:
             "routed": self.routed,
             "refused_ids": list(self.refused_ids),
             "provider_refused_window": self.provider_refused_window,
+            "wildcard_group": self._held_wildcard_group(),
         }
 
     def policy(self, trigger: BaseException | None = None) -> Mapping[str, object]:

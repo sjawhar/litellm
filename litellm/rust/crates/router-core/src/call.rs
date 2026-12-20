@@ -65,6 +65,8 @@ struct Failed {
     routed: Option<String>,
     /// The group the host stamped that attempt as served for ([`Candidates::served_as`]).
     served_as: Option<String>,
+    /// [`Candidates::wildcard_group`] of the failed attempt's pick.
+    wildcard_group: Option<Arc<str>>,
     /// The pick raised it, so the host never ran this attempt on a deployment.
     raised_while_picking: bool,
 }
@@ -82,6 +84,7 @@ impl From<Error> for Failed {
             deployment_id: None,
             routed: None,
             served_as: None,
+            wildcard_group: None,
             raised_while_picking: false,
         }
     }
@@ -394,6 +397,7 @@ fn context_window_refusal(failed: &Failed) -> Option<Failed> {
                 deployment_id: failed.deployment_id.clone(),
                 routed: failed.routed.clone(),
                 served_as: failed.served_as.clone(),
+                wildcard_group: failed.wildcard_group.clone(),
                 raised_while_picking: failed.raised_while_picking,
             })
         }
@@ -515,6 +519,7 @@ impl<H: RouterHost> Call<'_, H> {
             routed,
             served_as,
             raised_while_picking,
+            ..
         } = failed;
         let error = *error;
         let last_resort = matches!(
@@ -1150,7 +1155,14 @@ impl<H: RouterHost> Call<'_, H> {
         let Some(first_failure) = retried_failure(&failed.error) else {
             return Err(failed);
         };
-        let (num_retries, policy_applies) = unary_retry_budget(level, &first_failure);
+        let failed_on = first_failure
+            .failed_deployment_id
+            .as_deref()
+            .or(failed.deployment_id.as_deref());
+        let wildcard_group =
+            held_wildcard_group(snapshot, failed.wildcard_group.as_deref(), failed_on);
+        let (num_retries, policy_applies) =
+            unary_retry_budget(level, &first_failure, wildcard_group);
         let mut refusal = if policy_applies {
             None
         } else {
@@ -1528,6 +1540,7 @@ impl<H: RouterHost> Call<'_, H> {
             model_group_size: snapshot.registry.model_list_len(&target.group),
             refused_ids: inputs.refused_ids.clone(),
             provider_refused_window: level.chain.provider_refused_window,
+            wildcard_group: candidates.wildcard_group.clone(),
         };
         // Every attempt runs through the host; the core records its outcome itself, as far as the
         // request's `OutcomeCallbacks` reach, except a deferred stream's: its request counts now
@@ -1617,6 +1630,7 @@ impl<H: RouterHost> Call<'_, H> {
                         deployment_id: Some(deployment.id.clone()),
                         routed: routed_name(target, &candidates),
                         served_as: candidates.served_as.clone(),
+                        wildcard_group: candidates.wildcard_group,
                         raised_while_picking: false,
                     });
                 }
@@ -1677,6 +1691,7 @@ impl<H: RouterHost> Call<'_, H> {
                     deployment_id: failed_deployment,
                     routed: routed_name(target, &candidates),
                     served_as: candidates.served_as.clone(),
+                    wildcard_group: candidates.wildcard_group,
                     raised_while_picking: false,
                 })
             }
@@ -1755,6 +1770,7 @@ impl<H: RouterHost> Call<'_, H> {
                     skips_batch_only: skips_batch_only(request, std::slice::from_ref(&deployment)),
                     wildcard_request: None,
                     served_as: None,
+                    wildcard_group: None,
                     pre_call: PreCallFacts::default(),
                 };
                 Ok((deployment, candidates))
@@ -1813,6 +1829,7 @@ impl<H: RouterHost> Call<'_, H> {
             model_group_size: snapshot.registry.model_list_len(&target.group),
             refused_ids: Vec::new(),
             provider_refused_window: level.chain.provider_refused_window,
+            wildcard_group: None,
         };
         match self.host.attempt(&attempt).await {
             Ok(output) => Ok(RouterResponse {
@@ -2055,11 +2072,27 @@ fn retry_deployment_count(candidates: &Candidates, n: usize) -> usize {
     if candidates.kind.is_single() { 0 } else { n }
 }
 
+/// `wildcard_group`, when `failed_on`, the deployment a failure names or else the one it ran on,
+/// is one the router holds. A call under credentials the caller sent runs as a deployment of its
+/// own, which the wildcard's retry policy does not govern.
+fn held_wildcard_group<'a>(
+    snapshot: &RouterStateSnapshot,
+    wildcard_group: Option<&'a str>,
+    failed_on: Option<&str>,
+) -> Option<&'a str> {
+    wildcard_group
+        .filter(|_| failed_on.is_some_and(|id| snapshot.registry.deployment(id).is_some()))
+}
+
 /// The unary loop's retry budget for the level's first failure, and whether a retry policy
 /// granted it. A request's `num_retries`, a count or not, wins over the deployment's and the
 /// router's, and a retry policy that names the failure wins over all three. The stream loop
 /// resolves its own budget (`stream_retry_budget`).
-fn unary_retry_budget(level: &Level<'_>, failure: &AttemptError) -> (u32, bool) {
+fn unary_retry_budget(
+    level: &Level<'_>,
+    failure: &AttemptError,
+    wildcard_group: Option<&str>,
+) -> (u32, bool) {
     let (settings, request) = (&level.snapshot.settings, level.request);
     let plain = if request.uncounted_retries.is_some() {
         0
@@ -2078,6 +2111,7 @@ fn unary_retry_budget(level: &Level<'_>, failure: &AttemptError) -> (u32, bool) 
             resolve_retry_policy(
                 settings.retry_policy.as_ref(),
                 &level.target.group,
+                wildcard_group,
                 Some(group_policies),
             )?
             .retries_for(failure)

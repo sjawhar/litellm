@@ -26,6 +26,7 @@ pub(crate) fn policy_retries(
         Some(group) => resolve_retry_policy(
             settings.retry_policy.as_ref(),
             group,
+            None,
             Some(&settings.model_group_retry_policy),
         ),
         None => settings.retry_policy.as_ref(),
