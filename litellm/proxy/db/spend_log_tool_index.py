@@ -14,8 +14,10 @@ transaction, so a failed flush never leaves a partial rollup increment.
 from __future__ import annotations
 
 import asyncio
+import math
 import random
-from collections.abc import Mapping, Sequence
+import uuid
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import groupby
@@ -23,9 +25,11 @@ from typing import TYPE_CHECKING, Any, Final, Protocol
 
 from typing_extensions import LiteralString
 
+from litellm._logging import verbose_proxy_logger
 from litellm.constants import SPEND_LOG_WRITE_BATCH_MAX_BYTES, SPEND_LOG_WRITE_BATCH_MAX_ROWS
 from litellm.proxy._types import DB_RETRY_SAFE_ERROR_TYPES
 from litellm.proxy.db.db_span import db_span
+from litellm.proxy.db.rollup_commit import ROLLUP_TRANSACTION_TIMEOUT, RollupTransactionManager, write_rollup_batch
 from litellm.proxy.db.rollup_lock_timeout import ROLLUP_LOCK_TIMEOUT_SQL, rollup_lock_timeout_setting
 from litellm.proxy.db.spend_log_batching import spend_log_write_batches
 from litellm.repositories.table_repositories import SpendLogToolIndexRepository
@@ -88,6 +92,9 @@ def build_tool_usage_transaction(
     tool_names: Final = tuple(dict.fromkeys(mcp_names + response_tool_call_names(completion_response) + realtime_names))
     if not tool_names:
         return None
+    if not math.isfinite(spend) or "\x00" in request_id or any("\x00" in name for name in tool_names):
+        verbose_proxy_logger.warning("Spend tracking - rejected invalid tool usage transaction")
+        return None
     try:
         start_time: Final = datetime.fromisoformat(start_time_iso.replace("Z", "+00:00"))
     except ValueError:
@@ -112,38 +119,55 @@ class _ToolRollupBatch(Protocol):
     def execute_raw(self, query: LiteralString, *args: object) -> None: ...
 
 
-class _ToolRollupBatchManager(Protocol):
-    async def __aenter__(self) -> _ToolRollupBatch: ...
+def _tool_rollup_transaction(prisma_client: PrismaClient) -> RollupTransactionManager[_ToolRollupBatch]:
+    manager: Final[RollupTransactionManager[_ToolRollupBatch]] = prisma_client.db.tx(timeout=ROLLUP_TRANSACTION_TIMEOUT)
+    return manager
 
-    async def __aexit__(self, exc_type: object, exc_value: object, traceback: object) -> bool | None: ...
 
-
-def _tool_rollup_batch(prisma_client: PrismaClient) -> _ToolRollupBatchManager:
-    batch: Final[_ToolRollupBatchManager] = prisma_client.db.batch_()
-    return batch
+def _upsert_tool_rollup(batcher: _ToolRollupBatch, per_tool_day: Sequence[tuple[str, str, float, int]]) -> None:
+    batcher.execute_raw(ROLLUP_LOCK_TIMEOUT_SQL, rollup_lock_timeout_setting())
+    for (date_key, tool_name), grouped in groupby(per_tool_day, key=lambda entry: (entry[0], entry[1])):
+        entries = tuple(grouped)
+        spend = sum(entry[2] for entry in entries)
+        total_tokens = sum(entry[3] for entry in entries)
+        batcher.litellm_dailytoolspend.upsert(
+            where={"date_tool_name": {"date": date_key, "tool_name": tool_name}},
+            data={
+                "create": {
+                    "date": date_key,
+                    "tool_name": tool_name,
+                    "spend": spend,
+                    "total_tokens": total_tokens,
+                    "request_count": len(entries),
+                },
+                "update": {
+                    "spend": {"increment": spend},
+                    "total_tokens": {"increment": total_tokens},
+                    "request_count": {"increment": len(entries)},
+                },
+            },
+        )
 
 
 async def flush_tool_usage_transactions(
     prisma_client: PrismaClient,
     transactions: Sequence[ToolUsageTransaction],
+    batch_id: str = "",
+    on_commit_starting: Callable[[str], None] | None = None,
     n_retry_times: int = 3,
 ) -> None:
     """Write the index rows as bounded standalone statements, then every rollup
-    upsert for the drained queue batch in one transaction. One flush fans out to
-    transactions x tools index rows, so the index write is split by the spend-log
-    statement budgets; a split inside ``batch_()`` would not help, since the
-    batcher ships every queued statement to the query engine as one payload.
-    Retries only ConnectError, the one failure that proves the statements never
-    reached the database; replayed index rows are no-ops under skip_duplicates.
-    Post-send failures (Read timeouts and errors) are ambiguous and are NOT
-    retried: the engine can abandon the transaction open on the pooled
-    connection, so a retry's statements stack into the same transaction and one
-    commit applies both increment sets. Ambiguous failures drop the batch; the
-    caller logs it at error. Callers must not add their own retry around this
-    function."""
+    upsert for the drained queue batch in one transaction (``write_rollup_batch``).
+    One flush fans out to transactions x tools index rows, so the index write is
+    split by the spend-log statement budgets; a split inside ``batch_()`` would not
+    help, since the batcher ships every queued statement to the query engine as one
+    payload. Retries only ConnectError, the one failure that proves the statements
+    never reached the database; replayed index rows are no-ops under
+    skip_duplicates. A failed COMMIT raises ``RollupCommitOutcomeUnknown``, which
+    the caller settles. Callers must not add their own retry around this function."""
     if not transactions:
         return
-
+    resolved_batch_id: Final = batch_id or str(uuid.uuid4())
     index_rows: Final = [
         {"request_id": txn.request_id, "tool_name": tool_name, "start_time": txn.start_time}
         for txn in transactions
@@ -162,32 +186,13 @@ async def flush_tool_usage_transactions(
             ):
                 async with db_span("index_spend_log_tools", "LiteLLM_SpendLogToolIndex"):
                     await index_table.create_many(data=statement_rows, skip_duplicates=True)
-            async with (
-                db_span("commit_daily_tool_spend", "LiteLLM_DailyToolSpend"),
-                _tool_rollup_batch(prisma_client) as batcher,
-            ):
-                batcher.execute_raw(ROLLUP_LOCK_TIMEOUT_SQL, rollup_lock_timeout_setting())
-                for (date_key, tool_name), grouped in groupby(per_tool_day, key=lambda entry: (entry[0], entry[1])):
-                    entries = tuple(grouped)
-                    spend = sum(entry[2] for entry in entries)
-                    total_tokens = sum(entry[3] for entry in entries)
-                    batcher.litellm_dailytoolspend.upsert(
-                        where={"date_tool_name": {"date": date_key, "tool_name": tool_name}},
-                        data={
-                            "create": {
-                                "date": date_key,
-                                "tool_name": tool_name,
-                                "spend": spend,
-                                "total_tokens": total_tokens,
-                                "request_count": len(entries),
-                            },
-                            "update": {
-                                "spend": {"increment": spend},
-                                "total_tokens": {"increment": total_tokens},
-                                "request_count": {"increment": len(entries)},
-                            },
-                        },
-                    )
+            async with db_span("commit_daily_tool_spend", "LiteLLM_DailyToolSpend"):
+                await write_rollup_batch(
+                    _tool_rollup_transaction(prisma_client),
+                    lambda batcher: _upsert_tool_rollup(batcher, per_tool_day),
+                    resolved_batch_id,
+                    on_commit_starting,
+                )
             return
         except DB_RETRY_SAFE_ERROR_TYPES:
             if attempt >= n_retry_times:

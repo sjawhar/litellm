@@ -188,7 +188,6 @@ from litellm.proxy.db.db_url_settings import (
 from litellm.proxy.db.exception_handler import (
     PrismaDBExceptionHandler,
     call_with_db_reconnect_retry,
-    db_write_never_sent,
 )
 from litellm.proxy.db.health_check_latest import (
     LatestHealthCheckRow,
@@ -289,6 +288,7 @@ if TYPE_CHECKING:
     from litellm.proxy.db.autorouter_session_rollup import AutoRouterTurnTransaction
     from litellm.proxy.db.baseline_accounting import BaselineAccountingRecord
     from litellm.proxy.db.model_usage_rollup import ModelUsageTransaction
+    from litellm.proxy.db.rollup_commit import UnconfirmedRollup
     from litellm.proxy.db.spend_log_tool_index import ToolUsageTransaction
     from litellm.repositories.prisma_protocols import TableActions
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
@@ -4784,8 +4784,10 @@ class PrismaClient:
     spend_logs_queue_monitor_task: "asyncio.Task[None] | None" = None
     spend_log_write_lock = asyncio.Lock()
     tool_usage_transactions: list["ToolUsageTransaction"] = []
+    tool_usage_unconfirmed: ClassVar[list["UnconfirmedRollup[ToolUsageTransaction]"]] = []  # mutable-ok: shared
     _tool_usage_transactions_lock = asyncio.Lock()
     model_usage_transactions: ClassVar[list["ModelUsageTransaction"]] = []
+    model_usage_unconfirmed: ClassVar[list["UnconfirmedRollup[ModelUsageTransaction]"]] = []  # mutable-ok: shared
     _model_usage_transactions_lock = asyncio.Lock()
     autorouter_turn_transactions: ClassVar[list["AutoRouterTurnTransaction"]] = []
     _autorouter_turn_transactions_lock = asyncio.Lock()
@@ -7920,9 +7922,13 @@ async def _total_queued_spend_transactions(prisma_client: PrismaClient) -> int:
     async with prisma_client._spend_log_transactions_lock:
         spend_queue_size: Final = len(prisma_client.spend_log_transactions)
     async with prisma_client._tool_usage_transactions_lock:
-        tool_queue_size: Final = len(prisma_client.tool_usage_transactions)
+        tool_queue_size: Final = len(prisma_client.tool_usage_transactions) + sum(
+            len(batch.transactions) for batch in prisma_client.tool_usage_unconfirmed
+        )
     async with prisma_client._model_usage_transactions_lock:
-        model_usage_queue_size: Final = len(prisma_client.model_usage_transactions)
+        model_usage_queue_size: Final = len(prisma_client.model_usage_transactions) + sum(
+            len(batch.transactions) for batch in prisma_client.model_usage_unconfirmed
+        )
     async with prisma_client._autorouter_turn_transactions_lock:
         autorouter_queue_size: Final = len(prisma_client.autorouter_turn_transactions)
     from litellm.proxy.db.shadow_eval_funnel import pending_shadow_eval_funnel_events
@@ -7982,24 +7988,6 @@ async def update_daily_tag_spend(
         # is unset, which would be a regression for operators who never saw
         # one here before.
         verbose_proxy_logger.error("Error updating daily tag spend: %s", e)
-
-
-def _rollup_batch_never_applied(e: Exception) -> bool:
-    """True when a drained rollup batch provably never reached its rows: Postgres had no
-    connection for it (53300), was unreachable or refusing connections (P1001, 57P03), or
-    cancelled it under ``lock_timeout`` before it took the row lock (55P03). In each case
-    re-sending the batch cannot double-count, so it is requeued."""
-    return (
-        PrismaDBExceptionHandler.is_database_capacity_error(e)
-        or db_write_never_sent(e)
-        or PrismaDBExceptionHandler.is_lock_timeout_error(e)
-    )
-
-
-def _rollup_failure_stops_job(e: Exception) -> bool:
-    """True when the database cannot take any write, so the job stops instead of draining
-    the queues after this one into the same failure."""
-    return PrismaDBExceptionHandler.is_database_capacity_error(e) or db_write_never_sent(e)
 
 
 async def update_spend_logs_job(
@@ -8066,75 +8054,44 @@ async def _run_spend_logs_job(
             guardrail_tracking_err,
         )
 
-    # Tool usage tracking: drain the request-time queue into the tool index and the
-    # LiteLLM_DailyToolSpend rollup. A batch Postgres had no connection for, or whose
-    # rollup statement was cancelled by lock_timeout, never applied, so it is requeued;
-    # any other failure is dropped because a replay could double-count the rollup. Only
-    # a full server (53300) stops the job: a timed-out row belongs to this rollup alone,
-    # the writers below have their own rows and keep flushing.
-    async with prisma_client._tool_usage_transactions_lock:
-        tool_usage_to_process: Final = prisma_client.tool_usage_transactions[:MAX_LOGS_PER_INTERVAL]
-        prisma_client.tool_usage_transactions = prisma_client.tool_usage_transactions[len(tool_usage_to_process) :]
-    try:
-        from litellm.proxy.db.spend_log_tool_index import flush_tool_usage_transactions
+    from litellm.proxy.db.model_usage_rollup import flush_model_usage_transactions
+    from litellm.proxy.db.rollup_commit import UsageRollupQueue, flush_usage_rollup
+    from litellm.proxy.db.spend_log_tool_index import flush_tool_usage_transactions
 
-        await flush_tool_usage_transactions(
+    writer_query_raw: Final = prisma_client.writer_db.query_raw
+
+    await flush_usage_rollup(
+        writer_query_raw,
+        UsageRollupQueue(
+            label="tool usage",
+            lock=prisma_client._tool_usage_transactions_lock,
+            transactions=prisma_client.tool_usage_transactions,
+            unconfirmed=prisma_client.tool_usage_unconfirmed,
+        ),
+        lambda batch, batch_id, on_commit_starting: flush_tool_usage_transactions(
             prisma_client=prisma_client,
-            transactions=tool_usage_to_process,
-        )
-    except Exception as tool_tracking_err:
-        if _rollup_batch_never_applied(tool_tracking_err):
-            async with prisma_client._tool_usage_transactions_lock:
-                prisma_client.tool_usage_transactions = [
-                    *tool_usage_to_process,
-                    *prisma_client.tool_usage_transactions,
-                ]
-            verbose_proxy_logger.warning(
-                "Spend tracking - database unavailable or rollup row lock timed out during tool usage "
-                "flush, requeued %s tool usage transactions for the next flush: %s",
-                len(tool_usage_to_process),
-                tool_tracking_err,
-            )
-            if _rollup_failure_stops_job(tool_tracking_err):
-                raise
-        else:
-            verbose_proxy_logger.error(
-                "Spend tracking - tool usage flush failed; %s tool usage transactions dropped: %s",
-                len(tool_usage_to_process),
-                tool_tracking_err,
-            )
-
-    # Model usage rollup: same requeue and stop rules as the tool rollup above
-    async with prisma_client._model_usage_transactions_lock:
-        model_usage_to_process: Final = prisma_client.model_usage_transactions
-        prisma_client.model_usage_transactions = []
-    try:
-        from litellm.proxy.db.model_usage_rollup import flush_model_usage_transactions
-
-        await flush_model_usage_transactions(prisma_client=prisma_client, transactions=model_usage_to_process)
-    except Exception as model_usage_err:
-        if _rollup_batch_never_applied(model_usage_err):
-            async with (
-                prisma_client._model_usage_transactions_lock  # pyright: ignore[reportPrivateUsage]  # needed to requeue
-            ):
-                prisma_client.model_usage_transactions = [
-                    *model_usage_to_process,
-                    *prisma_client.model_usage_transactions,
-                ]
-            verbose_proxy_logger.warning(
-                "Spend tracking - database unavailable or rollup row lock timed out during model usage "
-                "flush, requeued %s model usage transactions for the next flush: %s",
-                len(model_usage_to_process),
-                model_usage_err,
-            )
-            if _rollup_failure_stops_job(model_usage_err):
-                raise
-        else:
-            verbose_proxy_logger.error(
-                "Spend tracking - model usage flush failed; %s model usage transactions dropped: %s",
-                len(model_usage_to_process),
-                model_usage_err,
-            )
+            transactions=batch,
+            batch_id=batch_id,
+            on_commit_starting=on_commit_starting,
+        ),
+        MAX_LOGS_PER_INTERVAL,
+    )
+    await flush_usage_rollup(
+        writer_query_raw,
+        UsageRollupQueue(
+            label="model usage",
+            lock=prisma_client._model_usage_transactions_lock,
+            transactions=prisma_client.model_usage_transactions,
+            unconfirmed=prisma_client.model_usage_unconfirmed,
+        ),
+        lambda batch, batch_id, on_commit_starting: flush_model_usage_transactions(
+            prisma_client=prisma_client,
+            transactions=batch,
+            batch_id=batch_id,
+            on_commit_starting=on_commit_starting,
+        ),
+        None,
+    )
 
     await flush_baseline_accounting(prisma_client)
 
@@ -8169,21 +8126,24 @@ async def _run_spend_logs_job(
 MAX_SPEND_LOG_DRAIN_ITERATIONS: Final = 20
 
 
+_SETTLE_BACKOFF_SECONDS: Final = 1.0
+
+
 async def drain_spend_logs_queue(
     prisma_client: PrismaClient,
     db_writer_client: "AsyncHTTPHandler | None",
     proxy_logging_obj: ProxyLogging,
+    deadline: float | None = None,
 ) -> None:
-    monitor_task: Final = prisma_client.spend_logs_queue_monitor_task
-    if monitor_task is not None:
-        monitor_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await monitor_task
-        prisma_client.spend_logs_queue_monitor_task = None  # rebind-ok: the client owns its monitor handle
-
     async with prisma_client.spend_log_write_lock:
+        monitor_task: Final = prisma_client.spend_logs_queue_monitor_task
+        if monitor_task is not None:
+            monitor_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await monitor_task
+            prisma_client.spend_logs_queue_monitor_task = None  # rebind-ok: the client owns its monitor handle
         try:
-            await _drain_spend_logs_queue_to_db(prisma_client, db_writer_client, proxy_logging_obj)
+            await _drain_spend_logs_queue_to_db(prisma_client, db_writer_client, proxy_logging_obj, deadline)
         finally:
             await _park_remaining_spend_logs(prisma_client, proxy_logging_obj)
 
@@ -8192,18 +8152,35 @@ async def _drain_spend_logs_queue_to_db(
     prisma_client: PrismaClient,
     db_writer_client: "AsyncHTTPHandler | None",
     proxy_logging_obj: ProxyLogging,
+    deadline: float | None = None,
 ) -> None:
-    for _ in range(MAX_SPEND_LOG_DRAIN_ITERATIONS):
-        if await _total_queued_spend_transactions(prisma_client) == 0:
-            return
-        await _run_spend_logs_job(prisma_client, db_writer_client, proxy_logging_obj)
+    remaining_budget: Final = max(0.0, deadline - time.monotonic()) if deadline is not None else None
+    try:
+        async with asyncio.timeout(remaining_budget):
+            for _ in range(MAX_SPEND_LOG_DRAIN_ITERATIONS):
+                if await _total_queued_spend_transactions(prisma_client) == 0:
+                    return
+                await _run_spend_logs_job(prisma_client, db_writer_client, proxy_logging_obj)
+
+            while prisma_client.tool_usage_unconfirmed or prisma_client.model_usage_unconfirmed:
+                await _run_spend_logs_job(prisma_client, db_writer_client, proxy_logging_obj)
+                await asyncio.sleep(_SETTLE_BACKOFF_SECONDS)
+    except TimeoutError:
+        tool_held: Final = sum(len(b.transactions) for b in prisma_client.tool_usage_unconfirmed)
+        model_held: Final = sum(len(b.transactions) for b in prisma_client.model_usage_unconfirmed)
+        if tool_held > 0 or model_held > 0:
+            verbose_proxy_logger.error(
+                "Spend tracking - shutdown deadline reached; %d tool and %d model rollup transactions "
+                "still unconfirmed and will be lost on exit",
+                tool_held,
+                model_held,
+            )
 
     remaining: Final = await _total_queued_spend_transactions(prisma_client)
     if remaining > 0:
         spend_log_error(
-            "Spend tracking - %d spend log rows still queued after %d drain passes",
+            "Spend tracking - %d spend log rows still queued after drain",
             remaining,
-            MAX_SPEND_LOG_DRAIN_ITERATIONS,
         )
 
 

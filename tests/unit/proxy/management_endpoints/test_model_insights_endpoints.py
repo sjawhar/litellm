@@ -235,12 +235,37 @@ class _InMemoryBatcher:
         return None
 
 
+class _InMemoryTransaction:
+    def __init__(self, table: _InMemoryUsageTable) -> None:
+        self._table = table
+
+    async def query_raw(self, query: str, *args: object) -> list[dict[str, object]]:
+        return [{"txid": "1001"}]
+
+    def batch_(self) -> _InMemoryBatcher:
+        return _InMemoryBatcher(self._table)
+
+
+class _InMemoryTransactionManager:
+    def __init__(self, table: _InMemoryUsageTable) -> None:
+        self._table = table
+
+    async def start(self) -> _InMemoryTransaction:
+        return _InMemoryTransaction(self._table)
+
+    async def commit(self) -> None:
+        return None
+
+    async def rollback(self) -> None:
+        return None
+
+
 @pytest.mark.asyncio
 async def test_model_insights_reads_back_what_the_rollup_wrote() -> None:
     table = _InMemoryUsageTable()
     prisma = MagicMock()
     prisma.db.litellm_dailymodelusage = table
-    prisma.db.batch_ = MagicMock(return_value=_InMemoryBatcher(table))
+    prisma.db.tx = MagicMock(return_value=_InMemoryTransactionManager(table))
     payload = {
         "call_type": "acompletion",
         "spend": 0.5,

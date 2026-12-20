@@ -30,9 +30,31 @@ class _FakeBatcher:
         return None
 
 
+class _FakeTransaction:
+    def __init__(self, batch_: MagicMock) -> None:
+        self.batch_ = batch_
+
+    async def query_raw(self, query: str, *args: object) -> list[dict[str, object]]:
+        return [{"txid": "1001"}]
+
+
+class _FakeTransactionManager:
+    def __init__(self, batch_: MagicMock) -> None:
+        self._batch_ = batch_
+
+    async def start(self) -> _FakeTransaction:
+        return _FakeTransaction(self._batch_)
+
+    async def commit(self) -> None:
+        return None
+
+    async def rollback(self) -> None:
+        return None
+
+
 def _prisma(batch_: MagicMock) -> MagicMock:
     prisma = MagicMock()
-    prisma.db.batch_ = batch_
+    prisma.db.tx = MagicMock(side_effect=lambda **_: _FakeTransactionManager(batch_))
     return prisma
 
 
@@ -159,29 +181,31 @@ async def test_flush_aggregates_each_rollup_row_into_one_upsert() -> None:
 async def test_flush_with_no_transactions_touches_nothing() -> None:
     prisma = _prisma(MagicMock())
     await flush_model_usage_transactions(prisma_client=prisma, transactions=[])
-    prisma.db.batch_.assert_not_called()
+    prisma.db.tx.assert_not_called()
 
 
 @pytest.mark.asyncio
 async def test_flush_retries_connection_errors(monkeypatch: pytest.MonkeyPatch) -> None:
     batcher = _FakeBatcher()
-    prisma = _prisma(MagicMock(side_effect=[httpx.ConnectError("down"), batcher]))
+    batch_ = MagicMock(side_effect=[httpx.ConnectError("down"), batcher])
+    prisma = _prisma(batch_)
     monkeypatch.setattr("litellm.proxy.db.model_usage_rollup.asyncio.sleep", _no_sleep)
 
     await flush_model_usage_transactions(prisma_client=prisma, transactions=[_transaction("gpt-5", 0.1)])
 
-    assert prisma.db.batch_.call_count == 2
+    assert batch_.call_count == 2
     batcher.litellm_dailymodelusage.upsert.assert_called_once()
 
 
 @pytest.mark.asyncio
 async def test_flush_does_not_retry_ambiguous_errors() -> None:
-    prisma = _prisma(MagicMock(side_effect=httpx.ReadTimeout("ambiguous")))
+    batch_ = MagicMock(side_effect=httpx.ReadTimeout("ambiguous"))
+    prisma = _prisma(batch_)
 
     with pytest.raises(httpx.ReadTimeout):
         await flush_model_usage_transactions(prisma_client=prisma, transactions=[_transaction("gpt-5", 0.1)])
 
-    prisma.db.batch_.assert_called_once()
+    batch_.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -204,6 +228,30 @@ async def test_request_time_path_queues_usage_instead_of_writing_to_the_db() -> 
 
     assert [transaction.key.model for transaction in prisma.model_usage_transactions] == ["openai/gpt-5.4-mini"]
     prisma.db.litellm_dailymodelusage.upsert.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"spend": float("nan")},
+        {"spend": float("inf")},
+        {"spend": float("-inf")},
+        {"model": "bad\x00model"},
+        {"model_group": "bad\x00group"},
+        {"custom_llm_provider": "bad\x00provider"},
+    ],
+)
+async def test_enqueue_rejects_invalid_model_usage_without_blocking_good_usage(overrides: dict[str, Any]) -> None:
+    prisma = MagicMock()
+    prisma.model_usage_transactions = []
+    prisma._model_usage_transactions_lock = asyncio.Lock()
+    writer = DBSpendUpdateWriter()
+
+    await writer._enqueue_model_usage_transaction(_payload(**overrides), prisma)
+    await writer._enqueue_model_usage_transaction(_payload(model="good"), prisma)
+
+    assert [transaction.key.model for transaction in prisma.model_usage_transactions] == ["good"]
 
 
 @pytest.mark.asyncio

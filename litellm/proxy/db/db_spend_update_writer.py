@@ -73,8 +73,9 @@ from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import (
     WindowSpendTransaction,
     WindowSpendUpdateQueue,
 )
-from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
+from litellm.proxy.db.exception_handler import db_rejected_the_data
 from litellm.proxy.db.model_usage_rollup import build_model_usage_transaction
+from litellm.proxy.db.rollup_commit import enqueue_usage_transactions
 from litellm.proxy.db.rollup_lock_timeout import apply_rollup_lock_timeout
 from litellm.proxy.route_llm_request import ROUTE_ENDPOINT_MAPPING
 from litellm.proxy.spend_tracking.compression_savings import (
@@ -229,14 +230,10 @@ class _DailySpendCommit(Protocol[_DailySpendTransactionT]):
     ) -> None: ...
 
 
-_DATA_REJECTED_SQLSTATE_CLASSES: Final = frozenset({"22", "23"})
-
-
 def _spend_commit_failure_is_requeue_safe(e: Exception) -> bool:
     if isinstance(e, DB_CONNECTION_ERROR_TYPES):
         return isinstance(e, DB_RETRY_SAFE_ERROR_TYPES)
-    sqlstate: Final = PrismaDBExceptionHandler.postgres_sqlstate(e)
-    return sqlstate is None or sqlstate[:2] not in _DATA_REJECTED_SQLSTATE_CLASSES
+    return not db_rejected_the_data(e)
 
 
 _SpendTableName = Literal[
@@ -792,7 +789,7 @@ class DBSpendUpdateWriter:
             if transaction is None:
                 return
             async with prisma_client._tool_usage_transactions_lock:
-                prisma_client.tool_usage_transactions.append(transaction)
+                enqueue_usage_transactions(prisma_client.tool_usage_transactions, (transaction,), "tool usage")
         except Exception as e:
             verbose_proxy_logger.debug("_enqueue_tool_usage_transaction error (non-blocking): %s", e)
 
@@ -806,7 +803,7 @@ class DBSpendUpdateWriter:
             if transaction is None:
                 return
             async with prisma_client._model_usage_transactions_lock:
-                prisma_client.model_usage_transactions.append(transaction)
+                enqueue_usage_transactions(prisma_client.model_usage_transactions, (transaction,), "model usage")
         except Exception as e:
             verbose_proxy_logger.debug("_enqueue_model_usage_transaction error (non-blocking): %s", e)
 

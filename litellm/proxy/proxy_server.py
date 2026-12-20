@@ -1197,10 +1197,14 @@ async def _flush_spend_logs_queue_on_shutdown() -> None:
     try:
         from litellm.proxy.utils import drain_spend_logs_queue
 
+        started_at: Final = GracefulShutdownManager._shutdown_started_at
+        timeout: Final = GracefulShutdownManager.get_timeout()
+        deadline: Final = (started_at + timeout) if started_at is not None else (time.monotonic() + timeout)
         await drain_spend_logs_queue(
             prisma_client=prisma_client,
             db_writer_client=db_writer_client,
             proxy_logging_obj=proxy_logging_obj,
+            deadline=deadline,
         )
     except Exception as e:  # noqa: BLE001  # shutdown must continue even if the drain fails
         verbose_proxy_logger.exception("Error flushing spend logs queue on shutdown: %s", e)

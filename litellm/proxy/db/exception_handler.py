@@ -723,3 +723,13 @@ def db_write_never_sent(e: Exception) -> bool:
         return False
     error_message: Final = str(e).lower()
     return any(phrase in error_message for phrase in _UNREACHABLE_PHRASES)
+
+
+_DATA_REJECTED_SQLSTATE_CLASSES: Final = frozenset({"22", "23"})
+
+
+def db_rejected_the_data(e: Exception) -> bool:
+    """Whether Postgres refused the rows themselves (SQLSTATE class 22, data exception, or 23, integrity
+    constraint violation), so sending them again fails the same way."""
+    sqlstate: Final = PrismaDBExceptionHandler.postgres_sqlstate(e)
+    return sqlstate is not None and sqlstate[:2] in _DATA_REJECTED_SQLSTATE_CLASSES

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import random
-from collections.abc import Mapping, Sequence
+import uuid
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import groupby
@@ -11,13 +13,16 @@ from typing import TYPE_CHECKING, Final, Protocol
 from pydantic import TypeAdapter, ValidationError
 from typing_extensions import LiteralString
 
+from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
     MODEL_INSIGHTS_DEFAULT_TASK,
     MODEL_INSIGHTS_TASK_TAG_PREFIX,
 )
 from litellm.proxy._types import DB_RETRY_SAFE_ERROR_TYPES, SpendLogsPayload
+from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.model_insights_tasks import load_model_insight_tasks
+from litellm.proxy.db.rollup_commit import ROLLUP_TRANSACTION_TIMEOUT, RollupTransactionManager, write_rollup_batch
 from litellm.proxy.db.rollup_lock_timeout import ROLLUP_LOCK_TIMEOUT_SQL, rollup_lock_timeout_setting
 
 if TYPE_CHECKING:
@@ -35,12 +40,6 @@ class _ModelUsageBatch(Protocol):
     litellm_dailymodelusage: _UpsertTable
 
     def execute_raw(self, query: LiteralString, *args: object) -> None: ...
-
-
-class _ModelUsageBatchManager(Protocol):
-    async def __aenter__(self) -> _ModelUsageBatch: ...
-
-    async def __aexit__(self, exc_type: object, exc_value: object, traceback: object) -> bool | None: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,14 +96,20 @@ def build_model_usage_transaction(payload: SpendLogsPayload) -> ModelUsageTransa
     if date is None or _is_internal_call(payload["metadata"]):
         return None
     model: Final = payload["model"] or "unknown"
+    key: Final = ModelUsageKey(
+        date=date,
+        model_group=payload["model_group"] or model,
+        model=model,
+        custom_llm_provider=payload["custom_llm_provider"] or "unknown",
+        task_type=model_usage_task_type(payload["request_tags"]),
+    )
+    if not math.isfinite(payload["spend"]) or any(
+        "\x00" in value for value in (key.date, key.model_group, key.model, key.custom_llm_provider, key.task_type)
+    ):
+        verbose_proxy_logger.warning("Spend tracking - rejected invalid model usage transaction")
+        return None
     return ModelUsageTransaction(
-        key=ModelUsageKey(
-            date=date,
-            model_group=payload["model_group"] or model,
-            model=model,
-            custom_llm_provider=payload["custom_llm_provider"] or "unknown",
-            task_type=model_usage_task_type(payload["request_tags"]),
-        ),
+        key=key,
         spend=payload["spend"],
         prompt_tokens=payload["prompt_tokens"],
         completion_tokens=payload["completion_tokens"],
@@ -112,9 +117,9 @@ def build_model_usage_transaction(payload: SpendLogsPayload) -> ModelUsageTransa
     )
 
 
-def _model_usage_batch(prisma_client: PrismaClient) -> _ModelUsageBatchManager:
-    batch: Final[_ModelUsageBatchManager] = prisma_client.db.batch_()
-    return batch
+def _model_usage_transaction(prisma_client: PrismaClient) -> RollupTransactionManager[_ModelUsageBatch]:
+    manager: Final[RollupTransactionManager[_ModelUsageBatch]] = prisma_client.db.tx(timeout=ROLLUP_TRANSACTION_TIMEOUT)
+    return manager
 
 
 def _sort_key(transaction: ModelUsageTransaction) -> tuple[str, str, str, str, str]:
@@ -122,57 +127,69 @@ def _sort_key(transaction: ModelUsageTransaction) -> tuple[str, str, str, str, s
     return (key.date, key.model_group, key.model, key.custom_llm_provider, key.task_type)
 
 
+def _upsert_model_usage(batcher: _ModelUsageBatch, ordered: Sequence[ModelUsageTransaction]) -> None:
+    batcher.execute_raw(ROLLUP_LOCK_TIMEOUT_SQL, rollup_lock_timeout_setting())
+    for key, grouped in groupby(ordered, key=lambda transaction: transaction.key):
+        entries = tuple(grouped)
+        spend = sum(entry.spend for entry in entries)
+        prompt_tokens = sum(entry.prompt_tokens for entry in entries)
+        completion_tokens = sum(entry.completion_tokens for entry in entries)
+        successful = sum(1 for entry in entries if entry.successful)
+        failed = len(entries) - successful
+        key_fields = {
+            "date": key.date,
+            "model_group": key.model_group,
+            "model": key.model,
+            "custom_llm_provider": key.custom_llm_provider,
+            "task_type": key.task_type,
+        }
+        batcher.litellm_dailymodelusage.upsert(
+            where={"date_model_group_model_custom_llm_provider_task_type": key_fields},
+            data={
+                "create": {
+                    **key_fields,
+                    "spend": spend,
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "request_count": len(entries),
+                    "successful_requests": successful,
+                    "failed_requests": failed,
+                },
+                "update": {
+                    "spend": {"increment": spend},
+                    "prompt_tokens": {"increment": prompt_tokens},
+                    "completion_tokens": {"increment": completion_tokens},
+                    "request_count": {"increment": len(entries)},
+                    "successful_requests": {"increment": successful},
+                    "failed_requests": {"increment": failed},
+                },
+            },
+        )
+
+
 async def flush_model_usage_transactions(
     prisma_client: PrismaClient,
     transactions: Sequence[ModelUsageTransaction],
+    batch_id: str = "",
+    on_commit_starting: Callable[[str], None] | None = None,
     n_retry_times: int = 3,
 ) -> None:
-    """One upsert per rollup row for the whole drained batch, in a single transaction and in key order so
-    concurrent pods take row locks in the same order. Only ConnectError is retried: it proves nothing reached
-    the database, while a retry after an ambiguous post-send failure could double-count the increments."""
+    """One upsert per rollup row for the whole drained batch, in one transaction (``write_rollup_batch``) and in
+    key order so concurrent pods take row locks in the same order. Only ConnectError is retried: it proves nothing
+    reached the database. A failed COMMIT raises ``RollupCommitOutcomeUnknown``, which the caller settles."""
     if not transactions:
         return
+    resolved_batch_id: Final = batch_id or str(uuid.uuid4())
     ordered: Final = sorted(transactions, key=_sort_key)
     for attempt in range(n_retry_times + 1):
         try:
-            async with _model_usage_batch(prisma_client) as batcher:
-                batcher.execute_raw(ROLLUP_LOCK_TIMEOUT_SQL, rollup_lock_timeout_setting())
-                for key, grouped in groupby(ordered, key=lambda transaction: transaction.key):
-                    entries = tuple(grouped)
-                    spend = sum(entry.spend for entry in entries)
-                    prompt_tokens = sum(entry.prompt_tokens for entry in entries)
-                    completion_tokens = sum(entry.completion_tokens for entry in entries)
-                    successful = sum(1 for entry in entries if entry.successful)
-                    failed = len(entries) - successful
-                    key_fields = {
-                        "date": key.date,
-                        "model_group": key.model_group,
-                        "model": key.model,
-                        "custom_llm_provider": key.custom_llm_provider,
-                        "task_type": key.task_type,
-                    }
-                    batcher.litellm_dailymodelusage.upsert(
-                        where={"date_model_group_model_custom_llm_provider_task_type": key_fields},
-                        data={
-                            "create": {
-                                **key_fields,
-                                "spend": spend,
-                                "prompt_tokens": prompt_tokens,
-                                "completion_tokens": completion_tokens,
-                                "request_count": len(entries),
-                                "successful_requests": successful,
-                                "failed_requests": failed,
-                            },
-                            "update": {
-                                "spend": {"increment": spend},
-                                "prompt_tokens": {"increment": prompt_tokens},
-                                "completion_tokens": {"increment": completion_tokens},
-                                "request_count": {"increment": len(entries)},
-                                "successful_requests": {"increment": successful},
-                                "failed_requests": {"increment": failed},
-                            },
-                        },
-                    )
+            async with db_span("commit_daily_model_usage", "LiteLLM_DailyModelUsage"):
+                await write_rollup_batch(
+                    _model_usage_transaction(prisma_client),
+                    lambda batcher: _upsert_model_usage(batcher, ordered),
+                    resolved_batch_id,
+                    on_commit_starting,
+                )
             return
         except DB_RETRY_SAFE_ERROR_TYPES:
             if attempt >= n_retry_times:

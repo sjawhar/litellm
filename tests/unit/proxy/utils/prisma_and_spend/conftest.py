@@ -51,10 +51,7 @@ VOLATILE_KEYS = frozenset(
 def normalize(data: Any, volatile: frozenset = VOLATILE_KEYS) -> Any:
     """Recursively replace values for volatile keys with '<VOLATILE>'."""
     if isinstance(data, dict):
-        return {
-            k: ("<VOLATILE>" if k in volatile else normalize(v, volatile))
-            for k, v in data.items()
-        }
+        return {k: ("<VOLATILE>" if k in volatile else normalize(v, volatile)) for k, v in data.items()}
     if isinstance(data, list):
         return [normalize(v, volatile) for v in data]
     return data
@@ -132,8 +129,10 @@ def mock_prisma_client() -> MagicMock:
     client.spend_logs_queue_monitor_task = None
     client.spend_log_write_lock = asyncio.Lock()
     client.tool_usage_transactions = []
+    client.tool_usage_unconfirmed = []
     client._tool_usage_transactions_lock = asyncio.Lock()
     client.model_usage_transactions = []
+    client.model_usage_unconfirmed = []
     client._model_usage_transactions_lock = asyncio.Lock()
     client.jsonify_object = lambda data: dict(data)
     client.db.is_connected = MagicMock(return_value=False)
@@ -145,6 +144,7 @@ def mock_prisma_client() -> MagicMock:
     client.db.batch_ = MagicMock()
     for table_name in _PRISMA_TABLES:
         setattr(client.db, table_name, _make_table_mock())
+    client.writer_db = client.db
     return client
 
 

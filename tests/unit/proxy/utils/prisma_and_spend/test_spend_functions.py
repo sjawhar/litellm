@@ -12,9 +12,10 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from datetime import datetime, timezone
+from itertools import count
 from typing import Any, Final
 from unittest.mock import AsyncMock, MagicMock
 
@@ -31,6 +32,7 @@ from litellm.proxy.utils import (
     update_spend,
     update_spend_logs_job,
 )
+from tests.unit.proxy.db.fake_rollup_database import Fault, FakeRollupDatabase
 
 
 @pytest.mark.asyncio
@@ -236,7 +238,7 @@ async def test_update_spend_logs_job_drains_the_whole_model_usage_queue_in_one_r
         proxy_logging_obj=proxy_logging,
     )
 
-    assert flush_stub.await_args.kwargs["transactions"] == queued
+    assert list(flush_stub.await_args.kwargs["transactions"]) == queued
     assert mock_prisma_client.model_usage_transactions == []
 
 
@@ -388,6 +390,7 @@ async def test_drain_spend_logs_queue_stops_monitor_and_keeps_its_popped_rows(
     mock_prisma_client.spend_log_transactions = [make_spend_log_row(request_id="r1")]
 
     write_started = asyncio.Event()
+    write_released = asyncio.Event()
     written: list[str] = []
     write_calls = {"n": 0}
 
@@ -395,7 +398,7 @@ async def test_drain_spend_logs_queue_stops_monitor_and_keeps_its_popped_rows(
         write_calls["n"] += 1
         if write_calls["n"] == 1:
             write_started.set()
-            await asyncio.Event().wait()
+            await write_released.wait()
         written.extend(row["request_id"] for row in kwargs["data"])
 
     mock_prisma_client.db.litellm_spendlogs.create_many = AsyncMock(side_effect=_write)
@@ -409,6 +412,7 @@ async def test_drain_spend_logs_queue_stops_monitor_and_keeps_its_popped_rows(
 
     mock_prisma_client.spend_logs_queue_monitor_task = asyncio.create_task(_monitor())
     await write_started.wait()
+    asyncio.get_running_loop().call_soon(write_released.set)
 
     await drain_spend_logs_queue(
         prisma_client=mock_prisma_client,
@@ -418,6 +422,73 @@ async def test_drain_spend_logs_queue_stops_monitor_and_keeps_its_popped_rows(
 
     assert written == ["r1"]
     assert mock_prisma_client.spend_log_transactions == []
+    assert mock_prisma_client.spend_logs_queue_monitor_task is None
+
+
+@pytest.mark.asyncio
+async def test_drain_spend_logs_queue_does_not_interrupt_active_monitor_write(
+    mock_prisma_client: MagicMock,
+    make_spend_log_row: Any,
+    proxy_logging_with_redis: MagicMock,
+    fake_redis: Any,
+) -> None:
+    write_started: Final = asyncio.Event()
+    release_write: Final = asyncio.Event()
+    write_interrupted: Final = asyncio.Event()
+    shutdown_started: Final = asyncio.Event()
+    written: Final[asyncio.Queue[str]] = asyncio.Queue()
+    mock_prisma_client.spend_log_transactions = [make_spend_log_row(request_id="in-flight")]
+
+    async def write_rows(*, data: Sequence[Mapping[str, object]], skip_duplicates: bool) -> None:
+        assert skip_duplicates
+        for row in data:
+            request_id: Final = row["request_id"]
+            assert isinstance(request_id, str)
+            if request_id == "in-flight":
+                write_started.set()
+                try:
+                    await release_write.wait()
+                except asyncio.CancelledError:
+                    write_interrupted.set()
+                    raise
+            written.put_nowait(request_id)
+
+    async def shutdown() -> None:
+        shutdown_started.set()
+        await drain_spend_logs_queue(
+            prisma_client=mock_prisma_client,
+            db_writer_client=None,
+            proxy_logging_obj=proxy_logging_with_redis,
+        )
+
+    mock_prisma_client.db.litellm_spendlogs.create_many = write_rows
+    monitor: Final = asyncio.create_task(
+        monitor_spend_logs_queue(
+            prisma_client=mock_prisma_client,
+            db_writer_client=None,
+            proxy_logging_obj=proxy_logging_with_redis,
+        )
+    )
+    mock_prisma_client.spend_logs_queue_monitor_task = monitor
+    await write_started.wait()
+    mock_prisma_client.spend_log_transactions.append(make_spend_log_row(request_id="queued"))
+    drain: Final = asyncio.create_task(shutdown())
+    try:
+        await shutdown_started.wait()
+        release_write.set()
+        await drain
+    finally:
+        release_write.set()
+        if not drain.done():
+            drain.cancel()
+        if not monitor.done():
+            monitor.cancel()
+        await asyncio.gather(drain, monitor, return_exceptions=True)
+
+    assert [written.get_nowait() for _ in range(written.qsize())] == ["in-flight", "queued"]
+    assert not write_interrupted.is_set()
+    assert mock_prisma_client.spend_log_transactions == []
+    assert _parked_request_ids(fake_redis) == []
     assert mock_prisma_client.spend_logs_queue_monitor_task is None
 
 
@@ -1105,16 +1176,17 @@ async def test_tool_usage_flush_requeues_when_postgres_is_out_of_connections(
 
 
 @pytest.mark.asyncio
-async def test_tool_usage_flush_still_drops_ambiguous_failures(
+async def test_tool_usage_flush_requeues_a_failure_before_the_rollup_commit(
     mock_prisma_client: MagicMock,
 ) -> None:
-    """Anything other than a connection refusal may have reached the server, and
-    the rollup increments are not idempotent, so the batch is not replayed."""
+    """The rollup increments run in a transaction that only its COMMIT applies, so a batch that failed earlier, here
+    on its index rows, applied nothing and is kept for the next flush. Replayed index rows are no-ops."""
     mock_prisma_client.db.litellm_spendlogtoolindex.create_many = AsyncMock(
         side_effect=RuntimeError("engine returned a malformed payload")
     )
     mock_prisma_client.spend_log_transactions = []
-    mock_prisma_client.tool_usage_transactions = [_tool_usage_transaction("r1")]
+    first: Final = _tool_usage_transaction("r1")
+    mock_prisma_client.tool_usage_transactions = [first]
 
     await update_spend_logs_job(
         prisma_client=mock_prisma_client,
@@ -1122,7 +1194,7 @@ async def test_tool_usage_flush_still_drops_ambiguous_failures(
         proxy_logging_obj=MagicMock(),
     )
 
-    assert mock_prisma_client.tool_usage_transactions == []
+    assert mock_prisma_client.tool_usage_transactions == [first]
 
 
 def _postgres_lock_timeout() -> Exception:
@@ -1151,11 +1223,8 @@ async def test_tool_usage_flush_requeues_when_the_rollup_row_lock_times_out(
     Unlike a full server, one contended row says nothing about the other writers, so the
     job carries on: the model usage rollup still opens its own transaction and the
     auto-router drain still runs."""
-    mock_prisma_client.db.litellm_spendlogtoolindex.create_many = AsyncMock()
-    rollup_batch = MagicMock()
-    rollup_batch.__aenter__ = AsyncMock(return_value=MagicMock())
-    rollup_batch.__aexit__ = AsyncMock(side_effect=_postgres_lock_timeout())
-    mock_prisma_client.db.batch_ = MagicMock(return_value=rollup_batch)
+    database: Final = FakeRollupDatabase([Fault("batch", _postgres_lock_timeout())])
+    database.attach(mock_prisma_client.db)
     mock_prisma_client.spend_log_transactions = []
     first, second = _tool_usage_transaction("r1"), _tool_usage_transaction("r2")
     mock_prisma_client.tool_usage_transactions = [first, second]
@@ -1169,10 +1238,16 @@ async def test_tool_usage_flush_requeues_when_the_rollup_row_lock_times_out(
     )
 
     assert {
-        "rollup_transactions": mock_prisma_client.db.batch_.call_count,
+        "rollup_transactions": database.transactions_started,
+        "model_requests_counted": database.total("litellm_dailymodelusage", "request_count"),
         "queue_after": mock_prisma_client.tool_usage_transactions,
         "autorouter_queue_after": mock_prisma_client.autorouter_turn_transactions,
-    } == {"rollup_transactions": 2, "queue_after": [first, second], "autorouter_queue_after": []}
+    } == {
+        "rollup_transactions": 2,
+        "model_requests_counted": 1,
+        "queue_after": [first, second],
+        "autorouter_queue_after": [],
+    }
 
 
 def _model_usage_transaction(model: str) -> object:
@@ -1189,17 +1264,14 @@ def _model_usage_transaction(model: str) -> object:
     )
 
 
-def _model_usage_batch_failing_with(error: Exception, mock_prisma_client: MagicMock) -> MagicMock:
-    """Point the model usage rollup's ``batch_()`` at a transaction that fails on commit, with
-    no tool usage queued so the tool rollup never opens one."""
-    mock_prisma_client.db.litellm_spendlogtoolindex.create_many = AsyncMock()
+def _model_usage_batch_failing_with(error: Exception, mock_prisma_client: MagicMock) -> FakeRollupDatabase:
+    """Fail the model usage rollup's batch with ``error``, with no tool usage queued so the tool rollup never opens
+    a transaction."""
+    database: Final = FakeRollupDatabase([Fault("batch", error)])
+    database.attach(mock_prisma_client.db)
     mock_prisma_client.tool_usage_transactions = []
     mock_prisma_client.spend_log_transactions = []
-    rollup_batch = MagicMock()
-    rollup_batch.__aenter__ = AsyncMock(return_value=MagicMock())
-    rollup_batch.__aexit__ = AsyncMock(side_effect=error)
-    mock_prisma_client.db.batch_ = MagicMock(return_value=rollup_batch)
-    return rollup_batch
+    return database
 
 
 @pytest.mark.asyncio
@@ -1285,14 +1357,15 @@ async def test_rollups_requeue_and_stop_the_job_while_postgres_cannot_take_write
 
 
 @pytest.mark.asyncio
-async def test_rollups_drop_a_batch_whose_session_the_server_terminated(
+async def test_rollups_requeue_a_batch_whose_session_the_server_terminated_before_its_commit(
     mock_prisma_client: MagicMock,
 ) -> None:
-    """A terminated session (57P01) may have committed before it was cut, and the rollup
-    increments are not idempotent, so the batch is dropped rather than counted twice."""
+    """A session the server terminated (57P01) while the tool index was written never reached the rollup COMMIT,
+    so nothing of the rollup applied: the batch is kept for the next flush and the job carries on."""
     mock_prisma_client.db.litellm_spendlogtoolindex.create_many = AsyncMock(side_effect=_postgres_terminated_session())
     mock_prisma_client.spend_log_transactions = []
-    mock_prisma_client.tool_usage_transactions = [_tool_usage_transaction("r1")]
+    first: Final = _tool_usage_transaction("r1")
+    mock_prisma_client.tool_usage_transactions = [first]
 
     await update_spend_logs_job(
         prisma_client=mock_prisma_client,
@@ -1300,22 +1373,206 @@ async def test_rollups_drop_a_batch_whose_session_the_server_terminated(
         proxy_logging_obj=MagicMock(),
     )
 
-    assert mock_prisma_client.tool_usage_transactions == []
+    assert mock_prisma_client.tool_usage_transactions == [first]
+
+
+def _server_closed_the_connection() -> Exception:
+    """prisma's shape for P1017, the engine reply when Postgres closed the connection under a statement."""
+    from prisma.engine.errors import EngineRequestError
+
+    return EngineRequestError(
+        MagicMock(status=500),
+        '{"is_panic":false,"message":"Server has closed the connection.","meta":{},"error_code":"P1017"}',
+    )
+
+
+def _malformed_engine_reply() -> Exception:
+    """What prisma-client-py raises when the engine answers a torn-down connection with a malformed error payload."""
+    return AttributeError("'NoneType' object has no attribute 'get'")
+
+
+async def _run_spend_logs_job(mock_prisma_client: MagicMock) -> Exception | None:
+    try:
+        await update_spend_logs_job(
+            prisma_client=mock_prisma_client, db_writer_client=None, proxy_logging_obj=MagicMock()
+        )
+    except Exception as e:
+        return e
+    return None
+
+
+def _queue_two_model_usage_transactions(mock_prisma_client: MagicMock, *faults: Fault) -> FakeRollupDatabase:
+    database: Final = FakeRollupDatabase(faults)
+    database.attach(mock_prisma_client.db)
+    mock_prisma_client.spend_log_transactions = []
+    mock_prisma_client.model_usage_transactions = [
+        _model_usage_transaction("gpt-4o"),
+        _model_usage_transaction("gpt-4o"),
+    ]
+    return database
 
 
 @pytest.mark.asyncio
-async def test_model_usage_flush_still_drops_a_batch_that_may_have_applied(
+@pytest.mark.parametrize(
+    ("fault", "stops_the_job"),
+    [
+        (Fault("start", _postgres_restarting()), True),
+        (Fault("start", _postgres_unreachable()), True),
+        (Fault("batch", _postgres_restarting()), True),
+        (Fault("batch", _postgres_terminated_session()), False),
+        (Fault("batch", _server_closed_the_connection()), False),
+        (Fault("batch", _malformed_engine_reply()), False),
+    ],
+    ids=["57P03-start", "P1001-start", "57P03-batch", "57P01-batch", "P1017-batch", "malformed-reply-batch"],
+)
+async def test_model_usage_batch_that_failed_before_its_commit_is_written_once_by_the_next_flush(
+    fault: Fault,
+    stops_the_job: bool,
     mock_prisma_client: MagicMock,
 ) -> None:
-    """Any other failure is ambiguous about whether the increments landed, so replaying it could
-    double-count: the batch is logged and dropped, and the job carries on."""
-    _model_usage_batch_failing_with(RuntimeError("engine lost mid-commit"), mock_prisma_client)
-    mock_prisma_client.model_usage_transactions = [_model_usage_transaction("gpt-4o")]
+    """A rollup write that failed before its COMMIT applied nothing, whatever the error, so the batch goes back to
+    the queue and the next flush counts each transaction exactly once. Only a database that cannot take writes at
+    all stops the job."""
+    database: Final = _queue_two_model_usage_transactions(mock_prisma_client, fault)
 
-    await update_spend_logs_job(
-        prisma_client=mock_prisma_client,
-        db_writer_client=None,
-        proxy_logging_obj=MagicMock(),
+    first_flush_error: Final = await _run_spend_logs_job(mock_prisma_client)
+    second_flush_error: Final = await _run_spend_logs_job(mock_prisma_client)
+
+    assert {
+        "first_flush_stopped_the_job": first_flush_error is fault.error,
+        "second_flush_error": second_flush_error,
+        "requests_counted": database.total("litellm_dailymodelusage", "request_count"),
+        "queue_after": mock_prisma_client.model_usage_transactions,
+    } == {
+        "first_flush_stopped_the_job": stops_the_job,
+        "second_flush_error": None,
+        "requests_counted": 2,
+        "queue_after": [],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fault",
+    [
+        Fault("commit_before_apply", _server_closed_the_connection()),
+        Fault("commit_after_apply", _server_closed_the_connection()),
+        Fault("commit_before_apply", _malformed_engine_reply()),
+        Fault("commit_after_apply", _malformed_engine_reply()),
+    ],
+    ids=["P1017-not-applied", "P1017-applied", "malformed-reply-not-applied", "malformed-reply-applied"],
+)
+async def test_model_usage_batch_whose_commit_failed_is_counted_once(
+    fault: Fault,
+    mock_prisma_client: MagicMock,
+) -> None:
+    """A failed COMMIT may or may not have applied. The next flush asks Postgres whether that transaction committed:
+    a committed batch is not sent again and an aborted one is, so each transaction is counted exactly once."""
+    database: Final = _queue_two_model_usage_transactions(mock_prisma_client, fault)
+
+    await _run_spend_logs_job(mock_prisma_client)
+    await _run_spend_logs_job(mock_prisma_client)
+
+    assert {
+        "requests_counted": database.total("litellm_dailymodelusage", "request_count"),
+        "queue_after": mock_prisma_client.model_usage_transactions,
+        "unconfirmed_after": mock_prisma_client.model_usage_unconfirmed,
+    } == {"requests_counted": 2, "queue_after": [], "unconfirmed_after": []}
+
+
+@pytest.mark.asyncio
+async def test_model_usage_writes_wait_while_a_failed_commit_is_still_in_progress(
+    mock_prisma_client: MagicMock,
+) -> None:
+    """Until Postgres has ended the transaction whose COMMIT failed, nothing proves it will not commit, so the
+    rollup holds both that batch and the transactions queued behind it, then writes all of them once it aborted."""
+    database: Final = _queue_two_model_usage_transactions(
+        mock_prisma_client, Fault("commit_never_arrives", _server_closed_the_connection())
     )
 
+    await _run_spend_logs_job(mock_prisma_client)
+    mock_prisma_client.model_usage_transactions.append(_model_usage_transaction("gpt-4o-mini"))
+    await _run_spend_logs_job(mock_prisma_client)
+    counted_while_in_progress: Final = database.total("litellm_dailymodelusage", "request_count")
+    database.end_open_transactions()
+    await _run_spend_logs_job(mock_prisma_client)
+
+    assert {
+        "counted_while_in_progress": counted_while_in_progress,
+        "counted_after_it_aborted": database.total("litellm_dailymodelusage", "request_count"),
+        "queue_after": mock_prisma_client.model_usage_transactions,
+    } == {"counted_while_in_progress": 0, "counted_after_it_aborted": 3, "queue_after": []}
+
+
+@pytest.mark.asyncio
+async def test_drain_spend_logs_queue_waits_for_in_progress_rollup_past_twenty_passes(
+    mock_prisma_client: MagicMock,
+) -> None:
+    database: Final = _queue_two_model_usage_transactions(
+        mock_prisma_client, Fault("commit_never_arrives", _server_closed_the_connection())
+    )
+    original: Final = tuple(mock_prisma_client.model_usage_transactions)
+    assert await _run_spend_logs_job(mock_prisma_client) is None
+    queued_later: Final = _model_usage_transaction("gpt-4o-mini")
+    mock_prisma_client.model_usage_transactions.append(queued_later)
+    status_reads: Final = count(1)
+    twenty_one_reads: Final = asyncio.Event()
+    resolve_status: Final = asyncio.Event()
+
+    async def read_status(query: str, *args: object) -> list[dict[str, object]]:
+        if next(status_reads) == 21:
+            twenty_one_reads.set()
+            await resolve_status.wait()
+        return await database.query_raw(query, *args)
+
+    mock_prisma_client.db.query_raw = read_status
+    mock_prisma_client.writer_db = mock_prisma_client.db
+    drain: Final = asyncio.create_task(
+        drain_spend_logs_queue(prisma_client=mock_prisma_client, db_writer_client=None, proxy_logging_obj=MagicMock())
+    )
+    reached_later_read: Final = asyncio.create_task(twenty_one_reads.wait())
+    try:
+        await asyncio.wait((drain, reached_later_read), return_when=asyncio.FIRST_COMPLETED)
+        if drain.done():
+            await drain
+        assert database.total("litellm_dailymodelusage", "request_count") == 0
+        assert len(mock_prisma_client.model_usage_unconfirmed) == 1
+        assert tuple(mock_prisma_client.model_usage_unconfirmed[0].transactions) == original
+        assert mock_prisma_client.model_usage_transactions == [queued_later]
+        assert not drain.done()
+
+        database.end_open_transactions()
+        resolve_status.set()
+        await drain
+    finally:
+        resolve_status.set()
+        if not drain.done():
+            drain.cancel()
+        if not reached_later_read.done():
+            reached_later_read.cancel()
+        await asyncio.gather(drain, reached_later_read, return_exceptions=True)
+
+    assert database.total("litellm_dailymodelusage", "request_count") == 3
+    assert mock_prisma_client.model_usage_unconfirmed == []
     assert mock_prisma_client.model_usage_transactions == []
+
+
+@pytest.mark.asyncio
+async def test_tool_usage_batch_whose_commit_applied_before_failing_is_counted_once(
+    mock_prisma_client: MagicMock,
+) -> None:
+    """The tool rollup follows the same rule: a COMMIT that applied and then lost its connection is confirmed with
+    Postgres, so neither the index rows nor the rollup increments are written twice."""
+    database: Final = FakeRollupDatabase([Fault("commit_after_apply", _server_closed_the_connection())])
+    database.attach(mock_prisma_client.db)
+    mock_prisma_client.spend_log_transactions = []
+    mock_prisma_client.tool_usage_transactions = [_tool_usage_transaction("r1"), _tool_usage_transaction("r2")]
+
+    await _run_spend_logs_job(mock_prisma_client)
+    await _run_spend_logs_job(mock_prisma_client)
+
+    assert {
+        "index_rows": sorted(database.index_rows),
+        "requests_counted": database.total("litellm_dailytoolspend", "request_count"),
+        "queue_after": mock_prisma_client.tool_usage_transactions,
+    } == {"index_rows": [("r1", "get_weather"), ("r2", "get_weather")], "requests_counted": 2, "queue_after": []}

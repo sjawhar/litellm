@@ -4,6 +4,7 @@ only) and the flush that writes LiteLLM_SpendLogToolIndex in bounded statements
 plus the LiteLLM_DailyToolSpend rollup in one transaction.
 """
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
 from typing import Any
@@ -13,6 +14,7 @@ import httpx
 import pytest
 
 from litellm.proxy.db import rollup_lock_timeout, spend_log_tool_index
+from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
 from litellm.proxy.db.log_db_metrics import record_db_io
 from litellm.proxy.db.rollup_lock_timeout import ROLLUP_LOCK_TIMEOUT_SQL
 from litellm.proxy.db.spend_log_tool_index import (
@@ -42,9 +44,31 @@ class _FakeBatcher:
         record_db_io()
 
 
+class _FakeTransaction:
+    def __init__(self, batch_: MagicMock) -> None:
+        self.batch_ = batch_
+
+    async def query_raw(self, query: str, *args: object) -> list[dict[str, object]]:
+        return [{"txid": "1001"}]
+
+
+class _FakeTransactionManager:
+    def __init__(self, batch_: MagicMock) -> None:
+        self._batch_ = batch_
+
+    async def start(self) -> _FakeTransaction:
+        return _FakeTransaction(self._batch_)
+
+    async def commit(self) -> None:
+        return None
+
+    async def rollback(self) -> None:
+        return None
+
+
 def _prisma(batch_: MagicMock) -> MagicMock:
     prisma = MagicMock()
-    prisma.db.batch_ = batch_
+    prisma.db.tx = MagicMock(side_effect=lambda **_: _FakeTransactionManager(batch_))
     prisma.db.litellm_spendlogtoolindex.create_many = engine_call()
     return prisma
 
@@ -193,6 +217,36 @@ class TestBuildToolUsageTransaction:
         )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"spend": float("nan")},
+        {"spend": float("inf")},
+        {"spend": float("-inf")},
+        {"mcp_namespaced_tool_name": "bad\x00tool"},
+        {"request_id": "bad\x00request"},
+    ],
+)
+async def test_enqueue_rejects_invalid_tool_usage_without_blocking_good_usage(overrides: dict[str, Any]) -> None:
+    prisma = MagicMock()
+    prisma.tool_usage_transactions = []
+    prisma._tool_usage_transactions_lock = asyncio.Lock()
+    writer = DBSpendUpdateWriter()
+    payload = {
+        "request_id": "r1",
+        "startTime": "2026-07-25T10:00:00+00:00",
+        "mcp_namespaced_tool_name": "tool",
+        "spend": 0.5,
+        "total_tokens": 10,
+    }
+
+    await writer._enqueue_tool_usage_transaction({**payload, **overrides}, None, prisma)
+    await writer._enqueue_tool_usage_transaction(payload, None, prisma)
+
+    assert [transaction.request_id for transaction in prisma.tool_usage_transactions] == ["r1"]
+
+
 class TestResponseToolCallNames:
     def test_unrecognized_shapes_yield_nothing(self):
         assert response_tool_call_names(None) == ()
@@ -302,7 +356,7 @@ class TestFlushToolUsageTransactions:
             (txn.request_id, tool_name) for txn in transactions for tool_name in tool_names
         ]
         batcher.litellm_spendlogtoolindex.create_many.assert_not_called()
-        prisma.db.batch_.assert_called_once()
+        prisma.db.tx.assert_called_once()
         assert batcher.litellm_dailytoolspend.upsert.call_count == len(tool_names)
 
     @pytest.mark.asyncio
@@ -316,23 +370,23 @@ class TestFlushToolUsageTransactions:
         monkeypatch.setattr("litellm.proxy.db.spend_log_tool_index.asyncio.sleep", fake_sleep)
         await flush_tool_usage_transactions(prisma_client=prisma, transactions=[_transaction("r1")])
         assert prisma.db.litellm_spendlogtoolindex.create_many.await_count == 2
-        prisma.db.batch_.assert_called_once()
+        prisma.db.tx.assert_called_once()
         batcher.litellm_dailytoolspend.upsert.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_ambiguous_index_error_drops_the_batch_without_touching_the_rollup(self):
+    async def test_ambiguous_index_error_raises_without_touching_the_rollup(self):
         prisma, _ = _prisma_with_batcher()
         prisma.db.litellm_spendlogtoolindex.create_many = AsyncMock(side_effect=httpx.ReadTimeout("ambiguous"))
         with pytest.raises(httpx.ReadTimeout):
             await flush_tool_usage_transactions(prisma_client=prisma, transactions=[_transaction("r1")])
         prisma.db.litellm_spendlogtoolindex.create_many.assert_awaited_once()
-        prisma.db.batch_.assert_not_called()
+        prisma.db.tx.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_empty_batch_touches_nothing(self):
         prisma, _ = _prisma_with_batcher()
         await flush_tool_usage_transactions(prisma_client=prisma, transactions=[])
-        prisma.db.batch_.assert_not_called()
+        prisma.db.tx.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_connection_errors_retry_and_succeed(self, monkeypatch):
@@ -347,7 +401,7 @@ class TestFlushToolUsageTransactions:
 
         monkeypatch.setattr("litellm.proxy.db.spend_log_tool_index.asyncio.sleep", fake_sleep)
         await flush_tool_usage_transactions(prisma_client=prisma, transactions=[_transaction("r1")])
-        assert prisma.db.batch_.call_count == 2
+        assert prisma.db.tx.call_count == 2
         assert len(sleeps) == 1
         batcher.litellm_dailytoolspend.upsert.assert_called_once()
 
@@ -363,27 +417,23 @@ class TestFlushToolUsageTransactions:
             await flush_tool_usage_transactions(
                 prisma_client=prisma, transactions=[_transaction("r1")], n_retry_times=2
             )
-        assert prisma.db.batch_.call_count == 3
+        assert prisma.db.tx.call_count == 3
 
     @pytest.mark.asyncio
     async def test_non_connection_errors_do_not_retry(self):
         prisma = _prisma(MagicMock(side_effect=ValueError("bad data")))
         with pytest.raises(ValueError, match="bad data"):
             await flush_tool_usage_transactions(prisma_client=prisma, transactions=[_transaction("r1")])
-        prisma.db.batch_.assert_called_once()
+        prisma.db.tx.assert_called_once()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("ambiguous_error", ["ReadTimeout", "ReadError"])
-    async def test_post_send_ambiguous_errors_drop_without_retry(self, ambiguous_error):
-        # A ReadTimeout means the statements were sent and the outcome is
-        # unknown; the engine can leave the transaction open on the pooled
-        # connection, so a retry's statements would stack into it and one
-        # commit would apply both increment sets. These must never retry.
+    async def test_post_send_ambiguous_errors_raise_without_retry(self, ambiguous_error):
         error = getattr(httpx, ambiguous_error)("ambiguous")
         prisma = _prisma(MagicMock(side_effect=error))
         with pytest.raises((httpx.ReadTimeout, httpx.ReadError)):
             await flush_tool_usage_transactions(prisma_client=prisma, transactions=[_transaction("r1")])
-        prisma.db.batch_.assert_called_once()
+        prisma.db.tx.assert_called_once()
 
 
 @pytest.mark.asyncio

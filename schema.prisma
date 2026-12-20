@@ -1341,6 +1341,13 @@ model LiteLLM_DailyModelUsage {
   @@index([model_group])
 }
 
+model LiteLLM_RollupBatchLedger {
+  batch_id   String   @id
+  created_at DateTime @default(now())
+
+  @@index([created_at])
+}
+
 // Gateway request counts recorded at the ASGI edge by
 // BillableRequestMetricsMiddleware. This is the source of truth for SGR
 // (successful gateway requests): it counts what the proxy actually answered,
