@@ -1033,6 +1033,7 @@ class RouterGeneralSettings(LiteLLMBaseModel):
     pass_through_all_models: bool = Field(
         default=False
     )  # if passed a model not llm_router model list, pass through the request to litellm.acompletion/embedding
+    pool_model_groups: tuple[str, ...] = Field(default=())
 
 
 class RouterRateLimitErrorBasic(ValueError):

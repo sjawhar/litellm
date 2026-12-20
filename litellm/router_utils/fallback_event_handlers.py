@@ -11,6 +11,9 @@ from typing import TYPE_CHECKING, Any, Final
 
 from typing_extensions import TypeIs  # noqa: TID251  # TypeIs reaches typing only on 3.13
 
+# isort: split
+from typing import cast  # noqa: TID251  # widen checked containers without changing their contents
+
 import litellm
 from litellm._logging import verbose_router_logger
 from litellm.constants import (
@@ -49,6 +52,13 @@ from litellm.router_utils.cooldown_handlers import (
 )
 from litellm.router_utils.router_callbacks.track_deployment_metrics import (
     increment_deployment_failures_for_current_minute,
+)
+from litellm.router_utils.routing_pass import (
+    POOL_ATTEMPTS_KWARG,
+    history_of,
+    pooled_route_bucket,
+    pooled_route_deployment,
+    record_pooled_route,
 )
 from litellm.types.router import LiteLLMParamsTypedDict, reject_server_owned_wif_params
 
@@ -1730,11 +1740,18 @@ def carry_over_routed_deployment(live_kwargs: Mapping[str, object], snapshot: Ma
     taken before routing: a same-group retry reads the deployment's own num_retries off it and
     records which deployment failed.
     """
-    snapshot_bucket: Final = snapshot.get(get_metadata_variable_name_from_kwargs(snapshot))
+    snapshot_value: Final[object] = snapshot.get(get_metadata_variable_name_from_kwargs(snapshot))
+    snapshot_bucket: Final = snapshot_value
     model_info: Final = _routed_model_info(live_kwargs)
     if not isinstance(snapshot_bucket, dict) or model_info is None:
         return
     snapshot_bucket["model_info"] = dict(model_info)
+    live_route: Final = pooled_route_bucket(live_kwargs)
+    pooled_deployment: Final = pooled_route_deployment(live_route)
+    record_pooled_route(snapshot, get_metadata_variable_name_from_kwargs(snapshot), pooled_deployment)
+    routed_group: Final = live_route.get("deployment_model_name") if live_route is not None else None
+    if pooled_deployment is not None and isinstance(routed_group, str):
+        snapshot_bucket["deployment_model_name"] = routed_group
 
 
 DISABLE_FALLBACKS_METADATA_KEY: Final = "_disable_fallbacks"
@@ -2087,6 +2104,9 @@ async def run_async_fallback(
             kwargs["fallback_depth"] = fallback_depth
             kwargs["max_fallbacks"] = max_fallbacks
             kwargs["attempted_targets"] = attempted
+            carried_history = history_of(error_from_fallbacks)
+            if carried_history:
+                kwargs[POOL_ATTEMPTS_KWARG] = carried_history  # rebind-ok: the hop's pooled pick continues the history
             if include_fallback_errors:
                 kwargs["include_fallback_errors"] = include_fallback_errors
             response = await litellm_router.async_function_with_fallbacks(*args, **kwargs)
@@ -2178,6 +2198,45 @@ async def log_failure_fallback_event(original_model_group: str, kwargs: dict, or
             )
         except Exception as e:
             verbose_router_logger.error("Error in log_failure_fallback_event: %s", e)
+
+
+FALLBACK_CHAIN_FIELDS: Final = ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
+
+
+def _fallback_target_without(target: object, keys: frozenset[str]) -> object:
+    if not isinstance(target, Mapping):
+        return target
+    checked: Final = cast("Mapping[object, object]", target)  # cast-ok: a checked mapping
+    return {
+        name: fallback_chain_without(value, keys) if name in FALLBACK_CHAIN_FIELDS else value
+        for name, value in checked.items()
+        if name not in keys
+    }
+
+
+def _fallback_targets_without(targets: object, keys: frozenset[str]) -> object:
+    if not isinstance(targets, list):
+        return targets
+    checked: Final = cast("list[object]", targets)  # cast-ok: checked list of objects
+    return [_fallback_target_without(target, keys) for target in checked]
+
+
+def _fallback_entry_without(entry: object, keys: frozenset[str]) -> object:
+    if not isinstance(entry, Mapping):
+        return entry
+    checked: Final = cast("Mapping[object, object]", entry)  # cast-ok: a checked mapping
+    return {group: _fallback_targets_without(targets, keys) for group, targets in checked.items()}
+
+
+def fallback_chain_without(chain: object, keys: frozenset[str]) -> object:
+    """A copy of a fallback chain whose dict targets carry none of ``keys``, in the chains a dict target brings too,
+    so no hop's merge of a target can set them: a client-format list of targets, or a list of {group: [targets]}"""
+    if not isinstance(chain, list):
+        return chain
+    entries: Final = cast("list[object]", chain)  # cast-ok: checked list of objects
+    if check_non_standard_fallback_format(fallbacks=entries):
+        return [_fallback_target_without(target, keys) for target in entries]
+    return [_fallback_entry_without(entry, keys) for entry in entries]
 
 
 def check_non_standard_fallback_format(fallbacks: Sequence[object] | None) -> bool:

@@ -386,7 +386,8 @@ def proxy_stamped_used_client_oauth_token(metadata: object, litellm_params: Mapp
 class RouterStreamFailureContext:
     """One routed stream's failure state. The Router that opened the stream builds it; a reporter inside the stream's
     reads hands the stream's own failure to ``report`` once, unless the stream has ``committed`` past the point where
-    the Router counts its failures or is no longer ``active``."""
+    the Router counts its failures or is no longer ``active``. ``abandoned`` says the Router closed this attempt and
+    then ended the request with an error other than the attempt's own, instead of forwarding what it held."""
 
     started: datetime.datetime
     report: Callable[[Exception, bytes | None], Awaitable[bool]] | None = None
@@ -394,6 +395,7 @@ class RouterStreamFailureContext:
     active: bool = True
     reported: bool = False
     ended: datetime.datetime | None = None
+    abandoned: bool = False
 
 
 # The attempt-scoped failure context of the routed stream whose read is running. The Router binds it to each read
@@ -522,7 +524,7 @@ def reconstruct_model_name(
 
 # Helper functions used for OTEL logging
 def get_parent_otel_span_from_kwargs(
-    kwargs: dict[str, object] | None = None,
+    kwargs: Mapping[str, object] | None = None,
 ) -> Span | None:
     try:
         if kwargs is None:

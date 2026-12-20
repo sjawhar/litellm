@@ -74,6 +74,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     string_tags,
 )
 from litellm.proxy.spend_tracking.carried_budget_state import carried_budget_metadata
+from litellm.router_utils.routing_pass import POOLED_ROUTE_KEY
 from litellm.types.integrations.anthropic_cache_control_hook import GATEWAY_INJECTED_CACHE_METADATA_KEY
 
 # Cache special headers as a frozenset for O(1) lookup performance
@@ -416,6 +417,7 @@ _CLIENT_PRICING_METADATA_FIELDS: Final = frozenset({"model_info"})
 # key or team setting keeps it, so the strip is never gated.
 _ROUTER_RESERVED_METADATA_FIELDS: Final = frozenset(
     {
+        POOLED_ROUTE_KEY,
         "attempted_fallbacks",
         "original_model_group",
         "deployment",

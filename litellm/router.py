@@ -25,6 +25,7 @@ from collections import defaultdict
 from collections.abc import (
     AsyncGenerator,
     AsyncIterator,
+    Awaitable,
     Callable,
     Generator,
     Iterable,
@@ -33,6 +34,7 @@ from collections.abc import (
     MutableMapping,
     Sequence,
     Set,
+    Sized,
 )
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -230,6 +232,7 @@ from litellm.router_utils.cooldown_handlers import (
 )
 from litellm.router_utils.deployment_pricing import deployment_pricing_models
 from litellm.router_utils.fallback_event_handlers import (
+    FALLBACK_CHAIN_FIELDS,
     MID_STREAM_FALLBACK_CONTROLS_KEY,
     AttemptedFallbackTargets,
     attempted_retries_for_request,
@@ -239,6 +242,7 @@ from litellm.router_utils.fallback_event_handlers import (
     check_non_standard_fallback_format,
     clear_pre_routing_selection,
     committed_retry_budget_for_request,
+    fallback_chain_without,
     fallback_lookup_groups,
     fallbacks_disabled_for_request,
     get_fallback_model_group_for_lookup_groups,
@@ -300,6 +304,30 @@ from litellm.router_utils.routing_groups import (
     apply_routing_group_priority,
     parse_routing_groups,
     validate_routing_strategy,
+)
+from litellm.router_utils.routing_pass import (
+    POOL_ATTEMPTS_KWARG,
+    POOL_HISTORY_ATTR,
+    POOLED_ROUTE_KEY,
+    PROVIDER_ATTEMPT_ATTR,
+    ROUTER_OWNED_KWARGS,
+    ROUTING_PASS_KWARG,
+    OnlyRefusedDeploymentsLeft,
+    RoutingPass,
+    TriedAttempt,
+    attempts_of,
+    carry_history,
+    held_refusal,
+    is_pooled_route,
+    mapping_field,
+    mark_provider_attempt,
+    pooled_call_deployment,
+    pooled_call_kwargs,
+    pooled_route_bucket,
+    pooled_route_failure,
+    record_pooled_route,
+    refused_ids,
+    with_attempt,
 )
 from litellm.router_utils.routing_read_batch import ROUTER_USAGE_TARGET, RoutingPrefetch, RoutingReadBatch
 from litellm.scheduler import FlowItem, Scheduler
@@ -505,6 +533,36 @@ _RUNTIME_TOGGLEABLE_PRE_CALL_CHECKS: Final[Mapping[str, type[CustomLogger]]] = M
 )
 
 
+def _chat_chunk_carries_output(chunk: object) -> bool:
+    """Whether a chunk a pooled Chat stream's client received carries output, in any choice and in whatever field: a
+    provider puts citations and compaction summaries in provider_specific_fields, and only `role` announces without
+    carrying anything"""
+    if not isinstance(chunk, ModelResponseStream):
+        return False
+    return any(_chat_choice_carries_output(choice) for choice in chunk.choices)
+
+
+def _chat_choice_carries_output(choice: BaseModel) -> bool:
+    """Any field of a choice beyond its index carries output, its delta unless that only announces a role: a
+    finish_reason or logprobs the client keeps"""
+    fields: Final[dict[str, object]] = choice.model_dump(exclude_none=True)  # mutable-ok: pydantic's dump type
+    return any(_chat_choice_field_carries_output(name, value) for name, value in fields.items())
+
+
+def _chat_choice_field_carries_output(name: str, value: object) -> bool:
+    if name == "index":
+        return False
+    if name == "delta" and isinstance(value, Mapping):
+        delta: Final = cast("Mapping[str, object]", value)  # cast-ok: a dumped Delta, checked above
+        return any(_dumped_value_carries_output(item) for key, item in delta.items() if key != "role")
+    return _dumped_value_carries_output(value)
+
+
+def _dumped_value_carries_output(value: object) -> bool:
+    """A dumped field the client keeps carries output unless it is empty: a serialized 0 or False is output"""
+    return not (isinstance(value, (str, list, dict)) and len(cast("Sized", value)) == 0)  # cast-ok: checked
+
+
 def _stream_chunks_have_generated_content(chunks: Sequence[ModelResponseStream]) -> bool:
     for chunk in chunks:
         if not chunk.choices:
@@ -682,6 +740,16 @@ def _anthropic_stream_raised_error_status(error: Exception) -> int | None:
     return response_status if isinstance(response_status, int) else None
 
 
+def _pool_read_timeout(error: Exception, model: str) -> Exception:
+    """A pooled stream's transport read timeout, as the Timeout the one retry decision classifies by its own grant
+    and the caller gets, instead of a raw transport error any plain budget retries"""
+    if not isinstance(error, httpx.TimeoutException):
+        return error
+    timeout: Final = litellm.Timeout(message=str(error), model=model, llm_provider="anthropic")
+    timeout.__cause__ = error
+    return timeout
+
+
 def _anthropic_stream_fallback_error_for_raised(
     error: Exception, model: str, has_generated_content: bool
 ) -> "MidStreamFallbackError | None":
@@ -724,6 +792,13 @@ def _request_fallback_list(
     return cast("list[object] | None", fallbacks)  # cast-ok: checked a list or None above
 
 
+def _pool_kwargs_policy_group(kwargs: Mapping[str, object]) -> str | None:
+    """The configured group a pooled stream's attempt ran in, whose retry policy governs it, whatever spelling the
+    request used; the requested name when the routed deployment is not recorded"""
+    routed: Final = _metadata_bucket_of(kwargs).get("deployment_model_name")
+    return routed if isinstance(routed, str) else _request_model_group(kwargs)
+
+
 def _request_model_group(kwargs: Mapping[str, object]) -> str | None:
     model_group: Final = kwargs.get("model")
     return model_group if isinstance(model_group, str) else None
@@ -748,6 +823,39 @@ def _anthropic_stream_commits_now(chunk: object, has_generated_content: bool, bu
     if has_generated_content:
         return False
     return is_anthropic_content_delta_chunk(chunk) or buffered_chunk_count >= MAX_BUFFERED_PRE_CONTENT_ANTHROPIC_CHUNKS
+
+
+def _pool_anthropic_output_received(chunks: Sequence[object]) -> bool:
+    """Whether what a pooled stream has read so far carries output the client holds once it is forwarded: a content
+    delta, or a content_block_start whose block already holds something, as a redacted_thinking block, which arrives
+    whole with no delta, and a tool_use block, which names its tool, do. Read across chunks, so a data line the
+    transport split between reads is judged once whole"""
+    from litellm.llms.anthropic.pass_through.messages.streaming_iterator import is_anthropic_content_delta_chunk
+
+    window: Final = b"".join(bytes(chunk) for chunk in chunks if isinstance(chunk, (bytes, bytearray)))
+    return is_anthropic_content_delta_chunk(window) or any(
+        _anthropic_block_start_carries_output(line) for line in window.splitlines()
+    )
+
+
+def _anthropic_block_start_carries_output(line: bytes) -> bool:
+    if not line.startswith(b"data:"):
+        return False
+    try:
+        event: Final = _SSE_EVENT_ADAPTER.validate_json(line[5:])
+    except ValidationError:
+        return False
+    if event.get("type") != "content_block_start":
+        return False
+    block: Final = event.get("content_block")
+    if not isinstance(block, Mapping):
+        return False
+    fields: Final = cast("Mapping[str, object]", block)  # cast-ok: a content block object, checked above
+    return any(value for key, value in fields.items() if key != "type")
+
+
+def _pool_anthropic_stream_committed_by_chunks(chunks: Sequence[bytes]) -> bool:
+    return _pool_anthropic_output_received(chunks)
 
 
 def _anthropic_stream_committed_by_chunks(chunks: Sequence[bytes]) -> bool:
@@ -807,9 +915,106 @@ class _AnthropicStreamRetryOpened:
 @dataclass(frozen=True, slots=True)
 class _AnthropicStreamRetriesExhausted:
     error: "MidStreamFallbackError"
+    abandoned: bool = False
 
 
 _AnthropicStreamRetryOutcome: TypeAlias = _AnthropicStreamRetryOpened | _AnthropicStreamRetriesExhausted
+_POOL_STREAM_RETRY_DROPPED: Final = frozenset({"original_function", "original_generic_function", "model"})
+_PoolReopen: TypeAlias = Callable[[str, Mapping[str, object]], Awaitable[object]]
+_HELD_FRAME_ATTR: Final = "_litellm_held_frame"
+_SSE_EVENT_ADAPTER: Final = TypeAdapter(dict[str, object])
+
+
+def _pool_groups_from_settings(settings: object) -> frozenset[str]:
+    if isinstance(settings, RouterGeneralSettings):
+        return frozenset(settings.pool_model_groups)
+    return frozenset()
+
+
+def _pool_typed_trigger(failure: "MidStreamFallbackError") -> Exception:
+    """The error a pooled stream's failure is dispatched on: the context-window and content-policy branches match on
+    the trigger's own type, so the stream's envelope stands aside for such an error"""
+    original: Final = failure.original_exception
+    if isinstance(original, (litellm.ContentPolicyViolationError, litellm.ContextWindowExceededError)):
+        return original
+    return failure
+
+
+def _chat_stream_committed(
+    failure: "MidStreamFallbackError", chunks_of: Callable[[], Sequence[ModelResponseStream]], pooled: bool
+) -> bool:
+    """Whether a Chat stream failed after output the client holds, which no transparent restart may follow. The release
+    counts generated text after the first chunk; a pooled stream counts output in any field of any choice, its first
+    chunk included. The chunks are read only when the reported text does not already decide it, as the release reads
+    them"""
+    if failure.is_pre_first_chunk and not pooled:
+        return False
+    if failure.generated_content:
+        return True
+    chunks: Final = chunks_of()
+    return _stream_chunks_have_generated_content(chunks) or (pooled and any(map(_chat_chunk_carries_output, chunks)))
+
+
+def _responses_fallback_trigger(failure: "MidStreamFallbackError", pooled: bool) -> Exception:
+    """The error a Responses stream's failure is dispatched on. The content-policy branch matches on the trigger's own
+    type, so a refusal's envelope stands aside for it, and on a pooled stream a context-window failure's does too"""
+    if pooled:
+        return _pool_typed_trigger(failure)
+    if isinstance(failure.original_exception, litellm.ContentPolicyViolationError):
+        return failure.original_exception
+    return failure
+
+
+def _pool_stream_abandoned(latest: Exception, opened_id: str | None) -> bool:
+    """Whether a pooled stream's request ended on a failure of another deployment, so the attempt that opened the
+    stream was abandoned rather than refused"""
+    failed: Final = getattr(latest, "failed_deployment_id", None)
+    return failed is not None and failed != opened_id
+
+
+def _as_header_dict(headers: object) -> dict[str, object]:
+    return cast("dict[str, object]", headers) if isinstance(headers, dict) else {}  # cast-ok: a checked dict
+
+
+def _as_order(target: object) -> int:
+    return cast(int, target)  # cast-ok: the release compares the target order as given
+
+
+def _without_model(kwargs: Mapping[str, object]) -> dict[str, object]:
+    """A reopen's kwargs without the group name make_call reads, which the reopen passes on its own"""
+    return {key: value for key, value in kwargs.items() if key != "model"}
+
+
+def _hop_retries_made(tried: tuple[TriedAttempt, ...], group: str) -> int:
+    """The retries this hop already made: its own group's attempts after the first. Attempts a request made in a
+    group it fell back from spend that group's grant, not this one's"""
+    return max(sum(1 for attempt in tried if attempt.model_group == group) - 1, 0)
+
+
+def _mark_stream_abandoned(
+    outcome: _AnthropicStreamRetryOutcome | None, context: RouterStreamFailureContext | None
+) -> None:
+    """A pooled retry that gave up on a deployment other than this attempt's leaves the attempt marked abandoned,
+    so its logging reads the attempt the provider answered"""
+    if isinstance(outcome, _AnthropicStreamRetriesExhausted) and outcome.abandoned and context is not None:
+        context.abandoned = True  # rebind-ok: the attempt's context logging reads it
+
+
+def _pool_stream_exhausted(
+    error: "MidStreamFallbackError", tried: tuple[TriedAttempt, ...], abandoned: bool = False
+) -> _AnthropicStreamRetriesExhausted:
+    """A pooled stream's retries ending on ``error``, which carries the stream's history into a caller fallback hop,
+    on the envelope and on the provider error it wraps, whichever the fallback chain is handed"""
+    carry_history(error, tried)
+    if error.original_exception is not None:
+        carry_history(error.original_exception, tried)
+    return _AnthropicStreamRetriesExhausted(error, abandoned)
+
+
+def _metadata_bucket_of(kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    """The metadata bucket the router's pooled pick wrote, never one a caller's kwargs name"""
+    bucket: Final = pooled_route_bucket(kwargs)
+    return bucket if bucket is not None else MappingProxyType({})
 
 
 MAX_HELD_PRE_OUTPUT_RESPONSES_EVENTS: Final = 200
@@ -826,6 +1031,100 @@ def _responses_stream_holds_event(item: object, held_event_count: int) -> bool:
     if held_event_count >= MAX_HELD_PRE_OUTPUT_RESPONSES_EVENTS:
         return False
     return getattr(item, "type", None) in PRE_OUTPUT_LIFECYCLE_EVENT_TYPES
+
+
+_RESPONSES_CARRIED_OUTPUT_EVENT_TYPES: Final = frozenset(
+    {
+        "response.content_part.added",
+        "response.content_part.done",
+        "response.output_text.delta",
+        "response.output_text.done",
+    }
+)
+_RESPONSES_OUTPUT_ITEM_EVENT_TYPES: Final = frozenset({"response.output_item.added", "response.output_item.done"})
+
+
+def _responses_event_index(item: object, name: str) -> int:
+    index: Final[object] = getattr(item, name, 0)
+    return index if isinstance(index, int) else 0
+
+
+def _text_or_empty(value: object) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def _responses_delivered_parts(item: object, parts: Mapping[tuple[int, int], str]) -> Mapping[tuple[int, int], str]:
+    """The output text the client holds after ``item``, by output item and content part. A delta extends its part;
+    an event that states a part's whole text (a done event, a content part, a message output item) replaces it, so a
+    final text is never counted twice and text handed over outside a delta is kept"""
+    event_type: Final[object] = getattr(item, "type", None)
+    output_index: Final = _responses_event_index(item, "output_index")
+    part_key: Final = (output_index, _responses_event_index(item, "content_index"))
+    if event_type == "response.output_text.delta":
+        return MappingProxyType(
+            {**parts, part_key: parts.get(part_key, "") + _text_or_empty(getattr(item, "delta", None))}
+        )
+    if event_type == "response.output_text.done":
+        return MappingProxyType({**parts, part_key: _text_or_empty(getattr(item, "text", None))})
+    if event_type in ("response.content_part.added", "response.content_part.done"):
+        part: Final[object] = getattr(item, "part", None)
+        return MappingProxyType({**parts, part_key: _text_or_empty(getattr(part, "text", None))})
+    output_item: Final[object] = getattr(item, "item", None)
+    if event_type not in _RESPONSES_OUTPUT_ITEM_EVENT_TYPES or getattr(output_item, "type", None) != "message":
+        return parts
+    content: Final[object] = getattr(output_item, "content", None)
+    stated: Final = cast("list[object]", content) if isinstance(content, list) else []  # cast-ok: checked
+    return MappingProxyType(
+        {
+            **parts,
+            **{
+                (output_index, index): _text_or_empty(getattr(piece, "text", None))
+                for index, piece in enumerate(stated)
+            },
+        }
+    )
+
+
+def _responses_output_is_carried(item: object) -> bool:
+    """Whether an event the client has received is output the continuation input carries, or an announcement that
+    carries no output at all. That input holds the output text so far and nothing else, so a tool call, a citation
+    or a refusal would be lost, and the output the client has would be produced again without it"""
+    from litellm.responses.streaming_iterator import PRE_OUTPUT_LIFECYCLE_EVENT_TYPES
+
+    event_type: Final = getattr(item, "type", None)
+    if event_type in _RESPONSES_OUTPUT_ITEM_EVENT_TYPES:
+        output_item: Final[object] = getattr(item, "item", None)
+        content: Final[object] = getattr(output_item, "content", None)
+        stated: Final = cast("list[object]", content) if isinstance(content, list) else []  # cast-ok: checked
+        return getattr(output_item, "type", None) == "message" and all(map(_responses_part_is_text, stated))
+    if event_type in ("response.content_part.added", "response.content_part.done"):
+        return _responses_part_is_text(getattr(item, "part", None))
+    return event_type in _RESPONSES_CARRIED_OUTPUT_EVENT_TYPES or event_type in PRE_OUTPUT_LIFECYCLE_EVENT_TYPES
+
+
+def _responses_part_is_text(part: object) -> bool:
+    """Whether a content part is output text, the only part the continuation input carries"""
+    kind: Final = mapping_field(part, "type") or getattr(part, "type", None)
+    return kind in (None, "output_text")
+
+
+@dataclass(frozen=True, slots=True)
+class _ResponsesDelivery:
+    """What a pooled Responses stream's client holds: whether any output reached it, whether the continuation input a
+    fallback hop is given carries all of that output, and its text by output item and content part"""
+
+    output_yielded: bool
+    carried: bool
+    parts: Mapping[tuple[int, int], str]
+
+    def after(self, item: object) -> "_ResponsesDelivery":
+        return _ResponsesDelivery(
+            True, self.carried and _responses_output_is_carried(item), _responses_delivered_parts(item, self.parts)
+        )
+
+    @property
+    def text(self) -> str:
+        return "".join(self.parts[key] for key in sorted(self.parts))
 
 
 class FallbackAwareAnthropicMessagesStream:
@@ -1205,6 +1504,7 @@ class Router:
             elif debug_level == "DEBUG":
                 verbose_router_logger.setLevel(logging.DEBUG)
         self.router_general_settings: RouterGeneralSettings = router_general_settings or RouterGeneralSettings()
+        self._pool_model_groups: Final = _pool_groups_from_settings(self.router_general_settings)
 
         self.assistants_config = assistants_config
         self.search_tools = search_tools or []
@@ -3145,7 +3445,7 @@ class Router:
 
     @staticmethod
     def _adopt_fallback_response_headers(
-        wrapper_ref: "weakref.ref[FallbackAwareStreamWrapper]",
+        wrapper_ref: "Callable[[], FallbackAwareStreamWrapper | None]",
         fallback_response: object,
     ) -> tuple[dict[str, object], dict[str, object]]:
         """Repoint the wrapper at `fallback_response`, returning its prepared hidden params."""
@@ -3154,6 +3454,24 @@ class Router:
         if adopting_wrapper is not None:
             adopting_wrapper.adopt_fallback_response_headers(fallback_response, prepared)
         return prepared
+
+    @staticmethod
+    def _apply_retry_hidden_params_to_item(
+        retried_item: object,
+        prepared_retry_hidden_params: tuple[dict[str, object], dict[str, object]],  # mutable-ok: the prepared type
+    ) -> None:
+        """A pooled retry's item keeps what its own stream already set on it, such as the deployment a nested
+        recovery served it from, and takes the reopened stream's values only where it has none"""
+        if retried_item is None or not hasattr(retried_item, _HIDDEN_PARAMS_ATTR):
+            return
+        retry_hidden_params, retry_headers = prepared_retry_hidden_params
+        item_hidden_params: Final = get_hidden_params_dict(retried_item)
+        item_headers: Final[object] = item_hidden_params.get("additional_headers")
+        own_headers: Final = _as_header_dict(item_headers)
+        set_hidden_params(
+            retried_item,
+            {**retry_hidden_params, **item_hidden_params, "additional_headers": {**retry_headers, **own_headers}},
+        )
 
     @staticmethod
     def _apply_fallback_hidden_params_to_item(
@@ -3232,6 +3550,8 @@ class Router:
         stream_failure_context: Final = self._routed_stream_failure_context(initial_kwargs, CallTypes.acompletion.value)
         held_slot: Final = deployment_slot if deployment_slot is not None else contextlib.AsyncExitStack()
 
+        pooled_request: Final = pooled_call_kwargs(cast("Mapping[str, object]", initial_kwargs))  # cast-ok: own kwargs
+
         class FallbackStreamWrapper(FallbackAwareStreamWrapper):
             def __init__(self, async_generator: AsyncGenerator):
                 # Copy attributes from the original model_response
@@ -3257,6 +3577,14 @@ class Router:
             async def __anext__(self):
                 return await self._async_generator.__anext__()
 
+            async def aclose(self) -> None:
+                await super().aclose()
+                if pooled_request:
+                    stream_failure_context.active = False
+                    with anyio.CancelScope(shield=True):
+                        await close_model_response()
+                        await held_slot.aclose()
+
         async def close_model_response() -> None:
             if not hasattr(model_response, "aclose"):
                 return
@@ -3277,12 +3605,35 @@ class Router:
                 with anyio.CancelScope(shield=True):
                     await close_model_response()
                     await held_slot.aclose()
-                if not e.is_pre_first_chunk and (
-                    e.generated_content or _stream_chunks_have_generated_content(model_response.chunks)
+                stream_kwargs: Final = cast("Mapping[str, object]", initial_kwargs)  # cast-ok: the stream's kwargs
+                pooled: Final = pooled_call_kwargs(stream_kwargs)
+                if _chat_stream_committed(
+                    e,
+                    lambda: cast("list[ModelResponseStream]", model_response.chunks),  # cast-ok: the yielded chunks
+                    pooled,
                 ):
                     if e.original_exception is not None:
                         raise e.original_exception from e
                     raise
+
+                outcome: Final = (
+                    await self._pool_stream_retry(
+                        e, initial_kwargs, lambda model, kwargs: self._acompletion(model, messages, **kwargs)
+                    )
+                    if pooled
+                    else None
+                )
+                if isinstance(outcome, _AnthropicStreamRetryOpened):
+                    async with contextlib.aclosing(
+                        Router._served_retry_events(
+                            outcome.response, Router._adopt_fallback_response_headers(wrapper_ref, outcome.response)
+                        )
+                    ) as retried_events:
+                        async for retried_item in retried_events:
+                            yield retried_item
+                    return
+                _mark_stream_abandoned(outcome, stream_failure_context)
+                chain_trigger: Final = _pool_typed_trigger(outcome.error if outcome is not None else e) if pooled else e
 
                 from litellm.main import stream_chunk_builder
 
@@ -3293,7 +3644,7 @@ class Router:
                 )
                 try:
                     # Use the router's fallback system
-                    model_group: Final = cast(str, initial_kwargs.get("model"))
+                    model_group: Final = cast(str, stream_kwargs.get("model"))  # cast-ok: the stream's model group
                     fallbacks: Final[list | None] = initial_kwargs.get("fallbacks", self.fallbacks)
                     context_window_fallbacks: Final[list | None] = initial_kwargs.get(
                         "context_window_fallbacks", self.context_window_fallbacks
@@ -3305,7 +3656,7 @@ class Router:
                     initial_kwargs["messages"] = messages
                     self._update_kwargs_before_fallbacks(model=model_group, kwargs=initial_kwargs)
                     fallback_response = await self.async_function_with_fallbacks_common_utils(
-                        e=e,
+                        e=chain_trigger,
                         disable_fallbacks=fallbacks_disabled_for_request(initial_kwargs),
                         fallbacks=fallbacks,
                         context_window_fallbacks=context_window_fallbacks,
@@ -3313,7 +3664,7 @@ class Router:
                         model_group=model_group,
                         args=(),
                         kwargs=initial_kwargs,
-                        include_fallback_errors=initial_kwargs.get("include_fallback_errors", False) is True,
+                        include_fallback_errors=stream_kwargs.get("include_fallback_errors", False) is True,
                     )
 
                     # If fallback returns a streaming response, iterate over it
@@ -3727,8 +4078,13 @@ class Router:
                 # async generators always expose aclose — no defensive check needed.
                 await self._async_generator.aclose()
 
+        pooled_delivery: Final = (
+            _ResponsesDelivery(False, True, MappingProxyType({})) if pooled_call_kwargs(initial_kwargs) else None
+        )
+
         async def stream_with_fallbacks():
             held_lifecycle_events: tuple[object, ...] = ()  # rebind-ok: flushed at first output, dropped on fallback
+            delivery = pooled_delivery  # rebind-ok: grows with each event a pooled stream's client receives
             try:
                 async for item in _ReadBoundToStreamFailureContext(aiter(source_events), stream_failure_context):
                     if _responses_stream_holds_event(item, len(held_lifecycle_events)):
@@ -3737,13 +4093,21 @@ class Router:
                     for held_event in held_lifecycle_events:
                         yield held_event
                     held_lifecycle_events = ()
+                    if delivery is not None:
+                        delivery = delivery.after(item)
                     yield item
                 for held_event in held_lifecycle_events:
                     yield held_event
             except MidStreamFallbackError as e:
                 async with contextlib.aclosing(
                     self._aresponses_fallback_attempt(
-                        e, source_iterator, initial_kwargs, wrapper.adopt_fallback_headers, held_lifecycle_events
+                        e,
+                        source_iterator,
+                        initial_kwargs,
+                        wrapper.adopt_fallback_headers,
+                        held_lifecycle_events,
+                        delivery,
+                        stream_failure_context,
                     )
                 ) as fallback_stream:
                     async for fallback_item in fallback_stream:
@@ -3768,6 +4132,56 @@ class Router:
         wrapper: Final = FallbackResponsesStreamWrapper(stream_with_fallbacks())
         return wrapper
 
+    @staticmethod
+    async def _served_retry_events(
+        retried: object,
+        adopted: tuple[dict[str, object], dict[str, object]],  # mutable-ok: _prepare_fallback_hidden_params's own type
+    ) -> AsyncGenerator[object, None]:
+        """A pooled stream retry's events, each carrying the served deployment's headers, and the stream closed once
+        the client stops reading"""
+        from litellm.llms.anthropic.pass_through.messages.streaming_iterator import aclose_if_supported
+
+        try:
+            async for retried_item in cast(  # cast-ok: a reopened stream is an async event stream
+                "AsyncIterator[object]", retried
+            ):
+                Router._apply_retry_hidden_params_to_item(retried_item, adopted)
+                yield retried_item
+        finally:
+            with anyio.CancelScope(shield=True):
+                await aclose_if_supported(retried)
+
+    def _prepare_responses_continuation(
+        self,
+        e: "MidStreamFallbackError",
+        delivery: _ResponsesDelivery | None,
+        initial_kwargs: dict[str, object],  # mutable-ok: the fallback hop's kwargs, rewritten in place
+    ) -> None:
+        """Turn a fallback hop's input into a continuation of the text the client already holds. A pooled stream reads
+        that text from the events its client was handed, and its chains' dict targets lose their own input, which
+        would turn the continuation into a restart"""
+        text: Final = (e.generated_content if not e.is_pre_first_chunk else "") if delivery is None else delivery.text
+        if not text:
+            return
+        initial_kwargs["input"] = Router._build_responses_continuation_input(  # rebind-ok: fallback hop input
+            cast("str | ResponseInputParam | None", initial_kwargs.get("input")),  # cast-ok: the caller's own input
+            text,
+        )
+        if delivery is None:
+            return
+        initial_kwargs.update(
+            {
+                name: fallback_chain_without(
+                    initial_kwargs.get(name, self._router_fallback_chain(name)), frozenset({"input"})
+                )
+                for name in FALLBACK_CHAIN_FIELDS
+            }
+        )
+
+    def _router_fallback_chain(self, name: str) -> object:
+        """A fallback chain the router was configured with, read by its setting's name"""
+        return getattr(self, name)
+
     async def _aresponses_fallback_attempt(
         self,
         e: "MidStreamFallbackError",
@@ -3775,6 +4189,8 @@ class Router:
         initial_kwargs: dict[str, Any],  # mutable-ok: mutated in-place before re-entering the fallback chain
         adopt_headers: Callable[[object], tuple[dict[str, object], dict[str, object]]],  # mutable-ok: hidden params
         held_lifecycle_events: tuple[object, ...],
+        delivery: _ResponsesDelivery | None = None,
+        stream_failure_context: RouterStreamFailureContext | None = None,
     ) -> AsyncGenerator[object, None]:
         """
         Re-enters the Router's fallback chain for a mid-stream Responses API error and yields
@@ -3789,8 +4205,35 @@ class Router:
         partial_usage: Final = Router._extract_partial_responses_usage(source_iterator)
         fallback_response = None  # rebind-ok: pre-init so finally can close it if a fallback was actually attempted
         fallback_yielded = False  # rebind-ok: flipped on the first fallback item so a fallback that dies before its first event still replays the primary's held announcement
+        if delivery is not None and delivery.output_yielded and not delivery.carried:
+            raise e.original_exception if e.original_exception is not None else e
+        generic: Final[object] = initial_kwargs.get("original_generic_function")
+        outcome: Final = (
+            await self._pool_stream_retry(
+                e,
+                initial_kwargs,
+                lambda model, kwargs: self._ageneric_api_call_with_fallbacks_responses_attempt(
+                    model, generic, **kwargs
+                ),
+            )
+            if delivery is not None and not delivery.output_yielded and callable(generic)
+            else None
+        )
+        if isinstance(outcome, _AnthropicStreamRetryOpened):
+            async with contextlib.aclosing(
+                Router._served_retry_events(outcome.response, adopt_headers(outcome.response))
+            ) as retried_events:
+                async for retried_item in retried_events:
+                    yield retried_item
+            return
+        _mark_stream_abandoned(outcome, stream_failure_context)
+        chain_error: Final = outcome.error if outcome is not None else e
         try:
             model_group: Final = cast(str, initial_kwargs.get("model"))  # cast-ok: model group
+            initial_kwargs["original_function"] = (  # rebind-ok: the fallback chain re-enters on the same kwargs
+                self._ageneric_api_call_with_fallbacks_responses_attempt
+            )
+            self._prepare_responses_continuation(e, delivery, initial_kwargs)
             fallbacks: Final[list | None] = initial_kwargs.get(  # mutable-ok: matches the common_utils list|None param
                 "fallbacks", self.fallbacks
             )
@@ -3800,14 +4243,6 @@ class Router:
             content_policy_fallbacks: Final[list | None] = initial_kwargs.get(  # mutable-ok: matches the param below
                 "content_policy_fallbacks", self.content_policy_fallbacks
             )
-            initial_kwargs["original_function"] = (  # rebind-ok: the fallback chain re-enters on the same kwargs
-                self._ageneric_api_call_with_fallbacks_responses_attempt
-            )
-            if e.generated_content and not e.is_pre_first_chunk:
-                initial_kwargs["input"] = Router._build_responses_continuation_input(  # rebind-ok: fallback hop input
-                    initial_kwargs.get("input"),
-                    e.generated_content,
-                )
             # The Responses-API path stores observability metadata
             # under "litellm_metadata" (not the default "metadata") —
             # see _ageneric_api_call_with_fallbacks. Mirroring that
@@ -3818,11 +4253,7 @@ class Router:
                 kwargs=initial_kwargs,
                 metadata_variable_name="litellm_metadata",
             )
-            # The content-policy dispatch branch matches on the trigger's own type, so a refusal's
-            # MidStreamFallbackError envelope is unwrapped here or the wrong fallback list is consulted.
-            fallback_trigger: Final[Exception] = (
-                e.original_exception if isinstance(e.original_exception, litellm.ContentPolicyViolationError) else e
-            )
+            fallback_trigger: Final = _responses_fallback_trigger(chain_error, pooled=delivery is not None)
             fallback_response = await self.async_function_with_fallbacks_common_utils(  # rebind-ok: set on success
                 e=fallback_trigger,
                 disable_fallbacks=fallbacks_disabled_for_request(initial_kwargs),
@@ -4281,6 +4712,8 @@ class Router:
         failure is counted against."""
         if isinstance(selected_deployment, Mapping):
             self._stamp_failed_deployment_id_with_effective_model_info(exception, selected_deployment, {})
+            if mapping_field(cast(object, selected_deployment), POOLED_ROUTE_KEY) is True:  # cast-ok: widen the pick
+                setattr(exception, POOLED_ROUTE_KEY, True)
 
     def _update_kwargs_with_default_litellm_params(
         self, kwargs: dict, metadata_variable_name: str | None = "metadata"
@@ -4413,6 +4846,14 @@ class Router:
                 "api_base": deployment_api_base,
                 "deployment_model_name": deployment_model_name,
             }
+        )
+        routed_id: Final = mapping_field(cast(object, model_info), "id")  # cast-ok: widen the untyped model_info
+        pick: Final = cast(object, deployment)  # cast-ok: widen the pick
+        pooled_pick: Final = mapping_field(pick, POOLED_ROUTE_KEY) is True
+        record_pooled_route(
+            cast("Mapping[str, object]", kwargs),  # cast-ok: the request's own kwargs, widened to their key type
+            metadata_variable_name,
+            routed_id if pooled_pick and isinstance(routed_id, str) else None,
         )
 
         # A retry/fallback reuses this same kwargs dict for the next deployment.
@@ -5718,7 +6159,7 @@ class Router:
             response_kwargs: Final = {
                 **data,
                 "caching": self.cache_responses,
-                **kwargs,
+                **{key: value for key, value in kwargs.items() if key not in ROUTER_OWNED_KWARGS},
                 "model": model_name,
                 **_with_router_resolved_session_model(kwargs.get("session"), model_name),
             }
@@ -5868,9 +6309,10 @@ class Router:
         )
 
         source_iterator: Final = response
+        pooled: Final = pooled_call_kwargs(initial_kwargs)
         stream_failure_context: Final = RouterStreamFailureContext(
             started=datetime.now(),  # noqa: DTZ005  # matches the logger's naive clock
-            committed=_anthropic_stream_committed_by_chunks,
+            committed=_pool_anthropic_stream_committed_by_chunks if pooled else _anthropic_stream_committed_by_chunks,
             active=False,
         )
 
@@ -5899,6 +6341,7 @@ class Router:
             has_generated_content = not (  # rebind-ok: set once real content is seen, the buffer cap is hit, or neither a retry nor a fallback can take over
                 self._anthropic_messages_stream_can_retry(initial_kwargs)
                 or await self._anthropic_messages_stream_can_fall_back(model, initial_kwargs)
+                or (pooled and self._has_context_window_fallback(model, initial_kwargs))
             )
 
             async def report_stream_failure(exception: Exception, frame: bytes | None) -> bool:
@@ -5941,7 +6384,11 @@ class Router:
                     if _anthropic_stream_forwards_ping_live(chunk, has_generated_content):
                         yield chunk
                         continue
-                    if _anthropic_stream_commits_now(chunk, has_generated_content, len(buffered_lifecycle_chunks)):
+                    if _anthropic_stream_commits_now(chunk, has_generated_content, len(buffered_lifecycle_chunks)) or (
+                        pooled
+                        and not has_generated_content
+                        and _pool_anthropic_output_received((*buffered_lifecycle_chunks, chunk))
+                    ):
                         has_generated_content = True
                     # A transport can split one SSE data line across byte chunks, so pre-content
                     # detection parses the accumulated buffer plus the current chunk, never the
@@ -6011,6 +6458,8 @@ class Router:
                             ),
                             {"model_info": {"id": routed_deployment_id(initial_kwargs)}},
                         )
+                        if pooled:
+                            setattr(frame_fallback_error, _HELD_FRAME_ATTR, chunk)
                         raise frame_fallback_error
                     for buffered_chunk in buffered_lifecycle_chunks:
                         yield buffered_chunk
@@ -6020,7 +6469,7 @@ class Router:
                     yield buffered_chunk
             except Exception as stream_error:  # noqa: BLE001  # any raised provider error must reach the fallback gate
                 async for item in self._aanthropic_messages_recover_stream_error(
-                    stream_error,
+                    _pool_read_timeout(stream_error, model) if pooled else stream_error,
                     has_generated_content,
                     buffered_lifecycle_chunks,
                     model,
@@ -6091,11 +6540,48 @@ class Router:
             case _AnthropicStreamRetryOpened(response=retried, attempted_retries=attempted, max_retries=budget):
                 async for item in self._aanthropic_messages_yield_recovered(retried, wrapper, (attempted, budget)):
                     yield item
-            case _AnthropicStreamRetriesExhausted(error=last_error):
-                async for item in self._aanthropic_messages_fallback_attempt(last_error, initial_kwargs, wrapper):
+            case _AnthropicStreamRetriesExhausted(error=last_error, abandoned=abandoned):
+                if abandoned and stream_failure_context is not None:
+                    stream_failure_context.abandoned = True  # rebind-ok: the attempt's context logging reads
+                async for item in self._aanthropic_messages_unrecovered(
+                    last_error, initial_kwargs, wrapper, buffered_lifecycle_chunks
+                ):
                     yield item
             case _:
                 assert_never(outcome)
+
+    async def _aanthropic_messages_unrecovered(
+        self,
+        last_error: "MidStreamFallbackError",
+        initial_kwargs: dict[str, object],  # mutable-ok: the fallback attempt mutates it
+        wrapper: "FallbackAwareAnthropicMessagesStream",
+        buffered_lifecycle_chunks: tuple[bytes, ...],
+    ) -> AsyncGenerator[bytes, None]:
+        """What the client gets once the group's retries are spent: the fallback chain's stream, else, for a pooled
+        stream that ended on a provider frame, that frame behind the lifecycle frames held back for a recovery that
+        never opened. Whether the chain took the failure is read from the walk itself: when it tried no target (an
+        access or budget check declined each one, or none was left), the frame reaches the client as the provider
+        sent it. A fallback hop that runs and fails raises, as it does on the opening path"""
+        held_frame: Final = getattr(last_error, _HELD_FRAME_ATTR, None)
+        if not isinstance(held_frame, bytes):
+            async for item in self._aanthropic_messages_fallback_attempt(last_error, initial_kwargs, wrapper):
+                yield item
+            return
+        carried: Final = initial_kwargs.get("attempted_targets")
+        attempted: Final = carried if isinstance(carried, AttemptedFallbackTargets) else AttemptedFallbackTargets()
+        initial_kwargs["attempted_targets"] = attempted  # rebind-ok: the walk records in it each target it tries
+        known: Final = attempted.keys | {get_pre_routing_selection(initial_kwargs) or initial_kwargs.get("model")}
+        try:
+            async for item in self._aanthropic_messages_fallback_attempt(last_error, initial_kwargs, wrapper):
+                yield item
+        except Exception:
+            if attempted.keys - known:
+                raise
+        else:
+            return
+        for buffered_chunk in buffered_lifecycle_chunks:
+            yield buffered_chunk
+        yield held_frame
 
     def _anthropic_messages_group_retry_policy(self, kwargs: Mapping[str, object]) -> dict[str, RetryPolicy] | None:
         configured: Final = kwargs.get("model_group_retry_policy", self.model_group_retry_policy)
@@ -6167,6 +6653,8 @@ class Router:
         hold: holding frames one attempt too long is safe, forwarding them before a retry is not.
         """
         attempted: Final = attempted_retries_for_request(kwargs)
+        if pooled_call_kwargs(kwargs):
+            return self._pool_stream_retry_budget(kwargs)[0] > attempted
         committed_budget: Final = committed_retry_budget_for_request(kwargs)
         if committed_budget is not None:
             return committed_budget > attempted
@@ -6191,6 +6679,8 @@ class Router:
         """
         if has_generated_content or error_event is None:
             return None
+        if pooled_call_kwargs(kwargs):
+            return await self._pool_recoverable_frame_error(error_event, chunk, model_group, kwargs)
         error_type, message, status_code = error_event
         if not _is_retriable_anthropic_status(status_code) or _anthropic_stream_error_is_gateway_verdict(chunk):
             return None
@@ -6203,11 +6693,157 @@ class Router:
             return frame_error
         return None
 
+    async def _pool_stream_retry(
+        self,
+        e: "MidStreamFallbackError",
+        initial_kwargs: Mapping[str, object],
+        reopen: _PoolReopen,
+    ) -> _AnthropicStreamRetryOutcome:
+        """A pooled Chat or Responses stream that failed before content, retried in its own group by the one
+        decision: each failure's own policy grant against the retries made, the history and the 429/401 hold
+        carried into every retry, and a pick left only with refusers ending on that deployment's own refusal. A
+        retried stream that fails before content again recovers itself with the grown history"""
+        model_group: Final = cast(str, initial_kwargs.get("model"))  # cast-ok: kwargs always carries the model group
+        policy: Final = self._anthropic_messages_group_retry_policy(initial_kwargs)
+        plain: Final = self._anthropic_messages_plain_retry_budget(initial_kwargs)
+        trigger: Final = self._pool_stream_failure(_mid_stream_retry_trigger(e), initial_kwargs)
+        policy_group: Final = self._pool_policy_group(trigger, _metadata_bucket_of(initial_kwargs)) or model_group
+        tried = with_attempt(  # rebind-ok: the request's failed attempts, grown by each failed retry
+            attempts_of(initial_kwargs.get(POOL_ATTEMPTS_KWARG)), trigger, policy_group
+        )
+        last_error = e  # rebind-ok: the newest failure is what the fallback chain and the caller see
+        _healthy_raw, _all_raw = await self._async_get_healthy_deployments(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the release's healthy lookup is untyped
+            model=model_group, parent_otel_span=get_parent_otel_span_from_kwargs(initial_kwargs)
+        )
+        healthy_deployments: Final = cast("list[dict[str, object]]", _healthy_raw)  # cast-ok: the router's own dicts
+        all_deployments: Final = cast("list[dict[str, object]]", _all_raw)  # cast-ok: the router's own dicts
+        budget: Final = self._pool_stream_retry_budget(initial_kwargs)[0]
+        opened_id: Final = routed_deployment_id(initial_kwargs)
+
+        async def reopen_in_group(**reopened: object) -> object:  # kwargs-ok: make_call passes them by name
+            return await reopen(model_group, _without_model(reopened))
+
+        for attempt in range(_hop_retries_made(tried, policy_group), budget):
+            latest = _mid_stream_retry_trigger(last_error)
+            if not self._pool_retry_allows(latest, attempt, policy_group, policy, plain) or not (
+                self._pool_class_allows_retry(latest, all_deployments, initial_kwargs)
+            ):
+                return _pool_stream_exhausted(last_error, tried, abandoned=_pool_stream_abandoned(latest, opened_id))
+            retry_kwargs = {
+                **{
+                    key: value
+                    for key, value in mid_stream_retry_kwargs(initial_kwargs).items()
+                    if key not in _POOL_STREAM_RETRY_DROPPED
+                },
+                POOL_ATTEMPTS_KWARG: tried,
+            }
+            self.log_retry(kwargs=retry_kwargs, e=latest)  # pyright: ignore[reportUnknownMemberType]  # the release's log_retry is untyped
+            await asyncio.sleep(
+                self._time_to_sleep_before_retry(  # pyright: ignore[reportUnknownMemberType]  # the release's backoff is untyped
+                    e=latest,
+                    remaining_retries=budget - attempt,
+                    num_retries=budget,
+                    healthy_deployments=healthy_deployments,
+                    all_deployments=all_deployments,
+                )
+            )
+            record_retry_attempt(retry_kwargs, attempted_retries=attempt + 1, max_retries=budget)
+            previously_logged = failure_logging_already_completed(retry_kwargs)
+            try:
+                response = await self.make_call(  # pyright: ignore[reportUnknownMemberType]  # the release's make_call is untyped
+                    reopen_in_group, **{**retry_kwargs, "model": model_group}
+                )
+            except OnlyRefusedDeploymentsLeft as signal:
+                held = held_refusal(signal, tried)
+                if not isinstance(held, Exception):
+                    return _pool_stream_exhausted(last_error, tried, abandoned=True)
+                return _pool_stream_exhausted(
+                    _anthropic_stream_pre_content_error(held, model_group),
+                    tried,
+                    abandoned=getattr(held, "failed_deployment_id", None) != opened_id,
+                )
+            except Exception as retry_error:  # noqa: BLE001  # every failure of a retry before its stream opens is the decision's to judge
+                if is_admission_refusal(retry_error):
+                    raise
+                await self._areport_failed_attempt(
+                    exception=retry_error,
+                    deployment_id=getattr(retry_error, "failed_deployment_id", None),
+                    kwargs=retry_kwargs,
+                    previously_logged=previously_logged,
+                )
+                tried = with_attempt(tried, retry_error, policy_group)
+                last_error = _anthropic_stream_pre_content_error(retry_error, model_group)
+                continue
+            return _AnthropicStreamRetryOpened(response, attempted_retries=len(tried), max_retries=len(tried))
+        return _pool_stream_exhausted(last_error, tried)
+
+    async def _pool_recoverable_frame_error(
+        self, error_event: tuple[str, str, int], chunk: object, model_group: str, kwargs: Mapping[str, object]
+    ) -> Exception | None:
+        """A pooled stream's pre-content `event: error` frame, judged by the one decision: the frame's own policy
+        grant against the retries made, else a fallback that can take over. A gateway verdict, or a frame nothing
+        can take over for, reaches the client as the provider sent it"""
+        if _anthropic_stream_error_is_gateway_verdict(chunk):
+            return None
+        error_type, message, status_code = error_event
+        frame_error: Final = self._pool_stream_failure(
+            anthropic_error_frame_exception(error_type, message, status_code, model_group), kwargs
+        )
+        setattr(frame_error, "_litellm_router_frame_error", True)  # noqa: B010  # distinguish provider frames from refusals
+        if kwargs.get("num_retries") != 0 and self._pool_retry_allows(
+            frame_error,
+            attempted_retries_for_request(kwargs),
+            _pool_kwargs_policy_group(kwargs),
+            self._anthropic_messages_group_retry_policy(kwargs),
+            self._anthropic_messages_plain_retry_budget(kwargs),
+        ):
+            return frame_error
+        if await self._pool_frame_can_fall_back(frame_error, model_group, kwargs):
+            return frame_error
+        return None
+
+    def _pool_stream_retry_budget(self, kwargs: Mapping[str, object]) -> tuple[int, bool]:
+        """A pooled stream's loop bound: the most retries any failure of its group can be granted, so the loop runs
+        until the latest failure's own grant decides, never a budget an earlier failure committed to. A request
+        that asked for num_retries=0 spends no intra-pool retry, as its opening attempt does not"""
+        if kwargs.get("num_retries") == 0:
+            return 0, True
+        return (
+            self._pool_retry_ceiling(
+                _pool_kwargs_policy_group(kwargs),
+                self._anthropic_messages_group_retry_policy(kwargs),
+                self._anthropic_messages_plain_retry_budget(kwargs),
+            ),
+            True,
+        )
+
+    @staticmethod
+    def _pool_stream_failure(trigger: Exception, kwargs: Mapping[str, object]) -> Exception:
+        """A pooled stream's own failure, stamped as a provider attempt of the deployment that opened it"""
+        deployment_id: Final = pooled_call_deployment(kwargs) or routed_deployment_id(kwargs)
+        if deployment_id is not None and getattr(trigger, "failed_deployment_id", None) is None:
+            setattr(trigger, "failed_deployment_id", deployment_id)  # noqa: B010  # a dynamic stamp, as the router's
+        setattr(trigger, POOLED_ROUTE_KEY, True)
+        mark_provider_attempt(trigger)
+        return trigger
+
+    def _pool_class_allows_retry(
+        self,
+        trigger: Exception,
+        all_deployments: list[dict[str, object]],  # mutable-ok: should_retry_this_error's own parameter type
+        kwargs: Mapping[str, object],
+    ) -> bool:
+        """The release retry gate's rules by error class for a pooled stream's retry: a context-window or
+        content-policy failure with its own chain set goes to that chain, a status the release never retries ends
+        the loop, and a 401 or 403 retries only where the group has another deployment. Which deployments are left
+        is the retry's own pick to find, so the gate counts every deployment of the group"""
+        return self._anthropic_messages_should_retry(trigger, all_deployments, all_deployments, kwargs)
+
     def _anthropic_messages_should_retry(
         self,
         trigger: Exception,
-        healthy_deployments: list[dict],  # mutable-ok: should_retry_this_error's own parameter type
-        all_deployments: list[dict],  # mutable-ok: should_retry_this_error's own parameter type
+        healthy_deployments: list[dict[str, object]],  # mutable-ok: should_retry_this_error's own parameter type
+        all_deployments: list[dict[str, object]],  # mutable-ok: should_retry_this_error's own parameter type
         kwargs: Mapping[str, object],
     ) -> bool:
         try:
@@ -6249,14 +6885,52 @@ class Router:
         healthy_deployments, all_deployments = await self._async_get_healthy_deployments(
             model=model_group, parent_otel_span=get_parent_otel_span_from_kwargs(retry_kwargs)
         )
-        budget, policy_applies = self._anthropic_messages_retry_budget(_mid_stream_retry_trigger(e), initial_kwargs)
+        pooled: Final = pooled_call_kwargs(initial_kwargs)
+        budget, policy_applies = (
+            self._pool_stream_retry_budget(initial_kwargs)
+            if pooled
+            else self._anthropic_messages_retry_budget(_mid_stream_retry_trigger(e), initial_kwargs)
+        )
+        tried = (  # rebind-ok: a pooled stream's failed attempts, the opening loop's first
+            with_attempt(
+                attempts_of(initial_kwargs.get(POOL_ATTEMPTS_KWARG)),
+                self._pool_stream_failure(_mid_stream_retry_trigger(e), initial_kwargs),
+                model_group,
+            )
+            if pooled
+            else ()
+        )
         last_error = e  # rebind-ok: the newest failure is what the fallback chain and the caller see
         for attempt in range(attempted_retries_for_request(initial_kwargs), budget):
             trigger = _mid_stream_retry_trigger(last_error)
-            if not policy_applies and not self._anthropic_messages_should_retry(
-                trigger, healthy_deployments, all_deployments, initial_kwargs
+            if pooled and (
+                not self._pool_retry_allows(
+                    trigger,
+                    attempt,
+                    _pool_kwargs_policy_group(initial_kwargs) or model_group,
+                    self._anthropic_messages_group_retry_policy(initial_kwargs),
+                    self._anthropic_messages_plain_retry_budget(initial_kwargs),
+                )
+                or not self._pool_class_allows_retry(
+                    trigger,
+                    cast("list[dict[str, object]]", all_deployments),  # cast-ok: the router's own deployment dicts
+                    initial_kwargs,
+                )
             ):
-                return _AnthropicStreamRetriesExhausted(last_error)
+                return _pool_stream_exhausted(last_error, tried)
+            if (
+                not pooled
+                and not policy_applies
+                and not self._anthropic_messages_should_retry(
+                    trigger,
+                    cast("list[dict[str, object]]", healthy_deployments),  # cast-ok: the router's own deployment dicts
+                    cast("list[dict[str, object]]", all_deployments),  # cast-ok: the router's own deployment dicts
+                    initial_kwargs,
+                )
+            ):
+                return _pool_stream_exhausted(last_error, tried)
+            if pooled:
+                retry_kwargs[POOL_ATTEMPTS_KWARG] = tried
             self.log_retry(kwargs=retry_kwargs, e=trigger)
             await asyncio.sleep(
                 self._time_to_sleep_before_retry(
@@ -6271,7 +6945,7 @@ class Router:
             verbose_router_logger.debug(
                 "Retrying anthropic_messages stream dropped before content, attempt %s of %s", attempt + 1, budget
             )
-            previously_logged: Final = failure_logging_already_completed(retry_kwargs)
+            previously_logged = failure_logging_already_completed(retry_kwargs)
             try:
                 response = await self._ageneric_api_call_with_fallbacks_anthropic_messages_attempt(**retry_kwargs)
             except Exception as retry_error:  # noqa: BLE001  # every failure of a retry before its stream opens is the fallback chain's to judge
@@ -6279,6 +6953,21 @@ class Router:
                     # Final, and wrapping it for the fallback chain could push the mark past the depth the
                     # refusal check reads, so it leaves here as the client's own error.
                     raise
+                if pooled and isinstance(retry_error, OnlyRefusedDeploymentsLeft):
+                    held = held_refusal(retry_error, tried)
+                    if not isinstance(held, Exception):
+                        return _pool_stream_exhausted(last_error, tried)
+                    return _pool_stream_exhausted(
+                        _anthropic_stream_pre_content_error(held, model_group),
+                        tried,
+                        abandoned=getattr(held, "failed_deployment_id", None) != routed_deployment_id(initial_kwargs),
+                    )
+                if pooled and isinstance(retry_error, RouterRateLimitError):
+                    return _pool_stream_exhausted(
+                        _anthropic_stream_pre_content_error(retry_error, model_group), tried, abandoned=True
+                    )
+                if pooled:
+                    tried = with_attempt(tried, retry_error, model_group)
                 wrapped = _anthropic_stream_fallback_error_for_raised(retry_error, model_group, False)
                 await self._areport_failed_attempt(
                     exception=retry_error,
@@ -6287,13 +6976,11 @@ class Router:
                     previously_logged=previously_logged,
                 )
                 if wrapped is None:
-                    return _AnthropicStreamRetriesExhausted(
-                        _anthropic_stream_pre_content_error(retry_error, model_group)
-                    )
+                    return _pool_stream_exhausted(_anthropic_stream_pre_content_error(retry_error, model_group), tried)
                 last_error = wrapped
                 continue
             return _AnthropicStreamRetryOpened(response, attempted_retries=attempt + 1, max_retries=budget)
-        return _AnthropicStreamRetriesExhausted(last_error)
+        return _pool_stream_exhausted(last_error, tried)
 
     async def _aanthropic_messages_yield_recovered(
         self,
@@ -8380,6 +9067,123 @@ class Router:
         )
         return skipped
 
+    @staticmethod
+    def _pool_held_refusal(
+        signal: OnlyRefusedDeploymentsLeft,
+        tried: tuple[TriedAttempt, ...],
+        latest: Exception,
+        num_retries: int,
+    ) -> Exception:
+        """The refusal a pooled route's request ends with when its pick is left only with deployments that refused
+        it: that deployment's own 401 or 429, never a later error or the signal, with the counter the exhausted path
+        sets"""
+        held: Final = held_refusal(signal, tried)
+        refusal: Final = held if isinstance(held, Exception) else latest
+        carry_history(refusal, tried)
+        if type(refusal) in litellm.LITELLM_EXCEPTION_TYPES:
+            setattr(refusal, "max_retries", num_retries)  # noqa: B010  # not every exception declares it
+        return refusal
+
+    def _pool_offer(
+        self,
+        candidates: list[dict[str, object]],  # mutable-ok: the release's deployment list type
+        cooldown_ids: list[str],  # mutable-ok: the release cooldown filter's own parameter type
+        refused: frozenset[str],
+    ) -> list[dict[str, object]]:  # mutable-ok: the release's deployment list type
+        """A pooled route's offer to its filter callbacks. Paused deployments leave first, so a warm paused sibling
+        never hides a cooling pool. When health-check routing drives cooldown and every warm candidate already
+        refused this request, the cooling candidates are offered as well, so the request can move instead of ending
+        on the refusal it holds"""
+        usable: Final = cast(  # cast-ok: the release filter returns the router's own deployment dicts
+            "list[dict[str, object]]", self._filter_blocked_deployments(candidates)
+        )
+        warm: Final = cast(  # cast-ok: the release filter returns the router's own deployment dicts
+            "list[dict[str, object]]",
+            self._filter_cooldown_deployments(healthy_deployments=usable, cooldown_deployments=cooldown_ids),
+        )
+        if any(mapping_field(mapping_field(deployment, "model_info"), "id") not in refused for deployment in warm):
+            return warm
+        if not (self.enable_health_check_routing and self.allowed_fails_policy is not None):
+            return warm
+        verbose_router_logger.warning(
+            "Every warm deployment of a pooled route already refused this request, offering its cooling ones too"
+        )
+        return usable
+
+    def _pool_gate_healthy(
+        self,
+        error: Exception,
+        healthy: list[dict[str, object]],  # mutable-ok: the release retry gate's own list type
+        every: list[dict[str, object]],  # mutable-ok: the release retry gate's own list type
+    ) -> list[dict[str, object]]:  # mutable-ok: the release retry gate's own list type
+        """The deployments the retry gate counts for a failure. A pooled route's offer includes its cooling
+        deployments while health-check routing drives cooldown, so its gate counts them too; anything else counts
+        the release's healthy list"""
+        if not pooled_route_failure(error) or not (
+            self.enable_health_check_routing and self.allowed_fails_policy is not None
+        ):
+            return healthy
+        return cast(  # cast-ok: the release filter returns the router's own deployment dicts
+            "list[dict[str, object]]", self._filter_blocked_deployments(every)
+        )
+
+    def _pool_groups(self) -> frozenset[str]:
+        """The groups the operator pooled. Only a RouterGeneralSettings the operator configured is the switch; a
+        user_config router carries its router_general_settings as a plain mapping, which pools nothing"""
+        return self._pool_model_groups
+
+    @staticmethod
+    def _pool_policy_group(error: Exception, metadata: object) -> str | None:
+        """The configured group a pooled route's failed attempt ran in, whose retry policy governs it, whatever
+        spelling the request used: an alias, a wildcard match or a provider-prefixed name. None off the pool"""
+        if not pooled_route_failure(error):
+            return None
+        group: Final = mapping_field(metadata, "deployment_model_name")
+        return group if isinstance(group, str) else None
+
+    def _pool_group_policy(
+        self,
+        model_group: object,
+        model_group_retry_policy: Mapping[str, RetryPolicy | Mapping[str, int | None]] | None,
+    ) -> RetryPolicy | None:
+        return resolve_retry_policy(
+            retry_policy=self.retry_policy,
+            model_group=model_group if isinstance(model_group, str) else None,
+            model_group_retry_policy=model_group_retry_policy,
+        )
+
+    def _pool_retry_ceiling(
+        self,
+        model_group: object,
+        model_group_retry_policy: Mapping[str, RetryPolicy | Mapping[str, int | None]] | None,
+        plain: int,
+    ) -> int:
+        """The most retries any failure of a pooled route can be granted, so the loop runs until the latest
+        failure's own grant, and never a fixed count the first failure set"""
+        policy: Final = self._pool_group_policy(model_group, model_group_retry_policy)
+        grants: Final = tuple(
+            value for value in (policy.model_dump().values() if policy else ()) if isinstance(value, int)
+        )
+        return max((plain, *grants))
+
+    def _pool_retry_allows(
+        self,
+        error: Exception,
+        retries_made: int,
+        model_group: object,
+        model_group_retry_policy: Mapping[str, RetryPolicy | Mapping[str, int | None]] | None,
+        plain: int,
+    ) -> bool:
+        """A pooled route's one retry decision: the latest failure's own policy grant, else the plain budget,
+        against the retries the request already made"""
+        granted: Final = _get_num_retries_from_retry_policy(
+            exception=error,
+            model_group=model_group if isinstance(model_group, str) else None,
+            model_group_retry_policy=dict(model_group_retry_policy) if model_group_retry_policy else None,
+            retry_policy=self.retry_policy,
+        )
+        return retries_made < (granted if granted is not None else plain)
+
     @tracer.wrap()
     async def async_function_with_retries(self, *args, **kwargs):
         verbose_router_logger.debug("Inside async function with retries.")
@@ -8392,8 +9196,11 @@ class Router:
         context_window_fallbacks: Final = kwargs.pop("context_window_fallbacks", self.context_window_fallbacks)
         content_policy_fallbacks: Final = kwargs.pop("content_policy_fallbacks", self.content_policy_fallbacks)
         # Support per-request model_group_retry_policy override (from key/team settings)
-        model_group_retry_policy: Final = kwargs.pop("model_group_retry_policy", self.model_group_retry_policy)
-        model_group: Final[str | None] = kwargs.get("model")
+        model_group_retry_policy: Final = cast(  # cast-ok: a saved key/team policy is a mapping of group to policy
+            "Mapping[str, RetryPolicy | Mapping[str, int | None]] | None",
+            kwargs.pop("model_group_retry_policy", self.model_group_retry_policy),
+        )
+        model_group: Final = cast("str | None", kwargs.get("model"))  # cast-ok: the router passes the group by name
         request_num_retries: Final[int | None] = kwargs.pop("num_retries", None)
         num_retries = request_num_retries
         if num_retries is None:
@@ -8402,7 +9209,9 @@ class Router:
             num_retries = self.num_retries if self.num_retries is not None else 0
 
         ## ADD MODEL GROUP SIZE TO METADATA - used for model_group_rate_limit_error tracking
-        _metadata: Final[dict] = kwargs.get("litellm_metadata", kwargs.get("metadata")) or {}
+        _metadata: Final = cast(  # cast-ok: the request's own live metadata dict, kept by identity
+            "dict[str, object]", kwargs.get("litellm_metadata", kwargs.get("metadata")) or {}
+        )
         if "model_group" in _metadata and isinstance(_metadata["model_group"], str):
             model_list: Final = self.get_model_list(model_name=_metadata["model_group"])
             if model_list is not None:
@@ -8414,6 +9223,7 @@ class Router:
         ## ADD RETRY TRACKING TO METADATA - used for spend logs retry tracking
         _metadata["attempted_retries"] = 0
         _metadata["max_retries"] = num_retries  # Updated after overrides in exception handler
+        routed_kwargs: Final = cast("Mapping[str, object]", kwargs)  # cast-ok: the request's own kwargs
         first_previously_logged: Final = failure_logging_already_completed(kwargs)
         try:
             self._handle_mock_testing_rate_limit_error(model_group=model_group, kwargs=kwargs)
@@ -8432,6 +9242,10 @@ class Router:
             )
             current_attempt = None
             original_exception = e
+            pool_history = with_attempt(  # rebind-ok: a pooled route's failed attempts, in order
+                attempts_of(kwargs.get(POOL_ATTEMPTS_KWARG)), e, model_group
+            )
+            carry_history(e, pool_history)
             deployment_num_retries: Final = getattr(e, "num_retries", None)
 
             if (
@@ -8440,6 +9254,7 @@ class Router:
                 and isinstance(deployment_num_retries, int)
             ):
                 num_retries = deployment_num_retries
+            plain_retries: Final = cast(int, num_retries)  # cast-ok: an int by every assignment above
             """
             Retry Logic
             """
@@ -8458,7 +9273,12 @@ class Router:
                 # get num_retries from retry policy
                 # Use the model_group captured at the start of the function, or get it from metadata
                 # kwargs.get("model") at this point is the deployment model, not the model_group
-                _model_group_for_retry_policy = model_group or _metadata.get("model_group") or kwargs.get("model")
+                _model_group_for_retry_policy = (
+                    self._pool_policy_group(original_exception, _metadata_bucket_of(routed_kwargs))
+                    or model_group
+                    or cast("str | None", _metadata.get("model_group"))  # cast-ok: the router writes the group name
+                    or kwargs.get("model")
+                )
                 # Use per-request model_group_retry_policy if provided, otherwise use self
                 _retry_policy_retries: Final = _get_num_retries_from_retry_policy(
                     exception=original_exception,
@@ -8475,11 +9295,25 @@ class Router:
             if not _retry_policy_applies:
                 self.should_retry_this_error(
                     error=e,
-                    healthy_deployments=_healthy_deployments,
+                    healthy_deployments=self._pool_gate_healthy(
+                        original_exception,
+                        cast(  # cast-ok: the router's own deployment dicts
+                            "list[dict[str, object]]", _healthy_deployments
+                        ),
+                        cast(  # cast-ok: the router's own deployment dicts
+                            "list[dict[str, object]]", _all_deployments
+                        ),
+                    ),
                     all_deployments=_all_deployments,
                     context_window_fallbacks=context_window_fallbacks,
                     regular_fallbacks=fallbacks,
                     content_policy_fallbacks=content_policy_fallbacks,
+                )
+            if pooled_route_failure(original_exception) and num_retries > 0:
+                num_retries = self._pool_retry_ceiling(  # rebind-ok: a pooled route's ceiling bounds its loop
+                    self._pool_policy_group(original_exception, _metadata_bucket_of(routed_kwargs)) or model_group,
+                    model_group_retry_policy,
+                    plain_retries,
                 )
             # Update max_retries after overrides (deployment_num_retries / retry_policy)
             _metadata["max_retries"] = num_retries
@@ -8493,6 +9327,8 @@ class Router:
                 )
                 if first_skipped_ids:
                     kwargs["_retry_skipped_deployment_ids"] = first_skipped_ids  # rebind-ok: the next attempt reads it
+                if pool_history:
+                    kwargs[POOL_ATTEMPTS_KWARG] = pool_history  # rebind-ok: the next pooled pick hands it to the pin
             else:
                 raise
 
@@ -8502,7 +9338,15 @@ class Router:
                 e=original_exception,
                 remaining_retries=num_retries,
                 num_retries=num_retries,
-                healthy_deployments=_healthy_deployments,
+                healthy_deployments=self._pool_gate_healthy(
+                    original_exception,
+                    cast(  # cast-ok: the router's own deployment dicts
+                        "list[dict[str, object]]", _healthy_deployments
+                    ),
+                    cast(  # cast-ok: the router's own deployment dicts
+                        "list[dict[str, object]]", _all_deployments
+                    ),
+                ),
                 all_deployments=_all_deployments,
             )
 
@@ -8529,9 +9373,18 @@ class Router:
                 except Exception as e:
                     if is_admission_refusal(e):
                         raise
+                    if isinstance(e, OnlyRefusedDeploymentsLeft):
+                        raise self._pool_held_refusal(
+                            e,
+                            pool_history,
+                            original_exception,
+                            cast(int, num_retries),  # cast-ok: an int throughout
+                        ) from None
                     # Always track the latest error so we raise the most
                     # recent exception instead of the first one.
                     original_exception = e
+                    pool_history = with_attempt(pool_history, e, model_group)
+                    carry_history(e, pool_history)
 
                     await self._areport_failed_attempt(
                         exception=e,
@@ -8562,7 +9415,15 @@ class Router:
                         try:
                             self.should_retry_this_error(
                                 error=e,
-                                healthy_deployments=_healthy_deployments,
+                                healthy_deployments=self._pool_gate_healthy(
+                                    e,
+                                    cast(  # cast-ok: the router's own deployment dicts
+                                        "list[dict[str, object]]", _healthy_deployments
+                                    ),
+                                    cast(  # cast-ok: the router's own deployment dicts
+                                        "list[dict[str, object]]", _all_deployments
+                                    ),
+                                ),
                                 all_deployments=_all_deployments,
                                 context_window_fallbacks=context_window_fallbacks,
                                 regular_fallbacks=fallbacks,
@@ -8571,17 +9432,35 @@ class Router:
                         except Exception:
                             raise e
 
+                    if pooled_route_failure(e) and not self._pool_retry_allows(
+                        e,
+                        current_attempt + 1,
+                        self._pool_policy_group(e, _metadata_bucket_of(routed_kwargs)) or model_group,
+                        model_group_retry_policy,
+                        plain_retries,
+                    ):
+                        break
                     skipped_ids = self._deployment_ids_to_skip_on_retry(
                         exception=e,
                         already_skipped=kwargs.get("_retry_skipped_deployment_ids"),
                     )
                     if skipped_ids:
                         kwargs["_retry_skipped_deployment_ids"] = skipped_ids  # rebind-ok: the next attempt reads it
+                    if pool_history:
+                        kwargs[POOL_ATTEMPTS_KWARG] = pool_history  # rebind-ok: the next pooled pick reads it
                     _timeout = self._time_to_sleep_before_retry(
                         e=e,
                         remaining_retries=remaining_retries,
                         num_retries=num_retries,
-                        healthy_deployments=_healthy_deployments,
+                        healthy_deployments=self._pool_gate_healthy(
+                            e,
+                            cast(  # cast-ok: the router's own deployment dicts
+                                "list[dict[str, object]]", _healthy_deployments
+                            ),
+                            cast(  # cast-ok: the router's own deployment dicts
+                                "list[dict[str, object]]", _all_deployments
+                            ),
+                        ),
                         all_deployments=_all_deployments,
                     )
                     await asyncio.sleep(_timeout)
@@ -9440,16 +10319,8 @@ class Router:
         """
         if fallbacks_disabled_for_request(kwargs):
             return False
-        if self.enable_weighted_failover and await self._anthropic_messages_weighted_failover_can_take_over(
-            model_group, kwargs
-        ):
+        if await self._order_level_or_failover_can_take_over(model_group, kwargs):
             return True
-        order_levels: Final = self._anthropic_messages_order_levels(model_group, kwargs)
-        if len(order_levels) > 1:
-            current_target: Final = kwargs.get("_target_order")
-            skip_up_to: Final = current_target if current_target is not None else order_levels[0]
-            if any(o > skip_up_to for o in order_levels):
-                return True
         content_policy_fallbacks: Final = kwargs.get("content_policy_fallbacks", self.content_policy_fallbacks)
         if content_policy_fallbacks is not None and self._has_content_policy_fallback(model_group, kwargs):
             return True
@@ -9467,6 +10338,75 @@ class Router:
             lookup_groups=fallback_lookup_groups(kwargs, model_group),
         )
         return has_unattempted_fallback_target(resolved, kwargs)
+
+    def _has_context_window_fallback(self, model_group: str, kwargs: Mapping[str, object]) -> bool:
+        """Whether a context-window failure of this group has a context-window chain to take"""
+        chain: Final = kwargs.get("context_window_fallbacks", self._router_fallback_chain("context_window_fallbacks"))
+        return isinstance(chain, list) and (
+            self._get_fallback_model_group_for_lookup_groups(
+                fallbacks=cast("list[dict[str, list[str]]]", chain),  # cast-ok: a chain of group-to-targets entries
+                lookup_groups=fallback_lookup_groups(kwargs, model_group),
+            )
+            is not None
+        )
+
+    async def _order_level_or_failover_can_take_over(self, model_group: str, kwargs: Mapping[str, object]) -> bool:
+        """Whether weighted failover or a higher order level of the group could take a failure over"""
+        if self.enable_weighted_failover and await self._anthropic_messages_weighted_failover_can_take_over(
+            model_group, kwargs
+        ):
+            return True
+        order_levels: Final = self._anthropic_messages_order_levels(model_group, kwargs)
+        if len(order_levels) <= 1:
+            return False
+        current_target: Final = kwargs.get("_target_order")
+        skip_up_to: Final = order_levels[0] if current_target is None else _as_order(current_target)
+        return any(o > skip_up_to for o in order_levels)
+
+    async def _pool_frame_can_fall_back(self, error: Exception, model_group: str, kwargs: Mapping[str, object]) -> bool:
+        """Whether the fallback dispatcher would route a pooled stream's pre-content frame error somewhere, in the
+        dispatcher's own order for that error's class: order levels and weighted failover for a class without a
+        chain of its own, a client-format list, the context-window or content-policy chain when the class has one
+        set, else the generic chain"""
+        if fallbacks_disabled_for_request(kwargs):
+            return False
+        typed_chain: Final = (
+            "context_window_fallbacks"
+            if isinstance(error, litellm.ContextWindowExceededError)
+            else "content_policy_fallbacks"
+            if isinstance(error, litellm.ContentPolicyViolationError)
+            else None
+        )
+        if typed_chain is None and await self._order_level_or_failover_can_take_over(model_group, kwargs):
+            return True
+        configured: Final = kwargs.get("fallbacks", self._router_fallback_chain("fallbacks"))
+        fallbacks: Final = (
+            cast("list[object]", configured)  # cast-ok: a checked list
+            if isinstance(configured, list)
+            else None
+        )
+        if fallbacks and check_non_standard_fallback_format(fallbacks=fallbacks):
+            return True
+        lookup_groups: Final = fallback_lookup_groups(kwargs, model_group)
+        chain: Final = kwargs.get(typed_chain, self._router_fallback_chain(typed_chain)) if typed_chain else None
+        if isinstance(chain, list):
+            return (
+                self._get_fallback_model_group_for_lookup_groups(
+                    fallbacks=cast("list[dict[str, list[str]]]", chain),  # cast-ok: a chain of group-to-targets entries
+                    lookup_groups=lookup_groups,
+                )
+                is not None
+            )
+        if not fallbacks:
+            return False
+        resolved, generic_index = get_fallback_model_group_for_lookup_groups(
+            fallbacks=fallbacks, lookup_groups=lookup_groups
+        )
+        if resolved is not None or generic_index is None:
+            return has_unattempted_fallback_target(resolved, kwargs)
+        targets: Final = mapping_field(fallbacks[generic_index], "*")
+        target_list: Final = cast("list[object]", targets) if isinstance(targets, list) else None  # cast-ok: checked
+        return has_unattempted_fallback_target(target_list, kwargs)
 
     def _should_raise_content_policy_error(self, model: str, response: ModelResponse, kwargs: dict) -> bool:
         """
@@ -9635,6 +10575,9 @@ class Router:
                 "_litellm_router_owner_token",
                 "_litellm_router_failure_counted_by",
                 "_litellm_router_cooldown_evaluated_by",
+                POOLED_ROUTE_KEY,
+                PROVIDER_ATTEMPT_ATTR,
+                POOL_HISTORY_ATTR,
             ):
                 if hasattr(e, _marker):
                     delattr(e, _marker)
@@ -9683,6 +10626,7 @@ class Router:
         parent_otel_span: Span | None,
         request_kwargs: dict | None = None,
         logging_obj: LiteLLMLogging | None = None,
+        routing_pass: RoutingPass | None = None,
     ):
         """
         For usage-based-routing-v2, enables running rpm checks before the call is made, inside the semaphore.
@@ -9699,6 +10643,8 @@ class Router:
         for _callback in litellm.callbacks:
             if isinstance(_callback, CustomLogger):
                 try:
+                    if routing_pass is not None and request_kwargs is not None:
+                        request_kwargs[ROUTING_PASS_KWARG] = routing_pass  # rebind-ok: set again for every callback
                     returned_healthy_deployments = await _callback.async_filter_deployments(
                         model=model,
                         healthy_deployments=returned_healthy_deployments,
@@ -9717,6 +10663,9 @@ class Router:
                             )
                         )
                     raise e
+                finally:
+                    if routing_pass is not None and request_kwargs is not None:
+                        cast("dict[str, object]", request_kwargs).pop(ROUTING_PASS_KWARG, None)  # cast-ok: same dict
         return returned_healthy_deployments
 
     @staticmethod
@@ -14094,7 +15043,7 @@ class Router:
         *OR*
         - Dict, if specific model chosen
         """
-
+        live_kwargs: Final = cast("dict[str, object] | None", request_kwargs)  # cast-ok: the same live kwargs
         model, healthy_deployments = self._common_checks_available_deployment(
             model=model,
             messages=messages,
@@ -14102,6 +15051,12 @@ class Router:
             specific_deployment=specific_deployment,
             request_kwargs=request_kwargs,
         )
+        resolved_candidates: Final = cast(object, healthy_deployments)  # cast-ok: widen the list-or-dict result
+        pooled_route: Final = is_pooled_route(resolved_candidates, self._pool_groups())
+        popped_attempts: Final = live_kwargs.pop(POOL_ATTEMPTS_KWARG, None) if live_kwargs else None
+        pool_attempts: Final = attempts_of(popped_attempts) if pooled_route else ()
+        if live_kwargs:
+            live_kwargs.pop(ROUTING_PASS_KWARG, None)
 
         # IF TEAM ID SPECIFIED ON MODEL, AND REQUEST CONTAINS USER_API_KEY_TEAM_ID, FILTER OUT MODELS THAT ARE NOT IN THE TEAM
         ## THIS PREVENTS WRITING FILES OF OTHER TEAMS TO MODELS THAT ARE TEAM-ONLY MODELS
@@ -14122,7 +15077,8 @@ class Router:
             verbose_router_logger.debug("healthy_deployments after web search filter: %s", healthy_deployments)
 
         if isinstance(healthy_deployments, dict):
-            if (healthy_deployments.get("model_info") or {}).get("blocked") is True:
+            specific: Final = cast(object, healthy_deployments)  # cast-ok: widen the one deployment the id names
+            if mapping_field(mapping_field(specific, "model_info"), "blocked") is True:
                 raise litellm.ServiceUnavailableError(
                     message=f"Model '{model}' is currently paused and cannot accept requests.",
                     model=model,
@@ -14154,14 +15110,27 @@ class Router:
         if verbose_router_logger.isEnabledFor(logging.DEBUG):
             verbose_router_logger.debug("cooldown deployments: %s", cooldown_deployments)
         _pre_cooldown_deployments: Final = healthy_deployments
-        healthy_deployments = self._filter_cooldown_deployments(
-            healthy_deployments=healthy_deployments,
-            cooldown_deployments=cooldown_deployments,
+        healthy_deployments = (
+            self._pool_offer(
+                cast("list[dict[str, object]]", healthy_deployments),  # cast-ok: the router's own deployment dicts
+                cooldown_deployments,
+                frozenset(refused_ids(pool_attempts)),
+            )
+            if pooled_route
+            else self._filter_cooldown_deployments(
+                healthy_deployments=healthy_deployments,
+                cooldown_deployments=cooldown_deployments,
+            )
         )
         # Safety net: only bypass cooldown filter when health-check routing is
         # driving cooldown (i.e. allowed_fails_policy is set). Without a policy,
         # cooldowns are from real request failures and must not be bypassed.
-        if not healthy_deployments and self.enable_health_check_routing and self.allowed_fails_policy is not None:
+        if (
+            not pooled_route
+            and not healthy_deployments
+            and self.enable_health_check_routing
+            and self.allowed_fails_policy is not None
+        ):
             verbose_router_logger.warning(
                 "All deployments in cooldown via health-check routing, bypassing cooldown filter"
             )
@@ -14173,6 +15142,7 @@ class Router:
             messages=(cast(list[AllMessageValues], messages) if messages is not None else None),
             request_kwargs=request_kwargs,
             parent_otel_span=parent_otel_span,
+            routing_pass=RoutingPass(tried=pool_attempts) if pooled_route else None,
         )
 
         if self.enable_pre_call_checks and (messages is not None or input is not None):
@@ -14225,15 +15195,19 @@ class Router:
         ## RETRY SKIP ## -> drop deployments that already refused this request with a
         ## non-retryable status, unless that leaves nothing, so the caller still gets
         ## the provider's own error instead of a no-deployments error.
-        _retry_skipped_deployment_ids: Final = _as_retry_skipped_deployment_ids(
+        requested_skips: Final = _as_retry_skipped_deployment_ids(
             request_kwargs.pop("_retry_skipped_deployment_ids", None) if request_kwargs else None
         )
-        healthy_deployments = (
+        _retry_skipped_deployment_ids: Final = refused_ids(pool_attempts) if pooled_route else requested_skips
+        kept_after_skip: Final = cast(  # cast-ok: the router's own deployment dicts
+            "list[dict[str, object]]",
             litellm.utils.get_excluded_filtered_deployments(
                 healthy_deployments, excluded_deployment_ids=_retry_skipped_deployment_ids
-            )
-            or healthy_deployments
+            ),
         )
+        if pooled_route and not kept_after_skip and healthy_deployments and _retry_skipped_deployment_ids:
+            raise OnlyRefusedDeploymentsLeft(frozenset(_retry_skipped_deployment_ids))
+        healthy_deployments = kept_after_skip or healthy_deployments
 
         if len(healthy_deployments) == 0:
             exception: Final = await async_raise_no_deployment_exception(
@@ -14243,7 +15217,10 @@ class Router:
             )
             raise exception
 
-        return healthy_deployments
+        tagged: Final = cast("list[dict[str, object]]", healthy_deployments)  # cast-ok: the router's own dicts
+        return (
+            [{**deployment, POOLED_ROUTE_KEY: True} for deployment in tagged] if pooled_route else healthy_deployments
+        )
 
     @staticmethod
     def _pop_effort_from_nested_carrier(request_kwargs: dict[str, object], carrier: str) -> None:
@@ -15345,6 +16322,13 @@ class Router:
             specific_deployment=specific_deployment,
             request_kwargs=request_kwargs,
         )
+        sync_candidates: Final = cast(object, healthy_deployments)  # cast-ok: widen the list-or-dict result
+        pooled_route: Final = is_pooled_route(sync_candidates, self._pool_groups())
+        sync_kwargs: Final = cast("dict[str, object] | None", request_kwargs)  # cast-ok: the request's own kwargs
+        sync_attempts: Final = sync_kwargs.pop(POOL_ATTEMPTS_KWARG, None) if sync_kwargs else None
+        pool_attempts: Final = attempts_of(sync_attempts) if pooled_route else ()
+        if sync_kwargs:
+            sync_kwargs.pop(ROUTING_PASS_KWARG, None)
         strategy, strategy_selector = self._get_routing_context(model, request_kwargs)
         pick_attributes: Final = _deployment_pick_attributes(
             model, _ROUTING_KWARGS_ADAPTER.validate_python(request_kwargs)
@@ -15376,11 +16360,24 @@ class Router:
             litellm_router_instance=self, parent_otel_span=parent_otel_span
         )
         _pre_cooldown_deployments: Final = healthy_deployments
-        healthy_deployments = self._filter_cooldown_deployments(
-            healthy_deployments=healthy_deployments,
-            cooldown_deployments=cooldown_deployments,
+        healthy_deployments = (
+            self._pool_offer(
+                cast("list[dict[str, object]]", healthy_deployments),  # cast-ok: the router's own deployment dicts
+                cooldown_deployments,
+                frozenset(refused_ids(pool_attempts)),
+            )
+            if pooled_route
+            else self._filter_cooldown_deployments(
+                healthy_deployments=healthy_deployments,
+                cooldown_deployments=cooldown_deployments,
+            )
         )
-        if not healthy_deployments and self.enable_health_check_routing and self.allowed_fails_policy is not None:
+        if (
+            not pooled_route
+            and not healthy_deployments
+            and self.enable_health_check_routing
+            and self.allowed_fails_policy is not None
+        ):
             verbose_router_logger.warning(
                 "All deployments in cooldown via health-check routing, bypassing cooldown filter"
             )
@@ -15412,9 +16409,19 @@ class Router:
         )
 
         ## RETRY SKIP ## -> see async counterpart in async_get_healthy_deployments.
-        _retry_skipped_deployment_ids: Final = _as_retry_skipped_deployment_ids(
+        requested_skips: Final = _as_retry_skipped_deployment_ids(
             request_kwargs.pop("_retry_skipped_deployment_ids", None) if request_kwargs else None
         )
+        _retry_skipped_deployment_ids: Final = refused_ids(pool_attempts) if pooled_route else requested_skips
+        if (
+            pooled_route
+            and healthy_deployments
+            and _retry_skipped_deployment_ids
+            and not litellm.utils.get_excluded_filtered_deployments(  # pyright: ignore[reportUnknownMemberType]  # the release's filter is untyped
+                healthy_deployments, excluded_deployment_ids=_retry_skipped_deployment_ids
+            )
+        ):
+            raise OnlyRefusedDeploymentsLeft(frozenset(_retry_skipped_deployment_ids))
         healthy_deployments = (
             litellm.utils.get_excluded_filtered_deployments(
                 healthy_deployments, excluded_deployment_ids=_retry_skipped_deployment_ids
@@ -15446,7 +16453,10 @@ class Router:
                 request_kwargs=request_kwargs,
             )
             phase_event(_DEPLOYMENT_SELECTED_EVENT, pick_attributes)
-            return shuffled
+            tagged_shuffled: Final = cast(  # cast-ok: the release's untyped pick
+                Any, {**shuffled, POOLED_ROUTE_KEY: True}
+            )
+            return tagged_shuffled if pooled_route else shuffled
         deployment: Final = self._select_deployment_sync(
             strategy=strategy,
             selector=strategy_selector,
@@ -15479,7 +16489,10 @@ class Router:
             model,
         )
         phase_event(_DEPLOYMENT_SELECTED_EVENT, pick_attributes)
-        return deployment
+        tagged_deployment: Final = cast(  # cast-ok: the release's untyped pick
+            Any, {**deployment, POOLED_ROUTE_KEY: True}
+        )
+        return tagged_deployment if pooled_route else deployment
 
     def get_available_deployment_for_pass_through(
         self,

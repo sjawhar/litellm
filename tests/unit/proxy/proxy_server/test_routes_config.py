@@ -277,6 +277,37 @@ def test_config_update_rejects_router_general_settings(client, auth_as, mock_pri
     table.upsert.assert_not_called()
 
 
+def test_the_admin_ui_router_settings_save_rebuilt_from_get_settings_is_accepted(
+    client, auth_as, mock_prisma, monkeypatch
+):
+    """The Admin UI's router-settings page loads get_settings and posts every key back to /config/update except
+    retry_policy, model_group_retry_policy and routing_groups. For a router whose pool switch is set, that save is
+    accepted: get_settings reports nothing /config/update refuses"""
+    import litellm
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import LitellmUserRoles
+    from litellm.types.router import RouterGeneralSettings
+
+    _install_litellm_config(mock_prisma)
+    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+    monkeypatch.setattr(ps.proxy_config, "add_deployment", AsyncMock())
+    router = litellm.Router(
+        model_list=[{"model_name": "g", "litellm_params": {"model": "openai/gpt-4o", "api_key": "k"}}],
+        router_general_settings=RouterGeneralSettings(async_only_mode=True, pool_model_groups=("g",)),
+    )
+    loaded = json.loads(json.dumps(router.get_settings(), default=str))
+    router.discard()
+    posted = {
+        key: value
+        for key, value in loaded.items()
+        if key not in {"retry_policy", "model_group_retry_policy", "routing_groups"}
+    }
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response = client.post("/config/update", json={"router_settings": posted})
+
+    assert response.status_code == 200, response.text
+
+
 def test_config_update_rejects_unknown_router_setting(client, auth_as, mock_prisma, monkeypatch):
     from litellm.proxy import proxy_server as ps
     from litellm.proxy._types import LitellmUserRoles

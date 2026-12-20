@@ -5763,6 +5763,36 @@ class ProxyConfig:
         for section, store in self._settings_stores.items():
             _reload_settings_store(section, store, config.get(section))
 
+    config_file_router_settings: Mapping[str, object] = MappingProxyType({})
+
+    @staticmethod
+    def _file_router_settings(config: Mapping[str, object]) -> dict[str, object]:  # mutable-ok: env resolution takes it
+        """The router_general_settings the config file itself names, as a router_settings section. It is read before
+        the database merge, which fills every key the file leaves out: this setting is the file's alone"""
+        section: Final[object] = config.get("router_settings")
+        if not isinstance(section, Mapping) or "router_general_settings" not in section:
+            return {}
+        named: Final = cast("Mapping[str, object]", section)  # cast-ok: a mapping, checked above
+        return {"router_general_settings": named["router_general_settings"]}
+
+    @staticmethod
+    def _router_general_settings(section: Mapping[str, object]) -> RouterGeneralSettings:
+        """The config file's own router_settings.router_general_settings, read after the proxy resolved its
+        os.environ/ references. Only its pool_model_groups is read, on top of the proxy's own default of initializing
+        only async clients: every other field keeps the proxy's default. Only an absent key takes the default: a
+        present value that is not a mapping, null included, fails"""
+        if "router_general_settings" not in section:
+            return RouterGeneralSettings(async_only_mode=True)
+        from_config: Final[object] = section["router_general_settings"]
+        if not isinstance(from_config, Mapping):
+            raise TypeError(
+                "router_settings.router_general_settings must be a mapping of RouterGeneralSettings fields, "
+                f"got {type(from_config).__name__}"
+            )
+        fields: Final = cast("Mapping[str, object]", from_config)  # cast-ok: a mapping, checked above
+        pooled: Final = {"pool_model_groups": fields["pool_model_groups"]} if "pool_model_groups" in fields else {}
+        return RouterGeneralSettings.model_validate({"async_only_mode": True, **pooled})
+
     def _config_with_resolved_settings(self, config: Mapping[str, object]) -> dict[str, object]:
         return {
             **config,
@@ -6380,6 +6410,9 @@ class ProxyConfig:
             config = await self._get_config_from_file(config_file_path=config_file_path)
 
         self._load_yaml_settings_stores(config)
+        file_router_settings: Final = self._file_router_settings(
+            cast("Mapping[str, object]", config)  # cast-ok: the config file's mapping, as read
+        )
 
         ## UPDATE CONFIG WITH DB
         if prisma_client is not None and store_model_in_db is True:
@@ -6398,6 +6431,11 @@ class ProxyConfig:
         self._initialize_secret_manager_from_raw_config(config=config, config_file_path=config_file_path)
 
         config = self._check_for_os_environ_vars(config=config)
+        self.config_file_router_settings = MappingProxyType(
+            cast(  # cast-ok: the resolver returns the section it was handed, resolved
+                "dict[str, object]", self._check_for_os_environ_vars(config=file_router_settings, depth=1)
+            )
+        )
         self._apply_resolved_runtime_settings(config)
 
         self.update_config_state(config=config)
@@ -7389,7 +7427,7 @@ class ProxyConfig:
                     raise ValueError(
                         f"'{k}' is NOT a valid router_settings parameter. Please move it to 'general_settings'."
                     )
-                else:
+                elif k != "router_general_settings":
                     verbose_proxy_logger.warning(
                         "Key '%s' is not a valid argument for Router.__init__(). Ignoring this key.", k
                     )
@@ -7397,9 +7435,7 @@ class ProxyConfig:
             **router_params,
             assistants_config=assistants_config,
             search_tools=search_tools,
-            router_general_settings=RouterGeneralSettings(
-                async_only_mode=True  # only init async clients
-            ),
+            router_general_settings=self._router_general_settings(self.config_file_router_settings),
             ignore_invalid_deployments=True,  # don't raise an error if a deployment is invalid
             fallback_access_check=router_fallback_access_check,
             fallback_budget_check=router_fallback_budget_check,
@@ -7894,9 +7930,7 @@ class ProxyConfig:
                     verbose_proxy_logger.debug("_model_list: %s", _model_list)
                     llm_router = litellm.Router(
                         model_list=_model_list,
-                        router_general_settings=RouterGeneralSettings(
-                            async_only_mode=True  # only init async clients
-                        ),
+                        router_general_settings=self._router_general_settings(self.config_file_router_settings),
                         search_tools=search_tools,
                         ignore_invalid_deployments=True,
                         fallback_access_check=router_fallback_access_check,

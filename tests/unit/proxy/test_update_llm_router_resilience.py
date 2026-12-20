@@ -411,3 +411,65 @@ class TestDeleteDeploymentKeepsConfigModelsOnEmptyConfigRead:
 
         assert router.get_model_ids() == []
         assert result == frozenset()
+
+
+_DATABASE_ROUTER_SETTINGS = {
+    "router_general_settings": {"async_only_mode": False, "pool_model_groups": ["from-the-database"]}
+}
+
+
+async def _merged_from_database(self, config, prisma_client, store_model_in_db):
+    """The database merge as get_config runs it, with a stored router_settings row: the row reaches the settings
+    store through the proxy's own preparation, and fills every key the file leaves out"""
+    self._settings_stores["router_settings"].apply_db_row(
+        "router_settings", self._prepared_db_settings_values("router_settings", _DATABASE_ROUTER_SETTINGS)
+    )
+    return config
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("file_router_settings", "expected"),
+    [
+        ({}, {"async_only_mode": True}),
+        (
+            {"router_general_settings": {"pass_through_all_models": True, "pool_model_groups": ["gpt-5.1"]}},
+            {"async_only_mode": True, "pool_model_groups": ("gpt-5.1",)},
+        ),
+    ],
+    ids=["only-the-database-names-it", "the-file-names-it"],
+)
+async def test_a_router_built_from_db_models_takes_only_the_config_files_router_general_settings(
+    tmp_path, file_router_settings, expected
+):
+    """A proxy whose router is first built from database models applies the router_general_settings the config file
+    itself names, on top of its async-only default. A stored router_settings row that names it changes nothing"""
+    import yaml
+
+    from litellm.proxy import proxy_server
+    from litellm.types.router import RouterGeneralSettings
+
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(yaml.safe_dump({"router_settings": file_router_settings}))
+    proxy_config = ProxyConfig()
+    db_model_list = [
+        {"model_name": "gpt-5.1", "litellm_params": {"model": "openai/gpt-5.1"}, "model_info": {"id": "db-id-1"}}
+    ]
+    with (
+        patch.object(ProxyConfig, "_update_config_from_db", new=_merged_from_database),
+        patch.object(proxy_config, "decrypt_model_list_from_db", return_value=db_model_list),
+        patch.object(proxy_config, "_add_router_settings_from_db_config", new_callable=AsyncMock),
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),  # test-quality-ok: reads module global
+        patch("litellm.proxy.proxy_server.store_model_in_db", True),  # test-quality-ok: reads module global
+        patch("litellm.proxy.proxy_server.user_config_file_path", str(config_file)),  # test-quality-ok: module global
+        patch("litellm.proxy.proxy_server.proxy_config", proxy_config),  # test-quality-ok: reads module global
+        patch("litellm.proxy.proxy_server.llm_router", None),  # test-quality-ok: reads module global
+        patch("litellm.proxy.proxy_server.master_key", "sk-test"),  # test-quality-ok: reads module global
+    ):
+        await proxy_config._update_llm_router(
+            new_models=[_make_db_model("gpt-5.1", "db-id-1")], proxy_logging_obj=MagicMock()
+        )
+        built = proxy_server.llm_router
+    assert built is not None
+    assert built.router_general_settings == RouterGeneralSettings(**expected)
+    built.discard()
