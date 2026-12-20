@@ -2,8 +2,9 @@ import asyncio
 import copy
 import datetime
 import json
+import types
 from types import MappingProxyType, SimpleNamespace
-from typing import AsyncGenerator, Callable, Final, Iterator, Literal, Optional, Sequence
+from typing import AsyncGenerator, Callable, Coroutine, Final, Generator, Iterator, Literal, Optional, Sequence
 from urllib.parse import unquote_plus
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -58,7 +59,7 @@ from litellm.proxy.common_request_processing import (
     sse_error_payload,
 )
 from litellm.proxy.common_utils.callback_utils import add_guardrail_to_applied_guardrails_header
-from litellm.proxy.common_utils.sse_keepalive import ANTHROPIC_PING_SSE_CHUNK
+from litellm.proxy.common_utils.sse_keepalive import ANTHROPIC_PING_SSE_CHUNK, wrap_sse_stream_with_keepalive_pings
 from litellm.proxy.dd_span_tagger import DDSpanTagger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.proxy._types import ProxyErrorTypes, ProxyException
@@ -4078,6 +4079,60 @@ class TestHandleLLMApiExceptionDictDetail:
         }
 
 
+class _StandInUpstream:
+    """An upstream SSE stream that counts the reads asked of it, can hold its first chunk, and records its close."""
+
+    def __init__(self, *, holds_first_chunk: bool) -> None:
+        self.reads_requested = 0
+        self.reading = asyncio.Event()
+        self.reads_finished = 0
+        self.closed = False
+        self._first_chunk_released = asyncio.Event()
+        if not holds_first_chunk:
+            self._first_chunk_released.set()
+
+    def __aiter__(self) -> "_StandInUpstream":
+        return self
+
+    def __anext__(self) -> Coroutine[object, object, str]:
+        self.reads_requested += 1
+        return self._read()
+
+    async def _read(self) -> str:
+        self.reading.set()
+        await self._first_chunk_released.wait()
+        self.reads_finished += 1
+        return "data: first\n\n"
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+class _Interrupted(Exception):
+    pass
+
+
+@types.coroutine
+def _cancellation_replaced_by(
+    coro: Coroutine[object, object, object], replacement: BaseException
+) -> Generator[object, object, object]:
+    """Run `coro`, throwing `replacement` into it where the first cancellation of its task would land."""
+    sent: object = None
+    thrown: BaseException | None = None
+    replaced = False
+    while True:
+        try:
+            yielded = coro.send(sent) if thrown is None else coro.throw(thrown)
+        except StopIteration as stop:
+            return stop.value
+        sent, thrown = None, None
+        try:
+            sent = yield yielded
+        except asyncio.CancelledError as cancelled:
+            thrown = cancelled if replaced else replacement
+            replaced = True
+
+
 class TestStreamCloseOnDisconnect:
     """
     Coverage for closing the upstream LLM stream when the client disconnects
@@ -4528,6 +4583,87 @@ class TestStreamCloseOnDisconnect:
                 timeout=5,
             )
         assert closed.is_set()
+
+    @staticmethod
+    async def _settles(request_task: "asyncio.Future[object]") -> bool:
+        done, _ = await asyncio.wait({request_task}, timeout=5)
+        return request_task in done
+
+    def _respond(self, generator: AsyncGenerator[str, None]) -> Coroutine[object, object, Response]:
+        return create_response(
+            generator=generator,
+            media_type="text/event-stream",
+            headers={},
+            request=self._request_that_stays_connected(),
+        )
+
+    @pytest.mark.parametrize("keepalive", [False, True], ids=["bare", "keepalive"])
+    async def test_cancelling_the_request_during_a_held_first_read_closes_the_upstream(self, keepalive: bool):
+        upstream = _StandInUpstream(holds_first_chunk=True)
+        tasks_before = asyncio.all_tasks()
+        request_task = asyncio.ensure_future(
+            self._respond(wrap_sse_stream_with_keepalive_pings(upstream, 60) if keepalive else upstream)
+        )
+        await asyncio.wait_for(upstream.reading.wait(), timeout=5)
+
+        request_task.cancel()
+
+        assert await self._settles(request_task)
+        assert request_task.cancelled()
+        assert upstream.closed
+        assert asyncio.all_tasks() - tasks_before == set()
+
+    async def test_cancelling_the_request_once_the_keepalive_read_is_scheduled_closes_the_upstream(self):
+        upstream = _StandInUpstream(holds_first_chunk=True)
+        tasks_before = asyncio.all_tasks()
+        request_task = asyncio.ensure_future(self._respond(wrap_sse_stream_with_keepalive_pings(upstream, 60)))
+        for _ in range(10):
+            if upstream.reads_requested:
+                break
+            await asyncio.sleep(0)
+        assert upstream.reads_requested == 1
+        assert not upstream.reading.is_set()
+
+        request_task.cancel()
+
+        assert await self._settles(request_task)
+        assert request_task.cancelled()
+        assert upstream.closed
+        assert asyncio.all_tasks() - tasks_before == set()
+
+    async def test_cancelling_the_request_as_its_first_chunk_lands_drops_the_chunk_and_closes_the_upstream(self):
+        upstream = _StandInUpstream(holds_first_chunk=False)
+        tasks_before = asyncio.all_tasks()
+        request_task = asyncio.ensure_future(self._respond(upstream))
+        await asyncio.sleep(0)
+        assert upstream.reads_requested == 1
+        assert upstream.reads_finished == 0
+
+        request_task.cancel()
+
+        assert await self._settles(request_task)
+        assert request_task.cancelled()
+        assert upstream.reads_finished == 1
+        assert upstream.closed
+        assert asyncio.all_tasks() - tasks_before == set()
+
+    async def test_an_interruption_other_than_cancellation_still_closes_the_held_upstream(self):
+        upstream = _StandInUpstream(holds_first_chunk=True)
+        tasks_before = asyncio.all_tasks()
+        request_task = asyncio.ensure_future(
+            _cancellation_replaced_by(
+                _buffer_first_chunk_honoring_disconnect(upstream, request=self._request_that_stays_connected()),
+                _Interrupted(),
+            )
+        )
+        await asyncio.wait_for(upstream.reading.wait(), timeout=5)
+
+        request_task.cancel()
+
+        assert await self._settles(request_task)
+        assert isinstance(request_task.exception(), _Interrupted)
+        assert upstream.closed
+        assert asyncio.all_tasks() - tasks_before == set()
 
 
 class TestHandleLLMApiExceptionRetryAfter:

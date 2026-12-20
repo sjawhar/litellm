@@ -945,7 +945,8 @@ async def _buffer_first_chunk_honoring_disconnect(
     long time-to-first-token would otherwise leave the upstream call running
     until the request timeout (LIT-3568). Cancelling the fetch propagates into
     async_streaming_data_generator, whose finally block records the 499 and
-    closes the upstream stream.
+    closes the upstream stream. A cancellation of the caller stops the fetch the
+    same way.
     """
     if request is None:
         return await generator.__anext__()
@@ -959,6 +960,9 @@ async def _buffer_first_chunk_honoring_disconnect(
         # Take the cancellation path whenever a disconnect was observed, even if
         # the first chunk landed in the same scheduler turn.
         disconnect_observed: Final = disconnect_task.done()
+    except BaseException:
+        await _cancel_first_chunk_fetch(chunk_task, generator)
+        raise
     finally:
         disconnect_task.cancel()
         try:
@@ -969,6 +973,12 @@ async def _buffer_first_chunk_honoring_disconnect(
     if not disconnect_observed and chunk_task.done() and not chunk_task.cancelled():
         return chunk_task.result()
 
+    await _cancel_first_chunk_fetch(chunk_task, generator)
+    verbose_proxy_logger.info("create_response: client disconnected before first chunk, upstream LLM request cancelled")
+    raise _ClientDisconnectedBeforeFirstChunk()
+
+
+async def _cancel_first_chunk_fetch(chunk_task: asyncio.Task[str], generator: AsyncGenerator[str, None]) -> None:
     chunk_task.cancel()
     with anyio.CancelScope(shield=True):
         try:
@@ -978,9 +988,9 @@ async def _buffer_first_chunk_honoring_disconnect(
         try:
             await generator.aclose()
         except BaseException as exc:  # noqa: BLE001
-            verbose_proxy_logger.debug("create_response: error closing generator on disconnect: %s", exc)
-    verbose_proxy_logger.info("create_response: client disconnected before first chunk, upstream LLM request cancelled")
-    raise _ClientDisconnectedBeforeFirstChunk()
+            verbose_proxy_logger.debug(
+                "error closing the streamed response's generator before its first chunk: %s", exc
+            )
 
 
 def sse_error_payload(exc: BaseException) -> tuple[int, Mapping[str, object]]:
