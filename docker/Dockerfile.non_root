@@ -26,8 +26,8 @@ ARG PGBOUNCER_SHA256=afd25dd61ee6775d37b40629b87ce08736b3e6955f3057bb212e410fbf2
 # Each bound comes from BuildKit's step times in five CI builds of this file in
 # November 2026: 3 times the longest healthy run of the step, rounded up to a
 # whole minute, and never under 300 s (the floor). The comment above each RUN
-# gives its measurement. The RUN that builds litellm has a bound shorter than
-# this rule gives, and its comment says why.
+# gives its measurement. The native and wheel builds have shorter bounds,
+# and their comments say why.
 
 # Every apk package is pinned, its dependency closure included, so two builds of
 # one commit install the same packages. Update a stage's pins together, so that
@@ -308,20 +308,45 @@ ENV UV_PROJECT_ENVIRONMENT=/app/.venv \
 
 FROM builder-base AS rust-config
 COPY pyproject.toml /tmp/pyproject.toml
-RUN python3.13 -c 'import json, tomllib; p = tomllib.load(open("/tmp/pyproject.toml", "rb")); m = p["tool"]["maturin"].copy(); [m.pop(k, None) for k in ("include", "exclude", "editable-profile")]; f = open("/tmp/native-pyproject.toml", "w"); f.write("[project]\nname = \"litellm\"\nversion = \"0.0.0\"\n[build-system]\n"); [f.write(f"{k} = {json.dumps(v)}\n") for k,v in sorted(p["build-system"].items())]; f.write("[tool.maturin]\n"); [f.write(f"{k} = {json.dumps(v)}\n") for k,v in sorted(m.items())]; f.close()'
+RUN python3.13 - <<'PY'
+import json
+import tomllib
+from pathlib import Path
+
+project = tomllib.loads(Path("/tmp/pyproject.toml").read_text())
+maturin = project["tool"]["maturin"].copy()
+for key in ("include", "exclude", "editable-profile"):
+    maturin.pop(key, None)
+native_project = (
+    '[project]\nname = "litellm"\nversion = "0.0.0"\n[build-system]\n'
+    + "".join(f"{key} = {json.dumps(value)}\n" for key, value in sorted(project["build-system"].items()))
+    + "[tool.maturin]\n"
+    + "".join(f"{key} = {json.dumps(value)}\n" for key, value in sorted(maturin.items()))
+)
+Path("/tmp/native-pyproject.toml").write_text(native_project)
+uv = project["tool"]["uv"]
+native_uv = (
+    "exclude-newer = " + json.dumps(uv["exclude-newer"]) + "\n[exclude-newer-package]\n"
+    + "".join(f"{json.dumps(key)} = {json.dumps(value)}\n" for key, value in sorted(uv.get("exclude-newer-package", {}).items()))
+)
+Path("/tmp/native-uv.toml").write_text(native_uv)
+PY
 
 FROM builder-base AS rust-native
-ENV PYO3_PYTHON=/usr/bin/python3.13
 COPY --from=rust-config /tmp/native-pyproject.toml /app/pyproject.toml
+COPY --from=rust-config /tmp/native-uv.toml /app/native-uv.toml
 COPY rust-toolchain.toml /app/rust-toolchain.toml
 COPY .cargo/ /app/.cargo/
 COPY litellm-rust/ /app/litellm-rust/
 # Cargo fingerprints a package by its newest source path and mtime. Making
 # each manifest uniquely newer keeps that fingerprint stable across copies.
-RUN find /app/litellm-rust -path /app/litellm-rust/target -prune -o -type f -exec touch -d @946684800 {} + && \
+RUN rm -rf /app/litellm-rust/target && \
+    find /app/litellm-rust -path /app/litellm-rust/target -prune -o -type f -exec touch -d @946684800 {} + && \
     find /app/litellm-rust -path /app/litellm-rust/target -prune -o -type f -name Cargo.toml -exec touch -d @946684801 {} +
-# This stage performs the Rust work formerly done by the wheel build, so it
-# keeps the same bound.
+# The 3000 s bound is less than three times the 1570.9 s longest healthy
+# build, so one bounded attempt fits within the 90-minute image job.
+# Cargo keeps completed target units across attempts. A stopped download can
+# leave a short .crate that every later attempt cannot unpack.
 RUN fetch() { \
       b=$1; l=$2; shift 2; n=1; \
       for w in 10 20 40 60 -; do \
@@ -339,11 +364,12 @@ RUN fetch() { \
     }; \
     mkdir -p /app/litellm/rust_bridge /tmp/native-wheel && \
     touch /app/litellm/__init__.py /app/litellm/rust_bridge/__init__.py && \
-    fetch 3000 rust-native uvx --from "$(python3.13 -c 'import tomllib; print(tomllib.load(open("/app/pyproject.toml", "rb"))["build-system"]["requires"][0])')" \
+    fetch 3000 rust-native uvx --config-file /app/native-uv.toml \
+      --exclude-newer "$(python3.13 -c 'import tomllib; print(tomllib.load(open("/app/native-uv.toml", "rb"))["exclude-newer"])')" \
+      --from "$(python3.13 -c 'import tomllib; print(tomllib.load(open("/app/pyproject.toml", "rb"))["build-system"]["requires"][0])')" \
       maturin pep517 build-wheel -i /usr/bin/python3.13 --out /tmp/native-wheel
 
 FROM builder-base AS wheel
-ENV PYO3_PYTHON=/usr/bin/python3.13
 
 # Copy dependency metadata first for layer caching
 COPY pyproject.toml uv.lock ./
@@ -412,6 +438,8 @@ RUN mkdir -p /var/lib/litellm/ui /var/lib/litellm/assets && \
 # Cargo can rebuild when its inputs change, so the wheel build keeps the same
 # bound as the native build. uv records a local package only after its files
 # are installed, allowing an interrupted attempt to retry the installation.
+# Fail if the wheel build recompiles the bridge instead of reusing the target.
+# Wheel assembly can change ctime without recompiling, so exclude it from the stamp.
 RUN --mount=type=cache,target=/app/.cache/uv,id=litellm-uv-cache \
     fetch() { \
       b=$1; l=$2; shift 2; n=1; \
@@ -428,6 +456,7 @@ RUN --mount=type=cache,target=/app/.cache/uv,id=litellm-uv-cache \
         sleep "$w"; n=$((n + 1)); \
       done; \
     }; \
+    native_stamp="$(stat -c '%d:%i:%s:%y' /app/litellm-rust/target/release/lib_native.so)" || exit $?; \
     fetch 3000 litellm-build uv sync --frozen --no-default-groups --no-editable \
       --no-install-package litellm-enterprise \
       --extra proxy \
@@ -437,7 +466,9 @@ RUN --mount=type=cache,target=/app/.cache/uv,id=litellm-uv-cache \
       --extra semantic-router \
       --extra saml \
       --extra bedrock-realtime \
-      --python python3.13
+      --python python3.13 || exit $?; \
+    native_after="$(stat -c '%d:%i:%s:%y' /app/litellm-rust/target/release/lib_native.so)" || exit $?; \
+    if [ "$native_stamp" != "$native_after" ]; then echo "Rust bridge recompiled during wheel build" >&2; exit 1; fi
 
 FROM wheel AS builder
 
