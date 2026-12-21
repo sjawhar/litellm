@@ -438,8 +438,8 @@ RUN mkdir -p /var/lib/litellm/ui /var/lib/litellm/assets && \
 # Cargo can rebuild when its inputs change, so the wheel build keeps the same
 # bound as the native build. uv records a local package only after its files
 # are installed, allowing an interrupted attempt to retry the installation.
-# Fail if the wheel build recompiles the bridge instead of reusing the target.
-# Wheel assembly can change ctime without recompiling, so exclude it from the stamp.
+# Maturin can replace an unchanged target while staging it, so the stamp
+# excludes file identity and ctime.
 RUN --mount=type=cache,target=/app/.cache/uv,id=litellm-uv-cache \
     fetch() { \
       b=$1; l=$2; shift 2; n=1; \
@@ -456,7 +456,7 @@ RUN --mount=type=cache,target=/app/.cache/uv,id=litellm-uv-cache \
         sleep "$w"; n=$((n + 1)); \
       done; \
     }; \
-    native_stamp="$(stat -c '%d:%i:%s:%y' /app/litellm-rust/target/release/lib_native.so)" || exit $?; \
+    native_stamp="$(stat -c '%s:%y' /app/litellm-rust/target/release/lib_native.so)" || exit $?; \
     fetch 3000 litellm-build uv sync --frozen --no-default-groups --no-editable \
       --no-install-package litellm-enterprise \
       --extra proxy \
@@ -467,8 +467,8 @@ RUN --mount=type=cache,target=/app/.cache/uv,id=litellm-uv-cache \
       --extra saml \
       --extra bedrock-realtime \
       --python python3.13 || exit $?; \
-    native_after="$(stat -c '%d:%i:%s:%y' /app/litellm-rust/target/release/lib_native.so)" || exit $?; \
-    if [ "$native_stamp" != "$native_after" ]; then echo "Rust bridge recompiled during wheel build" >&2; exit 1; fi
+    native_after="$(stat -c '%s:%y' /app/litellm-rust/target/release/lib_native.so)" || exit $?; \
+    if [ "$native_stamp" != "$native_after" ]; then echo "Rust bridge output size or mtime changed during wheel build" >&2; exit 1; fi
 
 FROM wheel AS builder
 
