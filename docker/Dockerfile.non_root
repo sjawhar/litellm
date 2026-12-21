@@ -26,8 +26,8 @@ ARG PGBOUNCER_SHA256=afd25dd61ee6775d37b40629b87ce08736b3e6955f3057bb212e410fbf2
 # Each bound comes from BuildKit's step times in five CI builds of this file in
 # November 2026: 3 times the longest healthy run of the step, rounded up to a
 # whole minute, and never under 300 s (the floor). The comment above each RUN
-# gives its measurement. The RUN that builds litellm has a bound shorter than
-# this rule gives, and its comment says why.
+# gives its measurement. The native and wheel builds have shorter bounds,
+# and their comments say why.
 
 # Every apk package is pinned, its dependency closure included, so two builds of
 # one commit install the same packages. Update a stage's pins together, so that
@@ -196,7 +196,7 @@ RUN fetch() { \
     }; \
     fetch 540 ui-build sh -c 'rm -rf .next out && npm run build'
 
-FROM $LITELLM_BUILD_IMAGE AS builder
+FROM $LITELLM_BUILD_IMAGE AS builder-base
 WORKDIR /app
 USER root
 
@@ -306,6 +306,71 @@ ENV UV_PROJECT_ENVIRONMENT=/app/.venv \
     LITELLM_NON_ROOT=true \
     XDG_CACHE_HOME=/app/.cache
 
+FROM builder-base AS rust-config
+COPY pyproject.toml /tmp/pyproject.toml
+RUN python3.13 - <<'PY'
+import json
+import tomllib
+from pathlib import Path
+
+project = tomllib.loads(Path("/tmp/pyproject.toml").read_text())
+maturin = project["tool"]["maturin"].copy()
+for key in ("include", "exclude", "editable-profile"):
+    maturin.pop(key, None)
+native_project = (
+    '[project]\nname = "litellm"\nversion = "0.0.0"\n[build-system]\n'
+    + "".join(f"{key} = {json.dumps(value)}\n" for key, value in sorted(project["build-system"].items()))
+    + "[tool.maturin]\n"
+    + "".join(f"{key} = {json.dumps(value)}\n" for key, value in sorted(maturin.items()))
+)
+Path("/tmp/native-pyproject.toml").write_text(native_project)
+uv = project["tool"]["uv"]
+native_uv = (
+    "exclude-newer = " + json.dumps(uv["exclude-newer"]) + "\n[exclude-newer-package]\n"
+    + "".join(f"{json.dumps(key)} = {json.dumps(value)}\n" for key, value in sorted(uv.get("exclude-newer-package", {}).items()))
+)
+Path("/tmp/native-uv.toml").write_text(native_uv)
+PY
+
+FROM builder-base AS rust-native
+COPY --from=rust-config /tmp/native-pyproject.toml /app/pyproject.toml
+COPY --from=rust-config /tmp/native-uv.toml /app/native-uv.toml
+COPY rust-toolchain.toml /app/rust-toolchain.toml
+COPY .cargo/ /app/.cargo/
+COPY litellm-rust/ /app/litellm-rust/
+# Cargo fingerprints a package by its newest source path and mtime. Making
+# each manifest uniquely newer keeps that fingerprint stable across copies.
+RUN rm -rf /app/litellm-rust/target && \
+    find /app/litellm-rust -path /app/litellm-rust/target -prune -o -type f -exec touch -d @946684800 {} + && \
+    find /app/litellm-rust -path /app/litellm-rust/target -prune -o -type f -name Cargo.toml -exec touch -d @946684801 {} +
+# The 3000 s bound is less than three times the 1570.9 s longest healthy
+# build, so one bounded attempt fits within the 90-minute image job.
+# Cargo keeps completed target units across attempts. A stopped download can
+# leave a short .crate that every later attempt cannot unpack.
+RUN fetch() { \
+      b=$1; l=$2; shift 2; n=1; \
+      for w in 10 20 40 60 -; do \
+        t=$(date +%s); \
+        setsid "$@" & p=$!; \
+        (sleep "$b"; kill -TERM "-$p"; sleep 5; kill -KILL "-$p") 2>/dev/null & d=$!; \
+        wait "$p"; s=$?; \
+        kill "$d" 2>/dev/null; kill -KILL "-$p" 2>/dev/null; \
+        [ "$s" -eq 0 ] && return 0; \
+        why=""; [ $(( $(date +%s) - t )) -ge "$b" ] && why=", stopped at its bound of $b s"; \
+        if [ "$w" = - ]; then echo "fetch: $l: all 5 attempts failed, the last with status $s$why" >&2; return "$s"; fi; \
+        echo "fetch: $l: attempt $n of 5 failed with status $s$why; attempt $((n + 1)) in $w s" >&2; \
+        sleep "$w"; n=$((n + 1)); \
+      done; \
+    }; \
+    mkdir -p /app/litellm/rust_bridge /tmp/native-wheel && \
+    touch /app/litellm/__init__.py /app/litellm/rust_bridge/__init__.py && \
+    fetch 3000 rust-native uvx --config-file /app/native-uv.toml \
+      --exclude-newer "$(python3.13 -c 'import tomllib; print(tomllib.load(open("/app/native-uv.toml", "rb"))["exclude-newer"])')" \
+      --from "$(python3.13 -c 'import tomllib; print(tomllib.load(open("/app/pyproject.toml", "rb"))["build-system"]["requires"][0])')" \
+      maturin pep517 build-wheel -i /usr/bin/python3.13 --out /tmp/native-wheel
+
+FROM builder-base AS wheel
+
 # Copy dependency metadata first for layer caching
 COPY pyproject.toml uv.lock ./
 COPY enterprise/pyproject.toml enterprise/
@@ -348,6 +413,13 @@ RUN --mount=type=cache,target=/app/.cache/uv,id=litellm-uv-cache \
 
 # Copy full source tree
 COPY . .
+# Replace the tree rather than overlaying it, so removed sources cannot remain
+# in the wheel build beside the native stage's cached target.
+RUN rm -rf /app/litellm-rust
+COPY --from=rust-native /app/litellm-rust/ /app/litellm-rust/
+COPY --from=rust-native /root/.cargo/ /root/.cargo/
+RUN find /app/litellm-rust -path /app/litellm-rust/target -prune -o -type f -exec touch -d @946684800 {} + && \
+    find /app/litellm-rust -path /app/litellm-rust/target -prune -o -type f -name Cargo.toml -exec touch -d @946684801 {} +
 
 # Replace the committed UI bundle with the one built from this exact source.
 # Clearing first drops the committed bundle's content-hashed chunks that COPY
@@ -363,24 +435,11 @@ RUN mkdir -p /var/lib/litellm/ui /var/lib/litellm/assets && \
     cp /app/litellm/proxy/logo.png /var/lib/litellm/assets/logo.png && \
     touch /var/lib/litellm/ui/.litellm_ui_ready
 
-# fetch bound 3000 s (50 min), not 3 times the longest healthy run of this step
-# (1570.9 s, so 79 min). This step builds litellm and its Rust crates. The
-# longest whole run of the CI job that builds this image measured 2208 s (its
-# image build step: 1862 s), and one attempt that runs to its bound must still
-# let the job finish inside its 90-minute limit: so 50 min, 1.9 times the
-# longest healthy run. This step deletes nothing before an attempt: after the
-# uv install above, it installs only the two local packages litellm and
-# litellm-proxy-extras (--no-install-package leaves out litellm-enterprise, the
-# Enterprise distribution that the proxy extra names), and uv takes a local
-# package as installed only once its direct_url.json and uv_cache.json, which
-# it writes after the package's files, are in place, so a stopped attempt's
-# half-installed package is installed again. Cargo keeps its target directory
-# (/app/litellm-rust/target) across attempts and records a unit as built only
-# once it is, so a later attempt builds again only what the stopped one left
-# unfinished. Cargo writes some files of its home in place, a downloaded .crate
-# and the registry index cache among them, and it reuses a non-empty .crate
-# without checking its checksum again, so a download stopped mid-write leaves a
-# short .crate that every later attempt fails to unpack.
+# Cargo can rebuild when its inputs change, so the wheel build keeps the same
+# bound as the native build. uv records a local package only after its files
+# are installed, allowing an interrupted attempt to retry the installation.
+# Maturin can replace an unchanged target while staging it, so the stamp
+# excludes file identity and ctime.
 RUN --mount=type=cache,target=/app/.cache/uv,id=litellm-uv-cache \
     fetch() { \
       b=$1; l=$2; shift 2; n=1; \
@@ -397,6 +456,7 @@ RUN --mount=type=cache,target=/app/.cache/uv,id=litellm-uv-cache \
         sleep "$w"; n=$((n + 1)); \
       done; \
     }; \
+    native_stamp="$(stat -c '%s:%y' /app/litellm-rust/target/release/lib_native.so)" || exit $?; \
     fetch 3000 litellm-build uv sync --frozen --no-default-groups --no-editable \
       --no-install-package litellm-enterprise \
       --extra proxy \
@@ -406,7 +466,11 @@ RUN --mount=type=cache,target=/app/.cache/uv,id=litellm-uv-cache \
       --extra semantic-router \
       --extra saml \
       --extra bedrock-realtime \
-      --python python3.13
+      --python python3.13 || exit $?; \
+    native_after="$(stat -c '%s:%y' /app/litellm-rust/target/release/lib_native.so)" || exit $?; \
+    if [ "$native_stamp" != "$native_after" ]; then echo "Rust bridge output size or mtime changed during wheel build" >&2; exit 1; fi
+
+FROM wheel AS builder
 
 # Keep Prisma's update-check cache out of the image.
 ENV CHECKPOINT_DISABLE=1
