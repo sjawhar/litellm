@@ -51,13 +51,13 @@ def _last_sse_blank_line(stream: bytes) -> int:
 
 
 class _MessageUsage(TypedDict, total=False):
-    usage: ReadOnly[dict[str, object] | None]
+    usage: ReadOnly[Mapping[str, object] | None]
 
 
 class _BillableMessageEvent(_MessageUsage, total=False):
     type: ReadOnly[str]
     message: ReadOnly[_MessageUsage | None]
-    delta: ReadOnly[dict[str, object] | None]
+    delta: ReadOnly[Mapping[str, object] | None]
 
 
 _BILLABLE_MESSAGE_EVENT: Final[TypeAdapter[_BillableMessageEvent]] = TypeAdapter(_BillableMessageEvent)
