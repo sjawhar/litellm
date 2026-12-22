@@ -77,6 +77,8 @@ COPY pyproject.toml uv.lock ./
 COPY enterprise/pyproject.toml enterprise/
 COPY litellm-proxy-extras/pyproject.toml litellm-proxy-extras/
 
+ARG UV_COMPILE_BYTECODE=0
+
 # Install third-party dependencies (cached unless pyproject.toml/uv.lock change)
 RUN --mount=type=cache,target=/app/.cache/uv,id=litellm-uv-cache \
     uv sync --frozen --no-install-project --no-install-workspace --no-default-groups --no-editable \
