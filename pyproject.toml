@@ -362,6 +362,8 @@ override-dependencies = [
     # a2a-sdk 1.x requires packaging>=24.0; lunary 1.4.x still caps at <24.0.
     "packaging>=24.0",
     "cryptography>=50.0.0,<51.0",
+    # Declare RedisVL's transitive dependency here so uv applies the alternate source.
+    "ml-dtypes==0.4.1",
 ]
 default-groups = ["dev"]
 required-version = ">=0.10.9"
@@ -374,6 +376,13 @@ exclude-newer-package = { certifi = "2026-10-20T03:00:00Z", grpcio = "2026-10-22
 [tool.uv.sources]
 litellm-proxy-extras = { workspace = true }
 litellm-enterprise = { workspace = true }
+ml-dtypes = { index = "ml-dtypes-wheel", marker = "python_version == '3.13' and sys_platform == 'linux' and platform_machine == 'x86_64'" }
+
+[[tool.uv.index]]
+name = "ml-dtypes-wheel"
+url = "https://github.com/theorem-labs/litellm/releases/download/deps/ml-dtypes-0.4.1-cp313/index.html"
+format = "flat"
+explicit = true
 
 [tool.uv.workspace]
 members = ["enterprise", "litellm-proxy-extras"]
