@@ -1229,6 +1229,80 @@ def test_prompt_tokens_details_survive_later_usage_chunk_without_details():
     assert usage.prompt_tokens_details.cache_write_tokens == 10
 
 
+@pytest.mark.parametrize("later_prompt", [None, 1853], ids=["omitted-prompt", "repeated-prompt"])
+def test_cut_stream_keeps_the_cached_input_the_reported_prompt_carried(later_prompt: int | None):
+    """
+    A cut stream keeps the reported cached input when a later chunk omits that detail, whether that chunk omits or
+    repeats the prompt count
+    """
+    from litellm.types.utils import PromptTokensDetailsWrapper
+
+    def chunk(content: str, usage: Usage) -> ModelResponseStream:
+        return ModelResponseStream(
+            id="chatcmpl-cut",
+            created=1745513206,
+            model="gpt-4o-mini",
+            choices=[StreamingChoices(finish_reason=None, index=0, delta=Delta(content=content))],
+            usage=usage,
+        )
+
+    reported: Final = chunk(
+        "Hi",
+        Usage(
+            prompt_tokens=1853,
+            completion_tokens=2210,
+            total_tokens=4063,
+            prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=988),
+        ),
+    )
+    nulled: Final = chunk(
+        " there",
+        Usage(
+            prompt_tokens=later_prompt,
+            completion_tokens=2210,
+            total_tokens=4063,
+            prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=None),
+        ),
+    )
+    chunks: Final = [reported, nulled]
+
+    usage: Final = ChunkProcessor(chunks=chunks).calculate_usage(
+        chunks=chunks, model="gpt-4o-mini", completion_output="Hi there", stream_end="cut"
+    )
+
+    assert usage.prompt_tokens == 1853
+    assert usage.prompt_tokens_details is not None
+    assert usage.prompt_tokens_details.cached_tokens == 988
+
+
+def test_cut_stream_keeps_the_reasoning_detail_of_the_completion_an_event_reported():
+    """A cut stream that bills a reported completion keeps that completion's breakdown, its reasoning among it"""
+    from litellm.types.utils import CompletionTokensDetailsWrapper
+
+    reported: Final = ModelResponseStream(
+        id="chatcmpl-cut-reasoning",
+        created=1745513206,
+        model="gpt-4o-mini",
+        choices=[StreamingChoices(finish_reason=None, index=0, delta=Delta(content="Hi"))],
+        usage=Usage(
+            prompt_tokens=12,
+            completion_tokens=402,
+            total_tokens=414,
+            completion_tokens_details=CompletionTokensDetailsWrapper(reasoning_tokens=400, text_tokens=2),
+        ),
+    )
+    chunks: Final = [reported]
+
+    usage: Final = ChunkProcessor(chunks=chunks).calculate_usage(
+        chunks=chunks, model="gpt-4o-mini", completion_output="Hi", stream_end="cut"
+    )
+
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (12, 402, 414)
+    assert usage.completion_tokens_details is not None
+    assert usage.completion_tokens_details.reasoning_tokens == 400
+    assert usage.usage_source == "provider"
+
+
 def test_get_combined_tool_content_custom_tool_call():
     from litellm.litellm_core_utils.streaming_chunk_builder_utils import ChunkProcessor
     from litellm.types.utils import ChatCompletionMessageCustomToolCall
@@ -1742,6 +1816,82 @@ def test_anthropic_stream_usage_takes_cache_counts_from_last_event_that_reports_
     )
 
 
+
+def _anthropic_cursor_only_events(include_cursor: bool) -> list[dict[str, object]]:
+    message: Final = {
+        "id": "msg-cursor",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-haiku-4-5",
+        "content": [],
+        "stop_reason": None,
+        "stop_sequence": None,
+        **({"usage": {"input_tokens": None, "output_tokens": 1}} if include_cursor else {}),
+    }
+    return [
+        {"type": "message_start", "message": message},
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hello"}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}},
+        {"type": "message_stop"},
+    ]
+
+
+def test_anthropic_chat_start_cursor_without_input_counts_as_no_usage() -> None:
+    def assembled(include_cursor: bool) -> Usage:
+        parser: Final = ModelResponseIterator(streaming_response=MagicMock(), sync_stream=True, json_mode=False)
+        response: Final = stream_chunk_builder(
+            chunks=[parser.chunk_parser(event) for event in _anthropic_cursor_only_events(include_cursor)],
+            messages=[{"role": "user", "content": "hello"}],
+        )
+        assert response is not None
+        return response.usage
+
+    reported, absent = assembled(True), assembled(False)
+    assert (reported.prompt_tokens, reported.completion_tokens, reported.total_tokens) == (
+        absent.prompt_tokens, absent.completion_tokens, absent.total_tokens
+    )
+    assert reported.prompt_tokens > 0
+    assert reported.completion_tokens > 0
+    assert reported.usage_source == absent.usage_source == "estimated"
+
+
+def test_anthropic_messages_start_cursor_without_input_counts_as_no_usage() -> None:
+    import json
+    from datetime import datetime, timezone
+
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.proxy.pass_through_endpoints.llm_provider_handlers.anthropic_passthrough_logging_handler import (
+        AnthropicPassthroughLoggingHandler,
+    )
+
+    request: Final = {"model": "claude-haiku-4-5", "messages": [{"role": "user", "content": "hello"}]}
+
+    def assembled(include_cursor: bool) -> Usage:
+        logging_obj: Final = Logging(
+            model=request["model"], messages=request["messages"], stream=True, call_type="anthropic_messages",
+            start_time=datetime.now(timezone.utc), litellm_call_id="cursor-test", function_id="cursor-test",
+        )
+        chunks: Final = [f"data: {json.dumps(event)}\n\n" for event in _anthropic_cursor_only_events(include_cursor)]
+        response: Final = AnthropicPassthroughLoggingHandler._build_streaming_response_for_logging(
+            litellm_logging_obj=logging_obj,
+            request_body=request,
+            all_chunks=chunks,
+            events=AnthropicPassthroughLoggingHandler._stream_events(chunks),
+            model=request["model"],
+        )
+        assert response is not None
+        return response.usage
+
+    reported, absent = assembled(True), assembled(False)
+    assert (reported.prompt_tokens, reported.completion_tokens, reported.total_tokens) == (
+        absent.prompt_tokens, absent.completion_tokens, absent.total_tokens
+    )
+    assert reported.prompt_tokens > 0
+    assert reported.completion_tokens > 0
+    assert reported.usage_source == absent.usage_source == "estimated"
+
 _ZERO_USAGE_TEXT_CHUNKS: Final = (
     _openai_chunk(choices=[{"index": 0, "delta": {"role": "assistant", "content": "Hi"}, "finish_reason": None}]),
     _openai_chunk(choices=[{"index": 0, "delta": {"content": " there"}, "finish_reason": None}]),
@@ -1798,6 +1948,32 @@ def test_calculate_usage_estimates_only_when_no_chunk_reported_usage() -> None:
     assert usage.prompt_tokens == 77
     assert usage.completion_tokens > 0
     assert usage.total_tokens == 77 + usage.completion_tokens
+
+
+def test_detail_only_stream_usage_keeps_its_zero_counts_and_provider_source() -> None:
+    reported: Final = ModelResponseStream(
+        id="chatcmpl-detail-only",
+        model="gpt-4o-mini",
+        choices=[StreamingChoices(finish_reason=None, index=0, delta=Delta(content="Hi there"))],
+        usage=Usage(completion_tokens_details={"reasoning_tokens": 5}),
+    )
+    explicit: Final = reported.model_copy(
+        update={
+            "usage": Usage(
+                prompt_tokens=0, completion_tokens=0, total_tokens=0, completion_tokens_details={"reasoning_tokens": 5}
+            )
+        }
+    )
+    reported_usage: Final = ChunkProcessor(chunks=[reported]).calculate_usage(
+        chunks=[reported], model="gpt-4o-mini", completion_output="Hi there", count_prompt_tokens=lambda: 999
+    )
+    explicit_usage: Final = ChunkProcessor(chunks=[explicit]).calculate_usage(
+        chunks=[explicit], model="gpt-4o-mini", completion_output="Hi there", count_prompt_tokens=lambda: 999
+    )
+    assert (reported_usage.prompt_tokens, reported_usage.completion_tokens, reported_usage.total_tokens) == (
+        explicit_usage.prompt_tokens, explicit_usage.completion_tokens, explicit_usage.total_tokens
+    )
+    assert reported_usage.usage_source == explicit_usage.usage_source == "provider"
 
 
 def test_calculate_usage_keeps_a_reported_count_over_a_later_chunks_zero() -> None:

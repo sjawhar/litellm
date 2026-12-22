@@ -81,6 +81,7 @@ from litellm.types.utils import (
     CompletionTokensDetailsWrapper,
     PromptTokensDetailsWrapper,
     ServerToolUse,
+    reports_a_usage_count,
 )
 from litellm.types.utils import Message as LitellmMessage
 from litellm.utils import (
@@ -2762,13 +2763,23 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             map_finish_reason(completion_response["stop_reason"]),
         )
 
-        usage: Final = self.calculate_usage(
-            usage_object=completion_response["usage"],
-            reasoning_content=reasoning_content,
-            completion_response=completion_response,
-            speed=speed,
-        )
-        setattr(model_response, "usage", usage)
+        response_fields: Final = cast("Mapping[str, object]", completion_response)  # cast-ok: a JSON object
+        reported_usage: Final = response_fields.get("usage")
+        if reported_usage is not None:
+            setattr(
+                model_response,
+                "usage",
+                self.calculate_usage(
+                    usage_object=cast("Mapping[str, object]", reported_usage),  # cast-ok: a usage with a count
+                    reasoning_content=reasoning_content,
+                    completion_response=completion_response,
+                    speed=speed,
+                )
+                if reports_a_usage_count(reported_usage)
+                else Usage(),
+            )
+        elif hasattr(model_response, "usage"):
+            delattr(model_response, "usage")
 
         model_response.created = int(time.time())
         model_response.model = completion_response["model"]
