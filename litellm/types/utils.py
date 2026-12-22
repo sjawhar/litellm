@@ -1924,6 +1924,7 @@ class FailedAttempt:
     model_group: str | None
     api_base: str | None
     model: str | None
+    response_cost: float | None = None
 
     def bills_over(self, other: "FailedAttempt") -> bool:
         """Whether this attempt bills the request in place of `other`: the last that relayed output, else the last"""

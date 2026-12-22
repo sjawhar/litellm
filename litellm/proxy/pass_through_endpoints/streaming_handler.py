@@ -1,4 +1,3 @@
-import json
 import traceback
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
@@ -6,6 +5,8 @@ from datetime import datetime, timezone
 from typing import Final, Protocol
 
 import httpx
+from pydantic import TypeAdapter, ValidationError
+from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm._logging import verbose_proxy_logger
@@ -47,6 +48,37 @@ _SSE_BLANK_LINES: Final = (b"\n\n", b"\n\r", b"\r\r")
 
 def _last_sse_blank_line(stream: bytes) -> int:
     return max(stream.rfind(blank_line) for blank_line in _SSE_BLANK_LINES)
+
+
+class _MessageUsage(TypedDict, total=False):
+    usage: ReadOnly[dict[str, object] | None]
+
+
+class _BillableMessageEvent(_MessageUsage, total=False):
+    type: ReadOnly[str]
+    message: ReadOnly[_MessageUsage | None]
+    delta: ReadOnly[dict[str, object] | None]
+
+
+_BILLABLE_MESSAGE_EVENT: Final[TypeAdapter[_BillableMessageEvent]] = TypeAdapter(_BillableMessageEvent)
+
+
+def _billable_message_data(line: bytes) -> bool:
+    try:
+        event: Final = _BILLABLE_MESSAGE_EVENT.validate_json(line)
+    except ValidationError:
+        return False
+    event_type: Final = event.get("type")
+    match event_type:
+        case "content_block_delta":
+            delta: Final = event.get("delta")
+            return delta is not None and any(delta.get(key) for key in ("text", "thinking", "partial_json"))
+        case "message_start" | "message_delta":
+            carrier: Final[_MessageUsage | None] = event.get("message") if event_type == "message_start" else event
+        case _:
+            return False
+    usage: Final = carrier.get("usage") if carrier is not None else None
+    return usage is not None and any(isinstance(value, int) and not isinstance(value, bool) for value in usage.values())
 
 
 class RouteStreamingLogging(Protocol):
@@ -155,35 +187,12 @@ class PassThroughStreamingHandler:
 
     @staticmethod
     def _contains_billable_message_frame(frames: bytes) -> bool:
-        for line in frames.splitlines():
-            if not line.startswith(b"data:"):
-                continue
-            try:
-                event: Final[object] = json.loads(line[5:])
-            except ValueError:
-                continue
-            if not isinstance(event, dict):
-                continue
-            event_type: Final = event.get("type")
-            if event_type == "content_block_delta":
-                delta: Final = event.get("delta")
-                if isinstance(delta, dict) and any(delta.get(key) for key in ("text", "thinking", "partial_json")):
-                    return True
-            if event_type not in ("message_start", "message_delta"):
-                continue
-            carrier: Final = event.get("message") if event_type == "message_start" else event
-            usage: Final = carrier.get("usage") if isinstance(carrier, dict) else None
-            if isinstance(usage, dict) and any(
-                isinstance(value, int) and not isinstance(value, bool) for value in usage.values()
-            ):
-                return True
-        return False
+        return any(_billable_message_data(line[5:]) for line in frames.splitlines() if line.startswith(b"data:"))
 
     @staticmethod
     def _stream_chunk_appender(
-        raw_bytes: list[bytes], logging_obj: LiteLLMLoggingObj, stream: int | None
+        append: Callable[[bytes], None], logging_obj: LiteLLMLoggingObj, stream: int | None
     ) -> Callable[[bytes], None]:
-        append: Final = raw_bytes.append
         if stream is None or stream == 1:
             return append
         pending: bytes | None = b""  # rebind-ok: retain an incomplete SSE frame until a billable frame arrives
@@ -196,14 +205,14 @@ class PassThroughStreamingHandler:
             buffered: Final = pending + chunk
             blank_line: Final = _last_sse_blank_line(buffered)
             if blank_line < 0:
-                pending = buffered
+                pending = buffered  # rebind-ok: carry the partial frame into the next transport read
                 return
             frame_end: Final = blank_line + 2
             if PassThroughStreamingHandler._contains_billable_message_frame(buffered[:frame_end]):
                 logging_obj.mark_stream_body_started(stream)
-                pending = None
+                pending = None  # rebind-ok: the stream owns the bill, no further parsing
             else:
-                pending = buffered[frame_end:]
+                pending = buffered[frame_end:]  # rebind-ok: discard only the complete frames already read
 
         return append_and_read_frame
 
@@ -230,7 +239,9 @@ class PassThroughStreamingHandler:
             and response.status_code < 400
             else None
         )
-        append_chunk: Final = PassThroughStreamingHandler._stream_chunk_appender(raw_bytes, litellm_logging_obj, stream)
+        append_chunk: Final = PassThroughStreamingHandler._stream_chunk_appender(
+            raw_bytes.append, litellm_logging_obj, stream
+        )
 
         def _build_logging_coroutine() -> Coroutine[None, None, None]:
             return resolved_route_streaming_logging(

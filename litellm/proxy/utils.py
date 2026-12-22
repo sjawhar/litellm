@@ -1000,6 +1000,9 @@ def _failure_usage_to_lift(
     Returns the (combined_usage_object, response_cost) pair to lift, or None."""
     recovered_usage: Final = model_call_details.get("combined_usage_object")
     if recovered_usage is not None:
+        billed_attempt: Final = recovered_usage.failed_attempt() if isinstance(recovered_usage, Usage) else None
+        if billed_attempt is not None and billed_attempt.response_cost is not None:
+            return recovered_usage, billed_attempt.response_cost
         return recovered_usage, model_call_details.get("response_cost")
     if not dispatched or provider_refused:
         return None

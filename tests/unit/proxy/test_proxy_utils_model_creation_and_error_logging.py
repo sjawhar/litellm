@@ -2607,6 +2607,25 @@ def test_earlier_attempts_are_priced_from_the_prompt_estimate_not_the_final_stre
     assert estimate.prompt_tokens < recovered.prompt_tokens
 
 
+def test_failure_row_lifts_the_charge_that_belongs_to_its_recovered_usage():
+    from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+    from litellm.proxy.utils import _failure_fields_to_lift
+
+    logging_obj = _dispatched_failure_logging_obj(
+        FAILURE_USAGE_MODEL,
+        get_litellm_params(metadata={"attempted_retries": 1, "model_info": {"id": "recovery"}}),
+    )
+    logging_obj.record_partial_usage_for_failure(
+        litellm.Usage(prompt_tokens=40, completion_tokens=1, total_tokens=41).as_estimate(),
+        0.000135,
+    )
+    logging_obj.model_call_details["response_cost"] = 0.000045
+
+    lifted = _failure_fields_to_lift({"litellm_logging_obj": logging_obj}, provider_billed=True)
+
+    assert (lifted["combined_usage_object"].total_tokens, lifted["response_cost"]) == (41, 0.000135)
+
+
 def test_a_timed_out_attempt_from_the_group_a_fallback_left_is_still_billed():
     """After a fallback hop the router restarts ``attempted_retries`` at 0 for the new model group and
     re-logs the attempt that exhausted the previous group, so the final attempt (dep-b, retry 1) must be

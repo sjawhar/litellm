@@ -973,8 +973,8 @@ class Logging(LiteLLMLoggingBaseClass):
                 return model_id
         return None
 
-    def failed_attempt(self, *, relayed_output: bool) -> FailedAttempt:
-        """This attempt: its place in the request's attempts, whether it relayed output, and its deployment."""
+    def failed_attempt(self, *, relayed_output: bool, response_cost: float) -> FailedAttempt:
+        """Snapshot the recovered charge with the attempt's order, relay status, and deployment."""
         params: Final[Mapping[str, object]] = cast(  # cast-ok: a params dict
             "Mapping[str, object]", self.litellm_params
         )
@@ -991,6 +991,7 @@ class Logging(LiteLLMLoggingBaseClass):
             model_group=model_group if isinstance(model_group, str) else None,
             api_base=api_base if isinstance(api_base, str) else None,
             model=model if isinstance(model, str) else None,
+            response_cost=response_cost,
         )
 
     def get_deployment_model_for_cost(self) -> str | None:
@@ -2353,7 +2354,7 @@ class Logging(LiteLLMLoggingBaseClass):
         to the client, else the last attempt, by the order the attempts ran, under that attempt's own deployment. A
         caller that does not say whether its attempt relayed output bills as the base does, as the last attempt.
         """
-        attempt: Final = self.failed_attempt(relayed_output=relayed_output)
+        attempt: Final = self.failed_attempt(relayed_output=relayed_output, response_cost=response_cost)
         recorded: Final[object] = self.model_call_details.get("combined_usage_object")
         earlier: Final = recorded.failed_attempt() if isinstance(recorded, Usage) else None
         if earlier is not None and not attempt.bills_over(earlier):
@@ -6932,7 +6933,9 @@ def get_standard_logging_object_payload(
             metadata.get("deployment") if configured_base_model is None and not spilled_over else configured_base_model
         )
         custom_pricing: Final = False if spilled_over else logging_obj.custom_pricing_for(init_response_obj)
-        raw_response_cost: Final = kwargs.get("response_cost")
+        raw_response_cost: Final = (
+            billed_attempt.response_cost if billed_attempt.response_cost is not None else kwargs.get("response_cost")
+        )
         llm_response_cost: Final[float] = raw_response_cost or 0.0
         guardrail_cost: Final = guardrail_information_cost(metadata.get("standard_logging_guardrail_information"))
         response_cost: Final[float] = llm_response_cost + guardrail_cost
