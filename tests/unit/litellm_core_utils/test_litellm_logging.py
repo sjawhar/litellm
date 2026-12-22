@@ -11822,3 +11822,52 @@ def test_standard_logging_payload_reports_the_deployment_entry_the_request_was_b
         )
     finally:
         litellm.model_cost.pop(deployment_id, None)
+
+
+def test_a_failure_payload_rebuilt_for_a_later_attempt_keeps_the_error_its_failure_logged() -> None:
+    """
+    A later attempt of a request that takes over the request's bill rebuilds the failure payload with its own usage
+    and deployment, and the rebuilt payload keeps the error the failure handler logged
+    """
+    logging_obj: Final = Logging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="aresponses",
+        start_time=datetime.datetime.now(),
+        litellm_call_id="rebuild-keeps-the-error",
+        function_id="1",
+    )
+
+    def run_attempt(name: str) -> None:
+        logging_obj.update_environment_variables(
+            litellm_params={
+                "api_base": f"https://{name}.example/v1",
+                "metadata": {"model_group": f"group-{name}", "model_info": {"id": f"dep-{name}"}},
+                "model_info": {"id": f"dep-{name}"},
+            },
+            optional_params={},
+            model="gpt-4o-mini",
+            custom_llm_provider="openai",
+        )
+
+    run_attempt("a")
+    logging_obj.record_partial_usage_for_failure(
+        litellm.Usage(prompt_tokens=9, completion_tokens=1, total_tokens=10).as_estimate(), 0.001
+    )
+    error: Final = litellm.InternalServerError(
+        message="attempt a: upstream terminated", llm_provider="openai", model="gpt-4o-mini"
+    )
+    logging_obj.failure_handler(exception=error, traceback_exception="traceback of attempt a")
+    logged: Final = logging_obj.model_call_details["standard_logging_object"]
+    run_attempt("b")
+    logging_obj.record_partial_usage_for_failure(
+        litellm.Usage(prompt_tokens=50, completion_tokens=51, total_tokens=101).as_estimate(), 0.01
+    )
+    rebuilt: Final = logging_obj.model_call_details["standard_logging_object"]
+
+    assert (rebuilt["prompt_tokens"], rebuilt["completion_tokens"], rebuilt["model_id"]) == (50, 51, "dep-b")
+    assert logged["error_str"] is not None
+    assert rebuilt["error_str"] == logged["error_str"]
+    assert rebuilt["error_information"] == logged["error_information"]
+    assert rebuilt["error_information"]["error_class"] == "InternalServerError"

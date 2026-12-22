@@ -162,20 +162,36 @@ def _billed_failed_attempts(request_data: Mapping[str, object]) -> tuple[BilledF
     return tuple(attempt for attempt in lifted if isinstance(attempt, BilledFailedAttempt))
 
 
+def _with_own_request_id(request_data: Mapping[str, object]) -> Mapping[str, object]:
+    """
+    The request with its standard logging object under the request's own call id. The logging object every attempt
+    shares may hold an earlier attempt's success payload, keyed by that attempt's response id, and request_id is the
+    spend log's primary key, so a failure row must not take it
+    """
+    payload: Final = request_data.get("standard_logging_object")
+    params: Final = cast("Mapping[str, object]", request_data.get("litellm_params") or {})  # cast-ok: request dict
+    call_id: Final = request_data.get("litellm_call_id") or params.get("litellm_call_id")
+    if not isinstance(payload, dict) or not isinstance(call_id, str) or not call_id:
+        return request_data
+    fields: Final = cast("Mapping[str, object]", payload)  # cast-ok: StandardLoggingPayload dict
+    return {**request_data, "standard_logging_object": {**fields, "id": call_id}}
+
+
 def _failure_spend_rows(
     request_data: Mapping[str, object], final_cost: float, late_guardrails_snapshot: object
 ) -> tuple[tuple[float, Mapping[str, object]], ...]:
     """One ``(response_cost, kwargs)`` per spend row a failure writes: the final attempt under the
     request id, then every earlier attempt the provider also billed under its own row."""
-    final_row: Final[Mapping[str, object]] = (
+    snapshot_request: Final[Mapping[str, object]] = (
         request_data
         if late_guardrails_snapshot is None
         else {**request_data, "standard_logging_object": late_guardrails_snapshot}
     )
+    final_row: Final = _with_own_request_id(snapshot_request)
     return (
         (final_cost, final_row),
         *(
-            (attempt.response_cost, _attempt_spend_row_kwargs(request_data, attempt, position))
+            (attempt.response_cost, _attempt_spend_row_kwargs(_with_own_request_id(request_data), attempt, position))
             for position, attempt in enumerate(_billed_failed_attempts(request_data))
         ),
     )

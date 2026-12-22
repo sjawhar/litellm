@@ -94,6 +94,7 @@ from litellm.types.utils import (
     StandardPassThroughResponseObject,
     TextCompletionResponse,
     TranscriptionResponse,
+    UsageSource,
 )
 from litellm.types.videos.main import VideoObject
 
@@ -4420,6 +4421,7 @@ class SpendLogsMetadata(TypedDict):
     batch_failed_requests: int | None  # writable-ok: built by assignment like every sibling key in this TypedDict
     error_information: StandardLoggingPayloadErrorInformation | None
     usage_object: dict | None
+    usage_source: ReadOnly[UsageSource | None]
     model_map_information: StandardLoggingModelInformation | None
     cold_storage_object_key: str | None  # S3/GCS object key for cold storage retrieval
     litellm_overhead_time_ms: float | None  # LiteLLM overhead time in milliseconds

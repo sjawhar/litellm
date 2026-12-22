@@ -40,6 +40,7 @@ from litellm.types.utils import (
     PromptTokensDetailsWrapper,
     StreamingChoices,
     Usage,
+    UsageCount,
 )
 from litellm.types.utils import GenericStreamingChunk as GChunk
 
@@ -234,6 +235,7 @@ class CustomStreamWrapper:
         self.logging_obj: LiteLLMLoggingObject = logging_obj
         self.completion_stream = completion_stream
         self.sent_first_chunk = False
+        self.served_a_chunk = False
         self.sent_last_chunk = False
         self._stream_created_time: float = time.time()
 
@@ -1396,9 +1398,9 @@ class CustomStreamWrapper:
                         model_response,
                         "usage",
                         litellm.Usage(
-                            prompt_tokens=response_obj["usage"].get("prompt_tokens", None) or None,
-                            completion_tokens=response_obj["usage"].get("completion_tokens", None) or None,
-                            total_tokens=response_obj["usage"].get("total_tokens", None) or None,
+                            prompt_tokens=response_obj["usage"].get("prompt_tokens"),
+                            completion_tokens=response_obj["usage"].get("completion_tokens"),
+                            total_tokens=response_obj["usage"].get("total_tokens"),
                         ),
                     )
                 elif isinstance(response_obj["usage"], Usage):
@@ -1869,6 +1871,7 @@ class CustomStreamWrapper:
                         # Add MCP metadata to final chunk if present
                         response = self._add_mcp_metadata_to_final_chunk(response)
                     # RETURN RESULT
+                    self.served_a_chunk = True
                     return response
 
         except StopIteration:
@@ -1950,6 +1953,7 @@ class CustomStreamWrapper:
 
                 if self.sent_stream_usage is False and self.send_stream_usage is True:
                     self.sent_stream_usage = True
+                    self.served_a_chunk = True
                     return response
                 self._restore_consumer_correlation_context()
                 raise  # Re-raise StopIteration
@@ -1982,6 +1986,7 @@ class CustomStreamWrapper:
                 # call (immediate StopIteration, handled above); one that
                 # stops right here relies on aclose() or the best-effort
                 # __del__ guard instead.
+                self.served_a_chunk = True
                 return processed_chunk
         except Exception as e:
             traceback_exception: Final = traceback.format_exc()
@@ -2095,6 +2100,7 @@ class CustomStreamWrapper:
                         # Add MCP metadata to final chunk if present (after hooks)
                         processed_chunk = self._add_mcp_metadata_to_final_chunk(processed_chunk)
 
+                    self.served_a_chunk = True
                     return processed_chunk
                 raise StopAsyncIteration
             else:  # temporary patch for non-aiohttp async calls
@@ -2119,6 +2125,7 @@ class CustomStreamWrapper:
                         self.rules.post_call_rules(input=self.response_uptil_now, model=self.model)
                         # RETURN RESULT
                         self.chunks.append(processed_chunk)
+                        self.served_a_chunk = True
                         return processed_chunk
         except (StopAsyncIteration, StopIteration):
             return await self._finalize_completed_stream(cache_hit=cache_hit)
@@ -2279,16 +2286,22 @@ class CustomStreamWrapper:
         far and stash it, with its cost, on the logging object so the failure
         handler records the real partial spend instead of zero. A request that
         later recovers via a router fallback overwrites this with the combined
-        success log on the same request id, so this never double counts.
+        success log on the same request id, so this never double counts. A
+        stream cut after it handed the caller a chunk is read the same way
+        wherever the cut lands. One cut before that served no answer, so its
+        caller got an error and its row stays the one v1.106.3 writes, every
+        count as LiteLLM read it.
         """
         if self.logging_obj is None or not self.chunks:
             return
+        relayed_output: Final = self._relayed_output()
         try:
             partial_response: Final = litellm.stream_chunk_builder(
                 chunks=self.chunks,
                 messages=self.messages if isinstance(self.messages, list) else None,
                 logging_obj=self.logging_obj,
                 count_prompt_tokens=self.count_prompt_tokens,
+                stream_end="cut" if self.served_a_chunk else "unserved",
             )
             if partial_response is None:
                 return
@@ -2298,15 +2311,20 @@ class CustomStreamWrapper:
             if self.model:
                 partial_response.model = self.model
             backfill_missing_cache_usage_fields(usage)
-            self.logging_obj.model_call_details["combined_usage_object"] = usage
-            self.logging_obj.model_call_details["response_cost"] = (
-                self.logging_obj.response_cost_calculator(result=partial_response) or 0.0
+            self.logging_obj.record_partial_usage_for_failure(
+                usage,
+                self.logging_obj.response_cost_calculator(result=partial_response) or 0.0,
+                relayed_output=relayed_output,
             )
         except Exception as recover_error:
             verbose_logger.debug(
                 "could not recover partial usage for interrupted stream: %s",
                 recover_error,
             )
+
+    def _relayed_output(self) -> bool:
+        chunks: Final = cast("Sequence[object]", self.chunks)  # cast-ok: the wrapper's chunks list is untyped
+        return any(map(_relays_output, chunks))
 
     def _handle_stream_fallback_error(self, e: Exception) -> "NoReturn":
         """
@@ -2469,6 +2487,27 @@ def backfill_missing_cache_usage_fields(usage: Usage) -> None:
         usage.prompt_tokens_details = PromptTokensDetailsWrapper(cached_tokens=0)  # rebind-ok: backfill in place
 
 
+_RELAYED_DELTA_FIELDS: Final = (
+    "content",
+    TOOL_CALLS_ATTRIBUTE,
+    FUNCTION_CALL_ATTRIBUTE,
+    "reasoning_content",
+    "thinking_blocks",
+    "reasoning_items",
+    AUDIO_ATTRIBUTE,
+    IMAGE_ATTRIBUTE,
+    "annotations",
+)
+
+
+def _relays_output(chunk: object) -> bool:
+    """Whether a chunk carries output the client receives: the delta fields by which the Router refuses a fallback"""
+    if not isinstance(chunk, ModelResponseStream) or not chunk.choices:
+        return False
+    delta: Final = chunk.choices[0].delta
+    return any(getattr(delta, field, None) for field in _RELAYED_DELTA_FIELDS)
+
+
 _TokenDetails = TypeVar("_TokenDetails", PromptTokensDetailsWrapper, CompletionTokensDetailsWrapper)
 
 
@@ -2483,6 +2522,15 @@ def _coerce_token_details(
     return details_type(**(raw if isinstance(raw, dict) else raw.model_dump()))
 
 
+def _reported_count(usage: object, count: UsageCount) -> int | None:
+    if isinstance(usage, Usage):
+        return None if usage.is_unreported(count) else getattr(usage, count)
+    if not isinstance(usage, dict):
+        return None
+    reported: Final = cast("dict[str, object]", usage).get(count)  # cast-ok: a chunk's usage is a JSON object
+    return reported if isinstance(reported, int) else None
+
+
 def calculate_total_usage(chunks: list[ModelResponse]) -> Usage:
     """Assume most recent usage chunk has total usage uptil then."""
     from litellm.litellm_core_utils.streaming_chunk_builder_utils import (
@@ -2490,8 +2538,8 @@ def calculate_total_usage(chunks: list[ModelResponse]) -> Usage:
         capture_cache_creation_token_details,
     )
 
-    prompt_tokens: int = 0
-    completion_tokens: int = 0
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
     latest_usage_chunk: Usage | Mapping[str, int] | None = None
     prompt_tokens_details: PromptTokensDetailsWrapper | None = None
     completion_tokens_details: CompletionTokensDetailsWrapper | None = None
@@ -2501,10 +2549,14 @@ def calculate_total_usage(chunks: list[ModelResponse]) -> Usage:
         if "usage" in chunk and chunk["usage"] is not None:
             usage = chunk["usage"]
             latest_usage_chunk = usage
-            if "prompt_tokens" in usage:
-                prompt_tokens = usage.get("prompt_tokens", 0) or 0
-            if "completion_tokens" in usage:
-                completion_tokens = usage.get("completion_tokens", 0) or 0
+            if (
+                reported_prompt := _reported_count(cast(object, usage), "prompt_tokens")  # cast-ok: untyped usage
+            ) is not None:
+                prompt_tokens = reported_prompt
+            if (
+                reported_completion := _reported_count(cast(object, usage), "completion_tokens")  # cast-ok: untyped
+            ) is not None:
+                completion_tokens = reported_completion
             incoming_prompt_tokens_details = _coerce_token_details(
                 usage, "prompt_tokens_details", PromptTokensDetailsWrapper
             )
@@ -2520,7 +2572,11 @@ def calculate_total_usage(chunks: list[ModelResponse]) -> Usage:
     returned_usage_chunk: Final = Usage(
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
-        total_tokens=prompt_tokens + completion_tokens,
+        total_tokens=(
+            None
+            if prompt_tokens is None and completion_tokens is None
+            else (prompt_tokens or 0) + (completion_tokens or 0)
+        ),
         prompt_tokens_details=attach_cache_creation_token_details(prompt_tokens_details, cache_creation_token_details),
         completion_tokens_details=completion_tokens_details,
     )

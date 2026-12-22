@@ -2367,3 +2367,25 @@ def test_served_model_reaches_assembled_stream_through_custom_stream_wrapper():
         assert chunk._hidden_params["provider_response_model"] == served_model
     assembled: Final = litellm.stream_chunk_builder(chunks=list(chunks), messages=[{"role": "user", "content": "hi"}])
     assert assembled._hidden_params["provider_response_model"] == served_model
+
+
+def test_message_start_usage_keeps_the_completion_breakdown_its_counts_give():
+    """
+    A message_start output count is a placeholder the stream may replace, but until message_delta arrives the chunk
+    still carries the usage Anthropic's own usage reading gives for it, completion breakdown included, so a stream
+    that ends without an output count on message_delta keeps v1.106.3's numbers
+    """
+    from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+
+    start_usage: Final = {"input_tokens": 10, "output_tokens": 3}
+    start: Final = {
+        "type": "message_start",
+        "message": {"id": "msg_served", "type": "message", "role": "assistant", "content": [], "usage": start_usage},
+    }
+
+    chunk: Final = ModelResponseIterator(None, sync_stream=True).chunk_parser(start)
+
+    read: Final = AnthropicConfig().calculate_usage(usage_object=start_usage, reasoning_content=None)
+    assert read.completion_tokens_details is not None
+    assert chunk.usage.completion_tokens_details == read.completion_tokens_details
+    assert (chunk.usage.prompt_tokens, chunk.usage.completion_tokens) == (read.prompt_tokens, read.completion_tokens)
