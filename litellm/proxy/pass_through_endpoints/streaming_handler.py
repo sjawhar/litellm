@@ -157,6 +157,9 @@ class PassThroughStreamingHandler:
         )
         raw_bytes: Final[list[bytes]] = []
         resolved_request_body: Final[dict[str, object]] = request_body or {}
+        # Every attempt of a routed request runs update_environment_variables on the one Logging object the attempts
+        # share, which replaces its litellm_params, so a later attempt leaves different params behind than these.
+        attempt_call_params: Final[object] = litellm_logging_obj.litellm_params  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # Logging.litellm_params is untyped
 
         def _build_logging_coroutine() -> Coroutine[None, None, None]:
             return resolved_route_streaming_logging(
@@ -271,7 +274,17 @@ class PassThroughStreamingHandler:
             # the caller before this generator starts (see
             # _log_passthrough_upstream_failure); logging them again here as
             # a success would double-log the same request.
-            if not logging_scheduled and raw_bytes and response.status_code < 400:
+            # A routed request's later attempt (a router retry or fallback) supersedes this one when it re-runs
+            # update_environment_variables on the shared Logging object during this stream: the object then holds the
+            # later attempt's metadata, and the later attempt logs the request's row. v1.106.3's router opens it on this
+            # stream's error frame and closes this stream only after the later one ended, so the check runs after the
+            # take-over. An unrouted pass-through stream, which the proxy arms no detached failure hook for, logs as
+            # before.
+            superseded: Final = (
+                getattr(litellm_logging_obj, "on_detached_stream_failure", None) is not None
+                and litellm_logging_obj.litellm_params is not attempt_call_params  # pyright: ignore[reportUnknownMemberType]  # Logging.litellm_params is untyped
+            )
+            if not logging_scheduled and raw_bytes and response.status_code < 400 and not superseded:
                 logging_scheduled = True
                 try:
                     GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(async_coroutine=_build_logging_coroutine())

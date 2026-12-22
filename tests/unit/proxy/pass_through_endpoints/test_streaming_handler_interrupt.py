@@ -1833,6 +1833,115 @@ async def test_an_anthropic_pass_through_stream_that_ends_on_an_error_frame_stay
     assert [row.status for row in spend_rows.rows] == ["success"], "no detached failure hook is armed, so no mark"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("armed", "heard"),
+    [(True, ()), (False, (("success", "hdo-2", None),))],
+    ids=["routed-request", "unrouted-pass-through"],
+)
+async def test_a_superseded_framed_attempt_of_a_routed_request_leaves_its_logging_to_the_attempt_that_superseded_it(
+    armed: bool, heard: tuple[_Heard, ...]
+):
+    """A later attempt of a routed request (a router retry or fallback) re-runs update_environment_variables on the
+    Logging object the attempts share, so the earlier attempt's stream ends under the later attempt's litellm_params
+    and metadata. Only a stream the proxy armed a detached failure hook for, the routed request whose row the mark
+    writes, is held back; an unrouted pass-through stream logs as v1.106.3 logs it."""
+    outcomes: Final = _StreamOutcomes()
+    logging_obj: Final = _messages_logging_obj(
+        outcomes, "anthropic_messages", {"model_info": {"id": "hdo"}}, _FailureHookStatuses() if armed else None
+    )
+    relay: Final = PassThroughStreamingHandler.chunk_processor(
+        response=_make_streaming_response([_MESSAGE_OPENING, _API_ERROR_FRAME]),
+        request_body={"model": "claude-sonnet-4-5"},
+        litellm_logging_obj=logging_obj,
+        endpoint_type=EndpointType.ANTHROPIC,
+        start_time=datetime.now(),
+        passthrough_success_handler_obj=MagicMock(),
+        url_route="/v1/messages",
+    )
+    assert await anext(relay) == _MESSAGE_OPENING
+    logging_obj.update_environment_variables(
+        model="claude-sonnet-4-5",
+        user=None,
+        optional_params={},
+        litellm_params={"metadata": {"model_info": {"id": "hdo-2"}}},
+        custom_llm_provider="anthropic",
+    )
+    assert [chunk async for chunk in relay] == [_API_ERROR_FRAME]
+    await GLOBAL_LOGGING_WORKER.flush()
+
+    assert outcomes.heard == heard
+
+
+_SERVED_MESSAGE: Final = _MESSAGE_OPENING + _WHOLE_MESSAGE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_type", ["api_error", "overloaded_error"])
+@pytest.mark.parametrize(("recovery", "served_by"), [("retry", "hdo"), ("fallback", "recovery")])
+async def test_an_attempt_that_serves_the_request_after_an_error_framed_attempt_writes_its_own_success_row(
+    monkeypatch: pytest.MonkeyPatch, recovery: str, served_by: str, error_type: str
+):
+    """v1.106.3's router retries or falls back on an error frame before content, and closes the framed attempt only
+    after the served stream ended (router.py, _aanthropic_messages_streaming_iterator's finally), so the framed
+    attempt's stream ends under the served attempt's metadata. The request's row is the served attempt's."""
+    framed: Final = (_MESSAGE_OPENING, _error_frame(error_type))
+    call: Final = (
+        await _stream_through_proxy(monkeypatch, {"hdo": [framed, _SERVED_MESSAGE]}, num_retries=1, ordered=True)
+        if recovery == "retry"
+        else await _stream_through_proxy(
+            monkeypatch, {"hdo": [framed]}, num_retries=0, fallback_answers={"recovery": [_SERVED_MESSAGE]}
+        )
+    )
+    served: Final = await _base_success_row(monkeypatch, _SERVED_MESSAGE)
+
+    assert call.reached == ("hdo", served_by)
+    assert _WHOLE_MESSAGE in call.delivered, "the client got the served stream"
+    assert _error_frame(error_type) not in call.delivered, "and not the framed attempt's error frame"
+    assert [(row.model_id, row.status, row.error_code, row.error_class) for row in call.rows] == [
+        (served_by, "success", None, None)
+    ]
+    assert (call.rows[0].spend, call.rows[0].total_tokens) == (served.spend, served.total_tokens), (
+        "billed at the served stream's usage, not the framed attempt's"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("error_type", "status"), [("api_error", 500), ("overloaded_error", 503)])
+async def test_a_request_whose_retries_run_out_on_error_frames_writes_the_last_attempts_failure_row(
+    monkeypatch: pytest.MonkeyPatch, error_type: str, status: int
+):
+    framed: Final = (_MESSAGE_OPENING, _error_frame(error_type))
+    call: Final = await _stream_through_proxy(monkeypatch, {"hdo": [framed, framed]}, num_retries=1, ordered=True)
+    last: Final = await _base_success_row(monkeypatch, _MESSAGE_OPENING + _error_frame(error_type))
+
+    assert call.reached == ("hdo", "hdo")
+    assert _error_frame(error_type) in call.delivered, "the last attempt's error frame reached the client"
+    assert [(row.model_id, row.status, row.error_code, row.error_class) for row in call.rows] == [
+        ("hdo", "failure", str(status), error_type)
+    ]
+    assert (call.rows[0].spend, call.rows[0].total_tokens) == (last.spend, last.total_tokens)
+
+
+@pytest.mark.asyncio
+async def test_a_framed_attempt_whose_fallback_fails_before_its_stream_leaves_the_request_one_failure_row(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """The fallback attempt opened, so it superseded the framed attempt, and then failed before its stream: the router
+    raises the fallback's error to the proxy, whose failure hook writes the request's one row. v1.106.3 also writes
+    the framed attempt's own success row, billed at the framed attempt's usage under the fallback deployment's id."""
+    call: Final = await _stream_through_proxy(
+        monkeypatch,
+        {"hdo": [(_MESSAGE_OPENING, _error_frame("overloaded_error"))]},
+        num_retries=0,
+        fallback_answers={"recovery": [500]},
+    )
+
+    assert call.reached == ("hdo", "recovery")
+    assert call.request_failures == (500,), "the proxy's request failure hook got the fallback's error"
+    assert [(row.model_id, row.status, row.error_code) for row in call.rows] == [("recovery", "failure", "500")]
+
+
 class _SloStatuses(CustomLogger):
     """The status on the standard logging object each success event carried, which LiteLLM's own prometheus callback
     reads to count the request."""
@@ -1849,7 +1958,7 @@ class _SloStatuses(CustomLogger):
 @pytest.mark.asyncio
 async def test_an_error_ended_streams_per_attempt_callbacks_hear_the_success_event(monkeypatch: pytest.MonkeyPatch):
     # Known limit, unchanged from the base: the spend row carries the failure; the attempt's own callbacks still hear
-    # a success event. Green on f27ba3c0 and on the member head, which proves it is the base's behaviour.
+    # a success event. Green on v1.106.3's handler and on the member head, which proves it is the base's behaviour.
     call: Final = await _stream_through_proxy(
         monkeypatch, {"hdo": [_MESSAGE_OPENING + _API_ERROR_FRAME]}, num_retries=0
     )
@@ -1860,7 +1969,7 @@ async def test_an_error_ended_streams_per_attempt_callbacks_hear_the_success_eve
 @pytest.mark.asyncio
 async def test_an_error_ended_streams_standard_logging_object_status_stays_success(monkeypatch: pytest.MonkeyPatch):
     # Known limit, unchanged from the base: the standard logging object LiteLLM's own prometheus callback reads keeps
-    # status "success", so that callback counts the request a success. Green on f27ba3c0 and on the member head.
+    # status "success", so that callback counts the request a success. Green on v1.106.3's handler and the member head.
     slo: Final = _SloStatuses()
     await _stream_through_proxy(
         monkeypatch, {"hdo": [_MESSAGE_OPENING + _API_ERROR_FRAME]}, num_retries=0, extra_callbacks=(slo,)
@@ -1872,7 +1981,7 @@ async def test_an_error_ended_streams_standard_logging_object_status_stays_succe
 @pytest.mark.asyncio
 async def test_an_error_frame_after_content_adds_no_router_failure_count(monkeypatch: pytest.MonkeyPatch):
     # Known limit, unchanged from the base: the router stops counting a stream's failures at the first content delta,
-    # so an error frame after content counts zero, and the member adds nothing. Green on f27ba3c0 and on the head.
+    # so an error frame after content counts zero, and the member adds nothing. Green on v1.106.3's handler and the head.
     call: Final = await _stream_through_proxy(
         monkeypatch, {"hdo": [_MESSAGE_OPENING + _CONTENT_STARTED + _API_ERROR_FRAME]}, num_retries=0
     )
@@ -1883,7 +1992,7 @@ async def test_an_error_frame_after_content_adds_no_router_failure_count(monkeyp
 @pytest.mark.asyncio
 async def test_an_error_ended_stream_does_not_run_the_proxy_request_failure_hook(monkeypatch: pytest.MonkeyPatch):
     # Known limit, unchanged from the base: an error-framed stream that raised nothing never reaches the proxy's
-    # request failure hook, so the hook does not run. Green on f27ba3c0 and on the member head.
+    # request failure hook, so the hook does not run. Green on v1.106.3's handler and on the member head.
     _isolate_global_callbacks(monkeypatch)
     hook: Final = _FailureHookStatuses()
     logging_obj: Final = _messages_logging_obj(
