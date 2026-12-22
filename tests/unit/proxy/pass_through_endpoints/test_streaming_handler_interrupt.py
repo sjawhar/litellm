@@ -55,6 +55,7 @@ def _unarmed_logging_obj():
     and would spuriously trigger the deferral branch."""
     obj = MagicMock()
     obj._on_deferred_stream_complete = None
+    obj.on_detached_stream_failure = None
     return obj
 
 
@@ -2556,6 +2557,41 @@ async def test_a_framed_attempt_whose_fallback_fails_before_its_stream_logs_its_
     assert [(row.status, row.spend) for row in raised_rows] == [("failure", 0)]
     assert "the deployment answered overloaded_error" in str(raised_rows[0].error_message)
     assert raised_rows[0].error_code != "401", "the fallback's own error is not the one the router raises"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("recovery", "next_deployment"), [("retry", "hdo"), ("fallback", "recovery")])
+@pytest.mark.parametrize("sends_content", [False, True], ids=["first-read", "after-content"])
+async def test_a_later_stream_read_error_does_not_drop_the_framed_attempts_bill(
+    monkeypatch: pytest.MonkeyPatch, recovery: str, next_deployment: str, sends_content: bool
+) -> None:
+    framed: Final = (_MESSAGE_OPENING, _API_ERROR_FRAME)
+    prefix: Final = (_message_opening(40), _CONTENT_STARTED) if sends_content else ()
+    failed: Final = (*prefix, httpx.ReadError("peer reset"))
+    call: Final = (
+        await _stream_through_proxy(monkeypatch, {"hdo": [framed, failed]}, num_retries=1, ordered=True)
+        if recovery == "retry"
+        else await _stream_through_proxy(
+            monkeypatch, {"hdo": [framed]}, num_retries=0, fallback_answers={"recovery": [failed]}
+        )
+    )
+    original_bill: Final = await _base_success_row(monkeypatch, b"".join(framed))
+
+    assert call.reached == ("hdo", next_deployment)
+    assert len(call.rows) == 2
+    first: Final = [row for row in call.rows if row.error_class == "api_error"]
+    later: Final = [row for row in call.rows if row.error_class != "api_error"]
+    assert original_bill.spend > 0
+    assert [(r.status, r.error_code, r.total_tokens, r.spend) for r in first] == [
+        ("failure", "500", 11, original_bill.spend)
+    ]
+    [read_error] = later
+    assert read_error.status == "failure"
+    if sends_content:
+        assert read_error.total_tokens == 41
+        assert read_error.spend > 0
+    else:
+        assert read_error.spend == 0
 
 
 class _RejectingStreamHook(CustomLogger):

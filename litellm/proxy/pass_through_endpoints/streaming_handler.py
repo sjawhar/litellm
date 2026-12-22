@@ -262,6 +262,8 @@ class PassThroughStreamingHandler:
                 logging_scheduled = True
                 bind_budget_reservation_to_callbacks(litellm_logging_obj.litellm_params)
                 litellm_logging_obj._deferred_stream_complete_args = (_build_logging_coroutine(),)
+                if stream is not None:
+                    litellm_logging_obj.mark_stream_success_log_scheduled(stream)
         except Exception as e:
             verbose_proxy_logger.error("Error in chunk_processor: %s", e)
             if response.status_code < 400:
@@ -288,7 +290,7 @@ class PassThroughStreamingHandler:
             # the caller before this generator starts (see
             # _log_passthrough_upstream_failure); logging them again here as
             # a success would double-log the same request.
-            superseded: Final = stream is not None and not litellm_logging_obj.is_latest_stream(stream)
+            superseded: Final = stream is not None and litellm_logging_obj.stream_success_log_superseded(stream)
             if not logging_scheduled and raw_bytes and response.status_code < 400 and not superseded:
                 logging_scheduled = True
                 try:
@@ -296,6 +298,8 @@ class PassThroughStreamingHandler:
                 except Exception as e:
                     verbose_proxy_logger.error("Error scheduling chunk_processor logging: %s", e)
                 else:
+                    if stream is not None:
+                        litellm_logging_obj.mark_stream_success_log_scheduled(stream)
                     bind_budget_reservation_to_callbacks(litellm_logging_obj.litellm_params)
 
     @staticmethod

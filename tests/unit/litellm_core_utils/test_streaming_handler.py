@@ -4226,6 +4226,25 @@ async def test_openai_stream_cut_counting_its_prompt_takes_the_larger_of_two_wri
 
 
 @pytest.mark.asyncio
+async def test_openai_cut_keeps_the_larger_cache_write_count_through_a_later_duplicate():
+    model: Final = "gpt-4o-mini"
+    chunks: Final = _openai_cut_chunks(
+        model,
+        ({"role": "assistant", "content": "Once upon a time"},),
+        (
+            {"prompt_tokens_details": {"cache_write_tokens": 716}, "cache_creation_input_tokens": 418},
+            {"prompt_tokens_details": {"cache_write_tokens": 418}, "cache_creation_input_tokens": 418},
+        ),
+    )
+
+    usage, _ = await _stash_of_broken_stream("openai", model, chunks, stream_options={"include_usage": True})
+
+    assert litellm.token_counter(model=model, messages=list(_CUT_MESSAGES)) < 418
+    assert usage.prompt_tokens_details is not None
+    assert (usage.prompt_tokens, usage.prompt_tokens_details.cache_write_tokens) == (716, 716)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "prompt_tokens_details",
     [
