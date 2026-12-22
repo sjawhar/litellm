@@ -10,7 +10,6 @@ import asyncio
 import math
 from collections.abc import Mapping
 from datetime import datetime
-from threading import Lock
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final
 
@@ -25,7 +24,6 @@ from litellm.constants import (
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
     SINGLE_DEPLOYMENT_TRAFFIC_FAILURE_THRESHOLD,
 )
-from litellm.litellm_core_utils.core_helpers import get_metadata_variable_name_from_kwargs
 from litellm.router_utils.cooldown_cache import ROUTER_COOLDOWNS_TARGET, CooldownCacheValue
 from litellm.router_utils.cooldown_callbacks import router_cooldown_event_callback
 from litellm.types.utils import BACKGROUND_RESPONSE_COST_POLL_CALL_ORIGIN
@@ -47,28 +45,6 @@ else:
     Span = Any
 
 _ADVISOR_ORCHESTRATION_FAILURE_ATTR: Final = "_litellm_advisor_orchestration_failure"
-_FAILURE_COUNT_LOCK: Final = Lock()
-
-
-def claim_deployment_failure_count(
-    exception: object, router_owner_token: str, deployment_identity: object = None
-) -> bool:
-    """Claim the one-per-failure count for (this exception, this owning Router, this deployment identity).
-
-    The key tuple is ``(router_owner_token, deployment_identity)`` stored in the set
-    ``exception._litellm_router_failure_counted_by``. ``deployment_identity`` is the deployment id for the
-    deployment-scoped count; a model-scoped consumer (wildcard) passes its model id as a distinct identity,
-    so it gets its own bucket in the same set rather than a second dedup layer, counted once by the owning
-    Router."""
-    if not isinstance(exception, BaseException):
-        return True
-    key: Final = (router_owner_token, deployment_identity)
-    with _FAILURE_COUNT_LOCK:
-        claimed: Final = getattr(exception, "_litellm_router_failure_counted_by", frozenset())
-        if key in claimed:
-            return False
-        setattr(exception, "_litellm_router_failure_counted_by", claimed | {key})  # noqa: B010  # one count per (owner, deployment identity)
-        return True
 
 
 def mark_advisor_orchestration_failure(exception: BaseException) -> None:
@@ -473,20 +449,6 @@ def set_cooldown_deployments(
     - True if the deployment should be put in cooldown
     - False if the deployment should not be put in cooldown
     """
-    if isinstance(original_exception, BaseException):
-        setattr(original_exception, "_litellm_router_failure_reported", True)  # noqa: B010  # deduplicate pre-call cooldowns
-        # One cooldown evaluation per (owning Router, cooled identity), to avoid double-incrementing the
-        # allowed-fails counter and double-cooling. deployment is the deployment id on this side; a
-        # model-scoped consumer (wildcard) passes its model id as a distinct identity and so evaluates its
-        # own bucket once, in the same set rather than a second dedup layer. The pre-call path counts the
-        # failure before this evaluation, so a pre-count evaluation never declines on a stale count here.
-        cooldown_key: Final = (getattr(litellm_router_instance, "_owner_token", None), deployment)
-        evaluated: Final = getattr(original_exception, "_litellm_router_cooldown_evaluated_by", frozenset())
-        if cooldown_key in evaluated and getattr(original_exception, "_litellm_router_failure_counted_by", None):
-            return False
-        setattr(  # noqa: B010  # one cooldown evaluation per (owner, cooled identity)
-            original_exception, "_litellm_router_cooldown_evaluated_by", evaluated | {cooldown_key}
-        )
     verbose_router_logger.debug("checks 'should_run_cooldown_logic'")
 
     if (
@@ -726,52 +688,3 @@ def is_caller_timeout_408(
     if not isinstance(timeout, (int, float)) or not isinstance(started, datetime) or not isinstance(finished, datetime):
         return False
     return (finished - started).total_seconds() >= timeout
-
-
-def failure_logging_already_completed(request_kwargs: Mapping[str, object]) -> bool:
-    details: Final = getattr(request_kwargs.get("litellm_logging_obj"), "model_call_details", None)
-    return isinstance(details, Mapping) and details.get("has_logged_sync_failure") is True
-
-
-def failure_logging_skipped_attempt(
-    request_kwargs: Mapping[str, object], exception: Exception, previously_logged: bool = False
-) -> bool:
-    """Whether the request's logging object reported another attempt's failure in place of this one.
-
-    A ``Logging`` object runs its failure callbacks, the cooldown accounting among them, once: every
-    later attempt of a request that shares one, as a proxy request does, is dropped. A caller that
-    passes no logging object gets a fresh one per attempt, which reports each of them.
-    """
-    details: Final = getattr(request_kwargs.get("litellm_logging_obj"), "model_call_details", None)
-    return isinstance(details, Mapping) and (previously_logged or details.get("exception") is not exception)
-
-
-def failed_attempt_call_details(
-    litellm_router_instance: LitellmRouter,
-    deployment_id: str,
-    exception: Exception,
-    request_kwargs: Mapping[str, object],
-) -> Mapping[str, object]:
-    """The call details ``Router.deployment_callback_on_failure`` reads for one failed attempt: the
-    deployment this attempt ran on and the request it ran for, not the attempt the request's logging
-    object reported."""
-    logged: Final = getattr(request_kwargs.get("litellm_logging_obj"), "model_call_details", None)
-    details: Final = dict(logged) if isinstance(logged, Mapping) else {}
-    logged_params: Final = details.get("litellm_params")
-    deployment: Final = litellm_router_instance.get_model_info(id=deployment_id) or {}
-    metadata_key: Final = get_metadata_variable_name_from_kwargs(request_kwargs)
-    attempt_start: Final = getattr(exception, "_litellm_attempt_start_time", None)
-    return {
-        **details,
-        **({"api_call_start_time": attempt_start} if isinstance(attempt_start, datetime) else {}),
-        "_litellm_router_direct_failure": True,
-        "exception": exception,
-        "end_time": getattr(exception, "_litellm_attempt_end_time", datetime.now()),  # noqa: DTZ005  # matches the logger's naive clock
-        "litellm_params": {
-            **(dict(logged_params) if isinstance(logged_params, Mapping) else {}),
-            "cooldown_time": (deployment.get("litellm_params") or {}).get("cooldown_time"),
-            **{key: request_kwargs[key] for key in ("timeout", "client_side_timeout") if key in request_kwargs},
-            "model_info": deployment.get("model_info"),
-            metadata_key: request_kwargs.get(metadata_key),
-        },
-    }

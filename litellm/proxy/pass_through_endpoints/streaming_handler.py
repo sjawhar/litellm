@@ -9,11 +9,7 @@ import httpx
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.asyncify import asyncify
-from litellm.litellm_core_utils.core_helpers import (
-    ROUTER_STREAM_FAILURE_CONTEXT,
-    bind_budget_reservation_to_callbacks,
-    report_router_stream_failure,
-)
+from litellm.litellm_core_utils.core_helpers import bind_budget_reservation_to_callbacks
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
@@ -88,8 +84,6 @@ class PassThroughStreamingHandler:
         # the tinyfish poller writes the one authoritative row; a failure row here would collide on its request_id
         if endpoint_type == EndpointType.TINYFISH and sse_poller_spawned(litellm_logging_obj):
             return
-        if endpoint_type == EndpointType.ANTHROPIC:
-            await report_router_stream_failure(exception, raw_bytes)
         await asyncify(PassThroughStreamingHandler._record_partial_usage_for_failure)(
             litellm_logging_obj=litellm_logging_obj,
             endpoint_type=endpoint_type,
@@ -163,8 +157,6 @@ class PassThroughStreamingHandler:
         )
         raw_bytes: Final[list[bytes]] = []
         resolved_request_body: Final[dict[str, object]] = request_body or {}
-        attempt_call_params: Final[object] = litellm_logging_obj.litellm_params  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # Logging.litellm_params is untyped
-        router_stream_context: Final = ROUTER_STREAM_FAILURE_CONTEXT.get()
 
         def _build_logging_coroutine() -> Coroutine[None, None, None]:
             return resolved_route_streaming_logging(
@@ -279,11 +271,7 @@ class PassThroughStreamingHandler:
             # the caller before this generator starts (see
             # _log_passthrough_upstream_failure); logging them again here as
             # a success would double-log the same request.
-            left_to_router: Final = router_stream_context is not None and (
-                getattr(router_stream_context, "abandoned", False) is True
-                or litellm_logging_obj.litellm_params is not attempt_call_params  # pyright: ignore[reportUnknownMemberType]  # Logging.litellm_params is untyped
-            )
-            if not logging_scheduled and raw_bytes and response.status_code < 400 and not left_to_router:
+            if not logging_scheduled and raw_bytes and response.status_code < 400:
                 logging_scheduled = True
                 try:
                     GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(async_coroutine=_build_logging_coroutine())

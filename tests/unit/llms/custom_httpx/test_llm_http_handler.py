@@ -5919,10 +5919,12 @@ async def test_a_success_and_a_proxy_failure_that_interleave_count_a_strip_once(
 async def test_a_strip_on_a_failure_the_failure_metrics_skip_is_still_counted(
     prometheus_strip_counter: _StandardLoggingPayloadRecorder,
 ) -> None:
-    from litellm.router_utils.admission_refusal import mark_admission_refusal
+    # The admission refusal and its failure-metrics skip belong to the dynamic rate limiter member, not to v1.106.3, so
+    # this case runs only in a tree that carries that member, such as the fork's release.
+    admission_refusal: Final = pytest.importorskip("litellm.router_utils.admission_refusal")
 
     refusal: Final = litellm.BadRequestError(message="refused", model="claude-opus-5-5", llm_provider="anthropic")
-    mark_admission_refusal(refusal)
+    admission_refusal.mark_admission_refusal(refusal)
     logging_obj: Final = _messages_logging_object()
     logging_obj.record_recovered_provider_errors([_thinking_strip_entry()])
     await logging_obj.async_failure_handler(exception=refusal, traceback_exception="")

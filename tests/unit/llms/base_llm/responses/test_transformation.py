@@ -671,10 +671,8 @@ class TestBaseResponsesAPIStreamingIterator:
             assert call_kwargs[1]["async_function"] == mock_logging_obj.async_failure_handler
 
             mock_executor.submit.assert_called_once()
-            # The submitted work runs the sync failure handler (inside the caller's copied context).
-            submitted, *submitted_args = mock_executor.submit.call_args[0]
-            submitted(*submitted_args)
-            mock_logging_obj.failure_handler.assert_called_once()
+            submit_args = mock_executor.submit.call_args
+            assert submit_args[0][0] == mock_logging_obj.failure_handler
 
     def test_process_chunk_response_incomplete_calls_success_handler(self):
         """
