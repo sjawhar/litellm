@@ -1,3 +1,4 @@
+import copy
 import json
 import re
 import time
@@ -1932,6 +1933,19 @@ NO_FAILED_ATTEMPT: Final = FailedAttempt(
     attempt=0, relayed_output=False, model_id=None, model_group=None, api_base=None, model=None
 )
 
+_USAGE_PROVENANCE: Final = frozenset(
+    {
+        "_unreported_counts",
+        "_estimated",
+        "_reports_no_count",
+        "_raw_server_tool_use_reports_a_count",
+        "_reading",
+        "_failed_attempt",
+        "_detail_cache_writes",
+    }
+)
+"""The private attributes of a Usage that record where its counts came from, not what they are"""
+
 
 class Usage(SafeAttributeModel, CompletionUsage):
     _cache_creation_input_tokens: int = PrivateAttr(
@@ -2097,6 +2111,31 @@ class Usage(SafeAttributeModel, CompletionUsage):
         copied._unreported_counts = copied._unreported_counts - assigned
         copied._reports_no_count = copied._reports_no_count and not assigned
         return copied
+
+    def __eq__(self, other: object) -> bool:
+        """
+        Equal when the fields and v1.106.3's private cache counts are: where the counts came from is no part of a
+        usage's value, so a copy that kept it equals a usage built from the same counts, as on v1.106.3
+        """
+        if not isinstance(other, Usage):
+            return super().__eq__(other)
+        return super(Usage, self._value()).__eq__(other._value())
+
+    def _value(self) -> Self:
+        """A shallow copy without the private attributes that record where the counts came from"""
+        value: Final = BaseModel.model_copy(self)
+        private: Final[Mapping[str, object]] = self.__pydantic_private__ or {}
+        object.__setattr__(
+            value, "__pydantic_private__", {k: v for k, v in private.items() if k not in _USAGE_PROVENANCE}
+        )
+        return value
+
+    def with_provenance_of(self, source: "Usage") -> Self:
+        """This usage, recording where `source`'s counts came from"""
+        recorded: Final[Mapping[str, object]] = source.__pydantic_private__ or {}
+        for name in _USAGE_PROVENANCE:
+            setattr(self, name, copy.deepcopy(recorded[name]))
+        return self
 
     def is_unreported(self, count: UsageCount) -> bool:
         """Whether the provider left this count out, so the 0 it holds stands for a count nobody reported."""
@@ -2350,9 +2389,12 @@ def reports_a_usage_count(usage: object) -> bool:
 
 
 def response_usage(usage: Mapping[str, object] | BaseModel) -> Usage:
-    """The Usage a response holds: a copy of a Usage, which keeps which counts were reported, else one built."""
+    """
+    The Usage a response holds, built from the usage's fields as v1.106.3 builds it, its details read into LiteLLM's
+    wrappers; built from a Usage, it keeps where that usage's counts came from
+    """
     if isinstance(usage, Usage):
-        return usage.model_copy(deep=True)
+        return Usage(**usage.model_dump()).with_provenance_of(usage)
     if isinstance(usage, BaseModel):
         return Usage(**usage.model_dump())
     return Usage(**usage)

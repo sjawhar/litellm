@@ -45,6 +45,7 @@ from litellm.types.utils import (
     ImageResponse,
     ModelResponse,
     ModelResponseStream,
+    PromptTokensDetails,
     TextCompletionResponse,
     Usage,
     all_litellm_params,
@@ -1577,3 +1578,31 @@ def test_a_count_a_copy_sets_is_reported() -> None:
     assert copied.prompt_tokens == 7
     assert not copied.is_unreported("prompt_tokens")
     assert copied.usage_source == "provider"
+
+
+@pytest.mark.parametrize("response_type", (ModelResponse, ModelResponseStream), ids=("response", "stream-chunk"))
+def test_a_response_holds_a_usage_as_v1_106_3_reads_it_and_keeps_where_its_counts_came_from(
+    response_type: type[ModelResponse] | type[ModelResponseStream],
+) -> None:
+    """
+    A response reads a Usage's fields as v1.106.3 does, so prompt details OpenAI's type gave it answer every detail
+    field LiteLLM reads, and it keeps which counts the provider left out
+    """
+    usage: Final = Usage(completion_tokens=10, total_tokens=10)
+    usage.prompt_tokens_details = PromptTokensDetails(cached_tokens=3)
+
+    held: Final = response_type(usage=usage).usage
+
+    assert isinstance(held, Usage)
+    assert held.prompt_tokens_details is not None
+    assert (held.prompt_tokens_details.cached_tokens, held.prompt_tokens_details.image_tokens) == (3, None)
+    assert (held.is_unreported("prompt_tokens"), held.is_unreported("completion_tokens")) == (True, False)
+
+
+def test_a_usage_equals_one_built_from_the_same_counts_whichever_the_provider_left_out() -> None:
+    """Which counts the provider left out is no part of a usage's value: equal counts make equal usages"""
+    without_prompt: Final = Usage(completion_tokens=10, total_tokens=10)
+
+    assert without_prompt.is_unreported("prompt_tokens")
+    assert without_prompt == Usage(prompt_tokens=0, completion_tokens=10, total_tokens=10)
+    assert without_prompt != Usage(prompt_tokens=1, completion_tokens=10, total_tokens=11)
