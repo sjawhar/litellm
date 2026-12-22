@@ -2391,25 +2391,37 @@ class _LoggedStreams:
 
 
 _SERVED_MESSAGE: Final = _message_opening(40) + _WHOLE_MESSAGE
+_RECOVERY_PING: Final = _anthropic_sse("ping", {"type": "ping"})
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("armed", "later_stream", "logged"),
+    ("armed", "later_stream", "recovery_prefix", "logged"),
     [
-        (True, True, (_SERVED_MESSAGE,)),
-        (True, False, (_MESSAGE_OPENING + _API_ERROR_FRAME,)),
-        (False, True, (_SERVED_MESSAGE, _MESSAGE_OPENING + _API_ERROR_FRAME)),
+        (True, True, (), (_SERVED_MESSAGE,)),
+        (True, True, (_SERVED_MESSAGE,), (_SERVED_MESSAGE,)),
+        (True, True, (_SERVED_MESSAGE[:20], _SERVED_MESSAGE[20:]), (_SERVED_MESSAGE,)),
+        (True, True, (_RECOVERY_PING,), (_MESSAGE_OPENING + _API_ERROR_FRAME, _RECOVERY_PING)),
+        (True, True, (_RECOVERY_PING[:6], _RECOVERY_PING[6:]), (_MESSAGE_OPENING + _API_ERROR_FRAME, _RECOVERY_PING)),
+        (True, False, (), (_MESSAGE_OPENING + _API_ERROR_FRAME,)),
+        (False, True, (), (_SERVED_MESSAGE, _MESSAGE_OPENING + _API_ERROR_FRAME)),
     ],
-    ids=["routed-later-stream", "routed-params-rebuilt-without-a-later-stream", "unrouted-later-stream"],
+    ids=[
+        "routed-later-stream",
+        "routed-client-disconnect",
+        "routed-client-disconnect-split-message",
+        "routed-client-disconnect-after-ping",
+        "routed-client-disconnect-after-split-ping",
+        "routed-params-rebuilt-without-a-later-stream",
+        "unrouted-later-stream",
+    ],
 )
 async def test_a_routed_requests_stream_leaves_its_logging_to_a_later_stream_on_the_same_logging_object(
-    armed: bool, later_stream: bool, logged: tuple[bytes, ...]
+    armed: bool, later_stream: bool, recovery_prefix: tuple[bytes, ...], logged: tuple[bytes, ...]
 ) -> None:
-    """A router retry or fallback opens its own stream on the Logging object the request's attempts share while the
-    framed attempt's stream is still open. Only the latest stream of a routed request, one the proxy armed a detached
-    failure hook for, logs. New litellm_params without a later stream, as the proxy's handling of its own error writes
-    them, and an unrouted pass-through leave the logging as v1.106.3 does it."""
+    """A recovery and its framed predecessor share a Logging object. If the client disconnects while the recovery
+    is yielding, the router can close the framed stream first. A recovery that has read a message owns the one
+    success-path bill. Keepalives, rebuilt proxy parameters with no recovery, and unarmed streams do not claim it."""
     logging_obj: Final = _messages_logging_obj(
         _StreamOutcomes(),
         "anthropic_messages",
@@ -2439,9 +2451,16 @@ async def test_a_routed_requests_stream_leaves_its_logging_to_a_later_stream_on_
         litellm_params={"metadata": {"model_info": {"id": "hdo-2"}}},
         custom_llm_provider="anthropic",
     )
-    if later_stream:
-        assert [chunk async for chunk in relay((_SERVED_MESSAGE,))] == [_SERVED_MESSAGE]
-    await framed.aclose()
+    if recovery_prefix:
+        recovery: Final = relay((*recovery_prefix, _CONTENT_STARTED))
+        for chunk in recovery_prefix:
+            assert await anext(recovery) == chunk
+        await framed.aclose()
+        await recovery.aclose()
+    else:
+        if later_stream:
+            assert [chunk async for chunk in relay((_SERVED_MESSAGE,))] == [_SERVED_MESSAGE]
+        await framed.aclose()
     await GLOBAL_LOGGING_WORKER.flush()
 
     assert sorted(route.streams) == sorted(logged)
@@ -2478,14 +2497,15 @@ async def test_an_attempt_that_serves_the_request_after_an_error_framed_attempt_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("recovery", "served_by"), [("retry", "hdo"), ("fallback", "recovery")])
+@pytest.mark.parametrize("frame_end", [b"\n\n", b"\n\r\n"], ids=["lf", "mixed"])
 async def test_a_served_request_bills_the_serving_stream_when_the_framed_attempts_logging_would_run_first(
-    monkeypatch: pytest.MonkeyPatch, recovery: str, served_by: str
+    monkeypatch: pytest.MonkeyPatch, recovery: str, served_by: str, frame_end: bytes
 ) -> None:
     """v1.106.3 queues the framed attempt's logging after the serving stream's and lets whichever task runs first write
     the request's one row. Running them last-queued first forces the order in which the framed attempt's 11 tokens win.
     The serving stream's task is the only one queued here, so the row bills the serving stream's 12 tokens."""
     framed: Final = (_MESSAGE_OPENING, _error_frame("overloaded_error"))
-    served_body: Final = _MESSAGE_OPENING + _WHOLE_MESSAGE
+    served_body: Final = (_MESSAGE_OPENING + _WHOLE_MESSAGE).replace(b"\n\n", frame_end)
     call: Final = (
         await _stream_through_proxy(
             monkeypatch,

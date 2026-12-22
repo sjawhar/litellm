@@ -1,5 +1,6 @@
+import json
 import traceback
-from collections.abc import Coroutine, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Final, Protocol
@@ -42,6 +43,10 @@ from .success_handler import PassThroughEndpointLogging
 _SSE_LINE_BREAKS: Final = frozenset(b"\r\n")
 # Every SSE blank line, whatever line endings its two breaks use (LF, CR, CRLF, mixed included), contains one of these.
 _SSE_BLANK_LINES: Final = (b"\n\n", b"\n\r", b"\r\r")
+
+
+def _last_sse_blank_line(stream: bytes) -> int:
+    return max(stream.rfind(blank_line) for blank_line in _SSE_BLANK_LINES)
 
 
 class RouteStreamingLogging(Protocol):
@@ -149,6 +154,60 @@ class PassThroughStreamingHandler:
         )
 
     @staticmethod
+    def _contains_billable_message_frame(frames: bytes) -> bool:
+        for line in frames.splitlines():
+            if not line.startswith(b"data:"):
+                continue
+            try:
+                event: Final[object] = json.loads(line[5:])
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            event_type: Final = event.get("type")
+            if event_type == "content_block_delta":
+                delta: Final = event.get("delta")
+                if isinstance(delta, dict) and any(delta.get(key) for key in ("text", "thinking", "partial_json")):
+                    return True
+            if event_type not in ("message_start", "message_delta"):
+                continue
+            carrier: Final = event.get("message") if event_type == "message_start" else event
+            usage: Final = carrier.get("usage") if isinstance(carrier, dict) else None
+            if isinstance(usage, dict) and any(
+                isinstance(value, int) and not isinstance(value, bool) for value in usage.values()
+            ):
+                return True
+        return False
+
+    @staticmethod
+    def _stream_chunk_appender(
+        raw_bytes: list[bytes], logging_obj: LiteLLMLoggingObj, stream: int | None
+    ) -> Callable[[bytes], None]:
+        append: Final = raw_bytes.append
+        if stream is None or stream == 1:
+            return append
+        pending: bytes | None = b""  # rebind-ok: retain an incomplete SSE frame until a billable frame arrives
+
+        def append_and_read_frame(chunk: bytes) -> None:
+            nonlocal pending
+            append(chunk)
+            if pending is None:
+                return
+            buffered: Final = pending + chunk
+            blank_line: Final = _last_sse_blank_line(buffered)
+            if blank_line < 0:
+                pending = buffered
+                return
+            frame_end: Final = blank_line + 2
+            if PassThroughStreamingHandler._contains_billable_message_frame(buffered[:frame_end]):
+                logging_obj.mark_stream_body_started(stream)
+                pending = None
+            else:
+                pending = buffered[frame_end:]
+
+        return append_and_read_frame
+
+    @staticmethod
     async def chunk_processor(
         response: httpx.Response,
         request_body: dict | None,
@@ -167,8 +226,11 @@ class PassThroughStreamingHandler:
         stream: Final = (
             litellm_logging_obj.open_stream()
             if getattr(litellm_logging_obj, "on_detached_stream_failure", None) is not None
+            and endpoint_type == EndpointType.ANTHROPIC
+            and response.status_code < 400
             else None
         )
+        append_chunk: Final = PassThroughStreamingHandler._stream_chunk_appender(raw_bytes, litellm_logging_obj, stream)
 
         def _build_logging_coroutine() -> Coroutine[None, None, None]:
             return resolved_route_streaming_logging(
@@ -213,7 +275,7 @@ class PassThroughStreamingHandler:
             if not cost_injection_active:
                 # Hot path: just buffer for end-of-stream logging and forward.
                 async for chunk in response.aiter_bytes():
-                    raw_bytes.append(chunk)
+                    append_chunk(chunk)
                     PassThroughStreamingHandler._stamp_first_chunk_if_needed(litellm_logging_obj)
                     if tinyfish_scan_active:
                         complete_frames, tinyfish_pending = split_complete_sse_frames(tinyfish_pending + chunk)
@@ -235,7 +297,7 @@ class PassThroughStreamingHandler:
                 resolved_model_name: Final[str] = model_name
                 pending = b""
                 async for chunk in response.aiter_bytes():
-                    raw_bytes.append(chunk)
+                    append_chunk(chunk)
                     PassThroughStreamingHandler._stamp_first_chunk_if_needed(litellm_logging_obj)
                     complete_frames, pending = split_complete_sse_frames(pending + chunk)
                     if complete_frames:
@@ -262,9 +324,9 @@ class PassThroughStreamingHandler:
                 logging_scheduled = True
                 bind_budget_reservation_to_callbacks(litellm_logging_obj.litellm_params)
                 litellm_logging_obj._deferred_stream_complete_args = (_build_logging_coroutine(),)
-                if stream is not None:
-                    litellm_logging_obj.mark_stream_success_log_scheduled(stream)
+                litellm_logging_obj.mark_stream_success_log_scheduled(stream)
         except Exception as e:
+            litellm_logging_obj.clear_stream_body(stream)
             verbose_proxy_logger.error("Error in chunk_processor: %s", e)
             if response.status_code < 400:
                 logging_scheduled = True
@@ -296,10 +358,10 @@ class PassThroughStreamingHandler:
                 try:
                     GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(async_coroutine=_build_logging_coroutine())
                 except Exception as e:
+                    litellm_logging_obj.clear_stream_body(stream)
                     verbose_proxy_logger.error("Error scheduling chunk_processor logging: %s", e)
                 else:
-                    if stream is not None:
-                        litellm_logging_obj.mark_stream_success_log_scheduled(stream)
+                    litellm_logging_obj.mark_stream_success_log_scheduled(stream)
                     bind_budget_reservation_to_callbacks(litellm_logging_obj.litellm_params)
 
     @staticmethod
@@ -418,7 +480,7 @@ class PassThroughStreamingHandler:
         frame is found by offset, so the stream is read in place."""
         from litellm.llms.anthropic.pass_through.messages.streaming_iterator import parse_anthropic_error_event
 
-        closing_blank_line: Final = max((stream.rfind(blank_line) for blank_line in _SSE_BLANK_LINES), default=-1)
+        closing_blank_line: Final = _last_sse_blank_line(stream)
         if closing_blank_line < 0:
             return None
         frame_end: Final = next(

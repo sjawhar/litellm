@@ -787,6 +787,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.on_detached_stream_failure: Callable[[Exception], Awaitable[None]] | None = None
         self._stream_generation: int = 0
         self._success_log_generation: int = 0
+        self._stream_with_body_generation: int = 0
         self.shadow_eval_request_snapshot: GuardrailRequestSnapshot | None = None
 
     def set_response_timing_metrics(self, timing_metrics: Mapping[str, float]) -> None:
@@ -797,11 +798,21 @@ class Logging(LiteLLMLoggingBaseClass):
         self._stream_generation += 1
         return self._stream_generation
 
-    def mark_stream_success_log_scheduled(self, stream: int) -> None:
-        self._success_log_generation = max(self._success_log_generation, stream)
+    def mark_stream_body_started(self, stream: int) -> None:
+        self._stream_with_body_generation = max(self._stream_with_body_generation, stream)
+
+    def clear_stream_body(self, stream: int | None) -> None:
+        if self._stream_with_body_generation == stream:
+            self._stream_with_body_generation = 0
+
+    def mark_stream_success_log_scheduled(self, stream: int | None) -> None:
+        if stream is not None and self._stream_with_body_generation == stream:
+            self._success_log_generation = max(self._success_log_generation, stream)
+            self._stream_with_body_generation = 0
 
     def stream_success_log_superseded(self, stream: int) -> bool:
-        return stream < self._success_log_generation
+        # The router can close the older stream while the later one is still paused at a yield.
+        return stream < max(self._success_log_generation, self._stream_with_body_generation)
 
     def add_dynamic_callback(self, callback: CustomLogger) -> None:
         self.dynamic_input_callbacks = self._with_dynamic_callback(self.dynamic_input_callbacks, callback)
