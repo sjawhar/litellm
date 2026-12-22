@@ -2161,6 +2161,93 @@ def _sse_bytes(data: dict) -> bytes:
     return f"event: {data['type']}\ndata: {json.dumps(data)}\n\n".encode()
 
 
+_ERROR_FRAME_MODEL: Final = "claude-sonnet-4-5"
+
+
+def _error_ended_stream(start_usage: dict[str, object], *, content: bool) -> list[str]:
+    """A /v1/messages stream: message_start reporting `start_usage`, a ping, a text delta where `content`, then an
+    overloaded error frame, with no message_delta"""
+    message: Final = {"id": "msg_opening", "type": "message", "role": "assistant", "content": [], "usage": start_usage}
+    events: Final = (
+        {"type": "message_start", "message": {**message, "model": _ERROR_FRAME_MODEL}},
+        {"type": "ping"},
+        *(
+            (
+                {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+                {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}},
+            )
+            if content
+            else ()
+        ),
+        {"type": "error", "error": {"type": "overloaded_error", "message": "the deployment is overloaded"}},
+    )
+    return [_sse_bytes(event).decode() for event in events]
+
+
+def _error_ended_row(chunks: list[str]) -> tuple[tuple[int, int, int], object, object]:
+    logging_obj: Final = LiteLLMLoggingObj(
+        model=_ERROR_FRAME_MODEL,
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime.now(),
+        litellm_call_id="error-ended",
+        function_id="error-ended",
+    )
+    handled: Final = AnthropicPassthroughLoggingHandler.handle_logging_anthropic_collected_chunks(
+        litellm_logging_obj=logging_obj,
+        passthrough_success_handler_obj=MagicMock(),
+        url_route="/v1/messages",
+        request_body={"model": _ERROR_FRAME_MODEL, "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]},
+        endpoint_type="messages",
+        start_time=datetime.now(),
+        all_chunks=chunks,
+        end_time=datetime.now(),
+    )
+    usage: Final = handled["result"].usage
+    counts: Final = (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens)
+    return counts, handled["kwargs"]["response_cost"], usage.usage_source
+
+
+@pytest.mark.parametrize(
+    ("start_usage", "counts", "source"),
+    [
+        pytest.param({"input_tokens": 10, "output_tokens": 1}, (10, 1, 11), "provider", id="input-reported"),
+        pytest.param(
+            {"input_tokens": None, "output_tokens": 0, "cache_creation_input_tokens": None},
+            (0, 0, 0),
+            "none",
+            id="nothing-reported",
+        ),
+    ],
+)
+def test_a_messages_stream_that_relayed_no_content_before_its_error_frame_is_billed_as_unserved(
+    start_usage: dict[str, object], counts: tuple[int, int, int], source: str
+):
+    """
+    A stream that ended on an error frame before any content reached the client served no answer, so its row is the
+    one v1.106.3 writes, its counts and spend, labelled by the unserved rule: `provider` where message_start reported
+    the input, `none` where no event reported a count
+    """
+    billed, spend, label = _error_ended_row(_error_ended_stream(start_usage, content=False))
+
+    rates: Final = litellm.model_cost[_ERROR_FRAME_MODEL]
+    assert (billed, label) == (counts, source)
+    assert spend == pytest.approx(
+        counts[0] * rates["input_cost_per_token"] + counts[1] * rates["output_cost_per_token"]
+    )
+
+
+def test_a_messages_stream_that_relayed_content_before_its_error_frame_keeps_the_cut_rule():
+    """A stream that relayed content and then ended on an error frame is a served cut: LiteLLM counted its output"""
+    billed, spend, label = _error_ended_row(_error_ended_stream({"input_tokens": 10, "output_tokens": 1}, content=True))
+
+    reply: Final = litellm.token_counter(model=_ERROR_FRAME_MODEL, text="ok", count_response_tokens=True)
+    rates: Final = litellm.model_cost[_ERROR_FRAME_MODEL]
+    assert (billed, label) == ((10, reply, 10 + reply), "estimated")
+    assert spend == pytest.approx(10 * rates["input_cost_per_token"] + reply * rates["output_cost_per_token"])
+
+
 class TestAnthropicUsageOnlyFallback:
     """When stream_chunk_builder cannot reassemble a large/agentic stream (returns
     None or raises), Anthropic still emits token usage in the message_start /
@@ -2611,6 +2698,7 @@ class TestRecordPartialUsageForFailure:
             litellm_logging_obj=logging_obj,
             request_body={"model": "claude-sonnet-5", "stream": True},
             all_chunks=self._interrupted_chunks(),
+            relayed_to_client=True,
         )
 
         usage = logging_obj.model_call_details["combined_usage_object"]
@@ -2624,6 +2712,7 @@ class TestRecordPartialUsageForFailure:
             litellm_logging_obj=logging_obj,
             request_body={"model": "claude-unpriced-test-model", "stream": True},
             all_chunks=self._interrupted_chunks(model="claude-unpriced-test-model"),
+            relayed_to_client=True,
         )
 
         usage = logging_obj.model_call_details["combined_usage_object"]
@@ -2637,10 +2726,135 @@ class TestRecordPartialUsageForFailure:
             litellm_logging_obj=logging_obj,
             request_body={"model": "claude-sonnet-5", "stream": True},
             all_chunks=[],
+            relayed_to_client=True,
         )
 
         assert "combined_usage_object" not in logging_obj.model_call_details
         assert "response_cost" not in logging_obj.model_call_details
+
+    @pytest.mark.parametrize(
+        ("relayed_text", "message_delta_output"),
+        [("a partial reply relayed before the upstream broke", 500), ("a partial reply relayed", None)],
+        ids=["after-message-delta", "before-message-delta"],
+    )
+    def test_bills_each_count_an_event_reported_and_counts_the_rest(
+        self, relayed_text: str, message_delta_output: int | None
+    ):
+        """
+        A stream that fails after it served text bills the input message_start reported and the output its
+        message_delta reported, counting the output it relayed only where no message_delta reported one, never
+        message_start's placeholder, and it reads as LiteLLM's estimate only where LiteLLM counted a side
+        """
+        logging_obj = self._make_logging_obj()
+        start, block, _ = self._interrupted_chunks()
+        delta = self._sse(
+            "content_block_delta",
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": relayed_text}},
+        )
+        message_delta = self._sse(
+            "message_delta",
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                "usage": {"output_tokens": message_delta_output},
+            },
+        )
+        chunks = [start, block, delta, *(() if message_delta_output is None else (message_delta,))]
+
+        AnthropicPassthroughLoggingHandler.record_partial_usage_for_failure(
+            litellm_logging_obj=logging_obj,
+            request_body={"model": "claude-sonnet-5", "stream": True},
+            all_chunks=chunks,
+            relayed_to_client=True,
+        )
+
+        usage = logging_obj.model_call_details["combined_usage_object"]
+        relayed = litellm.token_counter(model="claude-sonnet-5", text=relayed_text, count_response_tokens=True)
+        billed = relayed if message_delta_output is None else message_delta_output
+        assert (usage.prompt_tokens, usage.completion_tokens) == (52, billed)
+        assert usage.usage_source == ("estimated" if message_delta_output is None else "provider")
+
+    def test_failed_stream_keeps_reported_input_when_a_later_event_nulls_it(self):
+        logging_obj = self._make_logging_obj()
+        start, block, text = self._interrupted_chunks()
+        start_event = json.loads(start.decode().split("data: ", 1)[1])
+        start_event["message"]["usage"]["cache_creation_input_tokens"] = 21
+        later = {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+            "usage": {"input_tokens": None, "output_tokens": 50, "cache_creation_input_tokens": 21},
+        }
+        AnthropicPassthroughLoggingHandler.record_partial_usage_for_failure(
+            litellm_logging_obj=logging_obj,
+            request_body={"model": "claude-sonnet-5", "stream": True},
+            all_chunks=[self._sse("message_start", start_event), block, text, self._sse("message_delta", later)],
+            relayed_to_client=True,
+        )
+        usage = logging_obj.model_call_details["combined_usage_object"]
+        assert usage.prompt_tokens == 52 + 21
+        assert (usage.completion_tokens, usage.usage_source) == (50, "provider")
+
+    @pytest.mark.parametrize(
+        ("cache", "reports_input"),
+        [({"cache_read_input_tokens": 302}, True), ({"cache_read_input_tokens": 0}, False), ({}, False)],
+        ids=["cache-read", "zero-cache-read", "no-input-count"],
+    )
+    def test_failed_stream_bills_a_cache_message_start_reported_beside_no_input(
+        self, cache: dict[str, int], reports_input: bool
+    ):
+        """
+        A failed stream whose message_start left input_tokens out bills its flat cache counts as the input, priced at
+        their own rates, as v1.106.3 reads them; with no cache count above 0 it counts the request as plain input
+        """
+        logging_obj = self._make_logging_obj()
+        start, block, text = self._interrupted_chunks()
+        start_event = json.loads(start.decode().split("data: ", 1)[1])
+        start_event["message"]["usage"] = {"input_tokens": None, "output_tokens": 0, **cache}
+        request = {"model": "claude-sonnet-5", "stream": True, "messages": [{"role": "user", "content": "hello"}]}
+        AnthropicPassthroughLoggingHandler.record_partial_usage_for_failure(
+            litellm_logging_obj=logging_obj,
+            request_body=request,
+            all_chunks=[self._sse("message_start", start_event), block, text],
+            relayed_to_client=True,
+        )
+        usage = logging_obj.model_call_details["combined_usage_object"]
+        counted = litellm.token_counter(model=request["model"], messages=request["messages"])
+        cached = 302 if reports_input else 0
+        assert usage.prompt_tokens == (cached if reports_input else counted)
+        assert (getattr(usage, "cache_read_input_tokens", None) or 0) == cached
+        assert (getattr(usage.prompt_tokens_details, "cached_tokens", None) or 0) == cached
+
+    def test_failed_stream_prices_the_cache_counts_its_reported_prompt_sums(self):
+        """
+        A failed stream bills the input and cache counts the last usage reported, and prices those same counts: never
+        a cache write message_start reported that a later event replaced
+        """
+        logging_obj = self._make_logging_obj()
+        start, block, text = self._interrupted_chunks()
+        start_event = json.loads(start.decode().split("data: ", 1)[1])
+        start_event["message"]["usage"]["cache_creation_input_tokens"] = 1289
+        later = {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+            "usage": {
+                "output_tokens": 50,
+                "input_tokens": 0,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+            },
+        }
+        AnthropicPassthroughLoggingHandler.record_partial_usage_for_failure(
+            litellm_logging_obj=logging_obj,
+            request_body={"model": "claude-sonnet-5", "stream": True},
+            all_chunks=[self._sse("message_start", start_event), block, text, self._sse("message_delta", later)],
+            relayed_to_client=True,
+        )
+        usage = logging_obj.model_call_details["combined_usage_object"]
+        rates = litellm.model_cost["claude-sonnet-5"]
+        assert usage.prompt_tokens == 0
+        assert logging_obj.model_call_details["response_cost"] == pytest.approx(
+            usage.completion_tokens * rates["output_cost_per_token"]
+        )
 
 
 @pytest.mark.parametrize(

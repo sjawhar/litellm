@@ -3136,3 +3136,229 @@ async def test_batch_accounting_does_not_retry_after_settling_a_budget_reservati
             )
     assert reservation["finalized"] is True
     assert outcome.retryable_failure is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "shared_id"),
+    [
+        pytest.param("proxy-logging", "msg_opening", id="proxy-logging-first-attempt-logged-last"),
+        pytest.param("proxy-logging", "call-own", id="proxy-logging-failure-logged-last"),
+        pytest.param("hook-with-lifted-payload", "msg_opening", id="hook-without-the-logging-object"),
+        pytest.param("hook-with-logging-object", "msg_opening", id="hook-with-the-logging-object"),
+    ],
+)
+async def test_a_router_failure_row_takes_its_own_call_id_whichever_attempt_logged_last(
+    monkeypatch: pytest.MonkeyPatch, route: str, shared_id: str
+) -> None:
+    """
+    The logging object a routed request's attempts share holds the payload of whichever attempt logged last. The
+    router's failure row takes the request's own call id either way, so it never shares request_id, the spend log's
+    primary key, with the first attempt's row, keyed by that attempt's response id. The proxy lifts that payload onto
+    the request and pops the logging object before the failure hooks run, so the row is keyed where it is built
+    """
+    from litellm.caching.dual_cache import DualCache
+    from litellm.proxy.spend_tracking.spend_tracking_utils import get_spend_logs_id
+    from litellm.proxy.utils import ProxyLogging
+
+    writer: Final = MagicMock(spec=DBSpendUpdateWriter)
+    writer.update_database = AsyncMock()
+    shared_payload: Final = {"id": shared_id, "metadata": {}}
+    logging_obj: Final = MagicMock()
+    logging_obj.model_call_details = {"standard_logging_object": shared_payload}
+    logging_obj.litellm_call_id = "call-own"
+    attached: Final = (
+        {"standard_logging_object": shared_payload}
+        if route == "hook-with-lifted-payload"
+        else {"litellm_logging_obj": logging_obj}
+    )
+    request_data: Final = {
+        "model": "claude",
+        "litellm_call_id": "call-own",
+        "metadata": {},
+        "litellm_params": {},
+        **attached,
+    }
+    db_logger: Final = ProxyDBLogger(spend_writer=lambda: writer)
+    failure: Final = Exception("the fallback answered 401")
+    user: Final = UserAPIKeyAuth(api_key="test_api_key")
+
+    if route == "proxy-logging":
+        monkeypatch.setattr(litellm, "callbacks", [db_logger])
+        ProxyLogging._callback_capabilities_cache.clear()
+        proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+        proxy_logging.alert_types = []
+        with patch.object(proxy_logging, "update_request_status", new=AsyncMock()):
+            await proxy_logging.post_call_failure_hook(
+                request_data=request_data, original_exception=failure, user_api_key_dict=user
+            )
+    else:
+        await db_logger.async_post_call_failure_hook(
+            request_data=request_data, original_exception=failure, user_api_key_dict=user
+        )
+
+    written: Final = writer.update_database.call_args.kwargs
+    assert get_spend_logs_id("acompletion", {}, written["kwargs"]) == "call-own"
+    assert shared_payload["id"] == shared_id
+
+
+def _anthropic_sse(event: str, payload: dict[str, object]) -> bytes:
+    return f"event: {event}\ndata: {json.dumps(payload)}\n\n".encode()
+
+
+_ROUTED_OPENING: Final = _anthropic_sse(
+    "message_start",
+    {
+        "type": "message_start",
+        "message": {
+            "id": "msg_opening",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-4-5",
+            "content": [],
+            "stop_reason": None,
+            "stop_sequence": None,
+            "usage": {"input_tokens": 10, "output_tokens": 1},
+        },
+    },
+) + _anthropic_sse("ping", {"type": "ping"})
+_ROUTED_OVERLOADED: Final = _anthropic_sse(
+    "error", {"type": "error", "error": {"type": "overloaded_error", "message": "the deployment is overloaded"}}
+)
+
+
+class _RoutedSpendRows:
+    """Stands in for the spend writer of both the success path and the request failure hook: each row it was handed"""
+
+    def __init__(self) -> None:
+        self.rows: tuple[SpendLogsPayload, ...] = ()
+
+    async def update_database(
+        self, *, kwargs: dict, completion_response: object, start_time: datetime, end_time: datetime, **_: object
+    ) -> bool:
+        row: Final = get_logging_payload(
+            kwargs=kwargs, response_obj=completion_response, start_time=start_time, end_time=end_time
+        )
+        self.rows = (*self.rows, row)
+        return True
+
+
+async def _routed_messages_rows(
+    monkeypatch: pytest.MonkeyPatch, fallback_status: int | None
+) -> tuple[tuple[object, ...], ...]:
+    """
+    The spend rows of one streamed /v1/messages call routed to a deployment whose stream is message_start then an
+    overloaded error frame, with Anthropic stood in at the HTTP transport, and, where `fallback_status` is set, a
+    fallback model group whose deployment answers that status before any stream
+    """
+    from litellm.caching.dual_cache import DualCache
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+    from litellm.llms.custom_httpx import llm_http_handler
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+    from litellm.proxy import proxy_server
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.proxy.hooks.proxy_track_cost_callback import _ProxyDBLogger
+    from litellm.proxy.utils import ProxyLogging
+    from litellm.router import Router
+
+    def anthropic(request: httpx.Request) -> httpx.Response:
+        if request.url.host.startswith("recovery") and fallback_status is not None:
+            return httpx.Response(
+                fallback_status,
+                json={"type": "error", "error": {"type": "authentication_error", "message": "answered"}},
+                request=request,
+            )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_ROUTED_OPENING + _ROUTED_OVERLOADED,
+            request=request,
+        )
+
+    def deployment(name: str, group: str) -> dict[str, object]:
+        return {
+            "model_name": group,
+            "litellm_params": {
+                "model": "anthropic/claude-sonnet-4-5",
+                "api_key": "test-key",
+                "api_base": f"http://{name}.anthropic.test",
+            },
+            "model_info": {"id": name},
+        }
+
+    rows: Final = _RoutedSpendRows()
+    monkeypatch.setattr(litellm, "callbacks", [_ProxyDBLogger(spend_writer=lambda: rows)])
+    ProxyLogging._callback_capabilities_cache.clear()
+    monkeypatch.setattr(proxy_server.proxy_logging_obj.db_spend_update_writer, "update_database", rows.update_database)
+    router: Final = Router(
+        model_list=[
+            deployment("hdo", "claude"),
+            *((deployment("recovery", "claude-fallback"),) if fallback_status is not None else ()),
+        ],
+        num_retries=0,
+        **({"fallbacks": [{"claude": ["claude-fallback"]}]} if fallback_status is not None else {}),
+    )
+    logging_obj, request_data = litellm.utils.function_setup(
+        original_function="anthropic_messages",
+        rules_obj=litellm.utils.Rules(),
+        start_time=datetime.now(),
+        model="claude",
+        messages=[{"role": "user", "content": "hi"}],
+        max_tokens=16,
+        stream=True,
+        litellm_call_id="call-routed",
+        litellm_metadata={"user_api_key": "sk-test-routed", "user_api_key_user_id": "routed-user"},
+    )
+    request_data["litellm_logging_obj"] = logging_obj
+    user: Final = UserAPIKeyAuth(api_key="sk-test-routed")
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    with patch.object(
+        llm_http_handler,
+        "get_async_httpx_client",
+        return_value=AsyncHTTPHandler(transport=httpx.MockTransport(anthropic)),
+    ):
+        try:
+            stream: Final = await router.aanthropic_messages(**request_data)
+        except Exception as failure:  # noqa: BLE001  # the proxy hands any routed failure to its failure hook
+            await proxy_logging.post_call_failure_hook(
+                request_data=request_data, original_exception=failure, user_api_key_dict=user
+            )
+        else:
+            ProxyBaseLLMRequestProcessing(request_data)._arm_detached_stream_failure_hook(
+                logging_obj=logging_obj, user_api_key_dict=user, proxy_logging_obj=proxy_logging
+            )
+            async for _ in ProxyBaseLLMRequestProcessing.async_sse_data_generator(
+                response=stream, user_api_key_dict=user, request_data=request_data, proxy_logging_obj=proxy_logging
+            ):
+                pass
+        await GLOBAL_LOGGING_WORKER.flush()
+    return tuple(
+        (row["request_id"], row["prompt_tokens"], row["completion_tokens"], row["total_tokens"], row["spend"])
+        + (json.loads(row["metadata"]).get("usage_source"),)
+        for row in rows.rows
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fallback_status", [None, 401], ids=["no-fallback", "fallback-fails-before-its-stream"])
+async def test_a_routed_messages_stream_that_served_no_content_reads_as_its_provider_reported(
+    monkeypatch: pytest.MonkeyPatch, fallback_status: int | None
+) -> None:
+    """
+    A routed /v1/messages stream whose message_start reported the input and which ended on an error frame before any
+    content served no answer, so its row is v1.106.3's, labelled `provider`: 10/1/11 at that price. A fallback that
+    fails before its stream writes the router's own failure row beside it, under the request's call id, so the two
+    rows never share a request_id
+    """
+    rows: Final = await _routed_messages_rows(monkeypatch, fallback_status)
+
+    rates: Final = litellm.model_cost["claude-sonnet-4-5"]
+    first: Final = next(row for row in rows if row[0] == "msg_opening")
+    assert first[1:4] == (10, 1, 11)
+    assert first[4] == pytest.approx(10 * rates["input_cost_per_token"] + rates["output_cost_per_token"])
+    assert first[5] == "provider"
+    assert sorted(str(row[0]) for row in rows) == (
+        ["msg_opening"] if fallback_status is None else ["call-routed", "msg_opening"]
+    )
+    failures: Final = tuple(row for row in rows if row[0] == "call-routed")
+    assert [(row[2], row[4], row[5]) for row in failures] == ([] if fallback_status is None else [(0, 0, "estimated")])

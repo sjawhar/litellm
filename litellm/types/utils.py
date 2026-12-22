@@ -2,6 +2,7 @@ import json
 import re
 import time
 from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
 from enum import Enum
 from types import MappingProxyType
 from typing import (
@@ -41,11 +42,12 @@ from pydantic import (
     JsonValue,
     PrivateAttr,
     SkipValidation,
+    TypeAdapter,
     field_serializer,
     field_validator,
 )
 from pydantic.main import IncEx
-from typing_extensions import NotRequired, ReadOnly, Required, TypedDict
+from typing_extensions import NotRequired, ReadOnly, Required, Self, TypedDict
 
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
@@ -1893,6 +1895,44 @@ class ServerToolUse(LiteLLMBaseModel):
         return getattr(self, key)
 
 
+UsageSource: TypeAlias = Literal["provider", "estimated", "none"]
+"""Where a row's token counts came from: the provider's usage, LiteLLM's count (a stream that reported no usage, or a
+failure after the provider's 200), or nowhere (no usage was reported and nothing was counted, so the row holds 0)."""
+
+UsageCount: TypeAlias = Literal["prompt_tokens", "completion_tokens", "total_tokens"]
+USAGE_COUNTS: Final[tuple[UsageCount, ...]] = ("prompt_tokens", "completion_tokens", "total_tokens")
+
+StreamEnd: TypeAlias = Literal["ended", "cut", "unserved"]
+"""How a stream's chunks ended, which sets what its row bills: a stream that ended bills the usage it reported, and a
+stream cut after it handed the caller a chunk keeps each count an event reported and counts a side no event reported,
+the relayed reply among them, whether or not that chunk carried output. A stream cut before it handed the caller any
+chunk served no answer, so it bills every count as LiteLLM read it, as v1.106.3 does."""
+
+
+@dataclass(frozen=True, slots=True)
+class FailedAttempt:
+    """
+    The attempt a usage was recovered for: its place in the request's attempts, whether it relayed output to the
+    client, and the deployment it ran on
+    """
+
+    attempt: int
+    relayed_output: bool
+    model_id: str | None
+    model_group: str | None
+    api_base: str | None
+    model: str | None
+
+    def bills_over(self, other: "FailedAttempt") -> bool:
+        """Whether this attempt bills the request in place of `other`: the last that relayed output, else the last"""
+        return (self.relayed_output, self.attempt) >= (other.relayed_output, other.attempt)
+
+
+NO_FAILED_ATTEMPT: Final = FailedAttempt(
+    attempt=0, relayed_output=False, model_id=None, model_group=None, api_base=None, model=None
+)
+
+
 class Usage(SafeAttributeModel, CompletionUsage):
     _cache_creation_input_tokens: int = PrivateAttr(
         0
@@ -1900,6 +1940,13 @@ class Usage(SafeAttributeModel, CompletionUsage):
     _cache_read_input_tokens: int = PrivateAttr(
         0
     )  # hidden param for prompt caching. Might change, once openai introduces their equivalent.
+    _unreported_counts: frozenset[UsageCount] = PrivateAttr(frozenset())
+    _estimated: bool = PrivateAttr(False)
+    _reports_no_count: bool = PrivateAttr(False)
+    _raw_server_tool_use_reports_a_count: bool = PrivateAttr(False)
+    _reading: "Usage | None" = PrivateAttr(None)
+    _failed_attempt: FailedAttempt | None = PrivateAttr(None)
+    _detail_cache_writes: int | None = PrivateAttr(None)
 
     server_tool_use: ServerToolUse | None = None
     cost: float | None = None
@@ -1982,6 +2029,16 @@ class Usage(SafeAttributeModel, CompletionUsage):
             else:
                 _prompt_tokens_details.cached_tokens = params["cache_read_input_tokens"]
 
+        stated_detail_writes: Final[object] = getattr(_prompt_tokens_details, "cache_write_tokens", None)
+        flat_writes: Final[object] = params.get("cache_creation_input_tokens")
+        detail_cache_writes: Final = (
+            stated_detail_writes
+            if isinstance(stated_detail_writes, int)
+            and not isinstance(stated_detail_writes, bool)
+            and isinstance(flat_writes, int)
+            and stated_detail_writes != flat_writes
+            else None
+        )
         if "cache_creation_input_tokens" in params and isinstance(params["cache_creation_input_tokens"], int):
             if _prompt_tokens_details is None:
                 _prompt_tokens_details = PromptTokensDetailsWrapper(
@@ -1997,7 +2054,15 @@ class Usage(SafeAttributeModel, CompletionUsage):
             completion_tokens_details=_completion_tokens_details or None,
             prompt_tokens_details=_prompt_tokens_details or None,
         )
-
+        self._unreported_counts = frozenset(
+            count
+            for count, reported in zip(USAGE_COUNTS, (prompt_tokens, completion_tokens, total_tokens), strict=True)
+            if reported is None
+        )
+        self._detail_cache_writes = detail_cache_writes
+        self._raw_server_tool_use_reports_a_count = isinstance(server_tool_use, dict) and reports_a_usage_count(
+            server_tool_use
+        )
         if isinstance(server_tool_use, dict):
             server_tool_use = ServerToolUse(**server_tool_use)
 
@@ -2025,6 +2090,86 @@ class Usage(SafeAttributeModel, CompletionUsage):
         for k, v in params.items():
             setattr(self, k, v)
 
+    def model_copy(self, *, update: Mapping[str, object] | None = None, deep: bool = False) -> Self:
+        """A copy in which the counts `update` sets read as reported"""
+        copied: Final = super().model_copy(update=update, deep=deep)
+        assigned: Final = frozenset(count for count in USAGE_COUNTS if (update or {}).get(count) is not None)
+        copied._unreported_counts = copied._unreported_counts - assigned
+        copied._reports_no_count = copied._reports_no_count and not assigned
+        return copied
+
+    def is_unreported(self, count: UsageCount) -> bool:
+        """Whether the provider left this count out, so the 0 it holds stands for a count nobody reported."""
+        return count in self._unreported_counts
+
+    def detail_cache_writes(self) -> int | None:
+        """The cache writes the usage's own prompt details stated where a top-level cache_creation_input_tokens
+        replaced them with a different count, else None, so a usage whose two write fields agree equals its copy"""
+        return self._detail_cache_writes
+
+    @property
+    def usage_source(self) -> UsageSource:
+        if self._estimated:
+            return "estimated"
+        if self._reports_no_count:
+            return "none"
+        if (
+            self._unreported_counts.issuperset(USAGE_COUNTS)
+            and not self._raw_server_tool_use_reports_a_count
+            and not reports_a_usage_count(self.model_dump(exclude=set(USAGE_COUNTS)))
+        ):
+            return "none"
+        return "provider"
+
+    def with_unreported(self, counts: frozenset[UsageCount]) -> "Usage":
+        """A copy that marks these counts unreported, for a parser that knows a count it holds is a placeholder."""
+        marked: Final = self.model_copy()
+        marked._unreported_counts = self._unreported_counts | counts
+        return marked
+
+    def as_estimate(self) -> "Usage":
+        """A copy whose source is `estimated`: LiteLLM counted some or all of it."""
+        estimate: Final = self.model_copy()
+        estimate._estimated = True
+        return estimate
+
+    def as_reporting_no_count(self) -> "Usage":
+        """
+        A copy whose source is `none`: the zeros read from events that reported no count of any kind, which nobody
+        counted either, whatever an assembler that defaulted them to 0 marked them.
+        """
+        marked: Final = self.model_copy()
+        marked._estimated = False
+        marked._reports_no_count = True
+        return marked
+
+    def with_reading(self, reading: "Usage") -> "Usage":
+        """
+        A copy that keeps `reading`, the usage LiteLLM read from the event this one stands in for because that event
+        reported no count: a stream that broke before it served its caller bills the reading, as v1.106.3 does.
+        """
+        marked: Final = self.model_copy()
+        marked._reading = reading
+        return marked
+
+    def as_read(self) -> "Usage":
+        """The usage LiteLLM read from its event, where this one stands in for it."""
+        return self if self._reading is None else self._reading
+
+    def is_recovered_for_failure(self) -> bool:
+        """Whether a failure path recovered this usage for its own failure row, which no success payload bills."""
+        return self._failed_attempt is not None
+
+    def failed_attempt(self) -> FailedAttempt | None:
+        """The attempt whose failure recovered this usage, None for a usage no failure path recovered."""
+        return self._failed_attempt
+
+    def for_failure(self, attempt: FailedAttempt) -> "Usage":
+        """A copy only a failure payload bills, under the attempt that recovered it, never a later success."""
+        recovered: Final = self.model_copy()
+        recovered._failed_attempt = attempt
+        return recovered
+
     def __contains__(self, key) -> bool:
         # Define custom behavior for the 'in' operator
         return hasattr(self, key)
@@ -2040,6 +2185,177 @@ class Usage(SafeAttributeModel, CompletionUsage):
     def __setitem__(self, key, value) -> None:
         # Allow dictionary-style assignment of attributes
         setattr(self, key, value)
+
+
+_USAGE_FIELDS: Final = TypeAdapter(Mapping[str, object])
+_USAGE_ITEMS: Final = TypeAdapter(tuple[object, ...])
+
+USAGE_COUNT_FIELDS: Final = frozenset(
+    {
+        "prompt_tokens",
+        "completion_tokens",
+        "total_tokens",
+        "input_tokens",
+        "output_tokens",
+        "accepted_prediction_tokens",
+        "rejected_prediction_tokens",
+        "reasoning_tokens",
+        "thinking_tokens",
+        "audio_tokens",
+        "text_tokens",
+        "image_tokens",
+        "video_tokens",
+        "cached_tokens",
+        "cache_write_tokens",
+        "cache_creation_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+        "ephemeral_5m_input_tokens",
+        "ephemeral_1h_input_tokens",
+        "tool_use_tokens",
+        "character_count",
+        "image_count",
+        "query_count",
+        "web_search_requests",
+        "tool_search_requests",
+        "browser_open_requests",
+        "google_maps_grounding_requests",
+        "web_search_calls",
+        "x_search_calls",
+        "code_interpreter_calls",
+        "file_search_calls",
+        "mcp_calls",
+        "document_search_calls",
+        "promptTokenCount",
+        "candidatesTokenCount",
+        "totalTokenCount",
+        "responseTokenCount",
+        "cachedContentTokenCount",
+        "toolUsePromptTokenCount",
+        "thoughtsTokenCount",
+        "tokenCount",
+        "token_count",
+        "prompt_token_count",
+        "candidates_token_count",
+        "total_token_count",
+        "prompt_cache_hit_tokens",
+        "web_fetch_requests",
+        "num_sources_used",
+        "num_server_side_tools_used",
+        "citation_tokens",
+        "num_search_queries",
+        "search_queries",
+        "invocation_count",
+        "inputTokens",
+        "outputTokens",
+        "totalTokens",
+        "promptTokens",
+        "completionTokens",
+        "cacheReadInputTokens",
+        "cacheWriteInputTokens",
+        "cacheReadInputTokenCount",
+        "cacheWriteInputTokenCount",
+        "num_input_text_tokens",
+        "num_input_image_tokens",
+        "num_output_tokens",
+        "output_image_tokens",
+        "precached_prompt_tokens",
+        "total_input_tokens",
+        "total_output_tokens",
+        "video_count",
+        "prompt_cache_miss_tokens",
+        "safety_tokens",
+        "tool_search",
+        "tool_fetch",
+        "tool_image_search",
+        "image_generation_calls",
+        "x_posts_fetched",
+        "x_users_fetched",
+        "imageCount",
+        "textCount",
+    }
+)
+"""The usage fields that hold a count, of tokens, characters, images, videos, requests, sources or tool calls"""
+
+USAGE_NON_COUNT_FIELDS: Final = frozenset(
+    {
+        "cost",
+        "cost_in_usd_ticks",
+        "cost_details",
+        "cost_in_nano_usd",
+        "context_details",
+        "search_context_size",
+        "audioDurationSeconds",
+        "videoDurationSeconds",
+        "audio_length_seconds",
+        "video_length_seconds",
+        "duration_seconds",
+        "seconds",
+        "prompt_tokens_details",
+        "completion_tokens_details",
+        "input_tokens_details",
+        "output_tokens_details",
+        "input_token_details",
+        "output_token_details",
+        "input_tokens_by_modality",
+        "cache_creation",
+        "cache_creation_token_details",
+        "server_tool_use",
+        "server_side_tool_usage_details",
+        "iterations",
+        "tokens",
+        "cacheDetails",
+        "cacheTokensDetails",
+        "candidatesTokensDetails",
+        "promptTokensDetails",
+        "responseTokensDetails",
+        "completionTokensDetails",
+        "extra",
+        "model_extra",
+        "inference_geo",
+        "service_tier",
+        "speed",
+        "model",
+        "type",
+        "video_resolution",
+    }
+)
+"""
+The usage fields that hold no count of their own: a price, a length of time, a name or a flag, or a mapping or list
+of details. A count nested in any of them is still a count, since the predicate walks every mapping and list
+"""
+
+
+def _is_count(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _field_reports_a_count(field: str, value: object) -> bool:
+    return (field in USAGE_COUNT_FIELDS and _is_count(value)) or reports_a_usage_count(value)
+
+
+def reports_a_usage_count(usage: object) -> bool:
+    """
+    Whether a provider's usage object carries a count: an integer, 0 included, in a field of USAGE_COUNT_FIELDS at
+    any depth of its mappings and lists, a token count and a server tool count alike. A price is no count
+    """
+    if isinstance(usage, BaseModel):
+        return reports_a_usage_count(usage.model_dump())
+    if isinstance(usage, Mapping):
+        fields: Final = _USAGE_FIELDS.validate_python(usage)
+        return any(_field_reports_a_count(field, value) for field, value in fields.items())
+    if isinstance(usage, Sequence) and not isinstance(usage, str | bytes):
+        return any(map(reports_a_usage_count, _USAGE_ITEMS.validate_python(usage)))
+    return False
+
+
+def response_usage(usage: Mapping[str, object] | BaseModel) -> Usage:
+    """The Usage a response holds: a copy of a Usage, which keeps which counts were reported, else one built."""
+    if isinstance(usage, Usage):
+        return usage.model_copy(deep=True)
+    if isinstance(usage, BaseModel):
+        return Usage(**usage.model_dump())
+    return Usage(**usage)
 
 
 class StreamingChoices(OpenAIObject):
@@ -2184,16 +2500,9 @@ class ModelResponseStream(ModelResponseBase):
             created = created
 
         usage_to_set = None
-        if "usage" in kwargs and kwargs["usage"] is not None:
-            if isinstance(kwargs["usage"], dict):
-                usage_to_set = Usage(**kwargs["usage"])
-                kwargs["usage"] = usage_to_set
-            elif isinstance(kwargs["usage"], BaseModel):
-                dump: Final = (
-                    kwargs["usage"].model_dump() if hasattr(kwargs["usage"], "model_dump") else kwargs["usage"].dict()
-                )
-                usage_to_set = Usage(**dump)
-                kwargs["usage"] = usage_to_set
+        if "usage" in kwargs and isinstance(kwargs["usage"], (dict, BaseModel)):
+            usage_to_set = response_usage(kwargs["usage"])
+            kwargs["usage"] = usage_to_set
 
         kwargs["id"] = id
         kwargs["created"] = created
@@ -2271,16 +2580,8 @@ class ModelResponse(ModelResponseBase):
         else:
             created = created
         model = model
-        if usage is not None:
-            if isinstance(usage, dict):
-                usage = Usage(**usage)
-            elif isinstance(usage, BaseModel):
-                dump = usage.model_dump() if hasattr(usage, "model_dump") else usage.dict()
-                usage = Usage(**dump)
-            else:
-                usage = usage
-        elif stream is None or stream is False:
-            usage = None  # avoid constructing throwaway Usage; set by convert_to_model_response_object
+        if isinstance(usage, (dict, BaseModel)):
+            usage = response_usage(usage)
         if hidden_params:
             self._hidden_params = hidden_params
 
@@ -3291,6 +3592,7 @@ class StandardLoggingMetadata(StandardLoggingUserAPIKeyMetadata):
     routing_decision: StandardLoggingRoutingDecision | None
     applied_guardrails: list[str] | None
     usage_object: dict | None
+    usage_source: ReadOnly[UsageSource | None]
     cold_storage_object_key: str | None  # S3/GCS object key for cold storage retrieval
     team_alias: str | None
     team_id: str | None
