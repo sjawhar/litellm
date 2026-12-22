@@ -3820,6 +3820,35 @@ def test_combine_usage_objects_sums_mirrored_cache_write_fields_once():
     assert combined_pair.prompt_tokens_details.cache_creation_tokens == 100
 
 
+@pytest.mark.parametrize("second_is_estimated", [False, True])
+def test_combined_usage_reports_the_counts_its_inputs_reported(second_is_estimated: bool) -> None:
+    """
+    A combination of usages, as a mid-stream fallback merges the cut stream's usage with the fallback's, reports the
+    counts its inputs reported, and a combination that holds an estimate is an estimate
+    """
+    second: Final = Usage(prompt_tokens=20, completion_tokens=7, total_tokens=27)
+    combined: Final = BaseTokenUsageProcessor.combine_usage_objects(
+        [
+            Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+            second.as_estimate() if second_is_estimated else second,
+        ]
+    )
+
+    assert (combined.prompt_tokens, combined.completion_tokens, combined.total_tokens) == (30, 12, 42)
+    assert (
+        combined.is_unreported("prompt_tokens"),
+        combined.is_unreported("completion_tokens"),
+        combined.is_unreported("total_tokens"),
+    ) == (False, False, False)
+    assert combined.usage_source == ("estimated" if second_is_estimated else "provider")
+
+
+def test_combined_usage_of_usages_that_reported_nothing_reports_nothing() -> None:
+    combined: Final = BaseTokenUsageProcessor.combine_usage_objects([Usage(), Usage()])
+
+    assert combined.usage_source == "none"
+
+
 def test_select_model_name_strips_unregistered_alias_prefix(_local_model_cost_map):
     """A router-facing model_name alias containing "/" whose leading segment is NOT a
     registered provider must not be double-prefixed into a non-existent cost key.

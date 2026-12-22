@@ -1,6 +1,6 @@
 from collections.abc import AsyncIterator, Iterator, Mapping
 from types import MappingProxyType
-from typing import Any, Final
+from typing import Final
 
 import httpx
 from pydantic import ConfigDict, TypeAdapter
@@ -19,6 +19,7 @@ from litellm.llms.xai.cost_calculator import (
 )
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
+from litellm.types.llms.xai import XAICompletionTokensDetails, XAIUsage
 from litellm.types.utils import (
     Choices,
     ModelResponse,
@@ -32,6 +33,13 @@ from ...openai.chat.gpt_transformation import (
 )
 
 _RESPONSE_BODY: Final = TypeAdapter(dict[object, object], config=ConfigDict(hide_input_in_errors=True))
+_XAI_USAGE: Final = TypeAdapter(XAIUsage)
+_FOLDED_COUNTS: Final = frozenset({"completion_tokens", "total_tokens"})
+
+
+def _folded_counts(usage: XAIUsage) -> Mapping[str, object]:
+    """The counts a stream folds and normalizes, as the typed usage holds them after both"""
+    return MappingProxyType({field: value for field, value in usage.items() if field in _FOLDED_COUNTS})
 
 
 def _usage_restated_from_xai_ticks(usage: Usage | None) -> Usage | None:
@@ -39,6 +47,20 @@ def _usage_restated_from_xai_ticks(usage: Usage | None) -> Usage | None:
     if usage is None or reported_cost is None:
         return None
     return usage.model_copy(update=MappingProxyType({"cost": reported_cost}))
+
+
+def _reasoning_sits_outside_completion(
+    prompt_tokens: int, completion_tokens: int, total_tokens: int, reasoning: int
+) -> bool:
+    """
+    Whether xAI counted reasoning apart from completion_tokens: the total exceeds prompt plus completion by exactly the
+    reasoning count, a guard against double-counting if xAI changes its accounting
+    """
+    return (
+        reasoning > 0
+        and total_tokens != prompt_tokens + completion_tokens
+        and total_tokens == prompt_tokens + completion_tokens + reasoning
+    )
 
 
 class XAIChatConfig(OpenAIGPTConfig):
@@ -310,17 +332,15 @@ class XAIChatConfig(OpenAIGPTConfig):
         except Exception as e:
             verbose_logger.debug("Error extracting X.AI web search usage: %s", e)
 
-        self.fold_reasoning_tokens_into_completion(response)
-        self._normalize_openai_compatible_usage_totals(getattr(response, "usage", None))
-        restated_usage: Final = _usage_restated_from_xai_ticks(getattr(response, "usage", None))
-        if restated_usage is not None:
-            response.usage = restated_usage
+        reported_usage: Final = getattr(response, "usage", None)
+        if not isinstance(reported_usage, Usage):
+            return response
+        normalized_usage: Final = self.usage_with_whole_total(self.folded_reasoning_usage(reported_usage))
+        response.usage = _usage_restated_from_xai_ticks(normalized_usage) or normalized_usage
         return response
 
     @staticmethod
-    def fold_reasoning_tokens_into_completion(
-        target: ModelResponse | Usage | dict[str, Any] | None,
-    ) -> None:
+    def folded_reasoning_usage(usage: Usage) -> Usage:
         """Reconcile xAI Usage to the OpenAI invariant.
 
         xAI accounts ``reasoning_tokens`` separately from
@@ -328,60 +348,35 @@ class XAIChatConfig(OpenAIGPTConfig):
         OpenAI's contract (o1/o3) folds reasoning into ``completion_tokens``,
         so fold here to keep ``total = prompt + completion``. Idempotent.
 
-        Accepts a ``ModelResponse`` (non-streaming), a ``Usage`` object, or a
-        raw usage ``dict`` (streaming chunk) so streaming and non-streaming
-        paths stay in sync.
+        Returns a copy with the folded count, which the copy marks as reported, or the usage itself where nothing folds.
+        """
+        details: Final = usage.completion_tokens_details
+        reasoning_tokens: Final = int(getattr(details, "reasoning_tokens", 0) or 0) if details else 0
+        prompt_tokens: Final = int(usage.prompt_tokens or 0)
+        completion_tokens: Final = int(usage.completion_tokens or 0)
+        total_tokens: Final = int(usage.total_tokens or 0)
+        if not _reasoning_sits_outside_completion(prompt_tokens, completion_tokens, total_tokens, reasoning_tokens):
+            return usage
+        return usage.model_copy(update={"completion_tokens": completion_tokens + reasoning_tokens})
+
+    @staticmethod
+    def fold_reasoning_tokens_into_completion(
+        target: XAIUsage | None,
+    ) -> None:
+        """
+        Fold a streamed chunk's raw usage the way ``folded_reasoning_usage`` folds a Usage, in place, before LiteLLM
+        builds the chunk's Usage from it. Idempotent.
         """
         if target is None:
             return
-
-        if isinstance(target, ModelResponse):
-            usage: Usage | dict[str, Any] | None = getattr(target, "usage", None)
-        else:
-            usage = target
-        if usage is None:
+        details: Final = target.get("completion_tokens_details") or XAICompletionTokensDetails()
+        reasoning_tokens: Final = details.get("reasoning_tokens") or 0
+        prompt_tokens: Final = target.get("prompt_tokens") or 0
+        completion_tokens: Final = target.get("completion_tokens") or 0
+        total_tokens: Final = target.get("total_tokens") or 0
+        if not _reasoning_sits_outside_completion(prompt_tokens, completion_tokens, total_tokens, reasoning_tokens):
             return
-
-        if isinstance(usage, dict):
-            details = usage.get("completion_tokens_details") or {}
-            if isinstance(details, dict):
-                reasoning_tokens = int(details.get("reasoning_tokens") or 0)
-            else:
-                reasoning_tokens = int(getattr(details, "reasoning_tokens", 0) or 0)
-            if reasoning_tokens <= 0:
-                return
-
-            prompt_tokens = int(usage.get("prompt_tokens") or 0)
-            completion_tokens = int(usage.get("completion_tokens") or 0)
-            total_tokens = int(usage.get("total_tokens") or 0)
-
-            if total_tokens == prompt_tokens + completion_tokens:
-                return
-
-            # Guard against double-counting if xAI changes accounting.
-            if total_tokens != prompt_tokens + completion_tokens + reasoning_tokens:
-                return
-
-            usage["completion_tokens"] = completion_tokens + reasoning_tokens
-            return
-
-        details = getattr(usage, "completion_tokens_details", None)
-        reasoning_tokens = int(getattr(details, "reasoning_tokens", 0) or 0) if details else 0
-        if reasoning_tokens <= 0:
-            return
-
-        prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
-        completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
-        total_tokens = int(getattr(usage, "total_tokens", 0) or 0)
-
-        if total_tokens == prompt_tokens + completion_tokens:
-            return
-
-        # Guard against double-counting if xAI changes accounting.
-        if total_tokens != prompt_tokens + completion_tokens + reasoning_tokens:
-            return
-
-        usage.completion_tokens = completion_tokens + reasoning_tokens
+        target["completion_tokens"] = completion_tokens + reasoning_tokens  # rebind-ok: folds the raw usage in place
 
     def _enhance_usage_with_xai_web_search_fields(self, model_response: ModelResponse, raw_response_json: dict) -> None:
         """
@@ -401,28 +396,32 @@ class XAIChatConfig(OpenAIGPTConfig):
             verbose_logger.debug("X.AI server_side_tool_usage_details: %s", details)
 
     @staticmethod
+    def usage_with_whole_total(usage: Usage) -> Usage:
+        """
+        The usage with total_tokens raised to prompt plus completion where xAI reported less: a copy, which marks the
+        total it sets as reported, or the usage itself
+        """
+        expected_total: Final = int(usage.prompt_tokens or 0) + int(usage.completion_tokens or 0)
+        if int(usage.total_tokens or 0) >= expected_total:
+            return usage
+        return usage.model_copy(update={"total_tokens": expected_total})
+
+    @staticmethod
     def _normalize_openai_compatible_usage_totals(
-        usage: Usage | dict[str, Any] | None,
+        usage: XAIUsage | None,
     ) -> None:
         if usage is None:
             return
-        if isinstance(usage, dict):
-            prompt_tokens = int(usage.get("prompt_tokens") or 0)
-            completion_tokens = int(usage.get("completion_tokens") or 0)
-            expected_total = prompt_tokens + completion_tokens
-            if int(usage.get("total_tokens") or 0) < expected_total:
-                usage["total_tokens"] = expected_total
-            return
-        prompt_tokens = int(usage.prompt_tokens or 0)
-        completion_tokens = int(usage.completion_tokens or 0)
+        prompt_tokens = int(usage.get("prompt_tokens") or 0)
+        completion_tokens = int(usage.get("completion_tokens") or 0)
         expected_total = prompt_tokens + completion_tokens
-        if int(usage.total_tokens or 0) < expected_total:
-            usage.total_tokens = expected_total
+        if int(usage.get("total_tokens") or 0) < expected_total:
+            usage["total_tokens"] = expected_total
 
     @classmethod
     def normalize_openai_compatible_usage_totals(
         cls,
-        usage: Usage | dict[str, object] | None,  # mutable-ok: mirrors override contract
+        usage: XAIUsage | None,
     ) -> None:
         return cls._normalize_openai_compatible_usage_totals(usage)
 
@@ -447,8 +446,11 @@ class XAIChatCompletionStreamingHandler(OpenAIChatCompletionStreamingHandler):
             chunk["choices"] = [{"index": 0, "delta": {}, "finish_reason": None}]
 
         if "usage" in chunk and chunk["usage"] is not None:
-            XAIChatConfig.fold_reasoning_tokens_into_completion(chunk["usage"])
-            XAIChatConfig.normalize_openai_compatible_usage_totals(chunk["usage"])
+            reported_usage: Final = _XAI_USAGE.validate_python(chunk["usage"])
+            XAIChatConfig.fold_reasoning_tokens_into_completion(reported_usage)
+            XAIChatConfig.normalize_openai_compatible_usage_totals(reported_usage)
+            folded_usage: Final = {**chunk["usage"], **_folded_counts(reported_usage)}
+            chunk["usage"] = folded_usage  # rebind-ok: the parser reads the usage from this chunk
 
         parsed_chunk: Final = super().chunk_parser(chunk)
         restated_usage: Final = _usage_restated_from_xai_ticks(getattr(parsed_chunk, "usage", None))

@@ -671,34 +671,40 @@ def _anthropic_sse(event: str, payload: dict) -> bytes:
     return f"event: {event}\ndata: {json.dumps(payload)}\n\n".encode()
 
 
+_MID_STREAM_FRAMES = (
+    _anthropic_sse(
+        "message_start",
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-5",
+                "content": [],
+                "stop_reason": None,
+                "usage": {"input_tokens": 52, "output_tokens": 1},
+            },
+        },
+    ),
+    _anthropic_sse(
+        "content_block_start",
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+    ),
+    _anthropic_sse(
+        "content_block_delta",
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "partial"}},
+    ),
+)
+
+
 def _anthropic_stream_that_times_out_mid_stream():
     mock = MagicMock(spec=httpx.Response)
     mock.status_code = 200
 
     async def _aiter_bytes():
-        yield _anthropic_sse(
-            "message_start",
-            {
-                "type": "message_start",
-                "message": {
-                    "id": "msg_1",
-                    "type": "message",
-                    "role": "assistant",
-                    "model": "claude-sonnet-5",
-                    "content": [],
-                    "stop_reason": None,
-                    "usage": {"input_tokens": 52, "output_tokens": 1},
-                },
-            },
-        )
-        yield _anthropic_sse(
-            "content_block_start",
-            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
-        )
-        yield _anthropic_sse(
-            "content_block_delta",
-            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "partial"}},
-        )
+        for frame in _MID_STREAM_FRAMES:
+            yield frame
         raise httpx.ReadTimeout("Timeout on reading data from socket")
 
     mock.aiter_bytes = _aiter_bytes
@@ -759,6 +765,160 @@ async def test_chunk_processor_logs_failure_not_success_on_mid_stream_exception(
     assert failure_payload["prompt_tokens"] == 52
     assert failure_payload["response_cost"] > 0
     assert isinstance(recorder.failure_kwargs[0]["exception"], httpx.ReadTimeout)
+
+
+def _recorded_logging_obj(call_id):
+    recorder = _EventRecorder()
+    logging_obj = LiteLLMLoggingObj(
+        model="claude-sonnet-5",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime.now(),
+        litellm_call_id=call_id,
+        function_id=call_id,
+        dynamic_async_success_callbacks=[recorder],
+        dynamic_async_failure_callbacks=[recorder],
+    )
+    return logging_obj, recorder
+
+
+async def _failure_rows(recorder):
+    for _ in range(300):
+        if recorder.failure_kwargs:
+            break
+        await asyncio.sleep(0.01)
+    payloads = [kwargs["standard_logging_object"] for kwargs in recorder.failure_kwargs]
+    fields = ("status", "prompt_tokens", "completion_tokens", "total_tokens", "response_cost")
+    return [(*(payload[field] for field in fields), payload["metadata"]["usage_source"]) for payload in payloads]
+
+
+@pytest.mark.asyncio
+async def test_failure_logging_called_with_v1_106_3_arguments_writes_the_relay_paths_row():
+    """A caller written for v1.106.3 hands schedule_stream_failure_logging the bytes it relayed and no word on whether
+    they reached the client. Its stream still writes one failure row, the same row the proxy's own relay path writes
+    when the same bytes reach the client and the upstream then breaks"""
+    request_body = {"model": "claude-sonnet-5", "stream": True}
+    relayed_obj, relayed_recorder = _recorded_logging_obj("relay-path")
+    with pytest.raises(httpx.ReadTimeout):
+        async for _ in PassThroughStreamingHandler.chunk_processor(
+            response=_anthropic_stream_that_times_out_mid_stream(),
+            request_body=request_body,
+            litellm_logging_obj=relayed_obj,
+            endpoint_type=EndpointType.ANTHROPIC,
+            start_time=datetime.now(),
+            passthrough_success_handler_obj=MagicMock(),
+            url_route="/v1/messages",
+        ):
+            pass
+    caller_obj, caller_recorder = _recorded_logging_obj("v1-106-3-caller")
+
+    await PassThroughStreamingHandler.schedule_stream_failure_logging(
+        litellm_logging_obj=caller_obj,
+        endpoint_type=EndpointType.ANTHROPIC,
+        request_body=request_body,
+        raw_bytes=list(_MID_STREAM_FRAMES),
+        exception=httpx.RemoteProtocolError("peer closed connection without sending complete message body"),
+    )
+
+    caller_rows = await _failure_rows(caller_recorder)
+    assert caller_rows == await _failure_rows(relayed_recorder)
+    assert [(row[0], row[1]) for row in caller_rows] == [("failure", 52)]
+
+
+def _anthropic_stream_that_fails_before_relaying(received_before_failing: bytes):
+    mock = MagicMock(spec=httpx.Response)
+    mock.status_code = 200
+
+    async def _aiter_bytes():
+        if received_before_failing:
+            yield received_before_failing
+        raise httpx.ReadTimeout("Timeout on reading data from socket")
+
+    mock.aiter_bytes = _aiter_bytes
+    return mock
+
+
+_HALF_A_MESSAGE_START = _anthropic_sse(
+    "message_start",
+    {
+        "type": "message_start",
+        "message": {"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-sonnet-5", "content": []},
+    },
+)[:40]
+
+
+async def _failure_payloads_after_an_unrelayed_stream(received_before_failing: bytes):
+    """The chunks the client received and the failure payloads logged for an Anthropic stream that fails"""
+    recorder = _EventRecorder()
+    logging_obj = LiteLLMLoggingObj(
+        model="claude-sonnet-5",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime.now(),
+        litellm_call_id="test-unserved-stream",
+        function_id="test-unserved-stream",
+        dynamic_async_success_callbacks=[recorder],
+        dynamic_async_failure_callbacks=[recorder],
+    )
+    received = []
+
+    async def _consume_stream():
+        async for chunk in PassThroughStreamingHandler.chunk_processor(
+            response=_anthropic_stream_that_fails_before_relaying(received_before_failing),
+            request_body={"model": "claude-sonnet-5", "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+            litellm_logging_obj=logging_obj,
+            endpoint_type=EndpointType.ANTHROPIC,
+            start_time=datetime.now(),
+            passthrough_success_handler_obj=MagicMock(),
+            url_route="/v1/messages",
+        ):
+            received.append(chunk)
+
+    with pytest.raises(httpx.ReadTimeout):
+        await _consume_stream()
+
+    for _ in range(300):
+        if recorder.failure_kwargs:
+            break
+        await asyncio.sleep(0.01)
+    return received, [kwargs["standard_logging_object"] for kwargs in recorder.failure_kwargs]
+
+
+@pytest.mark.parametrize(
+    ("received_before_failing", "cost_injection"),
+    [(b"", False), (_HALF_A_MESSAGE_START, True)],
+    ids=["no-bytes", "message-start-received-not-relayed"],
+)
+@pytest.mark.asyncio
+async def test_chunk_processor_failing_before_it_relayed_a_byte_writes_no_counted_usage(
+    monkeypatch, received_before_failing, cost_injection
+):
+    """A stream that fails before any byte reached the client served no answer, so its failure row is the one
+    v1.106.3 writes: no prompt counted and no cost, whether nothing arrived or a message_start frame arrived but,
+    still incomplete under cost injection, was never relayed."""
+    monkeypatch.setattr(litellm, "include_cost_in_streaming_usage", cost_injection)
+
+    received, payloads = await _failure_payloads_after_an_unrelayed_stream(received_before_failing)
+
+    assert received == []
+    assert len(payloads) == 1
+    assert (payloads[0]["prompt_tokens"], payloads[0]["total_tokens"], payloads[0]["response_cost"]) == (0, 0, 0)
+
+
+@pytest.mark.asyncio
+async def test_chunk_processor_failing_on_an_unrelayed_message_start_says_no_count_was_reported(monkeypatch):
+    """A stream whose half-received message_start never reached the client served no answer: its row is v1.106.3's,
+    0/0/0 at no cost, and since no event reported a count and LiteLLM counted none, it says `none`"""
+    monkeypatch.setattr(litellm, "include_cost_in_streaming_usage", True)
+
+    received, payloads = await _failure_payloads_after_an_unrelayed_stream(_HALF_A_MESSAGE_START)
+
+    assert received == []
+    rows = [(payload["prompt_tokens"], payload["completion_tokens"], payload["response_cost"]) for payload in payloads]
+    assert rows == [(0, 0, 0)]
+    assert payloads[0]["metadata"]["usage_source"] == "none", payloads[0]["metadata"]
 
 
 def _google_sse(prompt_tokens: int, completion_tokens: int, text: str) -> bytes:

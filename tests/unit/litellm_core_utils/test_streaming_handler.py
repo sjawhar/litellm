@@ -1,6 +1,8 @@
 import asyncio
 import json
 import time
+from collections.abc import AsyncIterator, Mapping, Sequence
+from types import MappingProxyType
 from typing import Final, NoReturn, Optional
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -1486,6 +1488,24 @@ def test_calculate_total_usage_with_dict_usage_cost():
     assert usage.prompt_tokens == 10
     assert usage.completion_tokens == 5
     assert getattr(usage, "cost", None) == 0.00025
+
+
+def test_calculate_total_usage_keeps_a_count_a_later_dict_usage_left_out():
+    """
+    A later dict-shaped usage that leaves a count out does not erase the count an earlier chunk reported, and a count
+    it reports, 0 included, replaces it
+    """
+    from litellm.litellm_core_utils.streaming_handler import calculate_total_usage
+
+    usage = calculate_total_usage(
+        [
+            {"usage": {"prompt_tokens": 10, "completion_tokens": 5}},
+            {"usage": {"prompt_tokens": 12}},
+            {"usage": {"prompt_tokens": 0}},
+        ]
+    )
+
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (0, 5, 5)
 
 
 def test_calculate_total_usage_preserves_prompt_cache_token_details():
@@ -3470,9 +3490,10 @@ def test_chunk_creator_tool_calls_not_dropped_on_finish(
 
 
 def test_record_partial_usage_for_failure_stashes_usage_and_cost():
-    """A stream that breaks mid-flight must surface the usage assembled from the
-    chunks already delivered, plus its cost, on the logging object so the
-    failure handler records the real partial spend instead of zero.
+    """A stream that breaks mid-flight must surface the usage of the chunks already
+    delivered, plus its cost, on the logging object so the failure handler records
+    the real partial spend instead of zero: the counts an event reported before the
+    break, the completion among them, as v1.106.3 bills them.
     """
     logging_obj = Logging(
         model="gpt-4o-mini",
@@ -3509,6 +3530,7 @@ def test_record_partial_usage_for_failure_stashes_usage_and_cost():
             usage=Usage(prompt_tokens=30, completion_tokens=1, total_tokens=31),
         )
     ]
+    wrapper.sent_first_chunk = True
 
     wrapper._record_partial_usage_for_failure()
 
@@ -3516,7 +3538,53 @@ def test_record_partial_usage_for_failure_stashes_usage_and_cost():
     assert stashed.prompt_tokens == 30
     assert stashed.completion_tokens == 1
     assert stashed.total_tokens == 31
+    assert stashed.usage_source == "provider"
     assert isinstance(logging_obj.model_call_details["response_cost"], float)
+
+
+def test_record_partial_usage_for_failure_records_a_role_only_frame_as_no_output_relayed():
+    """A cut whose frames carried a role and no billable output records that its attempt relayed no output, whatever
+    the wrapper's first-chunk flag says, so a request whose attempts all fail never bills it as the attempt that
+    relayed output. The prompt its usage reported is kept and the completion it left out is counted, 0 here
+    """
+    logging_obj = Logging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "Hey"}],
+        stream=True,
+        call_type="completion",
+        start_time=time.time(),
+        litellm_call_id="partial-usage-role-only",
+        function_id="1245",
+    )
+    logging_obj.model_call_details["custom_llm_provider"] = "openai"
+
+    wrapper = CustomStreamWrapper(
+        completion_stream=None,
+        model="gpt-4o-mini",
+        logging_obj=logging_obj,
+        custom_llm_provider="openai",
+    )
+    wrapper.chunks = [
+        ModelResponseStream(
+            id="chatcmpl-partial-role",
+            created=1742056047,
+            model="gpt-4o-mini",
+            object="chat.completion.chunk",
+            choices=[StreamingChoices(finish_reason=None, index=0, delta=Delta(content=None, role="assistant"))],
+            usage=Usage(prompt_tokens=30),
+        )
+    ]
+    wrapper.sent_first_chunk = True
+    wrapper.served_a_chunk = True
+
+    wrapper._record_partial_usage_for_failure()
+
+    stashed = logging_obj.model_call_details["combined_usage_object"]
+    attempt = stashed.failed_attempt()
+    reply = litellm.token_counter(model="gpt-4o-mini", text="", count_response_tokens=True)
+    assert attempt is not None and attempt.relayed_output is False
+    assert (stashed.prompt_tokens, stashed.completion_tokens, stashed.total_tokens) == (30, reply, 30 + reply)
+    assert stashed.usage_source == "estimated"
 
 
 def test_record_partial_usage_for_failure_noop_without_chunks():
@@ -3586,6 +3654,7 @@ def _wrapper_with_partial_chunks(
             usage=usage,
         )
     ]
+    wrapper.sent_first_chunk = True
     return wrapper, logging_obj
 
 
@@ -3680,6 +3749,276 @@ def test_record_partial_usage_for_failure_keeps_cache_values_recovered_from_chun
     assert stashed.cache_creation_input_tokens == 3
     assert stashed.prompt_tokens_details is not None
     assert stashed.prompt_tokens_details.cached_tokens == 7
+
+
+_CUT_MESSAGES: Final = ({"role": "user", "content": "Tell me a long story"},)
+_ANTHROPIC_CUT_MODEL: Final = "claude-haiku-4-5"
+
+
+async def _stash_of_broken_stream(
+    provider: str,
+    model: str,
+    chunks: Sequence[ModelResponseStream],
+    stream_options: Mapping[str, bool] | None = None,
+) -> tuple[Usage, float]:
+    """The usage and cost the failure path stashes for a stream that yields `chunks` and then breaks"""
+    logging_obj: Final = Logging(
+        model=model,
+        messages=list(_CUT_MESSAGES),
+        stream=True,
+        call_type="acompletion",
+        start_time=time.time(),
+        litellm_call_id="broken-stream",
+        function_id="broken-stream",
+    )
+    logging_obj.model_call_details["custom_llm_provider"] = provider
+    logging_obj.optional_params = {}
+
+    async def broken_stream() -> AsyncIterator[ModelResponseStream]:
+        for chunk in chunks:
+            yield chunk
+        raise ValueError("the upstream closed the connection")
+
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=broken_stream(),
+        model=model,
+        custom_llm_provider=provider,
+        logging_obj=logging_obj,
+        stream_options=None if stream_options is None else dict(stream_options),
+    )
+    with pytest.raises(Exception, match="closed the connection"):
+        async for _ in wrapper:
+            pass
+    details: Final = logging_obj.model_call_details
+    return details["combined_usage_object"], details["response_cost"]
+
+
+def _anthropic_chunks(*events: Mapping[str, object]) -> tuple[ModelResponseStream, ...]:
+    from litellm.llms.anthropic.chat.handler import ModelResponseIterator
+
+    parser: Final = ModelResponseIterator(streaming_response=MagicMock(), sync_stream=False, json_mode=False)
+    return tuple(parser.chunk_parser(dict(event)) for event in events)
+
+
+def _anthropic_start(usage: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        "type": "message_start",
+        "message": {
+            "id": "msg_cut",
+            "type": "message",
+            "role": "assistant",
+            "model": _ANTHROPIC_CUT_MODEL,
+            "content": [],
+            "stop_reason": None,
+            "stop_sequence": None,
+            "usage": dict(usage),
+        },
+    }
+
+
+_ANTHROPIC_TEXT_BLOCK: Final = {
+    "type": "content_block_start",
+    "index": 0,
+    "content_block": {"type": "text", "text": ""},
+}
+
+
+_CUT_RELAYED: Final = MappingProxyType({"before-output": "", "after-output": "Once upon a time"})
+
+
+def _anthropic_cut_chunks(start_usage: Mapping[str, object], relayed: str) -> tuple[ModelResponseStream, ...]:
+    """message_start with `start_usage`, an empty text block, and the relayed text when there is some"""
+    delta: Final = {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": relayed}}
+    return _anthropic_chunks(_anthropic_start(start_usage), _ANTHROPIC_TEXT_BLOCK, *((delta,) if relayed else ()))
+
+
+@pytest.mark.parametrize("cut", sorted(_CUT_RELAYED))
+@pytest.mark.parametrize(
+    ("start_usage", "input_tokens", "cache_read", "cache_write"),
+    [
+        pytest.param({"output_tokens": 3, "cache_read_input_tokens": 2961}, 0, 2961, 0, id="cache-read"),
+        pytest.param(
+            {
+                "input_tokens": None,
+                "output_tokens": 0,
+                "cache_creation_input_tokens": 2393,
+                "cache_read_input_tokens": 2815,
+            },
+            0,
+            2815,
+            2393,
+            id="cache-read-and-write",
+        ),
+        pytest.param({"input_tokens": 7, "output_tokens": 3, "cache_read_input_tokens": 235}, 7, 235, 0, id="input"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_anthropic_stream_cut_bills_the_input_message_start_reported_as_v1_106_3_reads_it(
+    cut: str, start_usage: Mapping[str, object], input_tokens: int, cache_read: int, cache_write: int
+):
+    """
+    A stream cut wherever the cut lands bills the input message_start reported as v1.106.3 reads it (rule A4),
+    input_tokens plus the two flat cache counts, each priced at its own rate. Cut after it served the reply, it counts
+    the output message_start reports only as a placeholder from that reply, so the row says `estimated`; cut before
+    it served anything, it counts nothing of its own, so the row says `provider`
+    """
+    relayed: Final = _CUT_RELAYED[cut]
+    chunks: Final = _anthropic_cut_chunks(start_usage, relayed)
+    usage, cost = await _stash_of_broken_stream("anthropic", _ANTHROPIC_CUT_MODEL, chunks)
+
+    reply: Final = litellm.token_counter(model=_ANTHROPIC_CUT_MODEL, text=relayed, count_response_tokens=True)
+    rates: Final = litellm.model_cost[_ANTHROPIC_CUT_MODEL]
+    priced: Final = (
+        input_tokens * rates["input_cost_per_token"]
+        + cache_read * rates["cache_read_input_token_cost"]
+        + cache_write * rates["cache_creation_input_token_cost"]
+        + reply * rates["output_cost_per_token"]
+    )
+    assert (usage.prompt_tokens, usage.completion_tokens) == (input_tokens + cache_read + cache_write, reply)
+    assert cost == pytest.approx(priced)
+    assert usage.usage_source == ("estimated" if cut == "after-output" else "provider")
+
+
+@pytest.mark.parametrize(
+    "start_usage",
+    [
+        pytest.param(
+            {
+                "input_tokens": None,
+                "cache_creation_input_tokens": 0,
+                "cache_creation": {"ephemeral_1h_input_tokens": None},
+            },
+            id="zero-cache-write",
+        ),
+        pytest.param(
+            {"output_tokens": 2, "cache_creation": {"ephemeral_5m_input_tokens": 500}}, id="nested-cache-write"
+        ),
+        pytest.param(
+            {"output_tokens": 4, "cache_creation_input_tokens": None, "cache_read_input_tokens": None}, id="no-count"
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_anthropic_stream_cut_counts_an_input_message_start_did_not_report(
+    start_usage: Mapping[str, object],
+):
+    """
+    A stream cut after it handed the caller a chunk, whose message_start reported no input count v1.106.3 reads (no
+    input_tokens and no flat cache count above 0), counts the request, priced as plain input, and the row says
+    `estimated`
+    """
+    relayed: Final = _CUT_RELAYED["after-output"]
+    chunks: Final = _anthropic_cut_chunks(start_usage, relayed)
+    usage, cost = await _stash_of_broken_stream("anthropic", _ANTHROPIC_CUT_MODEL, chunks)
+
+    prompt: Final = litellm.token_counter(model=_ANTHROPIC_CUT_MODEL, messages=list(_CUT_MESSAGES))
+    reply: Final = litellm.token_counter(model=_ANTHROPIC_CUT_MODEL, text=relayed, count_response_tokens=True)
+    rates: Final = litellm.model_cost[_ANTHROPIC_CUT_MODEL]
+    assert (usage.prompt_tokens, usage.completion_tokens) == (prompt, reply)
+    assert cost == pytest.approx(prompt * rates["input_cost_per_token"] + reply * rates["output_cost_per_token"])
+    assert usage.usage_source == "estimated"
+
+
+_NO_COUNT_START: Final = MappingProxyType(
+    {"input_tokens": None, "output_tokens": 0, "cache_creation_input_tokens": None}
+)
+_V1_106_3_NO_COUNT_USAGE: Final = MappingProxyType(
+    {
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 0,
+        "completion_tokens": 0,
+        "completion_tokens_details": {
+            "accepted_prediction_tokens": None,
+            "audio_tokens": None,
+            "image_tokens": None,
+            "reasoning_tokens": 0,
+            "rejected_prediction_tokens": None,
+            "text_tokens": 0,
+            "video_tokens": None,
+        },
+        "prompt_tokens": 0,
+        "prompt_tokens_details": {
+            "audio_tokens": None,
+            "cache_creation_tokens": 0,
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "image_tokens": None,
+            "text_tokens": 0,
+            "video_tokens": None,
+        },
+        "total_tokens": 0,
+    }
+)
+
+
+@pytest.mark.asyncio
+async def test_anthropic_stream_cut_before_it_served_a_chunk_keeps_v1_106_3s_usage_object():
+    """
+    A stream cut after a message_start that reported no count, before the wrapper handed its caller any chunk,
+    served no answer, so the caller got an error and the row is the one v1.106.3 writes: its usage object field for
+    field, zero cache fields included, and no count from anywhere, so the row says `none`
+    """
+    usage, cost = await _stash_of_broken_stream(
+        "anthropic", _ANTHROPIC_CUT_MODEL, _anthropic_chunks(_anthropic_start(_NO_COUNT_START))
+    )
+
+    # v1.106.3 (4fa8bf1ff5) records this object for these chunks, read on 2026-12-21 by running the same chunks
+    # through its CustomStreamWrapper and this tree's, which agree field for field
+    assert usage.model_dump() == _V1_106_3_NO_COUNT_USAGE, usage.model_dump()
+    assert (cost, usage.usage_source) == (0, "none")
+
+
+@pytest.mark.asyncio
+async def test_anthropic_stream_cut_before_it_served_a_chunk_keeps_the_input_message_start_reported():
+    """
+    A stream cut after a message_start that reported its input, before the wrapper handed its caller any chunk,
+    bills that input as read, cache included, counts nothing of its own, and the row says `provider`
+    """
+    usage, _ = await _stash_of_broken_stream(
+        "anthropic",
+        _ANTHROPIC_CUT_MODEL,
+        _anthropic_chunks(_anthropic_start({"input_tokens": 7, "output_tokens": 3, "cache_read_input_tokens": 235})),
+    )
+
+    assert (usage.prompt_tokens, usage.total_tokens, usage.cache_read_input_tokens) == (7 + 235, 7 + 235, 235)
+    assert usage.usage_source == "provider"
+
+
+@pytest.mark.asyncio
+async def test_openai_stream_cut_after_output_prices_its_counted_prompt_without_the_cached_tokens_reported():
+    """
+    A stream cut after output reached the client, whose usage carried a cached-token detail but no prompt count, bills
+    the request counted as plain input, never the cached tokens beside it
+    """
+    from litellm.llms.openai.chat.gpt_transformation import OpenAIChatCompletionStreamingHandler
+
+    model: Final = "gpt-4o-mini"
+    relayed: Final = "Once upon a time"
+    parser: Final = OpenAIChatCompletionStreamingHandler(streaming_response=None, sync_stream=True)
+    chunk: Final = {"id": "chatcmpl-cut", "object": "chat.completion.chunk", "created": 1767225600, "model": model}
+    chunks: Final = (
+        parser.chunk_parser(
+            {
+                **chunk,
+                "choices": [{"index": 0, "delta": {"role": "assistant", "content": relayed}, "finish_reason": None}],
+            }
+        ),
+        parser.chunk_parser(
+            {
+                **chunk,
+                "choices": [],
+                "usage": {"completion_tokens": None, "prompt_tokens_details": {"cached_tokens": 913}},
+            }
+        ),
+    )
+
+    usage, cost = await _stash_of_broken_stream("openai", model, chunks, stream_options={"include_usage": True})
+
+    prompt: Final = litellm.token_counter(model=model, messages=list(_CUT_MESSAGES))
+    reply: Final = litellm.token_counter(model=model, text=relayed, count_response_tokens=True)
+    rates: Final = litellm.model_cost[model]
+    assert (usage.prompt_tokens, usage.completion_tokens) == (prompt, reply)
+    assert cost == pytest.approx(prompt * rates["input_cost_per_token"] + reply * rates["output_cost_per_token"])
 
 
 @pytest.mark.parametrize("sync_mode", [True, False])

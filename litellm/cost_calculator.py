@@ -4,7 +4,7 @@ import logging
 import re
 import time
 from collections.abc import Mapping, Sequence
-from functools import lru_cache
+from functools import lru_cache, partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
@@ -121,6 +121,7 @@ from litellm.types.llms.openai import (
 )
 from litellm.types.rerank import RerankBilledUnits, RerankResponse
 from litellm.types.utils import (
+    USAGE_COUNTS,
     CallTypesLiteral,
     CostBreakdown,
     LiteLLMRealtimeStreamLoggingObject,
@@ -134,6 +135,7 @@ from litellm.types.utils import (
     TranscriptionUsageDurationObject,
     TranscriptionUsageTokensObject,
     Usage,
+    UsageCount,
     VectorStoreSearchResponse,
     is_server_derived_pricing_key,
 )
@@ -3065,11 +3067,20 @@ def _combine_prompt_tokens_details(
     )
 
 
+def _reports_count(count: UsageCount, usage: object) -> bool:
+    return isinstance(usage, Usage) and not usage.is_unreported(count)
+
+
+def _is_estimate(usage: object) -> bool:
+    return isinstance(usage, Usage) and usage.usage_source == "estimated"
+
+
 class BaseTokenUsageProcessor:
     @staticmethod
     def combine_usage_objects(usage_objects: list[Usage]) -> Usage:
         """
-        Combine multiple Usage objects into a single Usage object, checking model keys for nested values.
+        Combine multiple Usage objects into a single Usage object, checking model keys for nested values. A count the
+        inputs reported reads as reported on the combination, and a combination of an estimate is an estimate.
         """
         from litellm.types.utils import (
             CompletionTokensDetailsWrapper,
@@ -3116,7 +3127,13 @@ class BaseTokenUsageProcessor:
                                 current_val + new_val,
                             )
 
-        return combined
+        reported: Final = frozenset(
+            count for count in USAGE_COUNTS if any(map(partial(_reports_count, count), usage_objects))
+        )
+        marked: Final = combined.model_copy(
+            update=MappingProxyType({count: getattr(combined, count) for count in reported})
+        )
+        return marked.as_estimate() if any(map(_is_estimate, usage_objects)) else marked
 
 
 class RealtimeAPITokenUsageProcessor(BaseTokenUsageProcessor):
