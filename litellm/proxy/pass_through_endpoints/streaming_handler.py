@@ -157,6 +157,11 @@ class PassThroughStreamingHandler:
         )
         raw_bytes: Final[list[bytes]] = []
         resolved_request_body: Final[dict[str, object]] = request_body or {}
+        stream: Final = (
+            litellm_logging_obj.open_stream()
+            if getattr(litellm_logging_obj, "on_detached_stream_failure", None) is not None
+            else None
+        )
 
         def _build_logging_coroutine() -> Coroutine[None, None, None]:
             return resolved_route_streaming_logging(
@@ -271,7 +276,8 @@ class PassThroughStreamingHandler:
             # the caller before this generator starts (see
             # _log_passthrough_upstream_failure); logging them again here as
             # a success would double-log the same request.
-            if not logging_scheduled and raw_bytes and response.status_code < 400:
+            superseded: Final = stream is not None and not litellm_logging_obj.is_latest_stream(stream)
+            if not logging_scheduled and raw_bytes and response.status_code < 400 and not superseded:
                 logging_scheduled = True
                 try:
                     GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(async_coroutine=_build_logging_coroutine())

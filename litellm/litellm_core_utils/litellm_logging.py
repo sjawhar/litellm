@@ -778,11 +778,22 @@ class Logging(LiteLLMLoggingBaseClass):
         self._async_success_scheduled: bool = False
         self._async_success_enqueued: bool = False
         self.on_detached_stream_failure: Callable[[Exception], Awaitable[None]] | None = None
+        self._latest_stream: object | None = None
         self.shadow_eval_request_snapshot: GuardrailRequestSnapshot | None = None
 
     def set_response_timing_metrics(self, timing_metrics: Mapping[str, float]) -> None:
         """Keep ``_response_ms`` / ``litellm_overhead_time_ms`` for a result that has no ``_hidden_params``."""
         self.response_timing_metrics = dict(timing_metrics)
+
+    def open_stream(self) -> object:
+        """A token for a new stream of this request, recorded as its latest one. A router retry or fallback opens its
+        stream on the Logging object the request's attempts share, so an earlier stream's token stops being the latest."""
+        stream: Final = object()
+        self._latest_stream = stream
+        return stream
+
+    def is_latest_stream(self, stream: object) -> bool:
+        return self._latest_stream is stream
 
     def add_dynamic_callback(self, callback: CustomLogger) -> None:
         self.dynamic_input_callbacks = self._with_dynamic_callback(self.dynamic_input_callbacks, callback)
