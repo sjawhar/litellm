@@ -327,10 +327,15 @@ def convert_to_streaming_response(
     model_response_object.choices = choice_list
 
     if "usage" in response_object and response_object["usage"] is not None:
-        setattr(model_response_object, "usage", Usage())
-        model_response_object.usage.completion_tokens = response_object["usage"].get("completion_tokens", 0)
-        model_response_object.usage.prompt_tokens = response_object["usage"].get("prompt_tokens", 0)
-        model_response_object.usage.total_tokens = response_object["usage"].get("total_tokens", 0)
+        setattr(
+            model_response_object,
+            "usage",
+            Usage(
+                completion_tokens=response_object["usage"].get("completion_tokens", 0),
+                prompt_tokens=response_object["usage"].get("prompt_tokens", 0),
+                total_tokens=response_object["usage"].get("total_tokens", 0),
+            ),
+        )
 
     if "id" in response_object:
         model_response_object.id = response_object["id"]
@@ -779,9 +784,13 @@ def convert_to_model_response_object(
             model_response_object.data = response_object["data"]
 
             if "usage" in response_object and response_object["usage"] is not None:
-                model_response_object.usage.completion_tokens = response_object["usage"].get("completion_tokens", 0)
-                model_response_object.usage.prompt_tokens = response_object["usage"].get("prompt_tokens", 0)
-                model_response_object.usage.total_tokens = response_object["usage"].get("total_tokens", 0)
+                model_response_object.usage = (model_response_object.usage or Usage()).model_copy(
+                    update={
+                        "completion_tokens": response_object["usage"].get("completion_tokens", 0),
+                        "prompt_tokens": response_object["usage"].get("prompt_tokens", 0),
+                        "total_tokens": response_object["usage"].get("total_tokens", 0),
+                    }
+                )
 
             if start_time is not None and end_time is not None:
                 model_response_object._response_ms = (

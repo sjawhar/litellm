@@ -80,7 +80,9 @@ class PassThroughStreamingHandler:
         raw_bytes: Sequence[bytes],
         exception: Exception,
         stream_context: PassThroughStreamContext | None = None,
+        relayed_to_client: bool | None = None,
     ) -> None:
+        """`relayed_to_client` left out means the bytes handed over are the bytes the client received"""
         # the tinyfish poller writes the one authoritative row; a failure row here would collide on its request_id
         if endpoint_type == EndpointType.TINYFISH and sse_poller_spawned(litellm_logging_obj):
             return
@@ -90,6 +92,7 @@ class PassThroughStreamingHandler:
             request_body=request_body,
             raw_bytes=raw_bytes,
             stream_context=stream_context,
+            relayed_to_client=bool(raw_bytes) if relayed_to_client is None else relayed_to_client,
         )
         try:
             GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
@@ -107,10 +110,14 @@ class PassThroughStreamingHandler:
         request_body: dict[str, object],
         raw_bytes: Sequence[bytes],
         stream_context: PassThroughStreamContext | None,
+        relayed_to_client: bool,
     ) -> None:
         if endpoint_type == EndpointType.ANTHROPIC:
             AnthropicPassthroughLoggingHandler.record_partial_usage_for_failure(
-                litellm_logging_obj=litellm_logging_obj, request_body=request_body, all_chunks=raw_bytes
+                litellm_logging_obj=litellm_logging_obj,
+                request_body=request_body,
+                all_chunks=PassThroughStreamingHandler._convert_raw_bytes_to_str_lines(raw_bytes),
+                relayed_to_client=relayed_to_client,
             )
             return
         if stream_context is None or not raw_bytes:
@@ -176,6 +183,7 @@ class PassThroughStreamingHandler:
             )
 
         logging_scheduled = False
+        relayed_to_client = False  # rebind-ok: a failure bills by whether any byte reached the client
         model_name: Final = PassThroughStreamingHandler._extract_model_for_cost_injection(
             request_body=request_body,
             url_route=url_route,
@@ -217,6 +225,7 @@ class PassThroughStreamingHandler:
                                 start_time=start_time,
                             )
                             tinyfish_scan_active = False
+                    relayed_to_client = True
                     yield chunk
             else:
                 # ``cost_injection_active`` already requires ``model_name`` to
@@ -230,10 +239,12 @@ class PassThroughStreamingHandler:
                     PassThroughStreamingHandler._stamp_first_chunk_if_needed(litellm_logging_obj)
                     complete_frames, pending = split_complete_sse_frames(pending + chunk)
                     if complete_frames:
+                        relayed_to_client = True
                         yield ProxyBaseLLMRequestProcessing.process_chunk_with_cost_injection(
                             complete_frames, resolved_model_name, litellm_logging_obj
                         )
                 if pending:
+                    relayed_to_client = True
                     yield pending
             # Stream completed cleanly.  When the proxy armed deferred
             # dispatch (post-call guardrails active), park the logging
@@ -261,6 +272,7 @@ class PassThroughStreamingHandler:
                     request_body=resolved_request_body,
                     raw_bytes=raw_bytes,
                     exception=e,
+                    relayed_to_client=relayed_to_client,
                     stream_context=PassThroughStreamContext(
                         passthrough_success_handler_obj=passthrough_success_handler_obj,
                         url_route=url_route,

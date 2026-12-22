@@ -20,6 +20,7 @@ Pydantic ValidationError (previously typed as Optional[str]).
 """
 
 import json
+from functools import partial
 from importlib import import_module
 from unittest.mock import Mock, patch
 
@@ -48,6 +49,10 @@ from litellm.types.llms.openai import (
 def _make_iterator() -> BaseResponsesAPIStreamingIterator:
     mock_logging_obj = Mock(spec=LiteLLMLoggingObj)
     mock_logging_obj.model_call_details = {"litellm_params": {}}
+    # the recorder is the code under test here, so it runs for real against this object's model_call_details
+    mock_logging_obj.record_partial_usage_for_failure = partial(
+        LiteLLMLoggingObj.record_partial_usage_for_failure, mock_logging_obj
+    )
     mock_config = Mock(spec=BaseResponsesAPIConfig)
     mock_response = Mock()
     mock_response.headers = {}

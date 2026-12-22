@@ -1,11 +1,16 @@
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from itertools import filterfalse
 from typing import Any, Final, cast
 
 import litellm
-from litellm.litellm_core_utils.hidden_params import get_or_create_hidden_params
+from litellm.litellm_core_utils.hidden_params import (
+    USAGE_SOURCE_HIDDEN_PARAM,
+    get_or_create_hidden_params,
+    response_usage_source,
+    set_hidden_param,
+)
 from litellm.main import stream_chunk_builder
 from litellm.responses.litellm_completion_transformation.custom_tools import (
     build_tool_call_item_kwargs,
@@ -54,6 +59,7 @@ from litellm.types.utils import (
     ModelResponseStream,
     StreamingChoices,
     TextCompletionResponse,
+    Usage,
 )
 
 
@@ -62,6 +68,13 @@ def _index_of_output_item_type(items: Sequence[object], item_type: str) -> int |
         (index for index, item in enumerate(items) if getattr(item, "type", None) == item_type),
         None,
     )
+
+
+def _chunks_with_usage(chunks: Sequence[object]) -> Iterator[tuple[ModelResponseStream, Usage]]:
+    streamed: Final = (
+        (chunk, getattr(chunk, "usage", None)) for chunk in chunks if isinstance(chunk, ModelResponseStream)
+    )
+    return ((chunk, usage) for chunk, usage in streamed if isinstance(usage, Usage))
 
 
 def _output_items_with_id(items: tuple[Any, ...], item_type: str, item_id: str | None) -> tuple[object, ...]:
@@ -715,6 +728,29 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             chunk_dict["usage"] = hidden_params["usage"]
         return chunk_dict
 
+    def _consumed_provider_usage(self) -> tuple[Mapping[str, object], ...]:
+        """
+        The usage the provider reported on the chunks this bridge consumed, as usage-only chunks for the chunk builder,
+        keeping which counts were reported: the Chat stream wrapper keeps a usage chunk among its own chunks but strips
+        the usage from the chunk it relays
+        """
+        consumed: Final[object] = getattr(self.litellm_custom_stream_wrapper, "chunks", None)
+        if not isinstance(consumed, list):
+            return ()
+        return tuple(
+            {
+                "id": chunk.id,
+                "object": chunk.object,
+                "created": chunk.created,
+                "model": chunk.model,
+                "choices": [],
+                "usage": usage.model_copy(deep=True),
+            }
+            for chunk, usage in _chunks_with_usage(
+                cast("Sequence[object]", consumed)  # cast-ok: the wrapper's chunks list is untyped
+            )
+        )
+
     def create_reasoning_summary_text_done_event(
         self,
         reasoning_item_id: str,
@@ -1316,19 +1352,19 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
 
     def partial_response_on_disconnect(self) -> ResponseIncompleteEvent | None:
         """
-        The response.incomplete event to bill when the client went away mid-stream.
-        Built from the chat completion chunks relayed so far, so the usage is what
-        stream_chunk_builder counts for them.
+        The response.incomplete event to bill when the client went away mid-stream: the usage the provider already
+        reported, with each count no event reported yet counted by stream_chunk_builder from the chunks relayed so far.
         """
         if self.completed_response is not None or not self.collected_chat_completion_chunks:
             return None
         built: Final = stream_chunk_builder(
-            chunks=self.collected_chat_completion_chunks,
+            chunks=[*self.collected_chat_completion_chunks, *self._consumed_provider_usage()],
             messages=LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(  # pyright: ignore[reportUnknownMemberType]  # the transformer's signature is partially untyped
                 input=self.request_input,
                 responses_api_request=dict(self.responses_api_request),
             ),
             logging_obj=self.litellm_logging_obj,
+            stream_end="cut",
         )
         if not isinstance(built, ModelResponse):
             return None
@@ -1348,6 +1384,8 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 }
             )
         )
+        if response_usage_source(built) == "estimated":
+            set_hidden_param(partial, USAGE_SOURCE_HIDDEN_PARAM, "estimated")
         stamp_responses_usage_cost(partial, self.litellm_logging_obj)
         return ResponseIncompleteEvent(type=ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE, response=partial)
 
