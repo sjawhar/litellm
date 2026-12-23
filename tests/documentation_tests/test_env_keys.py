@@ -1,6 +1,7 @@
 import os
 import re
 from collections.abc import Iterator
+from typing import Final
 
 # Define the base directory for the litellm repository and documentation path
 repo_base = "./litellm"  # Change this to your actual path
@@ -58,8 +59,15 @@ EXCLUDED_TERMINAL_VARS = {
     "ALACRITTY_SOCKET",
 }
 
+# The docs checkout is upstream and does not cover settings added by this fork.
+EXCLUDED_FORK_ONLY_VARS: Final = frozenset({"GRACEFUL_SHUTDOWN_MIN_SECONDS"})
+
 EXCLUDED_KEYS = frozenset(
-    EXCLUDED_TERMINAL_VARS | EXCLUDED_GUARD_ONLY_VARS | EXCLUDED_ROLLOUT_FLAGS | EXCLUDED_INTERNAL_TUNING_VARS
+    EXCLUDED_TERMINAL_VARS
+    | EXCLUDED_GUARD_ONLY_VARS
+    | EXCLUDED_ROLLOUT_FLAGS
+    | EXCLUDED_INTERNAL_TUNING_VARS
+    | EXCLUDED_FORK_ONLY_VARS
 )
 
 # Directories to skip (dependencies, venvs, caches) - only scan litellm source
