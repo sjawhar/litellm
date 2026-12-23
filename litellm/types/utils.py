@@ -2103,7 +2103,8 @@ class Usage(SafeAttributeModel, CompletionUsage):
             self._cache_read_input_tokens = params["prompt_cache_hit_tokens"]
 
         for k, v in params.items():
-            setattr(self, k, v)
+            if k not in _USAGE_PROVENANCE:
+                setattr(self, k, v)
 
     def model_copy(self, *, update: Mapping[str, object] | None = None, deep: bool = False) -> Self:
         """A copy in which the counts `update` sets read as reported"""

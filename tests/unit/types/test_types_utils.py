@@ -82,6 +82,23 @@ def test_hidden_params_response_ms():
     assert hidden_params_dict.get("_response_ms") == 100
 
 
+def test_stream_usage_does_not_import_private_provenance() -> None:
+    chunk: Final = ModelResponseStream(
+        usage={
+            "prompt_tokens": 1,
+            "completion_tokens": 1,
+            "total_tokens": 2,
+            "_unreported_counts": None,
+            "_estimated": True,
+        }
+    )
+
+    assert isinstance(chunk.usage, Usage)
+    assert (chunk.usage.prompt_tokens, chunk.usage.completion_tokens, chunk.usage.total_tokens) == (1, 1, 2)
+    assert not chunk.usage.is_unreported("prompt_tokens")
+    assert chunk.usage.usage_source == "provider"
+
+
 @pytest.mark.parametrize("response_type", (ModelResponse, ModelResponseStream, EmbeddingResponse))
 def test_hidden_params_public_accessor_preserves_identity_and_instance_isolation(
     response_type: type[ModelResponse] | type[ModelResponseStream] | type[EmbeddingResponse],
