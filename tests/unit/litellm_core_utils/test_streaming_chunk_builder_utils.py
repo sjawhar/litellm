@@ -17,6 +17,7 @@ from litellm.litellm_core_utils.streaming_chunk_builder_utils import (
 )
 from litellm.llms.anthropic.chat.handler import ModelResponseIterator
 from litellm.types.utils import (
+    BilledStreamEnd,
     ChatCompletionDeltaToolCall,
     ChatCompletionMessageToolCall,
     Delta,
@@ -103,7 +104,10 @@ def test_gemini_stream_uses_wire_counts_not_numeric_defaults(
 
 
 @pytest.mark.parametrize("provider", ["gemini", "vertex_ai"])
-def test_native_gemini_stream_estimates_missing_input_from_its_request(provider: str) -> None:
+@pytest.mark.parametrize("metadata", [{}, {"usageMetadata": {"promptTokensDetails": [{"modality": "TEXT"}]}}])
+def test_native_gemini_stream_estimates_missing_input_from_its_request(
+    provider: str, metadata: Mapping[str, object]
+) -> None:
     from litellm.proxy.pass_through_endpoints.llm_provider_handlers.gemini_passthrough_logging_handler import (
         GeminiPassthroughLoggingHandler,
     )
@@ -112,7 +116,7 @@ def test_native_gemini_stream_estimates_missing_input_from_its_request(provider:
     )
 
     model: Final = f"{provider}/gemini-2.5-flash"
-    event: Final = {"candidates": [{"content": {"parts": [{"text": "Hello"}], "role": "model"}}]}
+    event: Final = {"candidates": [{"content": {"parts": [{"text": "Hello"}], "role": "model"}}], **metadata}
     request: Final = {"contents": [{"role": "user", "parts": [{"text": "Tell me how clouds form."}]}]}
     handler: Final = GeminiPassthroughLoggingHandler if provider == "gemini" else VertexPassthroughLoggingHandler
     usage_response: Final = handler._build_complete_streaming_response(
@@ -2339,6 +2343,7 @@ def test_calculate_usage_keeps_an_explicit_provider_zero(reported: Mapping[str, 
         reported["completion_tokens"],
         reported["prompt_tokens"] + reported["completion_tokens"],
     )
+    assert usage.usage_source == "provider"
 
 
 def test_stream_chunk_builder_keeps_an_explicit_zero_prompt_count_end_to_end() -> None:
@@ -2386,6 +2391,449 @@ def test_calculate_usage_keeps_a_reported_count_over_a_later_chunks_zero() -> No
     )
 
     assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (5, 17, 22)
+
+
+@pytest.mark.parametrize(
+    "trailer",
+    [pytest.param((), id="absent"), pytest.param((_openai_chunk(choices=[], usage={}),), id="empty")],
+)
+def test_stream_whose_usage_reports_no_count_is_counted_and_marked_estimated(
+    trailer: tuple[dict[str, object], ...],
+) -> None:
+    chunks: Final = [*_ZERO_USAGE_TEXT_CHUNKS, *trailer]
+
+    usage: Final = ChunkProcessor(chunks=chunks).calculate_usage(
+        chunks=chunks, model="gpt-5.4-mini", completion_output="Hi there", count_prompt_tokens=lambda: 77
+    )
+
+    counted: Final = litellm.token_counter(model="gpt-5.4-mini", text="Hi there", count_response_tokens=True)
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (77, counted, 77 + counted)
+    assert usage.usage_source == "estimated"
+
+
+def test_detail_only_stream_usage_keeps_zero_counts_and_provider_source() -> None:
+    reported: Final = ModelResponseStream(
+        id="chatcmpl-detail-only",
+        model="gpt-5.4-mini",
+        choices=[StreamingChoices(finish_reason=None, index=0, delta=Delta(content="Hi there"))],
+        usage=Usage(completion_tokens_details={"reasoning_tokens": 5}),
+    )
+    explicit: Final = reported.model_copy(
+        update={
+            "usage": Usage(
+                prompt_tokens=0, completion_tokens=0, total_tokens=0, completion_tokens_details={"reasoning_tokens": 5}
+            )
+        }
+    )
+
+    reported_usage: Final = ChunkProcessor(chunks=[reported]).calculate_usage(
+        chunks=[reported], model="gpt-5.4-mini", completion_output="Hi there", count_prompt_tokens=lambda: 999
+    )
+    explicit_usage: Final = ChunkProcessor(chunks=[explicit]).calculate_usage(
+        chunks=[explicit], model="gpt-5.4-mini", completion_output="Hi there", count_prompt_tokens=lambda: 999
+    )
+
+    assert (reported_usage.prompt_tokens, reported_usage.completion_tokens, reported_usage.total_tokens) == (0, 0, 0)
+    assert (explicit_usage.prompt_tokens, explicit_usage.completion_tokens, explicit_usage.total_tokens) == (0, 0, 0)
+    assert reported_usage.usage_source == explicit_usage.usage_source == "provider"
+
+
+def _cut_chunk(content: str, usage: Usage) -> ModelResponseStream:
+    return ModelResponseStream(
+        id="chatcmpl-cut",
+        created=1745513206,
+        model="gpt-5.4-mini",
+        choices=[StreamingChoices(finish_reason=None, index=0, delta=Delta(content=content))],
+        usage=usage,
+    )
+
+
+def _cut_usage(later_details: Mapping[str, object] | None, later_prompt: int | None) -> tuple[ModelResponseStream, ...]:
+    from litellm.types.utils import PromptTokensDetailsWrapper
+
+    reported: Final = Usage(
+        prompt_tokens=1853,
+        completion_tokens=2210,
+        total_tokens=4063,
+        prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=988, cache_write_tokens=64),
+    )
+    later: Final = Usage(
+        prompt_tokens=later_prompt,
+        completion_tokens=2210,
+        total_tokens=4063,
+        prompt_tokens_details=None if later_details is None else PromptTokensDetailsWrapper(**later_details),
+    )
+    return _cut_chunk("Hi", reported), _cut_chunk(" there", later)
+
+
+@pytest.mark.parametrize(("stream_end", "kept"), [("ended", 0), ("cut_after_output", 988)])
+@pytest.mark.parametrize("later_prompt", [None, 1853], ids=["omitted-prompt", "repeated-prompt"])
+def test_a_cut_stream_reads_its_prompt_details_from_the_last_event_that_sent_them(
+    later_prompt: int | None, stream_end: BilledStreamEnd, kept: int
+) -> None:
+    from litellm.cost.shared.billed_usage import billed_usage
+
+    carried: Final = _cut_usage(None, later_prompt)
+    restated: Final = _cut_usage({"cached_tokens": None, "cache_write_tokens": None}, later_prompt)
+
+    usage: Final = ChunkProcessor(chunks=list(carried)).calculate_usage(
+        chunks=list(carried), model="gpt-5.4-mini", completion_output="Hi there", stream_end=stream_end
+    )
+    merged: Final = ChunkProcessor(chunks=list(restated)).calculate_usage(
+        chunks=list(restated), model="gpt-5.4-mini", completion_output="Hi there", stream_end=stream_end
+    )
+
+    assert usage.prompt_tokens == merged.prompt_tokens == 1853
+    assert usage.prompt_tokens_details is not None
+    assert usage.prompt_tokens_details.cached_tokens == 988
+    assert merged.prompt_tokens_details is not None
+    assert merged.prompt_tokens_details.cached_tokens == (kept or None)
+    assert billed_usage(merged)["cache_read"]["text"] == kept
+    assert billed_usage(merged)["cache_write"]["default"] == (64 if kept else 0)
+
+
+@pytest.mark.parametrize(
+    ("stream_end", "kept"),
+    [("cut_after_output", (988, 37)), ("ended", (None, 37))],
+    ids=["cut-keeps-both", "ended-keeps-the-last"],
+)
+def test_a_cut_stream_keeps_prompt_details_that_separate_events_reported(
+    stream_end: BilledStreamEnd, kept: tuple[int | None, int]
+) -> None:
+    usages: Final = (
+        {"prompt_tokens": 1853, "completion_tokens": 2210, "prompt_tokens_details": {"cached_tokens": 988}},
+        {"completion_tokens": 2210, "prompt_tokens_details": {"audio_tokens": 37}},
+    )
+    chunks: Final = [
+        ModelResponseStream(
+            id="chatcmpl-cut",
+            created=1745513206,
+            model="gpt-5.4-mini",
+            choices=[StreamingChoices(finish_reason=None, index=0, delta=Delta(content=content))],
+            usage=dict(usage),
+        )
+        for content, usage in zip(("Hi", " there"), usages, strict=True)
+    ]
+
+    usage: Final = ChunkProcessor(chunks=chunks).calculate_usage(
+        chunks=chunks, model="gpt-5.4-mini", completion_output="Hi there", stream_end=stream_end
+    )
+
+    assert usage.prompt_tokens_details is not None
+    assert (usage.prompt_tokens_details.cached_tokens, usage.prompt_tokens_details.audio_tokens) == kept
+
+
+def _no_input_cut(
+    reported_completion: int, prompt_details: Mapping[str, int] | None
+) -> tuple[ModelResponseStream, ...]:
+    from litellm.types.utils import PromptTokensDetailsWrapper
+
+    return (
+        _cut_chunk(
+            "Hi",
+            Usage(
+                prompt_tokens=0,
+                completion_tokens=reported_completion,
+                total_tokens=reported_completion,
+                prompt_tokens_details=None if prompt_details is None else PromptTokensDetailsWrapper(**prompt_details),
+            ),
+        ),
+    )
+
+
+@pytest.mark.parametrize("prompt_details", [None, {"cached_tokens": 0}], ids=["no-cache-count", "zero-cache-count"])
+@pytest.mark.parametrize(
+    ("reported_completion", "cut_prompt", "source"),
+    [(0, 0, "provider"), (2953, 84, "estimated")],
+    ids=["every-count-zero", "completion-only"],
+)
+def test_a_cut_preserves_two_reported_zeros_but_estimates_a_zero_prompt_beside_nonzero_output(
+    reported_completion: int, cut_prompt: int, source: str, prompt_details: Mapping[str, int] | None
+) -> None:
+    chunks: Final = _no_input_cut(reported_completion, prompt_details)
+
+    cut: Final = ChunkProcessor(chunks=list(chunks)).calculate_usage(
+        chunks=list(chunks),
+        model="gpt-5.4-mini",
+        completion_output="Hi",
+        count_prompt_tokens=lambda: 84,
+        stream_end="cut_after_output",
+    )
+    whole: Final = ChunkProcessor(chunks=list(chunks)).calculate_usage(
+        chunks=list(chunks),
+        model="gpt-5.4-mini",
+        completion_output="Hi",
+        count_prompt_tokens=lambda: 84,
+        stream_end="ended",
+    )
+
+    assert (cut.prompt_tokens, cut.completion_tokens, cut.usage_source) == (cut_prompt, reported_completion, source)
+    if reported_completion == 0:
+        assert (
+            litellm.completion_cost(completion_response=litellm.ModelResponse(model="gpt-5.4-mini", usage=cut)) == 0.0
+        )
+    assert (whole.prompt_tokens, whole.completion_tokens, whole.usage_source) == (0, reported_completion, "provider")
+
+
+@pytest.mark.parametrize("reported", [False, True], ids=["omitted-counts", "reported-zero-counts"])
+@pytest.mark.parametrize("stream_end", ["ended", "cut_after_output"])
+def test_gemini_distinguishes_modality_only_metadata_from_reported_zeros(
+    reported: bool, stream_end: BilledStreamEnd
+) -> None:
+    from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
+        ModelResponseIterator as GeminiResponseIterator,
+    )
+
+    iterator: Final = GeminiResponseIterator(streaming_response=[], sync_stream=True, logging_obj=MagicMock())
+    metadata: Final = {
+        "promptTokensDetails": [{"modality": "TEXT"}],
+        **({"promptTokenCount": 0, "candidatesTokenCount": 0, "totalTokenCount": 0} if reported else {}),
+    }
+    chunk: Final = iterator.chunk_parser(
+        {"candidates": [{"content": {"parts": [{"text": "Hello"}], "role": "model"}}], "usageMetadata": metadata}
+    )
+    assert chunk is not None
+    usage: Final = ChunkProcessor(chunks=[chunk]).calculate_usage(
+        chunks=[chunk],
+        model="gemini/gemini-2.5-flash",
+        completion_output="Hello",
+        count_prompt_tokens=lambda: 57,
+        stream_end=stream_end,
+    )
+
+    if reported:
+        assert (usage.prompt_tokens, usage.completion_tokens, usage.usage_source) == (0, 0, "provider")
+    else:
+        assert usage.prompt_tokens == 57
+        assert usage.completion_tokens > 0
+        assert usage.usage_source == "estimated"
+
+
+def test_a_cut_does_not_keep_a_negative_prompt_when_reported_completion_is_zero() -> None:
+    chunks: Final = [_cut_chunk("Hi", Usage(prompt_tokens=-1, completion_tokens=0))]
+
+    usage: Final = ChunkProcessor(chunks=chunks).calculate_usage(
+        chunks=chunks,
+        model="gpt-5.4-mini",
+        completion_output="Hi",
+        count_prompt_tokens=lambda: 84,
+        stream_end="cut_after_output",
+    )
+
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens, usage.usage_source) == (
+        84,
+        0,
+        84,
+        "estimated",
+    )
+
+
+@pytest.mark.parametrize(
+    "prompt_details", [{"cached_tokens": 988}, {"cache_write_tokens": 64}], ids=["cache-read", "cache-write"]
+)
+def test_a_cut_stream_keeps_a_zero_prompt_that_a_cache_count_stands_beside(prompt_details: Mapping[str, int]) -> None:
+    chunks: Final = _no_input_cut(2953, prompt_details)
+
+    usage: Final = ChunkProcessor(chunks=list(chunks)).calculate_usage(
+        chunks=list(chunks),
+        model="gpt-5.4-mini",
+        completion_output="Hi",
+        count_prompt_tokens=lambda: 84,
+        stream_end="cut_after_output",
+    )
+
+    assert (usage.prompt_tokens, usage.usage_source) == (0, "provider")
+
+
+def _cut_reporting(usage: Usage) -> list[ModelResponseStream]:
+    return [_cut_chunk("Once upon a time", usage)]
+
+
+@pytest.mark.parametrize(
+    ("prompt_details", "billed"),
+    [
+        pytest.param(
+            {"cached_tokens": 913, "audio_tokens": 37},
+            {"cache_read": 913, "audio": 37, "cache_write": 0},
+            id="cache-read-beside-audio",
+        ),
+        pytest.param({"cache_write_tokens": 64}, {"cache_read": 0, "audio": 0, "cache_write": 64}, id="cache-write"),
+    ],
+)
+def test_a_cut_stream_with_no_prompt_count_bills_every_prompt_detail_its_events_reported(
+    prompt_details: Mapping[str, int], billed: Mapping[str, int]
+) -> None:
+    from litellm.cost.shared.billed_usage import billed_usage
+    from litellm.types.utils import PromptTokensDetailsWrapper
+
+    chunks: Final = _cut_reporting(
+        Usage(completion_tokens=3, prompt_tokens_details=PromptTokensDetailsWrapper(**prompt_details))
+    )
+
+    usage: Final = ChunkProcessor(chunks=chunks).calculate_usage(
+        chunks=chunks,
+        model="gpt-5.4-mini",
+        completion_output="Once upon a time",
+        count_prompt_tokens=lambda: 5,
+        stream_end="cut_after_output",
+    )
+
+    meters: Final = billed_usage(usage)
+    assert usage.prompt_tokens == sum(prompt_details.values())
+    assert {
+        "cache_read": meters["cache_read"]["text"],
+        "audio": meters["input"]["audio"],
+        "cache_write": meters["cache_write"]["default"],
+    } == billed
+
+
+@pytest.mark.parametrize("aggregate", [None, 64, 0], ids=["lifetime-only", "matching-aggregate", "anthropic-zero"])
+def test_a_cut_stream_floors_the_prompt_at_its_lifetime_cache_writes_without_billing_plain_input(
+    aggregate: int | None,
+) -> None:
+    from litellm.cost.shared.billed_usage import billed_usage
+
+    model: Final = "claude-haiku-4-5"
+    details: Final = {"cache_creation_token_details": {"ephemeral_1h_input_tokens": 64}}
+    chunks: Final = _cut_reporting(
+        Usage(
+            completion_tokens=3,
+            prompt_tokens_details=details if aggregate is None else {**details, "cache_write_tokens": aggregate},
+        )
+    )
+
+    usage: Final = ChunkProcessor(chunks=chunks).calculate_usage(
+        chunks=chunks,
+        model=model,
+        completion_output="Once upon a time",
+        count_prompt_tokens=lambda: 5,
+        stream_end="cut_after_output",
+    )
+
+    meters: Final = billed_usage(usage)
+    rates: Final = litellm.model_cost[model]
+    charge: Final = litellm.completion_cost(
+        completion_response=litellm.ModelResponse(model=model, usage=usage), custom_llm_provider="anthropic"
+    )
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (64, 3, 67)
+    assert (meters["input"]["text"], meters["cache_write"]["default"], meters["cache_write"]["one_hour"]) == (0, 0, 64)
+    assert charge == pytest.approx(
+        64 * rates["cache_creation_input_token_cost_above_1hr"] + 3 * rates["output_cost_per_token"]
+    )
+
+
+@pytest.mark.parametrize(("text", "local"), [(1000, 5), (87, 1000)], ids=["overlapping", "disjoint"])
+def test_a_cut_stream_counts_cached_text_once_when_no_event_reports_the_prompt_total(text: int, local: int) -> None:
+    from litellm.cost.shared.billed_usage import billed_usage
+
+    model: Final = "gpt-5.4-mini"
+    chunks: Final = _cut_reporting(
+        Usage(completion_tokens=3, prompt_tokens_details={"cached_tokens": 913, "text_tokens": text})
+    )
+
+    usage: Final = ChunkProcessor(chunks=chunks).calculate_usage(
+        chunks=chunks,
+        model=model,
+        completion_output="Once upon a time",
+        count_prompt_tokens=lambda: local,
+        stream_end="cut_after_output",
+    )
+
+    meters: Final = billed_usage(usage)
+    rates: Final = litellm.model_cost[model]
+    charge: Final = litellm.completion_cost(
+        completion_response=litellm.ModelResponse(model=model, usage=usage), custom_llm_provider="openai"
+    )
+    assert (usage.prompt_tokens, meters["input"]["text"], meters["cache_read"]["text"]) == (1000, 87, 913)
+    assert charge == pytest.approx(
+        87 * rates["input_cost_per_token"]
+        + 913 * rates["cache_read_input_token_cost"]
+        + 3 * rates["output_cost_per_token"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("report", "source"),
+    [({}, "none"), ({"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}, "provider")],
+    ids=["empty-usage", "reported-zeros"],
+)
+def test_a_cut_before_output_distinguishes_empty_usage_from_reported_zeros(
+    report: Mapping[str, int], source: str
+) -> None:
+    chunks: Final = [_cut_chunk("", Usage(**report))]
+
+    usage: Final = ChunkProcessor(chunks=chunks).calculate_usage(
+        chunks=chunks, model="gpt-5.4-mini", completion_output="", stream_end="cut_before_output"
+    )
+
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens, usage.usage_source) == (0, 0, 0, source)
+
+
+@pytest.mark.parametrize("counting", [True, False], ids=["counter-on", "counter-off"])
+@pytest.mark.parametrize(
+    ("completion_details", "relayed_reasoning", "added"),
+    [
+        pytest.param({"reasoning_tokens": 400}, 0, 400, id="hidden-reasoning"),
+        pytest.param({"reasoning_tokens": 30}, 30, 30, id="relayed-reasoning"),
+        pytest.param({"audio_tokens": 37}, 0, 37, id="audio"),
+        pytest.param({"image_tokens": 20}, 0, 20, id="image"),
+    ],
+)
+def test_a_cut_stream_counts_its_relayed_text_beside_each_completion_detail_its_events_reported(
+    monkeypatch: pytest.MonkeyPatch,
+    counting: bool,
+    completion_details: Mapping[str, int],
+    relayed_reasoning: int,
+    added: int,
+) -> None:
+    from litellm.cost.shared.billed_usage import billed_usage
+
+    monkeypatch.setattr(litellm, "disable_token_counter", not counting)
+    chunks: Final = _cut_reporting(Usage(prompt_tokens=12, completion_tokens_details=dict(completion_details)))
+
+    usage: Final = ChunkProcessor(chunks=chunks).calculate_usage(
+        chunks=chunks,
+        model="gpt-5.4-mini",
+        completion_output="Once upon a time",
+        reasoning_tokens=relayed_reasoning,
+        stream_end="cut_after_output",
+    )
+
+    counted: Final = litellm.token_counter(model="gpt-5.4-mini", text="Once upon a time", count_response_tokens=True)
+    assert usage.completion_tokens == counted + added
+    assert billed_usage(usage)["output"]["text"] == counted
+
+
+@pytest.mark.parametrize("reported_reasoning", [30, 400], ids=["smaller-report", "equal-reasoning"])
+def test_a_cut_stream_bills_the_same_text_and_reasoning_counts_it_stores(reported_reasoning: int) -> None:
+    from litellm.cost.shared.billed_usage import billed_usage
+
+    model: Final = "gpt-5.4-mini"
+    text: Final = "Once upon a time " * 75
+    counted: Final = litellm.token_counter(model=model, text=text, count_response_tokens=True)
+    chunks: Final = [
+        _cut_chunk(
+            text,
+            Usage(
+                prompt_tokens=12, completion_tokens_details={"text_tokens": 10, "reasoning_tokens": reported_reasoning}
+            ),
+        )
+    ]
+
+    usage: Final = ChunkProcessor(chunks=chunks).calculate_usage(
+        chunks=chunks, model=model, completion_output=text, reasoning_tokens=400, stream_end="cut_after_output"
+    )
+
+    meters: Final = billed_usage(usage)
+    rates: Final = litellm.model_cost[model]
+    charge: Final = litellm.completion_cost(
+        completion_response=litellm.ModelResponse(model=model, usage=usage), custom_llm_provider="openai"
+    )
+    assert counted > 10
+    assert (usage.completion_tokens, meters["output"]["text"], meters["reasoning"]) == (counted + 400, counted, 400)
+    assert charge == pytest.approx(
+        12 * rates["input_cost_per_token"] + (counted + 400) * rates["output_cost_per_token"]
+    )
 
 
 def _tier_chunk(content: str, service_tier: str | None, finish_reason: str | None = None) -> ModelResponseStream:

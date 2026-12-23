@@ -3,7 +3,7 @@ import datetime
 import itertools
 import json
 import threading
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from datetime import timezone
 from decimal import Decimal
@@ -35,9 +35,11 @@ from litellm.constants import (
     SESSION_ID_OMITTED_METADATA_KEY,
     UNKNOWN_MODEL_SPEND_LOG_MODEL,
 )
+from litellm.litellm_core_utils.core_helpers import without
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup, get_standard_logging_object_payload
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps, safe_json_structure
+from litellm.llms.base_llm.image_generation.transformation import BaseImageGenerationConfig
 from litellm.llms.base_llm.ocr.transformation import OCRResponse, OCRUsageInfo
 from litellm.proxy._types import SpendLogsMetadata, SpendLogsMetadataFields, SpendLogsPayload, UserAPIKeyAuth
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, add_litellm_data_to_request
@@ -379,7 +381,9 @@ def test_get_logging_payload_stores_request_and_response_only_without_no_log(
     assert ("stored prompt" in error["error_message"]) is not no_log, error
 
 
-@pytest.mark.parametrize("excluded_field", ["model_map_information", "metadata"])
+@pytest.mark.parametrize(
+    "excluded_field", ["model_map_information", "metadata", "prompt_tokens", "completion_tokens", "total_tokens"]
+)
 def test_spend_is_logged_when_a_payload_field_is_excluded_with_the_ledger_off(
     monkeypatch: pytest.MonkeyPatch, excluded_field: str
 ) -> None:
@@ -434,6 +438,7 @@ def test_spend_is_logged_when_a_payload_field_is_excluded_with_the_ledger_off(
     assert (stored_model_map is None) is (excluded_field == "model_map_information"), stored_model_map
     stored_usage: Final = json.loads(payload["metadata"])["usage_object"]
     assert stored_usage["prompt_tokens_details"]["cached_tokens"] == 1500, stored_usage
+    assert (payload["prompt_tokens"], payload["completion_tokens"], payload["total_tokens"]) == (2000, 5, 2005)
 
 
 @pytest.mark.parametrize("store_prompts,redact", [(True, False), (False, False), (True, True)])
@@ -10218,3 +10223,1094 @@ async def test_the_row_posted_to_spend_logs_url_has_its_agent_id_column_held_to_
 
     (posted,) = writer.posted
     assert [row["agent_id"] for row in json.loads(posted)] == [None, "agent-1"]
+
+
+_PROVENANCE_PROMPT: Final = ({"role": "user", "content": "count these input tokens please"},)
+_PROVENANCE_REPLY: Final = "epsilon"
+_PROVENANCE_TIME: Final = datetime.datetime(2026, 1, 1, tzinfo=timezone.utc)
+_CHAT_MODEL: Final = "gpt-5.4-mini"
+_XAI_MODEL: Final = "grok-4.20"
+_INPUT_TOKENS: Final = 1234
+_OUTPUT_TOKENS: Final = 56
+_NO_USAGE_CASES: Final = ("null", "absent", "no-count")
+_REASONING_TOKENS: Final = 30
+
+
+def _provenance_logging_obj(call_type: str, model: str, provider: str, *, stream: bool) -> LiteLLMLoggingObj:
+    logging_obj: Final = LiteLLMLoggingObj(
+        model=model,
+        messages=list(_PROVENANCE_PROMPT),
+        stream=stream,
+        call_type=call_type,
+        start_time=_PROVENANCE_TIME,
+        litellm_call_id="00000000-0000-4000-8000-000000000001",
+        function_id="provenance",
+    )
+    logging_obj.optional_params = {}
+    logging_obj.model_call_details["custom_llm_provider"] = provider
+    return logging_obj
+
+
+def _counts(case: str, input_key: str, output_key: str, total_key: str) -> object:
+    match case:
+        case "null":
+            return None
+        case "absent":
+            return "absent"
+        case "empty":
+            return {}
+        case "no-count":
+            return {input_key: None, output_key: None, total_key: None}
+        case "zeros":
+            return {input_key: 0, output_key: 0, total_key: 0}
+        case "partial-prompt":
+            return {input_key: _INPUT_TOKENS}
+        case "partial-completion":
+            return {output_key: _OUTPUT_TOKENS}
+        case _:
+            return {input_key: _INPUT_TOKENS, output_key: _OUTPUT_TOKENS, total_key: _INPUT_TOKENS + _OUTPUT_TOKENS}
+
+
+def _with_counts(body: Mapping[str, object], key: str, counts: object) -> dict[str, object]:
+    without_key: Final = without(body, key)
+    return without_key if counts == "absent" else {**without_key, key: counts}
+
+
+def _whole_spend_row(logging_obj: LiteLLMLoggingObj, result: object) -> SpendLogsPayload:
+    _, _, logged = logging_obj._success_handler_helper_fn(
+        result=result, start_time=_PROVENANCE_TIME, end_time=_PROVENANCE_TIME
+    )
+    return get_logging_payload(
+        kwargs=logging_obj.model_call_details,
+        response_obj=logged,
+        start_time=_PROVENANCE_TIME,
+        end_time=_PROVENANCE_TIME,
+    )
+
+
+def _streamed_spend_row(logging_obj: LiteLLMLoggingObj, assembled: object) -> SpendLogsPayload:
+    logging_obj.model_call_details["standard_logging_object"] = get_standard_logging_object_payload(
+        kwargs=logging_obj.model_call_details,
+        init_response_obj=assembled,
+        start_time=_PROVENANCE_TIME,
+        end_time=_PROVENANCE_TIME,
+        logging_obj=logging_obj,
+        status="success",
+    )
+    return get_logging_payload(
+        kwargs=logging_obj.model_call_details,
+        response_obj=assembled,
+        start_time=_PROVENANCE_TIME,
+        end_time=_PROVENANCE_TIME,
+    )
+
+
+def _failure_spend_row(logging_obj: LiteLLMLoggingObj) -> SpendLogsPayload:
+    standard_logging_object: Final = get_standard_logging_object_payload(
+        kwargs=logging_obj.model_call_details,
+        init_response_obj=None,
+        start_time=_PROVENANCE_TIME,
+        end_time=_PROVENANCE_TIME,
+        logging_obj=logging_obj,
+        status="failure",
+    )
+    return get_logging_payload(
+        kwargs={**logging_obj.model_call_details, "standard_logging_object": standard_logging_object},
+        response_obj=None,
+        start_time=_PROVENANCE_TIME,
+        end_time=_PROVENANCE_TIME,
+    )
+
+
+def _row_tokens(row: SpendLogsPayload) -> tuple[object, object, object]:
+    return row["prompt_tokens"], row["completion_tokens"], row["total_tokens"]
+
+
+def _row_usage_source(row: SpendLogsPayload) -> object:
+    return json.loads(row["metadata"]).get("usage_source")
+
+
+def _written_spend(logging_obj: LiteLLMLoggingObj) -> object:
+    return logging_obj.model_call_details["standard_logging_object"]["response_cost"]
+
+
+def _priced(model: str, provider: str, prompt_tokens: int, completion_tokens: int) -> float:
+    rates: Final = litellm.get_model_info(model, custom_llm_provider=provider)
+    return prompt_tokens * rates["input_cost_per_token"] + completion_tokens * rates["output_cost_per_token"]
+
+
+def _counted(model: str, reply: str = _PROVENANCE_REPLY) -> tuple[int, int]:
+    return (
+        litellm.token_counter(model=model, messages=list(_PROVENANCE_PROMPT)),
+        litellm.token_counter(model=model, text=reply, count_response_tokens=True),
+    )
+
+
+def _chat_body(model: str = _CHAT_MODEL) -> dict[str, object]:
+    return {
+        "id": "chatcmpl-provenance",
+        "object": "chat.completion",
+        "created": 1767225600,
+        "model": model,
+        "choices": [
+            {"index": 0, "message": {"role": "assistant", "content": _PROVENANCE_REPLY}, "finish_reason": "stop"}
+        ],
+    }
+
+
+def _whole_chat_reporting(usage: object, model: str = _CHAT_MODEL) -> litellm.ModelResponse:
+    from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
+        convert_to_model_response_object,
+    )
+
+    return convert_to_model_response_object(
+        response_object=_with_counts(_chat_body(model), "usage", usage),
+        model_response_object=litellm.ModelResponse(),
+        hidden_params={"headers": {}},
+    )
+
+
+def _whole_chat(case: str, model: str = _CHAT_MODEL) -> litellm.ModelResponse:
+    return _whole_chat_reporting(_counts(case, "prompt_tokens", "completion_tokens", "total_tokens"), model)
+
+
+@pytest.mark.parametrize("case", ["full", "zeros", *_NO_USAGE_CASES])
+def test_whole_chat_answer_spend_row_says_where_its_usage_came_from(case: str) -> None:
+    logging_obj: Final = _provenance_logging_obj("acompletion", _CHAT_MODEL, "openai", stream=False)
+
+    row: Final = _whole_spend_row(logging_obj, _whole_chat(case))
+
+    sides: Final = (_INPUT_TOKENS, _OUTPUT_TOKENS) if case == "full" else (0, 0)
+    assert _row_tokens(row) == (*sides, sum(sides))
+    assert _row_usage_source(row) == ("none" if case in _NO_USAGE_CASES else "provider")
+    assert _written_spend(logging_obj) == pytest.approx(_priced(_CHAT_MODEL, "openai", *sides))
+
+
+def test_whole_answer_with_full_usage_of_an_unpriced_model_keeps_its_counts_and_bills_zero() -> None:
+    logging_obj: Final = _provenance_logging_obj("acompletion", "a-model-without-a-price", "openai", stream=False)
+
+    row: Final = _whole_spend_row(logging_obj, _whole_chat("full", "a-model-without-a-price"))
+
+    assert _row_tokens(row) == (_INPUT_TOKENS, _OUTPUT_TOKENS, _INPUT_TOKENS + _OUTPUT_TOKENS)
+    assert _row_usage_source(row) == "provider"
+    assert _written_spend(logging_obj) == 0.0
+
+
+@pytest.mark.parametrize(
+    ("case", "sides"), [("partial-prompt", (_INPUT_TOKENS, 0)), ("partial-completion", (0, _OUTPUT_TOKENS))]
+)
+def test_whole_chat_answer_missing_a_side_keeps_its_reported_numbers(case: str, sides: tuple[int, int]) -> None:
+    logging_obj: Final = _provenance_logging_obj("acompletion", _CHAT_MODEL, "openai", stream=False)
+
+    row: Final = _whole_spend_row(logging_obj, _whole_chat(case))
+
+    assert _row_tokens(row)[:2] == sides
+    assert _row_usage_source(row) == "provider"
+
+
+@pytest.mark.parametrize(
+    "details",
+    [
+        {"completion_tokens_details": {"reasoning_tokens": _REASONING_TOKENS}},
+        {"prompt_tokens_details": {"cached_tokens": None, "cache_creation_tokens": _REASONING_TOKENS}},
+    ],
+    ids=["reasoning", "cache-write"],
+)
+def test_whole_answer_reporting_a_count_only_in_its_details_says_the_provider_reported_it(
+    details: Mapping[str, object],
+) -> None:
+    logging_obj: Final = _provenance_logging_obj("acompletion", _CHAT_MODEL, "openai", stream=False)
+    answer: Final = _whole_chat_reporting(
+        {"prompt_tokens": None, "completion_tokens": None, "total_tokens": None, **details}
+    )
+
+    row: Final = _whole_spend_row(logging_obj, answer)
+
+    assert _row_usage_source(row) == "provider"
+
+
+def _embedding_reply(usage: Mapping[str, object]) -> object:
+    from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
+        convert_to_model_response_object,
+    )
+
+    return convert_to_model_response_object(
+        response_object={
+            "object": "list",
+            "data": [{"object": "embedding", "index": 0, "embedding": [0.25, 0.5]}],
+            "model": "text-embedding-3-large",
+            "usage": dict(usage),
+        },
+        model_response_object=litellm.EmbeddingResponse(),
+        response_type="embedding",
+    )
+
+
+@pytest.mark.parametrize(
+    ("usage", "tokens", "source"),
+    [
+        ({}, (0, 0, 0), "none"),
+        ({"prompt_tokens": 0, "total_tokens": 0}, (0, 0, 0), "provider"),
+        ({"prompt_tokens": 5, "total_tokens": 5}, (5, 0, 5), "provider"),
+    ],
+    ids=["empty", "explicit-zeros", "counts"],
+)
+def test_embedding_reply_says_whether_it_reported_its_counts(
+    usage: Mapping[str, object], tokens: tuple[int, int, int], source: str
+) -> None:
+    logging_obj: Final = _provenance_logging_obj("aembedding", "text-embedding-3-large", "openai", stream=False)
+
+    row: Final = _whole_spend_row(logging_obj, _embedding_reply(usage))
+
+    assert (_row_tokens(row), _row_usage_source(row)) == (tokens, source)
+
+
+def test_embedding_reply_keeps_a_count_the_provider_sent_as_null() -> None:
+    answer: Final = _embedding_reply({"prompt_tokens": 5, "completion_tokens": None, "total_tokens": 5})
+
+    assert isinstance(answer, litellm.EmbeddingResponse)
+    usage: Final = answer.usage
+
+    assert usage is not None
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (5, None, 5)
+    assert usage.is_unreported("completion_tokens")
+
+
+_IMAGE_ZERO_USAGE: Final = MappingProxyType(
+    {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "total_tokens": 0,
+        "input_tokens_details": {"image_tokens": 0, "text_tokens": 0},
+    }
+)
+
+
+def _image_reply(build: str) -> litellm.ImageResponse:
+    from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
+        convert_to_model_response_object,
+    )
+    from litellm.types.utils import ImageUsage
+
+    image: Final = {"created": 1767225600, "data": [{"url": "https://images.example/provenance.png"}]}
+    reported: Final = {
+        "input_tokens": 11,
+        "output_tokens": 1120,
+        "total_tokens": 1131,
+        "input_tokens_details": {"image_tokens": 0, "text_tokens": 11},
+    }
+    match build:
+        case "set-after-construction" | "set-after-construction-zeros":
+            answer: Final = litellm.ImageResponse(data=image["data"])
+            answer.usage = ImageUsage(**(_IMAGE_ZERO_USAGE if build.endswith("zeros") else reported))
+            return answer
+        case "relayed" | "relayed-zeros":
+            return litellm.ImageResponse.model_validate(
+                {**image, "usage": dict(_IMAGE_ZERO_USAGE) if build.endswith("zeros") else reported}
+            )
+        case _:
+            return convert_to_model_response_object(
+                response_object={**image, **({"usage": dict(_IMAGE_ZERO_USAGE)} if build == "explicit-zeros" else {})},
+                model_response_object=litellm.ImageResponse(),
+                response_type="image_generation",
+            )
+
+
+@pytest.mark.parametrize(
+    ("build", "tokens", "source"),
+    [
+        ("no-usage", (0, 0, 0), "none"),
+        ("explicit-zeros", (0, 0, 0), "provider"),
+        ("set-after-construction", (11, 1120, 1131), "provider"),
+        ("set-after-construction-zeros", (0, 0, 0), "provider"),
+        ("relayed", (11, 1120, 1131), "provider"),
+        ("relayed-zeros", (0, 0, 0), "provider"),
+    ],
+)
+def test_image_reply_says_whether_it_reported_its_counts(build: str, tokens: tuple[int, int, int], source: str) -> None:
+    logging_obj: Final = _provenance_logging_obj("aimage_generation", "gpt-image-2.6-sunburst", "openai", stream=False)
+
+    row: Final = _whole_spend_row(logging_obj, _image_reply(build))
+
+    assert (_row_tokens(row), _row_usage_source(row)) == (tokens, source)
+
+
+_EXPLICIT_ZERO_IMAGE_USAGE: Final = MappingProxyType({"input_tokens": 0, "output_tokens": 0, "total_tokens": 0})
+
+
+@pytest.mark.parametrize(
+    ("usage", "source"),
+    [
+        pytest.param({}, "none", id="empty"),
+        pytest.param({"input_tokens": None, "output_tokens": None, "total_tokens": None}, "none", id="null-counts"),
+        pytest.param(dict(_EXPLICIT_ZERO_IMAGE_USAGE), "provider", id="explicit-zeros"),
+        pytest.param(
+            {"input_tokens": "0", "output_tokens": "0", "total_tokens": "0"}, "provider", id="numeric-strings"
+        ),
+    ],
+)
+def test_openai_image_row_labels_a_usage_by_whether_it_held_a_count_before_litellm_filled_it(
+    usage: Mapping[str, object], source: str
+) -> None:
+    from litellm.llms.openai.image_generation.gpt_transformation import GPTImageGenerationConfig
+
+    model: Final = "gpt-image-2.6-sunburst"
+    body: Final = {"created": 1767225600, "data": [{"b64_json": "aGk="}]}
+    zeros_logging: Final = _provenance_logging_obj("aimage_generation", model, "openai", stream=False)
+    logging_obj: Final = _provenance_logging_obj("aimage_generation", model, "openai", stream=False)
+
+    zeros: Final = _image_row(
+        GPTImageGenerationConfig(), zeros_logging, model, {**body, "usage": dict(_EXPLICIT_ZERO_IMAGE_USAGE)}
+    )
+    row: Final = _image_row(GPTImageGenerationConfig(), logging_obj, model, {**body, "usage": dict(usage)})
+
+    assert (_row_tokens(row), _written_spend(logging_obj), _row_usage_source(row)) == (
+        _row_tokens(zeros),
+        _written_spend(zeros_logging),
+        source,
+    )
+
+
+@pytest.mark.parametrize("reported", [11, "11"], ids=["number", "numeric-string"])
+def test_openai_image_row_bills_nested_numeric_strings_as_provider_counts(reported: int | str) -> None:
+    from litellm.llms.openai.image_generation.gpt_transformation import GPTImageGenerationConfig
+
+    model: Final = "gpt-image-2.6-sunburst"
+    logging_obj: Final = _provenance_logging_obj("aimage_generation", model, "openai", stream=False)
+    body: Final = {
+        "created": 1767225600,
+        "data": [{"b64_json": "aGk="}],
+        "usage": {"input_tokens_details": {"text_tokens": reported}},
+    }
+
+    row: Final = _image_row(GPTImageGenerationConfig(), logging_obj, model, body)
+
+    assert _row_usage_source(row) == "provider"
+    assert _written_spend(logging_obj) == pytest.approx(11 * litellm.model_cost[model]["input_cost_per_token"])
+
+
+def _image_row(
+    config: BaseImageGenerationConfig, logging_obj: LiteLLMLoggingObj, model: str, body: Mapping[str, object]
+) -> SpendLogsPayload:
+    import httpx
+
+    answer: Final = config.transform_image_generation_response(
+        model=model,
+        raw_response=httpx.Response(200, json=dict(body)),
+        model_response=litellm.ImageResponse(),
+        logging_obj=logging_obj,
+        request_data={},
+        optional_params={},
+        litellm_params={},
+        encoding=None,
+    )
+    return _whole_spend_row(logging_obj, answer)
+
+
+def _openrouter_image_row(logging_obj: LiteLLMLoggingObj, usage: Mapping[str, object] | None) -> SpendLogsPayload:
+    from litellm.llms.openrouter.image_generation.transformation import OpenRouterImageGenerationConfig
+
+    body: Final = {
+        "id": "gen-openrouter",
+        "model": "google/gemini-3-pro-image",
+        "choices": [
+            {
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "images": [{"image_url": {"url": "data:image/png;base64,aGk="}}],
+                },
+            }
+        ],
+        **({} if usage is None else {"usage": dict(usage)}),
+    }
+    return _image_row(OpenRouterImageGenerationConfig(), logging_obj, "google/gemini-3-pro-image", body)
+
+
+def _gemini_image_row(logging_obj: LiteLLMLoggingObj, usage: Mapping[str, object] | None) -> SpendLogsPayload:
+    from litellm.llms.gemini.image_generation.transformation import GoogleImageGenConfig
+
+    body: Final = {
+        "candidates": [{"content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "aGk="}}]}}],
+        **({} if usage is None else {"usageMetadata": dict(usage)}),
+    }
+    return _image_row(GoogleImageGenConfig(), logging_obj, "gemini-3-pro-image", body)
+
+
+@pytest.mark.parametrize("reported", [True, False], ids=["explicit-zeros", "no-usage"])
+def test_openrouter_image_row_says_whether_the_provider_reported_its_counts(reported: bool) -> None:
+    logging_obj: Final = _provenance_logging_obj(
+        "aimage_generation", "google/gemini-3-pro-image", "openrouter", stream=False
+    )
+    usage: Final = {"prompt_tokens": 0, "total_tokens": 0, "completion_tokens_details": {"image_tokens": 0}}
+
+    row: Final = _openrouter_image_row(logging_obj, usage if reported else None)
+
+    assert (_row_tokens(row), _row_usage_source(row)) == ((0, 0, 0), "provider" if reported else "none")
+
+
+@pytest.mark.parametrize("reported", [True, False], ids=["explicit-zeros", "no-usage"])
+def test_gemini_image_row_says_whether_the_provider_reported_its_counts(reported: bool) -> None:
+    logging_obj: Final = _provenance_logging_obj("aimage_generation", "gemini-3-pro-image", "gemini", stream=False)
+    usage: Final = {"promptTokenCount": 0, "candidatesTokenCount": 0, "totalTokenCount": 0}
+
+    row: Final = _gemini_image_row(logging_obj, usage if reported else None)
+
+    assert (_row_tokens(row), _row_usage_source(row)) == ((0, 0, 0), "provider" if reported else "none")
+
+
+@pytest.mark.parametrize(
+    ("raw_usage", "tokens"),
+    [
+        (
+            {"prompt_tokens": _INPUT_TOKENS, "total_tokens": None},
+            (_INPUT_TOKENS, _OUTPUT_TOKENS, _INPUT_TOKENS + _OUTPUT_TOKENS),
+        ),
+        ({"prompt_tokens": "not a count"}, (_INPUT_TOKENS, _OUTPUT_TOKENS, _INPUT_TOKENS + _OUTPUT_TOKENS)),
+        ({"prompt_tokens": 0}, (0, _OUTPUT_TOKENS, _INPUT_TOKENS + _OUTPUT_TOKENS)),
+    ],
+    ids=["null-total", "unparseable-count", "reported-zero"],
+)
+def test_spend_row_keeps_the_normalized_counts_a_raw_usage_would_replace(
+    raw_usage: Mapping[str, object], tokens: tuple[int, int, int]
+) -> None:
+    logging_obj: Final = _provenance_logging_obj("acompletion", _CHAT_MODEL, "openai", stream=False)
+    logging_obj._success_handler_helper_fn(
+        result=_whole_chat("full"), start_time=_PROVENANCE_TIME, end_time=_PROVENANCE_TIME
+    )
+
+    row: Final = get_logging_payload(
+        kwargs=logging_obj.model_call_details,
+        response_obj={"id": "chatcmpl-provenance", "usage": dict(raw_usage)},
+        start_time=_PROVENANCE_TIME,
+        end_time=_PROVENANCE_TIME,
+    )
+
+    assert _row_tokens(row) == tokens
+    assert _row_usage_source(row) == "provider"
+
+
+def test_spend_row_keeps_the_counts_of_a_usage_whose_details_are_malformed() -> None:
+    logging_obj: Final = _provenance_logging_obj("acompletion", _CHAT_MODEL, "openai", stream=False)
+    reply: Final = {
+        **_chat_body(),
+        "usage": {
+            "prompt_tokens": 7,
+            "completion_tokens": 3,
+            "total_tokens": 10,
+            "prompt_tokens_details": {"cached_tokens": "unknown"},
+        },
+    }
+    payload: Final = get_standard_logging_object_payload(
+        kwargs=logging_obj.model_call_details,
+        init_response_obj=reply,
+        start_time=_PROVENANCE_TIME,
+        end_time=_PROVENANCE_TIME,
+        logging_obj=logging_obj,
+        status="success",
+    )
+
+    assert payload is not None
+    row: Final = get_logging_payload(
+        kwargs={**logging_obj.model_call_details, "standard_logging_object": payload},
+        response_obj=reply,
+        start_time=_PROVENANCE_TIME,
+        end_time=_PROVENANCE_TIME,
+    )
+    assert (payload["prompt_tokens"], payload["completion_tokens"], payload["total_tokens"]) == (7, 3, 10)
+    assert _row_tokens(row) == (7, 3, 10)
+
+
+@pytest.mark.parametrize("prompt_tokens", [12.5, True], ids=["fraction", "bool"])
+def test_the_standard_logging_payload_keeps_the_prompt_count_the_provider_sent(prompt_tokens: object) -> None:
+    logging_obj: Final = _provenance_logging_obj("acompletion", _CHAT_MODEL, "openai", stream=False)
+    reply: Final = {
+        **_chat_body(),
+        "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 3, "total_tokens": 10},
+    }
+
+    payload: Final = get_standard_logging_object_payload(
+        kwargs=logging_obj.model_call_details,
+        init_response_obj=reply,
+        start_time=_PROVENANCE_TIME,
+        end_time=_PROVENANCE_TIME,
+        logging_obj=logging_obj,
+        status="success",
+    )
+
+    assert payload is not None
+    assert (type(payload["prompt_tokens"]), payload["prompt_tokens"]) == (type(prompt_tokens), prompt_tokens)
+
+
+async def _wrapped_stream(
+    logging_obj: LiteLLMLoggingObj, chunks: Sequence[object], model: str, provider: str
+) -> object:
+    from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+
+    async def relayed() -> AsyncIterator[object]:
+        for chunk in chunks:
+            yield chunk
+
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=relayed(),
+        model=model,
+        custom_llm_provider=provider,
+        logging_obj=logging_obj,
+        stream_options={"include_usage": True},
+    )
+    async for _ in wrapper:
+        pass
+    await logging_obj.stream_success_logged()
+    return litellm.stream_chunk_builder(
+        chunks=wrapper.chunks, messages=list(_PROVENANCE_PROMPT), logging_obj=logging_obj
+    )
+
+
+async def _openai_compatible_stream_reporting(
+    logging_obj: LiteLLMLoggingObj, usage: object, model: str = "gateway-probe-stream", provider: str = "hosted_vllm"
+) -> object:
+    from litellm.llms.openai.chat.gpt_transformation import OpenAIChatCompletionStreamingHandler
+
+    base: Final = {
+        "id": "chatcmpl-provenance",
+        "object": "chat.completion.chunk",
+        "created": 1767225600,
+        "model": model,
+    }
+    text: Final = {
+        **base,
+        "choices": [{"index": 0, "delta": {"role": "assistant", "content": _PROVENANCE_REPLY}, "finish_reason": None}],
+    }
+    stop: Final = {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+    raw: Final = (
+        [{**text, "usage": None}, {**stop, "usage": None}]
+        if usage is None
+        else [text, stop]
+        if usage == "absent"
+        else [text, stop, {**base, "choices": [], "usage": usage}]
+    )
+    parser: Final = OpenAIChatCompletionStreamingHandler(streaming_response=None, sync_stream=True)
+    return await _wrapped_stream(logging_obj, [parser.chunk_parser(chunk) for chunk in raw], model, provider)
+
+
+async def _openai_compatible_stream(logging_obj: LiteLLMLoggingObj, case: str) -> object:
+    return await _openai_compatible_stream_reporting(
+        logging_obj, _counts(case, "prompt_tokens", "completion_tokens", "total_tokens")
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["full", "zeros", "null", "absent", "empty"])
+async def test_streamed_chat_answer_spend_row_says_where_its_usage_came_from(case: str) -> None:
+    logging_obj: Final = _provenance_logging_obj("acompletion", "gateway-probe-stream", "hosted_vllm", stream=True)
+
+    row: Final = _streamed_spend_row(logging_obj, await _openai_compatible_stream(logging_obj, case))
+
+    reported: Final = {"full": (_INPUT_TOKENS, _OUTPUT_TOKENS), "zeros": (0, 0)}
+    sides: Final = reported.get(case) or _counted("gateway-probe-stream")
+    assert _row_tokens(row) == (*sides, sum(sides))
+    assert _row_usage_source(row) == ("provider" if case in reported else "estimated")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["partial-prompt", "partial-completion"])
+async def test_streamed_chat_answer_missing_a_side_keeps_its_reported_numbers(case: str) -> None:
+    logging_obj: Final = _provenance_logging_obj("acompletion", "gateway-probe-stream", "hosted_vllm", stream=True)
+
+    row: Final = _streamed_spend_row(logging_obj, await _openai_compatible_stream(logging_obj, case))
+
+    sides: Final = (_INPUT_TOKENS, 0) if case == "partial-prompt" else (0, _OUTPUT_TOKENS)
+    assert _row_tokens(row)[:2] == sides
+    assert _row_usage_source(row) == "provider"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("case", "source"), [("null", "none"), ("absent", "none"), ("zeros", "provider")])
+async def test_streamed_chat_answer_with_counting_disabled_says_whether_the_provider_reported(
+    monkeypatch: pytest.MonkeyPatch, case: str, source: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_token_counter", True)
+    logging_obj: Final = _provenance_logging_obj("acompletion", "gateway-probe-stream", "hosted_vllm", stream=True)
+
+    row: Final = _streamed_spend_row(logging_obj, await _openai_compatible_stream(logging_obj, case))
+
+    assert (_row_tokens(row), _row_usage_source(row)) == ((0, 0, 0), source)
+
+
+@pytest.mark.parametrize("case", ["full", "zeros", "partial-prompt", "partial-completion", "absent"])
+def test_streamed_text_completion_keeps_the_sides_its_usage_reported(case: str) -> None:
+    from litellm.types.utils import TextCompletionResponse
+
+    model: Final = "gpt-3.5-turbo-instruct"
+    logging_obj: Final = _provenance_logging_obj("atext_completion", model, "openai", stream=True)
+    reported: Final = _counts(case, "prompt_tokens", "completion_tokens", "total_tokens")
+
+    def chunk(finish_reason: str | None, usage: object) -> TextCompletionResponse:
+        text: Final = _PROVENANCE_REPLY if finish_reason is None else ""
+        choice: Final = {"text": text, "index": 0, "logprobs": None, "finish_reason": finish_reason}
+        return TextCompletionResponse(
+            id="cmpl-provenance",
+            model=model,
+            created=1767225600,
+            choices=[choice],
+            usage=litellm.Usage(**usage) if isinstance(usage, dict) else None,
+        )
+
+    assembled: Final = litellm.stream_chunk_builder(
+        chunks=[chunk(None, "absent"), chunk("stop", reported)], messages=list(_PROVENANCE_PROMPT)
+    )
+    row: Final = _streamed_spend_row(logging_obj, assembled)
+
+    sides: Final = {
+        "full": (_INPUT_TOKENS, _OUTPUT_TOKENS),
+        "partial-prompt": (_INPUT_TOKENS, 0),
+        "partial-completion": (0, _OUTPUT_TOKENS),
+    }.get(case) or _counted(model)
+    assert _row_tokens(row) == (*sides, sum(sides))
+    assert _row_usage_source(row) == ("estimated" if case in ("absent", "zeros") else "provider")
+
+
+_XAI_ROW_COUNTS: Final = MappingProxyType(
+    {
+        "reasoning-apart": (14, 322, 336),
+        "completion-left-out": (24, 312, 336),
+        "short-total": (100, 50, 150),
+        "total-left-out": (100, 50, 150),
+    }
+)
+
+
+def _xai_usage(case: str) -> dict[str, object]:
+    match case:
+        case "reasoning-apart":
+            return {
+                "prompt_tokens": 14,
+                "completion_tokens": 10,
+                "total_tokens": 336,
+                "completion_tokens_details": {"reasoning_tokens": 312},
+            }
+        case "completion-left-out":
+            return {"prompt_tokens": 24, "total_tokens": 336, "completion_tokens_details": {"reasoning_tokens": 312}}
+        case "short-total":
+            return {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 120}
+        case "price-only":
+            return {"cost_in_usd_ticks": 37756000}
+        case _:
+            return {"prompt_tokens": 100, "completion_tokens": 50}
+
+
+def _whole_xai_reporting(logging_obj: LiteLLMLoggingObj, usage: Mapping[str, object]) -> litellm.ModelResponse:
+    import httpx
+
+    from litellm.llms.xai.chat.transformation import XAIChatConfig
+
+    return XAIChatConfig().transform_response(
+        model=_XAI_MODEL,
+        raw_response=httpx.Response(200, json={**_chat_body(_XAI_MODEL), "usage": dict(usage)}),
+        model_response=litellm.ModelResponse(),
+        logging_obj=logging_obj,
+        request_data={},
+        messages=list(_PROVENANCE_PROMPT),
+        optional_params={},
+        litellm_params={},
+        encoding=None,
+    )
+
+
+async def _streamed_xai_reporting(logging_obj: LiteLLMLoggingObj, usage: Mapping[str, object]) -> object:
+    from litellm.llms.xai.chat.transformation import XAIChatCompletionStreamingHandler
+
+    base: Final = {"id": "chatcmpl-xai", "object": "chat.completion.chunk", "created": 1767225600, "model": _XAI_MODEL}
+    delta: Final = {"role": "assistant", "content": _PROVENANCE_REPLY}
+    raw: Final = (
+        {**base, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]},
+        {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        {**base, "choices": [], "usage": dict(usage)},
+    )
+    parser: Final = XAIChatCompletionStreamingHandler(streaming_response=None, sync_stream=True)
+    return await _wrapped_stream(logging_obj, [parser.chunk_parser(chunk) for chunk in raw], _XAI_MODEL, "xai")
+
+
+@pytest.mark.parametrize("case", list(_XAI_ROW_COUNTS))
+def test_whole_xai_answer_bills_its_folded_counts_as_the_providers(case: str) -> None:
+    logging_obj: Final = _provenance_logging_obj("acompletion", _XAI_MODEL, "xai", stream=False)
+
+    row: Final = _whole_spend_row(logging_obj, _whole_xai_reporting(logging_obj, _xai_usage(case)))
+
+    assert _row_tokens(row) == _XAI_ROW_COUNTS[case]
+    assert _row_usage_source(row) == "provider"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", list(_XAI_ROW_COUNTS))
+async def test_streamed_xai_answer_bills_its_folded_counts_as_the_providers(case: str) -> None:
+    logging_obj: Final = _provenance_logging_obj("acompletion", _XAI_MODEL, "xai", stream=True)
+
+    row: Final = _streamed_spend_row(logging_obj, await _streamed_xai_reporting(logging_obj, _xai_usage(case)))
+
+    assert _row_tokens(row) == _XAI_ROW_COUNTS[case]
+    assert _row_usage_source(row) == "provider"
+
+
+def test_whole_xai_answer_whose_usage_holds_only_its_price_says_no_count_was_reported() -> None:
+    logging_obj: Final = _provenance_logging_obj("acompletion", _XAI_MODEL, "xai", stream=False)
+
+    row: Final = _whole_spend_row(logging_obj, _whole_xai_reporting(logging_obj, _xai_usage("price-only")))
+
+    assert _row_tokens(row) == (0, 0, 0)
+    assert _row_usage_source(row) == "none"
+
+
+@pytest.mark.asyncio
+async def test_streamed_xai_answer_whose_usage_holds_only_its_price_is_counted_by_litellm() -> None:
+    logging_obj: Final = _provenance_logging_obj("acompletion", _XAI_MODEL, "xai", stream=True)
+
+    row: Final = _streamed_spend_row(logging_obj, await _streamed_xai_reporting(logging_obj, _xai_usage("price-only")))
+
+    sides: Final = _counted(_XAI_MODEL)
+    assert _row_tokens(row) == (*sides, sum(sides))
+    assert _row_usage_source(row) == "estimated"
+
+
+async def _streamed_xai_charge(usage: Mapping[str, object]) -> tuple[SpendLogsPayload, object]:
+    logging_obj: Final = _provenance_logging_obj("acompletion", _XAI_MODEL, "xai", stream=True)
+    row: Final = _streamed_spend_row(logging_obj, await _streamed_xai_reporting(logging_obj, usage))
+    return row, logging_obj.model_call_details.get("response_cost")
+
+
+@pytest.mark.asyncio
+async def test_streamed_xai_answer_with_a_malformed_price_bills_as_it_would_without_one() -> None:
+    counts: Final = MappingProxyType({"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150})
+
+    plain_row, plain = await _streamed_xai_charge(counts)
+    malformed_row, malformed = await _streamed_xai_charge({**counts, "cost_in_usd_ticks": 37756000.5})
+    _, ticked = await _streamed_xai_charge({**counts, "cost_in_usd_ticks": 37756000})
+
+    assert isinstance(plain, float)
+    assert plain > 0
+    assert malformed == pytest.approx(plain)
+    # https://docs.x.ai/developers/cost-tracking (read 2026-12-22): one dollar is 10 billion ticks.
+    assert ticked == pytest.approx(37756000 / 10_000_000_000)
+    assert (_row_tokens(plain_row), _row_usage_source(plain_row)) == ((100, 50, 150), "provider")
+    assert (_row_tokens(malformed_row), _row_usage_source(malformed_row)) == ((100, 50, 150), "provider")
+
+
+_SERVER_TOOL_ONLY_USAGES: Final[Mapping[str, Mapping[str, object]]] = MappingProxyType(
+    {
+        "chat-whole-web-search-beside-null-prompt-total-and-cached": {
+            "prompt_tokens": None,
+            "total_tokens": None,
+            "prompt_tokens_details": {"cached_tokens": None},
+            "server_tool_use": {"web_search_requests": 3, "tool_search_requests": None},
+        },
+        "chat-whole-zero-web-search-beside-empty-prompt-details": {
+            "prompt_tokens_details": {},
+            "completion_tokens_details": None,
+            "server_tool_use": {"web_search_requests": 0},
+        },
+        "chat-whole-tool-search-beside-null-token-counts": {
+            "prompt_tokens": None,
+            "completion_tokens": None,
+            "total_tokens": None,
+            "completion_tokens_details": None,
+            "server_tool_use": {"web_search_requests": None, "tool_search_requests": 3},
+        },
+    }
+)
+
+
+@pytest.mark.parametrize("case", list(_SERVER_TOOL_ONLY_USAGES))
+def test_whole_answer_counting_only_its_server_tool_calls_says_the_provider_reported(case: str) -> None:
+    logging_obj: Final = _provenance_logging_obj("acompletion", _CHAT_MODEL, "openai", stream=False)
+
+    row: Final = _whole_spend_row(logging_obj, _whole_chat_reporting(dict(_SERVER_TOOL_ONLY_USAGES[case])))
+
+    assert _row_tokens(row) == (0, 0, 0)
+    assert _row_usage_source(row) == "provider"
+
+
+@pytest.mark.asyncio
+async def test_streamed_answer_counting_only_its_server_tool_calls_is_not_counted_by_litellm() -> None:
+    logging_obj: Final = _provenance_logging_obj("acompletion", "gateway-probe-stream", "hosted_vllm", stream=True)
+    usage: Final = {"prompt_tokens": None, "server_tool_use": {"web_search_requests": 1, "tool_search_requests": None}}
+
+    row: Final = _streamed_spend_row(logging_obj, await _openai_compatible_stream_reporting(logging_obj, usage))
+
+    assert _row_tokens(row) == (0, 0, 0)
+    assert _row_usage_source(row) == "provider"
+
+
+_NULL_CHAT_SIDES: Final = MappingProxyType({"prompt_tokens": None, "completion_tokens": None, "total_tokens": None})
+
+_PROVIDER_ONLY_COUNTS: Final[Mapping[str, tuple[str, str, Mapping[str, object]]]] = MappingProxyType(
+    {
+        "xai-num-sources-used": ("xai", _XAI_MODEL, {"num_sources_used": 2}),
+        "xai-num-server-side-tools-used": ("xai", _XAI_MODEL, {"num_server_side_tools_used": 2}),
+        "perplexity-citation-tokens": ("perplexity", "sonar-pro", {"citation_tokens": 5}),
+        "perplexity-num-search-queries": ("perplexity", "sonar-pro", {"num_search_queries": 1}),
+        "perplexity-search-queries": ("perplexity", "sonar-pro", {"search_queries": 1}),
+    }
+)
+
+
+@pytest.mark.parametrize("case", list(_PROVIDER_ONLY_COUNTS))
+def test_whole_answer_whose_only_count_is_one_a_provider_adds_says_the_provider_reported(case: str) -> None:
+    provider, model, counts = _PROVIDER_ONLY_COUNTS[case]
+    logging_obj: Final = _provenance_logging_obj("acompletion", model, provider, stream=False)
+    usage: Final = {**_NULL_CHAT_SIDES, **counts}
+    answer: Final = (
+        _whole_xai_reporting(logging_obj, usage) if provider == "xai" else _whole_chat_reporting(usage, model)
+    )
+
+    row: Final = _whole_spend_row(logging_obj, answer)
+
+    assert (_row_tokens(row), _row_usage_source(row)) == ((0, 0, 0), "provider")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", list(_PROVIDER_ONLY_COUNTS))
+async def test_streamed_answer_whose_only_count_is_one_a_provider_adds_is_not_counted_by_litellm(case: str) -> None:
+    provider, model, counts = _PROVIDER_ONLY_COUNTS[case]
+    logging_obj: Final = _provenance_logging_obj("acompletion", model, provider, stream=True)
+    usage: Final = {**_NULL_CHAT_SIDES, **counts}
+    assembled: Final = (
+        await _streamed_xai_reporting(logging_obj, usage)
+        if provider == "xai"
+        else await _openai_compatible_stream_reporting(logging_obj, usage, model, provider)
+    )
+
+    row: Final = _streamed_spend_row(logging_obj, assembled)
+
+    assert (_row_tokens(row), _row_usage_source(row)) == ((0, 0, 0), "provider")
+
+
+async def _cut_chat_stream(logging_obj: LiteLLMLoggingObj, reported_usage: object) -> None:
+    from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+    from litellm.llms.openai.chat.gpt_transformation import OpenAIChatCompletionStreamingHandler
+
+    parser: Final = OpenAIChatCompletionStreamingHandler(streaming_response=None, sync_stream=True)
+    chunk: Final = {"id": "chatcmpl-provenance", "object": "chat.completion.chunk", "created": 1767225600}
+    delta: Final = {"role": "assistant", "content": _PROVENANCE_REPLY}
+    relayed: Final = (
+        parser.chunk_parser(
+            {**chunk, "model": _CHAT_MODEL, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
+        ),
+        *(
+            ()
+            if reported_usage is None
+            else (parser.chunk_parser({**chunk, "model": _CHAT_MODEL, "choices": [], "usage": reported_usage}),)
+        ),
+    )
+
+    async def cut_stream() -> AsyncIterator[object]:
+        for parsed in relayed:
+            yield parsed
+        raise ValueError("the upstream closed the connection")
+
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=cut_stream(),
+        model=_CHAT_MODEL,
+        custom_llm_provider="openai",
+        logging_obj=logging_obj,
+        stream_options={"include_usage": True},
+    )
+    with pytest.raises(Exception, match="closed the connection"):
+        async for _ in wrapper:
+            pass
+    await wrapper.wait_for_failure_logging(timeout=None)
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_cut_after_its_200_bills_what_it_relayed_as_estimated() -> None:
+    logging_obj: Final = _provenance_logging_obj("acompletion", _CHAT_MODEL, "openai", stream=True)
+
+    await _cut_chat_stream(logging_obj, None)
+    row: Final = _failure_spend_row(logging_obj)
+
+    sides: Final = _counted(_CHAT_MODEL)
+    assert _row_tokens(row) == (*sides, sum(sides))
+    assert _row_usage_source(row) == "estimated"
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_cut_after_an_event_reported_its_input_bills_that_input() -> None:
+    logging_obj: Final = _provenance_logging_obj("acompletion", _CHAT_MODEL, "openai", stream=True)
+
+    await _cut_chat_stream(logging_obj, {"prompt_tokens": _INPUT_TOKENS})
+    row: Final = _failure_spend_row(logging_obj)
+
+    reply: Final = _counted(_CHAT_MODEL)[1]
+    assert _row_tokens(row) == (_INPUT_TOKENS, reply, _INPUT_TOKENS + reply)
+    assert _row_usage_source(row) == "estimated"
+
+
+@pytest.mark.asyncio
+async def test_text_completion_stream_cut_after_an_event_reported_its_input_bills_the_text_it_relayed() -> None:
+    from openai.types.completion import Completion
+
+    from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+
+    model: Final = "gpt-3.5-turbo-instruct"
+    logging_obj: Final = _provenance_logging_obj("atext_completion", model, "text-completion-openai", stream=True)
+    chunk: Final = {"id": "cmpl-provenance", "created": 1767225600, "model": model, "object": "text_completion"}
+    relayed: Final = (
+        Completion.construct(
+            **chunk, choices=[{"index": 0, "text": _PROVENANCE_REPLY, "finish_reason": None, "logprobs": None}]
+        ),
+        Completion.construct(
+            **chunk,
+            choices=[],
+            usage={"prompt_tokens": _INPUT_TOKENS, "completion_tokens": None, "total_tokens": None},
+        ),
+    )
+
+    async def cut_stream() -> AsyncIterator[object]:
+        for parsed in relayed:
+            yield parsed
+        raise ValueError("the upstream closed the connection")
+
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=cut_stream(),
+        model=model,
+        custom_llm_provider="text-completion-openai",
+        logging_obj=logging_obj,
+        stream_options={"include_usage": True},
+    )
+    with pytest.raises(Exception, match="closed the connection"):
+        async for _ in wrapper:
+            pass
+    await wrapper.wait_for_failure_logging(timeout=None)
+    row: Final = _failure_spend_row(logging_obj)
+
+    reply: Final = _counted(model)[1]
+    assert _row_tokens(row) == (_INPUT_TOKENS, reply, _INPUT_TOKENS + reply)
+    assert _row_usage_source(row) == "estimated"
+    assert row["spend"] == pytest.approx(_priced(model, "text-completion-openai", _INPUT_TOKENS, reply))
+
+
+async def _record_chat_stream_partial_usage(logging_obj: LiteLLMLoggingObj) -> None:
+    from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+    from litellm.llms.openai.chat.gpt_transformation import OpenAIChatCompletionStreamingHandler
+
+    parser: Final = OpenAIChatCompletionStreamingHandler(streaming_response=None, sync_stream=True)
+    delta: Final = {"role": "assistant", "content": _PROVENANCE_REPLY}
+    text: Final = parser.chunk_parser(
+        {
+            "id": "chatcmpl-provenance",
+            "object": "chat.completion.chunk",
+            "created": 1767225600,
+            "model": _CHAT_MODEL,
+            "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+        }
+    )
+
+    async def relayed() -> AsyncIterator[object]:
+        yield text
+        yield text
+
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=relayed(), model=_CHAT_MODEL, custom_llm_provider="openai", logging_obj=logging_obj
+    )
+    await wrapper.__anext__()
+    wrapper._record_partial_usage_for_failure()
+
+
+async def _record_logged_partial_usage(logging_obj: LiteLLMLoggingObj) -> None:
+    counted: Final = _counted(_CHAT_MODEL)
+    logging_obj.record_partial_usage_for_failure(
+        litellm.Usage(prompt_tokens=counted[0], completion_tokens=counted[1], total_tokens=sum(counted)).as_estimate(),
+        _priced(_CHAT_MODEL, "openai", *counted),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("handler", ["async", "sync"])
+@pytest.mark.parametrize(
+    "record", [_record_logged_partial_usage, _record_chat_stream_partial_usage], ids=["logging", "chat-stream"]
+)
+async def test_a_failed_attempts_recovered_usage_bills_its_failure_row_and_not_the_next_attempts_success(
+    record: Callable[[LiteLLMLoggingObj], Awaitable[None]], handler: str
+) -> None:
+    logging_obj: Final = _provenance_logging_obj("acompletion", _CHAT_MODEL, "openai", stream=True)
+    counted: Final = _counted(_CHAT_MODEL)
+    await record(logging_obj)
+    error: Final = litellm.InternalServerError(message="overloaded", llm_provider="openai", model=_CHAT_MODEL)
+
+    if handler == "async":
+        await logging_obj.async_failure_handler(exception=error, traceback_exception="")
+    else:
+        logging_obj.failure_handler(exception=error, traceback_exception="")
+    from litellm.proxy.utils import _failure_fields_to_lift
+
+    lifted: Final = _failure_fields_to_lift({"litellm_logging_obj": logging_obj})
+    failure_row: Final = get_logging_payload(
+        kwargs={**logging_obj.model_call_details, **lifted},
+        response_obj=None,
+        start_time=_PROVENANCE_TIME,
+        end_time=_PROVENANCE_TIME,
+    )
+    logging_obj.carry_failed_attempt_usage()
+    answer: Final = _whole_chat("full")
+    await logging_obj.async_success_handler(result=answer, start_time=_PROVENANCE_TIME, end_time=_PROVENANCE_TIME)
+    payload: Final = logging_obj.model_call_details["standard_logging_object"]
+    success_row: Final = get_logging_payload(
+        kwargs=logging_obj.model_call_details,
+        response_obj=answer,
+        start_time=_PROVENANCE_TIME,
+        end_time=_PROVENANCE_TIME,
+    )
+
+    assert (*_row_tokens(failure_row), _row_usage_source(failure_row)) == (*counted, sum(counted), "estimated")
+    assert failure_row["spend"] == pytest.approx(_priced(_CHAT_MODEL, "openai", *counted))
+    own: Final = (_INPUT_TOKENS, _OUTPUT_TOKENS, _INPUT_TOKENS + _OUTPUT_TOKENS)
+    assert (payload["prompt_tokens"], payload["completion_tokens"], payload["total_tokens"]) == own
+    assert logging_obj.model_call_details["response_cost"] == pytest.approx(
+        _priced(_CHAT_MODEL, "openai", _INPUT_TOKENS, _OUTPUT_TOKENS)
+    )
+    assert (*_row_tokens(success_row), _row_usage_source(success_row)) == (*own, "provider")
+
+
+def test_failure_row_of_two_priced_tool_only_attempts_says_the_provider_reported() -> None:
+    from litellm.proxy.utils import _failure_fields_to_lift
+
+    logging_obj: Final = _provenance_logging_obj("acompletion", _CHAT_MODEL, "openai", stream=True)
+    logging_obj.record_partial_usage_for_failure(litellm.Usage(server_tool_use={"web_search_requests": 2}), 0.01)
+    logging_obj.carry_failed_attempt_usage()
+    logging_obj.record_partial_usage_for_failure(litellm.Usage(server_tool_use={"web_search_requests": 3}), 0.015)
+    lifted: Final = _failure_fields_to_lift({"litellm_logging_obj": logging_obj})
+
+    row: Final = get_logging_payload(
+        kwargs={**logging_obj.model_call_details, **lifted},
+        response_obj=None,
+        start_time=_PROVENANCE_TIME,
+        end_time=_PROVENANCE_TIME,
+    )
+
+    assert (_row_tokens(row), _row_usage_source(row)) == ((0, 0, 0), "provider")
+    assert row["spend"] == pytest.approx(0.025)
+
+
+def _realtime_turn(index: int, prompt_tokens: int, completion_tokens: int, cached_tokens: int) -> dict[str, object]:
+    usage: Final = {
+        "total_tokens": prompt_tokens + completion_tokens,
+        "input_tokens": prompt_tokens,
+        "output_tokens": completion_tokens,
+        "input_token_details": {"cached_tokens": cached_tokens, "text_tokens": prompt_tokens, "audio_tokens": 0},
+        "output_token_details": {"text_tokens": completion_tokens, "audio_tokens": 0},
+    }
+    response: Final = {"object": "realtime.response", "id": f"resp_{index}", "status": "completed", "output": []}
+    return {"type": "response.done", "event_id": f"event_{index}", "response": {**response, "usage": usage}}
+
+
+def test_realtime_session_whose_provider_reported_its_counts_says_the_provider_reported() -> None:
+    logging_obj: Final = _provenance_logging_obj("_arealtime", "gpt-realtime-mini", "openai", stream=False)
+    session: Final = [
+        {"type": "session.created", "event_id": "event_0", "session": {"model": "gpt-realtime-mini"}},
+        _realtime_turn(1, 120, 4, 64),
+        _realtime_turn(2, 142, 5, 128),
+    ]
+
+    row: Final = _whole_spend_row(logging_obj, session)
+
+    assert (_row_tokens(row), _row_usage_source(row)) == ((262, 9, 271), "provider")

@@ -64,6 +64,29 @@ def _reasoning_tokens(details: object) -> int:
     return _token_count(attribute_or_none(details, "reasoning_tokens") or 0)
 
 
+def _reasoning_sits_outside_completion(
+    prompt_tokens: int, completion_tokens: int, total_tokens: int, reasoning: int
+) -> bool:
+    return reasoning > 0 and total_tokens == prompt_tokens + completion_tokens + reasoning
+
+
+def _folded_completion_tokens(usage: Usage) -> int | None:
+    reasoning_tokens: Final = _reasoning_tokens(attribute_or_none(usage, "completion_tokens_details"))
+    if reasoning_tokens <= 0:
+        return None
+    prompt_tokens: Final = int(usage.prompt_tokens or 0)
+    completion_tokens: Final = int(usage.completion_tokens or 0)
+    total_tokens: Final = int(usage.total_tokens or 0)
+    if not _reasoning_sits_outside_completion(prompt_tokens, completion_tokens, total_tokens, reasoning_tokens):
+        return None
+    return completion_tokens + reasoning_tokens
+
+
+def _whole_total_tokens(usage: Usage) -> int | None:
+    expected_total: Final = int(usage.prompt_tokens or 0) + int(usage.completion_tokens or 0)
+    return None if int(usage.total_tokens or 0) >= expected_total else expected_total
+
+
 def _usage_restated_from_xai_ticks(usage: Usage | None) -> Usage | None:
     reported_cost: Final = xai_reported_cost_in_usd(getattr(usage, "cost_in_usd_ticks", None))
     if usage is None or reported_cost is None:
@@ -343,74 +366,52 @@ class XAIChatConfig(OpenAIGPTConfig):
         except Exception as e:
             verbose_logger.debug("Error extracting X.AI web search usage: %s", e)
 
-        self.fold_reasoning_tokens_into_completion(response)
-        self._normalize_openai_compatible_usage_totals(getattr(response, "usage", None))
-        restated_usage: Final = _usage_restated_from_xai_ticks(getattr(response, "usage", None))
-        if restated_usage is not None:
-            response.usage = restated_usage
+        reported_usage: Final = getattr(response, "usage", None)
+        if not isinstance(reported_usage, Usage):
+            return response
+        normalized_usage: Final = self.usage_with_whole_total(self.folded_reasoning_usage(reported_usage))
+        response.usage = _usage_restated_from_xai_ticks(normalized_usage) or normalized_usage
         return response
+
+    @staticmethod
+    def folded_reasoning_usage(usage: Usage) -> Usage:
+        """Reconcile xAI Usage to the OpenAI invariant.
+
+        xAI accounts ``reasoning_tokens`` separately from ``completion_tokens`` while still summing them into
+        ``total_tokens``. OpenAI's contract (o1/o3) folds reasoning into ``completion_tokens``, so fold here to keep
+        ``total = prompt + completion``. Idempotent. Returns a copy whose folded count is marked reported, or the usage
+        itself where nothing folds.
+        """
+        folded: Final = _folded_completion_tokens(usage)
+        return usage if folded is None else usage.model_copy(update={"completion_tokens": folded})
+
+    @staticmethod
+    def usage_with_whole_total(usage: Usage) -> Usage:
+        whole_total: Final = _whole_total_tokens(usage)
+        return usage if whole_total is None else usage.model_copy(update={"total_tokens": whole_total})
 
     @staticmethod
     def fold_reasoning_tokens_into_completion(
         target: ModelResponse | Usage | dict[str, object] | None,
     ) -> None:
-        """Reconcile xAI Usage to the OpenAI invariant.
-
-        xAI accounts ``reasoning_tokens`` separately from
-        ``completion_tokens`` while still summing them into ``total_tokens``.
-        OpenAI's contract (o1/o3) folds reasoning into ``completion_tokens``,
-        so fold here to keep ``total = prompt + completion``. Idempotent.
-
-        Accepts a ``ModelResponse`` (non-streaming), a ``Usage`` object, or a
-        raw usage ``dict`` (streaming chunk) so streaming and non-streaming
-        paths stay in sync.
-        """
         if target is None:
             return
-
-        if isinstance(target, ModelResponse):
-            usage: Usage | dict[str, object] | None = getattr(target, "usage", None)
-        else:
-            usage = target
-        if usage is None:
-            return
-
+        usage: Final = getattr(target, "usage", None) if isinstance(target, ModelResponse) else target
         if isinstance(usage, dict):
-            reasoning_tokens = _reasoning_tokens(usage.get("completion_tokens_details"))
+            reasoning_tokens: Final = _reasoning_tokens(usage.get("completion_tokens_details"))
             if reasoning_tokens <= 0:
                 return
-
-            prompt_tokens = _token_count(usage.get("prompt_tokens") or 0)
-            completion_tokens = _token_count(usage.get("completion_tokens") or 0)
-            total_tokens = _token_count(usage.get("total_tokens") or 0)
-
-            if total_tokens == prompt_tokens + completion_tokens:
-                return
-
-            # Guard against double-counting if xAI changes accounting.
-            if total_tokens != prompt_tokens + completion_tokens + reasoning_tokens:
-                return
-
-            usage["completion_tokens"] = completion_tokens + reasoning_tokens
+            prompt_tokens: Final = _token_count(usage.get("prompt_tokens") or 0)
+            completion_tokens: Final = _token_count(usage.get("completion_tokens") or 0)
+            total_tokens: Final = _token_count(usage.get("total_tokens") or 0)
+            if _reasoning_sits_outside_completion(prompt_tokens, completion_tokens, total_tokens, reasoning_tokens):
+                usage["completion_tokens"] = completion_tokens + reasoning_tokens
             return
-
-        details = attribute_or_none(usage, "completion_tokens_details")
-        reasoning_tokens = _token_count(attribute_or_none(details, "reasoning_tokens") or 0) if details else 0
-        if reasoning_tokens <= 0:
+        if not isinstance(usage, Usage):
             return
-
-        prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
-        completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
-        total_tokens = int(getattr(usage, "total_tokens", 0) or 0)
-
-        if total_tokens == prompt_tokens + completion_tokens:
-            return
-
-        # Guard against double-counting if xAI changes accounting.
-        if total_tokens != prompt_tokens + completion_tokens + reasoning_tokens:
-            return
-
-        usage.completion_tokens = completion_tokens + reasoning_tokens
+        folded: Final = _folded_completion_tokens(usage)
+        if folded is not None:
+            usage.completion_tokens = folded
 
     def _enhance_usage_with_xai_web_search_fields(
         self, model_response: ModelResponse, raw_response_json: dict[object, object]
@@ -444,11 +445,9 @@ class XAIChatConfig(OpenAIGPTConfig):
             if _token_count(usage.get("total_tokens") or 0) < expected_total:
                 usage["total_tokens"] = expected_total
             return
-        prompt_tokens = int(usage.prompt_tokens or 0)
-        completion_tokens = int(usage.completion_tokens or 0)
-        expected_total = prompt_tokens + completion_tokens
-        if int(usage.total_tokens or 0) < expected_total:
-            usage.total_tokens = expected_total
+        whole_total: Final = _whole_total_tokens(usage)
+        if whole_total is not None:
+            usage.total_tokens = whole_total
 
     @classmethod
     def normalize_openai_compatible_usage_totals(

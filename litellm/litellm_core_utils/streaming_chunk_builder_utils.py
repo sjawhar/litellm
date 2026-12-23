@@ -15,7 +15,9 @@ from typing_extensions import TypedDict as ExtraItemsTypedDict
 import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import STREAM_USAGE_METRICS_FIELD, VLLM_CHOICE_FIELDS, VLLM_STREAM_PROMPT_FIELDS
+from litellm.cost.shared.billed_usage import billed_usage as price_meters
 from litellm.cost.shared.guardrail_cost import BEDROCK_TRACE_FIELDS, object_items, object_mapping
+from litellm.cost.shared.token_details import parse_completion_tokens_details, parse_prompt_tokens_details
 from litellm.litellm_core_utils.core_helpers import (
     PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS,
     UPSTREAM_USAGE_COST,
@@ -46,6 +48,7 @@ from litellm.types.llms.openai import (
     ChatCompletionAudioDelta,
 )
 from litellm.types.utils import (
+    BilledStreamEnd,
     CacheCreationTokenDetails,
     ChatCompletionAudioResponse,
     ChatCompletionCustomToolCallPayload,
@@ -71,6 +74,8 @@ from litellm.types.utils import (
     TextCompletionResponse,
     UnreportedUsage,
     Usage,
+    UsageCount,
+    UsageSource,
 )
 from litellm.utils import get_base_model_from_metadata, print_verbose, token_counter
 
@@ -1032,9 +1037,31 @@ class ChunkProcessor:
             id=id,
         )
 
-    def _usage_chunk_calculation_helper(self, usage_chunk: Usage) -> "_UsageSummary":
-        prompt_tokens = 0
-        completion_tokens = 0
+    @staticmethod
+    def _uses_chunk_count(
+        usage_chunk: Usage, count: UsageCount, stream_end: BilledStreamEnd, source: UsageSource
+    ) -> bool:
+        match stream_end:
+            case "cut_before_output":
+                return True
+            case "ended":
+                return source != "none"
+            case "cut_after_output":
+                return source != "none" and not usage_chunk.is_unreported(count)
+
+    def _usage_chunk_calculation_helper(
+        self, usage_chunk: Usage, stream_end: BilledStreamEnd, source: UsageSource
+    ) -> "_UsageSummary":
+        prompt_tokens: Final = (
+            (usage_chunk.prompt_tokens or 0)
+            if self._uses_chunk_count(usage_chunk, "prompt_tokens", stream_end, source)
+            else None
+        )
+        completion_tokens: Final = (
+            (usage_chunk.completion_tokens or 0)
+            if self._uses_chunk_count(usage_chunk, "completion_tokens", stream_end, source)
+            else None
+        )
         ## anthropic prompt caching information ##
         cache_creation_input_tokens: int | None = None
         cache_read_input_tokens: int | None = None
@@ -1042,10 +1069,6 @@ class ChunkProcessor:
         prompt_tokens_details: PromptTokensDetailsWrapper | None = None
         cost: float | None = None
 
-        if "prompt_tokens" in usage_chunk:
-            prompt_tokens = usage_chunk.prompt_tokens or 0
-        if "completion_tokens" in usage_chunk:
-            completion_tokens = usage_chunk.completion_tokens or 0
         cache_token_fields: Final = require_attributes(usage_chunk, _CacheTokenFields, "get")
         if "cache_creation_input_tokens" in usage_chunk:
             cache_creation_input_tokens = cache_token_fields.get("cache_creation_input_tokens")
@@ -1105,7 +1128,14 @@ class ChunkProcessor:
     def _calculate_usage_per_chunk(
         self,
         chunks: Sequence["_UsageBearingChunk | ModelResponse"],
+        stream_end: BilledStreamEnd = "ended",
     ) -> "UsagePerChunk":
+        usage, _ = self._summarize_usage(chunks, stream_end)
+        return usage
+
+    def _summarize_usage(
+        self, chunks: Sequence["_UsageBearingChunk | ModelResponse"], stream_end: BilledStreamEnd
+    ) -> tuple["UsagePerChunk", UsageSource | None]:
         from litellm.types.litellm_core_utils.streaming_chunk_builder_utils import (
             UsagePerChunk,
         )
@@ -1143,10 +1173,17 @@ class ChunkProcessor:
         cache_creation_token_details: CacheCreationTokenDetails | None = None
         cost: float | None = None
 
-        usage_chunks: Final = tuple(self.extract_usage_chunk(chunk) for chunk in chunks)
-        for usage_chunk in usage_chunks:
+        chunk_source: UsageSource | None = None  # rebind-ok: combine sources in stream order
+        inference_geo: str | None = None  # rebind-ok: keep the last reported string
+        speed: str | None = None  # rebind-ok: keep the last reported string
+        service_tier: str | None = None  # rebind-ok: keep the last reported string
+        iterations: tuple[object, ...] | None = None  # rebind-ok: keep the last valid list
+        for usage_chunk in map(self.extract_usage_chunk, chunks):
             if usage_chunk is not None:
-                usage_chunk_dict = self._usage_chunk_calculation_helper(usage_chunk)
+                source = usage_chunk.usage_source
+                if chunk_source is None or (chunk_source != "estimated" and source != "none"):
+                    chunk_source = source
+                usage_chunk_dict = self._usage_chunk_calculation_helper(usage_chunk, stream_end, source)
                 if usage_chunk_dict["prompt_tokens"] is not None and (
                     usage_chunk_dict["prompt_tokens"] > 0 or prompt_tokens is None
                 ):
@@ -1166,7 +1203,9 @@ class ChunkProcessor:
                 ):
                     cache_read_input_tokens = usage_chunk_dict["cache_read_input_tokens"]
                 if usage_chunk_dict["completion_tokens_details"] is not None:
-                    completion_tokens_details = usage_chunk_dict["completion_tokens_details"]
+                    completion_tokens_details = _details_after(
+                        completion_tokens_details, usage_chunk_dict["completion_tokens_details"], stream_end
+                    )
                 if hasattr(usage_chunk, "server_tool_use") and usage_chunk.server_tool_use is not None:
                     # Coerce dict to ServerToolUse so downstream cost-calc code
                     # (which accesses .web_search_requests as an attribute)
@@ -1194,7 +1233,13 @@ class ChunkProcessor:
                     if chunk_google_maps_grounding_requests is not None:
                         google_maps_grounding_requests = chunk_google_maps_grounding_requests
 
-                prompt_tokens_details = usage_chunk_dict["prompt_tokens_details"] or prompt_tokens_details
+                if usage_chunk_dict["prompt_tokens_details"] is not None:
+                    prompt_tokens_details = _details_after(
+                        prompt_tokens_details,
+                        usage_chunk_dict["prompt_tokens_details"],
+                        stream_end,
+                        keep_if_null=_CUMULATIVE_PROMPT_CACHE_DETAILS,
+                    )
 
                 cache_creation_token_details = capture_cache_creation_token_details(
                     prompt_tokens_details, cache_creation_token_details
@@ -1204,6 +1249,14 @@ class ChunkProcessor:
                     cost = None
                 elif usage_chunk_dict["cost"] is not None:
                     cost = usage_chunk_dict["cost"]
+                if isinstance(geo := _field_of(usage_chunk, "inference_geo"), str):
+                    inference_geo = geo
+                if isinstance(mode := _field_of(usage_chunk, "speed"), str):
+                    speed = mode
+                if isinstance(tier := _field_of(usage_chunk, "service_tier"), str):
+                    service_tier = tier
+                if (attempts := _iterations_of(usage_chunk)) is not None:
+                    iterations = attempts
 
         prompt_tokens_details = attach_cache_creation_token_details(prompt_tokens_details, cache_creation_token_details)
 
@@ -1214,7 +1267,7 @@ class ChunkProcessor:
         )
         cursor_was_reset: Final = recovered_completion_tokens != completion_tokens
 
-        return UsagePerChunk(
+        usage: Final = UsagePerChunk(
             prompt_tokens=prompt_tokens,
             completion_tokens=recovered_completion_tokens,
             cache_creation_input_tokens=cache_creation_input_tokens,
@@ -1225,32 +1278,12 @@ class ChunkProcessor:
             completion_tokens_details=None if cursor_was_reset else completion_tokens_details,
             prompt_tokens_details=prompt_tokens_details,
             cost=cost,
-            inference_geo=self._last_provider_pricing_field(usage_chunks, "inference_geo"),
-            speed=self._last_provider_pricing_field(usage_chunks, "speed"),
-            service_tier=self._last_provider_pricing_field(usage_chunks, "service_tier"),
-            iterations=next(
-                (
-                    attempts
-                    for usage_chunk in reversed(usage_chunks)
-                    if (attempts := _iterations_of(usage_chunk)) is not None
-                ),
-                None,
-            ),
+            inference_geo=inference_geo,
+            speed=speed,
+            service_tier=service_tier,
+            iterations=iterations,
         )
-
-    @staticmethod
-    def _last_provider_pricing_field(usage_chunks: Sequence[Usage | None], field: str) -> str | None:
-        """
-        Last value of a provider-specific usage field that changes pricing but is not a
-        declared ``Usage`` field, e.g. Anthropic's ``speed`` (fast mode multiplies
-        non-cache token cost) and ``inference_geo``.
-        """
-        values: Final = [
-            value
-            for usage_chunk in usage_chunks
-            if usage_chunk is not None and isinstance(value := getattr(usage_chunk, field, None), str)
-        ]
-        return values[-1] if values else None
+        return usage, chunk_source
 
     @staticmethod
     def _finish_reason_of_choice(choice: object) -> str | None:
@@ -1336,6 +1369,7 @@ class ChunkProcessor:
         messages: Sequence[object] | None = None,
         reasoning_tokens: int | None = None,
         count_prompt_tokens: Callable[[], int] | None = None,
+        stream_end: BilledStreamEnd = "ended",
     ) -> Usage:
         """
         Calculate usage for the given chunks.
@@ -1343,7 +1377,7 @@ class ChunkProcessor:
         returned_usage = Usage()
         # # Update usage information if needed
 
-        calculated_usage_per_chunk: Final = self._calculate_usage_per_chunk(chunks=chunks)
+        calculated_usage_per_chunk, chunk_source = self._summarize_usage(chunks, stream_end)
         prompt_tokens: Final = calculated_usage_per_chunk["prompt_tokens"]
         completion_tokens: Final = calculated_usage_per_chunk["completion_tokens"]
         ## anthropic prompt caching information ##
@@ -1359,48 +1393,49 @@ class ChunkProcessor:
         prompt_tokens_details: PromptTokensDetailsWrapper | None = calculated_usage_per_chunk["prompt_tokens_details"]
         cost: Final[float | None] = calculated_usage_per_chunk["cost"]
 
-        try:
-            returned_usage.prompt_tokens = (
-                prompt_tokens
-                if prompt_tokens is not None
-                else (count_prompt_tokens() if count_prompt_tokens else token_counter(model=model, messages=messages))
-            )
-        except Exception:  # don't allow this failing to block a complete streaming response from being returned
-            print_verbose("token_counter failed, assuming prompt tokens is 0")
-            returned_usage.prompt_tokens = 0
-        returned_usage.completion_tokens = (
-            completion_tokens
+        cache_counts, prompt_floor, effective_writes = (
+            _prompt_cache_counts_and_floor(cache_read_input_tokens, cache_creation_input_tokens, prompt_tokens_details)
+            if not prompt_tokens
+            else (0, 0, None)
+        )
+        reported_prompt_side: Final = (
+            prompt_tokens
+            if _keeps_reported_prompt(prompt_tokens, completion_tokens, cache_counts, stream_end)
+            else None
+        )
+        returned_usage.prompt_tokens = (
+            reported_prompt_side
+            if reported_prompt_side is not None
+            else max(self._counted_prompt_tokens(model, messages, count_prompt_tokens), prompt_floor)
+        )
+        completion_details: Final = (
+            CompletionTokensDetailsWrapper.model_validate(completion_tokens_details.model_dump())
+            if completion_tokens_details is not None
+            else None
+        )
+        output_count, output_details = (
+            (completion_tokens, completion_details)
             if completion_tokens is not None
-            else (
-                token_counter(
-                    model=model,
-                    text=completion_output,
-                    count_response_tokens=True,  # count_response_tokens is a Flag to tell token counter this is a response, No need to add extra tokens we do for input messages
-                )
-                + (reasoning_tokens or 0)
+            else _counted_completion(
+                token_counter(model=model, text=completion_output, count_response_tokens=True),
+                reasoning_tokens,
+                completion_details,
             )
         )
+        returned_usage.completion_tokens = output_count
         returned_usage.total_tokens = returned_usage.prompt_tokens + returned_usage.completion_tokens
 
         if cache_creation_input_tokens is not None:
-            returned_usage._cache_creation_input_tokens = cache_creation_input_tokens
-            setattr(
-                returned_usage,
-                "cache_creation_input_tokens",
-                cache_creation_input_tokens,
-            )  # for anthropic
+            stored_writes: Final = cache_creation_input_tokens if effective_writes is None else effective_writes
+            returned_usage._cache_creation_input_tokens = stored_writes
+            setattr(returned_usage, "cache_creation_input_tokens", stored_writes)  # for anthropic
         if cache_read_input_tokens is not None:
             returned_usage._cache_read_input_tokens = cache_read_input_tokens
             setattr(returned_usage, "cache_read_input_tokens", cache_read_input_tokens)  # for anthropic
-        if completion_tokens_details is not None:
-            if isinstance(completion_tokens_details, CompletionTokensDetails):
-                returned_usage.completion_tokens_details = CompletionTokensDetailsWrapper.model_validate(
-                    completion_tokens_details.model_dump()
-                )
-            else:
-                returned_usage.completion_tokens_details = completion_tokens_details
+        if output_details is not None:
+            returned_usage.completion_tokens_details = output_details
 
-        if reasoning_tokens is not None:
+        if completion_tokens is not None and reasoning_tokens is not None:
             capped_reasoning_tokens: Final = min(max(0, reasoning_tokens), returned_usage.completion_tokens)
             if returned_usage.completion_tokens_details is None:
                 returned_usage.completion_tokens_details = CompletionTokensDetailsWrapper(
@@ -1417,7 +1452,13 @@ class ChunkProcessor:
                         returned_usage.completion_tokens - capped_reasoning_tokens
                     )
         if prompt_tokens_details is not None:
-            returned_usage.prompt_tokens_details = prompt_tokens_details
+            returned_usage.prompt_tokens_details = (
+                prompt_tokens_details
+                if effective_writes is None
+                else prompt_tokens_details.model_copy(
+                    update={"cache_write_tokens": effective_writes, "cache_creation_tokens": effective_writes}
+                )
+            )
 
         if server_tool_use is not None:
             returned_usage.server_tool_use = server_tool_use
@@ -1443,9 +1484,143 @@ class ChunkProcessor:
             if value is not None
         }
 
-        returned_usage = Usage(**_usage_fields(returned_usage.model_dump()), **provider_pricing_fields)
+        billed_usage: Final = Usage(**_usage_fields(returned_usage.model_dump()), **provider_pricing_fields)
+        uncounted: Final = self._uncounted_sides(reported_prompt_side, completion_tokens)
+        if stream_end == "cut_before_output" and chunk_source == "none":
+            return billed_usage.as_nothing_reported()
+        if uncounted and litellm.disable_token_counter is True:
+            unreported: Final = billed_usage.with_unreported(uncounted | _TOTAL_COUNT)
+            return unreported if chunk_source in ("estimated", "provider") else unreported.as_nothing_reported()
+        return billed_usage.as_estimate() if uncounted or chunk_source == "estimated" else billed_usage
 
-        return returned_usage
+    @staticmethod
+    def _counted_prompt_tokens(
+        model: str, messages: Sequence[object] | None, count_prompt_tokens: Callable[[], int] | None
+    ) -> int:
+        try:
+            return count_prompt_tokens() if count_prompt_tokens else token_counter(model=model, messages=messages)
+        except Exception:  # don't allow this failing to block a complete streaming response from being returned
+            print_verbose("token_counter failed, assuming prompt tokens is 0")
+            return 0
+
+    @staticmethod
+    def _uncounted_sides(prompt_tokens: int | None, completion_tokens: int | None) -> frozenset[UsageCount]:
+        prompt: Final[tuple[UsageCount, ...]] = ("prompt_tokens",) if prompt_tokens is None else ()
+        completion: Final[tuple[UsageCount, ...]] = ("completion_tokens",) if completion_tokens is None else ()
+        return frozenset((*prompt, *completion))
+
+
+_TOTAL_COUNT: Final[frozenset[UsageCount]] = frozenset({"total_tokens"})
+
+
+def _prompt_cache_counts_and_floor(
+    cache_read_input_tokens: int | None,
+    cache_creation_input_tokens: int | None,
+    prompt_tokens_details: PromptTokensDetailsWrapper | None,
+) -> tuple[int, int, int | None]:
+    if prompt_tokens_details is None and cache_read_input_tokens is None and cache_creation_input_tokens is None:
+        return 0, 0, None
+    reported: Final = Usage(
+        prompt_tokens_details=prompt_tokens_details,
+        cache_read_input_tokens=cache_read_input_tokens,
+        cache_creation_input_tokens=cache_creation_input_tokens,
+    )
+    details: Final = parse_prompt_tokens_details(reported)
+    lifetime_writes: Final = (
+        None if details["cache_creation_token_details"] is None else price_meters(reported)["cache_write"]
+    )
+    writes: Final = (
+        details["cache_creation_tokens"]
+        if lifetime_writes is None
+        else lifetime_writes["default"] + lifetime_writes["one_hour"] + lifetime_writes["twelve_hours"]
+    )
+    cache_reads: Final = details["cache_hit_tokens"]
+    unclassified_cache: Final = (
+        cache_reads
+        - details["cached_text_tokens"]
+        - details["cached_audio_tokens"]
+        - details["cached_image_tokens"]
+        + writes
+    )
+    # Pricing treats cache reads without a modality as text. A reported text
+    # subtotal can already include those tokens, even without a prompt total.
+    text: Final = details["text_tokens"]
+    uncached_text: Final = text - unclassified_cache if text >= unclassified_cache else text
+    cache_counts: Final = cache_reads + writes
+    floor: Final = (
+        cache_counts + uncached_text + details["audio_tokens"] + details["image_tokens"] + details["video_tokens"]
+    )
+    return cache_counts, floor, writes if writes > details["cache_creation_tokens"] else None
+
+
+def _keeps_reported_prompt(
+    prompt_tokens: int | None, completion_tokens: int | None, cache_counts: int, stream_end: BilledStreamEnd
+) -> bool:
+    if prompt_tokens is None:
+        return False
+    return (
+        prompt_tokens > 0
+        or (prompt_tokens == 0 and completion_tokens == 0)
+        or cache_counts > 0
+        or stream_end != "cut_after_output"
+    )
+
+
+def _counted_completion(
+    counted_text: int, relayed_reasoning: int | None, details: CompletionTokensDetailsWrapper | None
+) -> tuple[int, CompletionTokensDetailsWrapper | None]:
+    if details is None:
+        if relayed_reasoning is None:
+            return counted_text, None
+        reasoning: Final = max(relayed_reasoning, 0)
+        return (
+            counted_text + reasoning,
+            CompletionTokensDetailsWrapper(reasoning_tokens=reasoning, text_tokens=counted_text),
+        )
+    reported: Final = parse_completion_tokens_details(Usage(completion_tokens_details=details))
+    text: Final = max(counted_text, details.text_tokens or 0)
+    reasoning_count: Final = max(relayed_reasoning or 0, reported["reasoning_tokens"])
+    total: Final = (
+        text + reasoning_count + reported["audio_tokens"] + reported["image_tokens"] + reported["video_tokens"]
+    )
+    billed_details: Final = details.model_copy(
+        update={
+            "text_tokens": text,
+            "reasoning_tokens": reasoning_count if relayed_reasoning is not None else details.reasoning_tokens,
+        }
+    )
+    return total, billed_details
+
+
+_Details = TypeVar("_Details", bound=BaseModel)
+_CUMULATIVE_PROMPT_CACHE_DETAILS: Final = frozenset(
+    {
+        "cached_tokens",
+        "cache_write_tokens",
+        "cache_creation_tokens",
+        "cache_creation_token_details",
+        "cached_tokens_details",
+    }
+)
+
+
+def _named_fields(details: BaseModel) -> frozenset[str]:
+    return frozenset(details.model_fields_set.intersection(vars(details)))
+
+
+def _details_after(
+    earlier: _Details | None,
+    later: _Details,
+    stream_end: BilledStreamEnd,
+    *,
+    keep_if_null: frozenset[str] = frozenset(),
+) -> _Details:
+    if earlier is None or stream_end == "ended":
+        return later
+    later_fields: Final = _named_fields(later)
+    missing: Final = frozenset(name for name in keep_if_null if _field_of(later, name) is None)
+    carried: Final = _named_fields(earlier) - (later_fields - missing)
+    return later.model_copy(update={name: _field_of(earlier, name) for name in carried}) if carried else later
 
 
 def concatenate_base64_list(base64_strings: Sequence[str]) -> str:
@@ -1469,8 +1644,11 @@ _ITERATIONS: Final[TypeAdapter[tuple[object, ...] | None]] = TypeAdapter(tuple[o
 
 
 def _iterations_of(usage_chunk: object) -> tuple[object, ...] | None:
+    raw: Final = _field_of(usage_chunk, "iterations")
+    if raw is None:
+        return None
     try:
-        return _ITERATIONS.validate_python(getattr(usage_chunk, "iterations", None))
+        return _ITERATIONS.validate_python(raw)
     except ValidationError:
         return None
 
@@ -2102,8 +2280,15 @@ def stream_chunk_builder(
     end_time: object = None,
     logging_obj: Optional["Logging"] = None,
     count_prompt_tokens: Callable[[], int] | None = None,
+    stream_end: BilledStreamEnd = "ended",
 ) -> ModelResponse | TextCompletionResponse | None:
-    response: Final = _assembled_stream_response(chunks, messages, logging_obj, count_prompt_tokens)
+    typed_chunks: Final = cast("Sequence[object]", chunks)  # cast-ok: untyped legacy list param
+    typed_messages: Final = cast(  # cast-ok: untyped legacy param
+        "Sequence[AllMessageValues | Message] | None", messages
+    )
+    response: Final = _assembled_stream_response(
+        typed_chunks, typed_messages, logging_obj, count_prompt_tokens, stream_end
+    )
     if response is not None and getattr(logging_obj, "drops_stream_token_ids", False) is True:
         for choice in response.choices:
             drop_token_ids(choice)
@@ -2115,6 +2300,7 @@ def _assembled_stream_response(
     messages: Sequence[AllMessageValues | Message] | None,
     logging_obj: Optional["Logging"],
     count_prompt_tokens: Callable[[], int] | None,
+    stream_end: BilledStreamEnd,
 ) -> ModelResponse | TextCompletionResponse | None:
     try:
         if chunks is None:
@@ -2166,6 +2352,7 @@ def _assembled_stream_response(
                 messages=messages,
                 reasoning_tokens=0,
                 count_prompt_tokens=count_prompt_tokens,
+                stream_end=stream_end,
             )
             setattr(response, "usage", usage)
 
@@ -2212,6 +2399,7 @@ def _assembled_stream_response(
             messages=messages,
             reasoning_tokens=reasoning_tokens,
             count_prompt_tokens=count_prompt_tokens,
+            stream_end=stream_end,
         )
 
         setattr(response, "usage", usage)

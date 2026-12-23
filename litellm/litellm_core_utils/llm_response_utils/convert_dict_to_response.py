@@ -37,6 +37,7 @@ from litellm.types.llms.openai import (
 )
 from litellm.types.rerank import provider_usage_or_none
 from litellm.types.utils import (
+    USAGE_COUNTS,
     ChatCompletionDeltaToolCall,
     ChatCompletionMessageCustomToolCall,
     ChatCompletionMessageToolCall,
@@ -61,6 +62,7 @@ from litellm.types.utils import (
     TranscriptionUsageTokensObject,
     Usage,
     chat_completion_tool_call_from_dict,
+    image_usage_sends_a_count,
 )
 from litellm.types.utils import Logprobs as TextCompletionLogprobs
 
@@ -110,8 +112,8 @@ class _ImageResponseFields(TypedDict, total=False, extra_items=object):
     pass
 
 
-def _image_response_from_fields(fields: Mapping[str, object]) -> ImageResponse:
-    return ImageResponse(**_ImageResponseFields(**fields))
+def _image_response_from_fields(fields: Mapping[str, object], usage_reported: bool) -> ImageResponse:
+    return ImageResponse(**_ImageResponseFields(**fields), usage_reported=usage_reported)
 
 
 def _is_provider_specific_annotation(annotation: object) -> bool:
@@ -717,6 +719,9 @@ class LiteLLMResponseObjectHandler:
         hidden_params: Mapping[str, object] | None = None,
     ) -> ImageResponse:
         response_object.update({"hidden_params": hidden_params})
+        usage_reported: Final = image_usage_sends_a_count(
+            subscript(response_object, "usage") if "usage" in response_object else None
+        )
 
         # Handle gpt-image-1 usage field with None values
         if "usage" in response_object and response_object["usage"] is not None:
@@ -747,13 +752,18 @@ class LiteLLMResponseObjectHandler:
                 usage["completion_tokens_details"] = CompletionTokensDetailsWrapper(**usage["output_tokens_details"])
 
         if model_response_object is None:
-            model_response_object = ImageResponse(**response_object)
+            model_response_object = ImageResponse(**response_object, usage_reported=usage_reported)
             return model_response_object
         else:
-            model_response_dict: Final = model_response_object.model_dump()
+            model_response_dict: Final = model_response_object.model_dump(
+                exclude=None if model_response_object.usage_reported else {"usage"}
+            )
 
             model_response_dict.update(response_object)
-            model_response_object = _image_response_from_fields(model_response_dict)
+            model_response_object = _image_response_from_fields(
+                model_response_dict,
+                usage_reported if "usage" in response_object else model_response_object.usage_reported,
+            )
             return model_response_object
 
     @staticmethod
@@ -1116,11 +1126,13 @@ def convert_to_model_response_object(
             model_response_object.data = response_object["data"]
 
             if "usage" in response_object and response_object["usage"] is not None:
-                embedding_usage: Final = model_response_object.usage or Usage()
-                embedding_usage.completion_tokens = response_object["usage"].get("completion_tokens", 0)
-                embedding_usage.prompt_tokens = response_object["usage"].get("prompt_tokens", 0)
-                embedding_usage.total_tokens = response_object["usage"].get("total_tokens", 0)
-                model_response_object.usage = embedding_usage
+                reported: Final = cast("Mapping[str, object]", response_object["usage"])  # cast-ok: a usage JSON object
+                stored: Final = {count: reported.get(count, 0) for count in USAGE_COUNTS}
+                model_response_object.usage = (
+                    (model_response_object.usage or Usage())
+                    .model_copy(update=stored)
+                    .with_unreported(frozenset(count for count in USAGE_COUNTS if reported.get(count) is None))
+                )
 
             if start_time is not None and end_time is not None:
                 model_response_object._response_ms = (

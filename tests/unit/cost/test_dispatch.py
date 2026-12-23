@@ -8142,6 +8142,41 @@ def test_combine_usage_objects_sums_mirrored_cache_write_fields_once():
     assert combined_pair.prompt_tokens_details.cache_creation_tokens == 100
 
 
+def _usage_with_source(source: str) -> Usage:
+    match source:
+        case "estimated":
+            return Usage(prompt_tokens=11, completion_tokens=5, total_tokens=16).as_estimate()
+        case "none":
+            return Usage()
+        case "tool-only":
+            return Usage(server_tool_use={"web_search_requests": 2})
+        case _:
+            return Usage(prompt_tokens=7, completion_tokens=3, total_tokens=10)
+
+
+@pytest.mark.parametrize(
+    ("sources", "summed_source"),
+    [
+        (("provider", "estimated"), "estimated"),
+        (("none", "estimated"), "estimated"),
+        (("provider", "provider"), "provider"),
+        (("none", "provider"), "provider"),
+        (("none", "none"), "none"),
+        (("tool-only", "none"), "provider"),
+        (("tool-only", "tool-only"), "provider"),
+    ],
+)
+def test_combine_usage_objects_says_where_the_summed_counts_came_from(
+    sources: tuple[str, str], summed_source: str
+) -> None:
+    parts: Final = tuple(_usage_with_source(source) for source in sources)
+
+    combined: Final = BaseTokenUsageProcessor.combine_usage_objects(list(parts))
+
+    assert combined.usage_source == summed_source
+    assert combined.total_tokens == sum(part.total_tokens for part in parts)
+
+
 def test_select_model_name_strips_unregistered_alias_prefix(_local_model_cost_map):
     """A router-facing model_name alias containing "/" whose leading segment is NOT a
     registered provider must not be double-prefixed into a non-existent cost key.

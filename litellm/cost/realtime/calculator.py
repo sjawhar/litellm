@@ -91,6 +91,9 @@ def _combine_prompt_tokens_details(
     )
 
 
+_DERIVED_USAGE_ATTRIBUTES: Final = frozenset({"usage_source"})
+
+
 class BaseTokenUsageProcessor:
     @staticmethod
     def combine_usage_objects(usage_objects: list[Usage]) -> Usage:
@@ -108,7 +111,11 @@ class BaseTokenUsageProcessor:
         for usage in usage_objects:
             # Handle direct attributes by checking what exists in the model
             for attr in dir(usage):
-                if not attr.startswith("_") and not callable(_attribute_value(usage, attr)):
+                if (
+                    not attr.startswith("_")
+                    and attr not in _DERIVED_USAGE_ATTRIBUTES
+                    and not callable(_attribute_value(usage, attr))
+                ):
                     current_val = getattr(combined, attr, 0)
                     new_val = getattr(usage, attr, 0)
                     if (
@@ -142,7 +149,7 @@ class BaseTokenUsageProcessor:
                                 current_val + new_val,
                             )
 
-        return combined
+        return combined.with_source_of(tuple(usage for usage in usage_objects if isinstance(usage, Usage)))
 
 
 class RealtimeAPITokenUsageProcessor(BaseTokenUsageProcessor):

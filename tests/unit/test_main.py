@@ -7775,6 +7775,43 @@ def test_stream_chunk_builder_text_completion_combines_text_and_usage():
     assert response.usage.total_tokens == response.usage.prompt_tokens + response.usage.completion_tokens
 
 
+def test_text_completion_stream_keeps_the_usage_it_reported() -> None:
+    from litellm.main import stream_chunk_builder_text_completion
+
+    reported: Final = Usage(prompt_tokens=1234, completion_tokens=56, total_tokens=1290)
+    chunks: Final = [
+        TextCompletionResponse(
+            id="cmpl-1",
+            object="text_completion",
+            created=1,
+            model="gpt-3.5-turbo-instruct",
+            choices=[{"text": "Hello", "index": 0, "logprobs": None, "finish_reason": None}],
+        ),
+        TextCompletionResponse(
+            id="cmpl-1",
+            object="text_completion",
+            created=1,
+            model="gpt-3.5-turbo-instruct",
+            choices=[{"text": " world", "index": 0, "logprobs": None, "finish_reason": "stop"}],
+            usage=reported,
+        ),
+    ]
+
+    response: Final = stream_chunk_builder_text_completion(
+        chunks=chunks, messages=[{"role": "user", "content": "say hello"}]
+    )
+
+    counted: Final = litellm.token_counter(model="gpt-3.5-turbo-instruct", text="Hello world", count_response_tokens=True)
+    assert counted != reported.completion_tokens
+    usage: Final = response.usage
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (
+        reported.prompt_tokens,
+        reported.completion_tokens,
+        reported.total_tokens,
+    )
+    assert usage.usage_source == "provider"
+
+
 def test_completion_forwards_store_and_prompt_cache_key_to_openai():
     """
     Regression test for https://github.com/BerriAI/litellm/issues/33184

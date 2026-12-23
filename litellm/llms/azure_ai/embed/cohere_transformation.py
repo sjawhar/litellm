@@ -84,10 +84,13 @@ class AzureAICohereConfig:
             # CALCULATE USAGE
             input_tokens: Final[str | None] = additional_headers.get("llm_provider-num_tokens")
             if input_tokens:
-                if response.usage:
-                    response.usage.prompt_tokens = int(input_tokens)
-                else:
-                    response.usage = Usage(prompt_tokens=int(input_tokens))
+                prompt_count: Final = int(input_tokens)
+                existing_usage: Final = response.usage
+                response.usage = (
+                    existing_usage.model_copy(update={"prompt_tokens": prompt_count})
+                    if isinstance(existing_usage, Usage)
+                    else Usage(prompt_tokens=prompt_count)
+                )
 
             # SET MODEL
             base_model: Final[str | None] = additional_headers.get("llm_provider-azureml-model-group")

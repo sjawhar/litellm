@@ -1,7 +1,9 @@
 import json
 import subprocess
 import sys
+from collections.abc import Mapping
 from pathlib import Path
+from types import MappingProxyType
 from typing import Final, Protocol, cast
 
 import pytest
@@ -1288,3 +1290,212 @@ for model, fields in cases:
         [sys.executable, "-I", "-c", probe, root], capture_output=True, text=True, timeout=30
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    ("fields", "reports", "source"),
+    (
+        pytest.param({}, False, "none", id="no_field"),
+        pytest.param({"cost": 0.123}, False, "none", id="price_only"),
+        pytest.param({"cost": 0}, False, "none", id="whole_price_only"),
+        pytest.param({"cost_in_usd_ticks": 37756000}, False, "none", id="price_in_ticks_only"),
+        pytest.param({"prompt_tokens": 0}, True, "provider", id="explicit_zero"),
+        pytest.param({"prompt_tokens": 0, "cost": 0.123}, True, "provider", id="explicit_zero_beside_a_price"),
+        pytest.param({"prompt_tokens_details": {"cached_tokens": 0}}, True, "provider", id="count_in_details"),
+        pytest.param({"server_tool_use": {"web_search_requests": 3}}, True, "provider", id="server_tool_count_only"),
+        pytest.param(
+            {"cost_in_usd_ticks": 37756000, "server_tool_use": {"web_search_requests": 0}},
+            True,
+            "provider",
+            id="server_tool_count_beside_a_price_in_ticks",
+        ),
+        pytest.param({"server_tool_use": {"web_search_requests": None}}, False, "none", id="server_tool_nulls_only"),
+        pytest.param(
+            {"promptTokensDetails": [{"modality": "TEXT", "token_count": 0}]},
+            True,
+            "provider",
+            id="snake_case_gemini_detail_count_only",
+        ),
+        pytest.param(
+            {"server_tool_use": {"web_fetch_requests": 3}}, True, "provider", id="anthropic_web_fetch_count_only"
+        ),
+        pytest.param({"num_sources_used": 2}, True, "provider", id="xai_sources_count_only"),
+        pytest.param({"num_server_side_tools_used": 2}, True, "provider", id="xai_server_side_tools_count_only"),
+        pytest.param({"citation_tokens": 5}, True, "provider", id="perplexity_citation_count_only"),
+        pytest.param({"num_search_queries": 1}, True, "provider", id="perplexity_search_query_count_only"),
+        pytest.param({"search_queries": 1}, True, "provider", id="perplexity_search_queries_count_only"),
+    ),
+)
+def test_a_usage_reports_a_count_where_a_count_field_holds_a_whole_number(
+    fields: dict[str, object], reports: bool, source: str
+) -> None:
+    from litellm.types.utils import reports_a_usage_count
+
+    assert reports_a_usage_count(MappingProxyType(fields)) is reports
+    assert Usage(**fields).usage_source == source
+
+
+def test_a_usage_count_nested_in_read_only_mappings_is_reported() -> None:
+    from litellm.types.utils import reports_a_usage_count
+
+    nested: Final = MappingProxyType({"cache_creation": MappingProxyType({"ephemeral_5m_input_tokens": 5})})
+
+    assert reports_a_usage_count(nested) is True
+    assert reports_a_usage_count(MappingProxyType({"promptTokensDetails": ({"tokenCount": 0},)})) is True
+    assert reports_a_usage_count(MappingProxyType({"promptTokensDetails": ({"token_count": 0},)})) is True
+
+
+def test_usages_that_differ_only_in_where_their_counts_came_from_are_equal() -> None:
+    from litellm.types.utils import Usage
+
+    assert Usage() == Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0)
+    assert Usage(prompt_tokens=3) == Usage(prompt_tokens=3).as_estimate()
+    assert Usage(prompt_tokens=3, cost=0.1) != Usage(prompt_tokens=3, cost=0.2)
+
+
+_SERVER_TOOL_ONLY_USAGES: Final[Mapping[str, Mapping[str, object]]] = MappingProxyType(
+    {
+        "anthropic-stream-web-search-beside-a-null-cache-split": {
+            "cache_creation": None,
+            "server_tool_use": {"web_search_requests": 2},
+        },
+        "anthropic-stream-web-search-only": {"server_tool_use": {"web_search_requests": 3}},
+        "anthropic-stream-web-search-and-zero-tool-search-beside-null-cache-counts": {
+            "cache_creation_input_tokens": None,
+            "cache_read_input_tokens": None,
+            "server_tool_use": {"web_search_requests": 4, "tool_search_requests": 0},
+        },
+        "anthropic-stream-tool-search-beside-null-web-search-and-cache-counts": {
+            "cache_creation_input_tokens": None,
+            "cache_read_input_tokens": None,
+            "server_tool_use": {"web_search_requests": None, "tool_search_requests": 4},
+        },
+        "chat-stream-web-search-beside-a-null-prompt": {
+            "prompt_tokens": None,
+            "server_tool_use": {"web_search_requests": 1, "tool_search_requests": None},
+        },
+        "anthropic-whole-zero-web-search-and-tool-search-beside-a-null-output": {
+            "output_tokens": None,
+            "cache_creation_input_tokens": None,
+            "cache_creation": None,
+            "server_tool_use": {"web_search_requests": 0, "tool_search_requests": 3},
+        },
+        "chat-whole-tool-search-beside-a-null-reasoning-count": {
+            "prompt_tokens_details": None,
+            "completion_tokens_details": {"reasoning_tokens": None},
+            "server_tool_use": {"web_search_requests": None, "tool_search_requests": 2},
+        },
+        "chat-whole-tool-search-beside-a-null-total": {
+            "total_tokens": None,
+            "prompt_tokens_details": {},
+            "server_tool_use": {"web_search_requests": None, "tool_search_requests": 3},
+        },
+        "chat-whole-web-and-tool-search-beside-null-sides-and-cached": {
+            "prompt_tokens": None,
+            "completion_tokens": None,
+            "prompt_tokens_details": {"cached_tokens": None},
+            "server_tool_use": {"web_search_requests": 1, "tool_search_requests": 1},
+        },
+        "chat-whole-web-and-tool-search-beside-null-completion-and-total": {
+            "completion_tokens": None,
+            "total_tokens": None,
+            "prompt_tokens_details": {},
+            "server_tool_use": {"web_search_requests": 3, "tool_search_requests": 4},
+        },
+        "chat-whole-web-and-tool-search-beside-null-sides": {
+            "prompt_tokens": None,
+            "completion_tokens": None,
+            "completion_tokens_details": None,
+            "server_tool_use": {"web_search_requests": 4, "tool_search_requests": 2},
+        },
+        "anthropic-cut-stream-web-and-tool-search-beside-a-null-cache-write": {
+            "cache_creation_input_tokens": None,
+            "cache_creation": None,
+            "server_tool_use": {"web_search_requests": 1, "tool_search_requests": 1},
+        },
+        "messages-stream-web-search-only": {"server_tool_use": {"web_search_requests": 5}},
+        "messages-whole-web-and-tool-search-beside-a-null-output": {
+            "output_tokens": None,
+            "cache_creation_input_tokens": None,
+            "server_tool_use": {"web_search_requests": 3, "tool_search_requests": 1},
+        },
+        "responses-anthropic-stream-web-and-tool-search-beside-a-null-cache-split": {
+            "cache_creation": None,
+            "server_tool_use": {"web_search_requests": 1, "tool_search_requests": 2},
+        },
+        "responses-anthropic-stream-web-and-tool-search-beside-a-null-input": {
+            "input_tokens": None,
+            "cache_creation": None,
+            "server_tool_use": {"web_search_requests": 4, "tool_search_requests": 3},
+        },
+        "responses-anthropic-stream-web-search-beside-null-input-and-cache-counts": {
+            "input_tokens": None,
+            "cache_creation_input_tokens": None,
+            "cache_read_input_tokens": None,
+            "server_tool_use": {"web_search_requests": 5},
+        },
+        "responses-anthropic-stream-tool-search-beside-a-null-5m-cache-write": {
+            "cache_read_input_tokens": None,
+            "cache_creation": {"ephemeral_5m_input_tokens": None},
+            "server_tool_use": {"tool_search_requests": 1},
+        },
+        "responses-anthropic-stream-tool-search-beside-null-input-and-1h-cache-write": {
+            "input_tokens": None,
+            "cache_creation": {"ephemeral_1h_input_tokens": None},
+            "server_tool_use": {"tool_search_requests": 1},
+        },
+        "responses-anthropic-stream-zero-web-search-beside-a-null-input": {
+            "input_tokens": None,
+            "cache_read_input_tokens": None,
+            "cache_creation": None,
+            "server_tool_use": {"web_search_requests": 0, "tool_search_requests": None},
+        },
+        "text-stream-web-and-tool-search-beside-a-null-completion": {
+            "completion_tokens": None,
+            "completion_tokens_details": None,
+            "server_tool_use": {"web_search_requests": 3, "tool_search_requests": 3},
+        },
+        "text-whole-zero-web-search-and-tool-search-beside-null-details": {
+            "prompt_tokens_details": None,
+            "completion_tokens_details": None,
+            "server_tool_use": {"web_search_requests": 0, "tool_search_requests": 2},
+        },
+    }
+)
+
+
+@pytest.mark.parametrize("case_id", list(_SERVER_TOOL_ONLY_USAGES), ids=list(_SERVER_TOOL_ONLY_USAGES))
+def test_a_usage_counting_only_its_server_tool_calls_is_the_providers_report(case_id: str) -> None:
+    from litellm.types.utils import reports_a_usage_count
+
+    reported: Final = _SERVER_TOOL_ONLY_USAGES[case_id]
+    without_tool_counts: Final = {field: value for field, value in reported.items() if field != "server_tool_use"}
+
+    assert reports_a_usage_count(reported) is True
+    assert reports_a_usage_count(without_tool_counts) is False
+
+
+def test_a_count_a_copy_sets_is_reported() -> None:
+    copied: Final = Usage().model_copy(update={"prompt_tokens": 7})
+
+    assert copied.prompt_tokens == 7
+    assert not copied.is_unreported("prompt_tokens")
+    assert copied.usage_source == "provider"
+
+
+@pytest.mark.parametrize("response_type", (ModelResponse, ModelResponseStream))
+def test_a_response_keeps_which_counts_its_usage_reported(
+    response_type: type[ModelResponse] | type[ModelResponseStream],
+) -> None:
+    reported_input_only: Final = Usage(prompt_tokens=12)
+    estimate: Final = Usage(prompt_tokens=12, completion_tokens=3, total_tokens=15).as_estimate()
+
+    kept: Final = response_type(usage=reported_input_only).usage
+    counted: Final = response_type(usage=estimate).usage
+
+    assert (kept.prompt_tokens, kept.completion_tokens) == (12, 0)
+    assert kept.is_unreported("completion_tokens")
+    assert not kept.is_unreported("prompt_tokens")
+    assert kept.usage_source == "provider"
+    assert counted.usage_source == "estimated"
+    assert counted.model_dump() == estimate.model_dump()

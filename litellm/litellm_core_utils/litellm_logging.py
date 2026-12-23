@@ -9330,11 +9330,7 @@ class StandardLoggingPayloadSetup:
         if isinstance(reported, Usage):
             return reported
         normalized: Final = StandardLoggingPayloadSetup.get_usage_as_dict(response_obj)
-        return (
-            Usage(**_UsageFields(**decoded_json_object(normalized)))
-            if normalized
-            else Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0)
-        )
+        return Usage(**_UsageFields(**decoded_json_object(normalized))) if normalized else Usage()
 
     @staticmethod
     def get_usage_as_dict(
@@ -10056,8 +10052,12 @@ def _systemone_usage(result: object) -> Usage | None:
 
 
 def _billed_usage(result: object) -> Usage | None:
-    image_usage: Final = _image_usage(result.usage) if isinstance(result, ImageResponse) else None
-    return image_usage or get_usage_object(completion_response=result)
+    if not isinstance(result, ImageResponse):
+        return get_usage_object(completion_response=result)
+    image_usage: Final = _image_usage(result.usage)
+    if image_usage is None:
+        return get_usage_object(completion_response=result)
+    return image_usage if result.usage_reported else image_usage.as_nothing_reported()
 
 
 def _with_failed_attempts_cost(breakdown: CostBreakdown, own_cost: float, failed_attempts_cost: float) -> CostBreakdown:

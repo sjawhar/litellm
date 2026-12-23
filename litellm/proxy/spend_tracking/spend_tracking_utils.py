@@ -1,9 +1,11 @@
 import asyncio
 import ipaddress
+import math
 import os
 import re
 import secrets
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from datetime import datetime as dt
 from functools import partial
@@ -95,7 +97,13 @@ from litellm.types.utils import (
     StandardLoggingPayload,
     StandardLoggingPayloadErrorInformation,
     StandardLoggingVectorStoreRequest,
+    Usage,
+    UsageCount,
+    UsageSource,
     VectorStoreSearchResponse,
+    reports_a_usage_count,
+    response_usage_source,
+    usage_count,
 )
 from litellm.types.vector_stores import VectorStoreResultContent, VectorStoreSearchResult
 from litellm.types.videos.utils import (
@@ -201,6 +209,7 @@ _STAMPED_METADATA_KEYS: Final = frozenset(
         "user_api_key_customer_member_id",
         "user_api_key_customer_member_alias",
         "agent_actor_chain",
+        "usage_source",
     )
 )
 
@@ -297,6 +306,7 @@ def _get_spend_logs_metadata(  # pyright: ignore[reportUnusedFunction]  # shared
     kubernetes_pod_routing: StandardLoggingKubernetesPodRouting | None = None,
     is_silent_experiment: bool = False,
     route_call_type: str | None = None,
+    usage_source: UsageSource | None = None,
 ) -> SpendLogsMetadata:
     upstream_provider_metadata: Final[_UpstreamProviderMetadata] = (
         {"upstream_provider": upstream_provider} if upstream_provider is not None else {}
@@ -354,6 +364,7 @@ def _get_spend_logs_metadata(  # pyright: ignore[reportUnusedFunction]  # shared
             used_client_oauth_token=used_client_oauth_token,
             claude_subscription_usage=subscription_usage,
             kubernetes_pod_routing=None,
+            usage_source=usage_source,
         )
     verbose_proxy_logger.debug("getting payload for SpendLogs, available keys in metadata: %s", [*metadata])
 
@@ -381,6 +392,7 @@ def _get_spend_logs_metadata(  # pyright: ignore[reportUnusedFunction]  # shared
         **(SilentExperimentFlag(is_silent_experiment=True) if is_silent_experiment else SilentExperimentFlag()),
         billed_retry_attempt=billed_retry_attempt,
         user_api_key_user_email=_stored_user_email(metadata),
+        usage_source=usage_source,
     )
     _raw_key: Final = clean_metadata.get("user_api_key")
     _trusted_hash: Final = metadata.get("user_api_key_hash")
@@ -658,6 +670,77 @@ def _snapshotless_cost_breakdown(  # pyright: ignore[reportUnusedFunction]  # sh
         return _OPTIONAL_COST_BREAKDOWN.validate_python(row_kwargs.get(SNAPSHOTLESS_COST_BREAKDOWN_KEY))
     except ValidationError:
         return None
+
+
+@dataclass(frozen=True, slots=True)
+class SpendRowUsage:
+    prompt_tokens: int | float
+    completion_tokens: int | float
+    total_tokens: int | float
+    usage_source: UsageSource
+    billed_usage: Usage | None
+
+
+def combined_usage_billed_by_row(kwargs: Mapping[str, object], response_usage: Mapping[str, object]) -> Usage | None:
+    combined: Final = kwargs.get("combined_usage_object")
+    if not isinstance(combined, Usage):
+        return None
+    replaced: Final = (
+        not response_usage or "continued_partial_usage" in kwargs or "failed_attempts_billed_on_success" in kwargs
+    )
+    return combined if replaced else None
+
+
+def _row_count(
+    response_usage: Mapping[str, object], standard_logging_payload: Mapping[str, object], count: UsageCount
+) -> int | float:
+    reported: Final = response_usage.get(count)
+    if isinstance(reported, int) or (isinstance(reported, float) and math.isfinite(reported)):
+        return reported
+    logged: Final = usage_count(standard_logging_payload.get(count))
+    return logged if logged is not None else 0
+
+
+def _logged_usage_object(standard_logging_payload: Mapping[str, object]) -> Mapping[str, object]:
+    metadata: Final = as_str_mapping(standard_logging_payload.get("metadata")) or EMPTY_MAPPING
+    return as_str_mapping(metadata.get("usage_object")) or EMPTY_MAPPING
+
+
+def _row_usage_source(
+    response_obj: object, logged: object, response_usage: Mapping[str, object], payload: Mapping[str, object]
+) -> UsageSource:
+    source: Final = response_usage_source(response_obj)
+    if source is not None:
+        return source
+    if isinstance(logged, Usage):
+        return logged.usage_source
+    reported: Final = reports_a_usage_count(response_usage) or reports_a_usage_count(_logged_usage_object(payload))
+    return "provider" if reported else "none"
+
+
+def spend_row_usage(
+    kwargs: Mapping[str, object],
+    response_obj: object,
+    response_usage: Mapping[str, object],
+    standard_logging_payload: Mapping[str, object] | None,
+) -> SpendRowUsage:
+    combined: Final = combined_usage_billed_by_row(kwargs, response_usage)
+    if combined is not None:
+        return SpendRowUsage(
+            combined.prompt_tokens,
+            combined.completion_tokens,
+            combined.total_tokens,
+            combined.usage_source,
+            combined,
+        )
+    payload: Final[Mapping[str, object]] = standard_logging_payload or EMPTY_MAPPING
+    return SpendRowUsage(
+        _row_count(response_usage, payload, "prompt_tokens"),
+        _row_count(response_usage, payload, "completion_tokens"),
+        _row_count(response_usage, payload, "total_tokens"),
+        _row_usage_source(response_obj, kwargs.get("combined_usage_object"), response_usage, payload),
+        None,
+    )
 
 
 def _prefix_hashes_match_stored_prompt(hashes: Mapping[str, object], prompt_tokens: object) -> bool:

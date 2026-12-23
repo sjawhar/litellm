@@ -2048,14 +2048,19 @@ def _carries_non_finite_number(cost: object) -> bool:
     return any(_is_non_finite_float(member) for member in _COST_BREAKDOWN_ADAPTER.validate_python(cost).values())
 
 
+UsageSource: TypeAlias = Literal["provider", "estimated", "none"]
+
 UsageCount: TypeAlias = Literal["prompt_tokens", "completion_tokens", "total_tokens"]
 USAGE_COUNTS: Final[tuple[UsageCount, ...]] = ("prompt_tokens", "completion_tokens", "total_tokens")
+
+BilledStreamEnd: TypeAlias = Literal["ended", "cut_after_output", "cut_before_output"]
 
 
 @dataclass(frozen=True, slots=True)
 class _UsageProvenance:
     unreported_counts: frozenset[UsageCount] = dataclasses.field(default=frozenset(), compare=False)
-    beside_counts: Literal["read", "nothing"] = dataclasses.field(default="read", compare=False)
+    estimated: bool = dataclasses.field(default=False, compare=False)
+    beside_counts: Literal["read", "reported", "nothing"] = dataclasses.field(default="read", compare=False)
 
 
 _EMPTY_USAGE_PROVENANCE: Final = _UsageProvenance()
@@ -2169,7 +2174,20 @@ class Usage(SafeAttributeModel, CompletionUsage):
             completion_tokens_details=_completion_tokens_details or None,
             prompt_tokens_details=_prompt_tokens_details or None,
         )
-
+        self._provenance = _UsageProvenance(
+            unreported_counts=frozenset(
+                count
+                for count, reported in (
+                    ("prompt_tokens", prompt_tokens),
+                    ("completion_tokens", completion_tokens),
+                    ("total_tokens", total_tokens),
+                )
+                if reported is None
+            ),
+            beside_counts=(
+                "reported" if isinstance(server_tool_use, dict) and reports_a_usage_count(server_tool_use) else "read"
+            ),
+        )
         if isinstance(server_tool_use, dict):
             server_tool_use = ServerToolUse(**server_tool_use)
 
@@ -2207,28 +2225,77 @@ class Usage(SafeAttributeModel, CompletionUsage):
     def dropped_non_finite_cost(usage: "Usage") -> bool:
         return usage._dropped_non_finite_cost
 
+    def model_copy(self, *, update: "Mapping[str, object] | None" = None, deep: bool = False) -> "Usage":
+        """A copy in which the counts `update` sets read as reported"""
+        copied: Final = super().model_copy(update=update, deep=deep)
+        if not update:
+            return copied
+        assigned: Final = frozenset(count for count in USAGE_COUNTS if update.get(count) is not None)
+        if assigned:
+            copied._provenance = dataclasses.replace(
+                self._provenance, unreported_counts=self._provenance.unreported_counts - assigned
+            )
+        return copied
+
     def is_unreported(self, count: UsageCount) -> bool:
         return count in self._provenance.unreported_counts
-
-    def with_unreported(self, counts: frozenset[UsageCount]) -> "Usage":
-        marked: Final = super().model_copy()
-        marked._provenance = dataclasses.replace(
-            self._provenance, unreported_counts=self._provenance.unreported_counts | counts
-        )
-        return marked
 
     def has_no_provider_counts(self) -> bool:
         return self._provenance.beside_counts == "nothing"
 
-    def as_nothing_reported(self) -> "Usage":
+    @property
+    def usage_source(self) -> UsageSource:
+        provenance: Final = self._provenance
+        if provenance.estimated:
+            return "estimated"
+        if not provenance.unreported_counts.issuperset(USAGE_COUNTS):
+            return "provider"
+        if self.has_no_provider_counts():
+            return "none"
+        if provenance.beside_counts == "reported" or reports_a_usage_count(self.model_dump(exclude=set(USAGE_COUNTS))):
+            return "provider"
+        return "none"
+
+    def _with_provenance(self, provenance: _UsageProvenance) -> "Usage":
         marked: Final = super().model_copy()
-        marked._provenance = _UsageProvenance(unreported_counts=frozenset(USAGE_COUNTS), beside_counts="nothing")
+        marked._provenance = provenance
         return marked
+
+    def with_unreported(self, counts: frozenset[UsageCount]) -> "Usage":
+        provenance: Final = self._provenance
+        return self._with_provenance(
+            dataclasses.replace(provenance, unreported_counts=provenance.unreported_counts | counts)
+        )
+
+    def with_source_of(self, parts: Sequence["Usage"]) -> "Usage":
+        sources: Final = frozenset(part.usage_source for part in parts)
+        provenance: Final = self._provenance
+        return self._with_provenance(
+            dataclasses.replace(
+                provenance,
+                unreported_counts=provenance.unreported_counts.intersection(
+                    *(part._provenance.unreported_counts for part in parts)
+                ),
+                estimated=provenance.estimated or "estimated" in sources,
+                beside_counts=(
+                    "reported" if "provider" in sources and "estimated" not in sources else provenance.beside_counts
+                ),
+            )
+        )
 
     def rebuilt(self) -> "Usage":
         rebuilt: Final = Usage(**self.model_dump())
         rebuilt._provenance = self._provenance
         return rebuilt
+
+    def as_estimate(self) -> "Usage":
+        return self._with_provenance(dataclasses.replace(self._provenance, estimated=True))
+
+    def as_nothing_reported(self) -> "Usage":
+        """A copy that reads `none` whatever it holds: LiteLLM filled it in, and no event reported or counted it"""
+        return self._with_provenance(
+            _UsageProvenance(unreported_counts=frozenset(USAGE_COUNTS), beside_counts="nothing")
+        )
 
     def __contains__(self, key: str) -> bool:
         # Define custom behavior for the 'in' operator
@@ -2249,6 +2316,139 @@ class Usage(SafeAttributeModel, CompletionUsage):
 
 class UnreportedUsage(Usage):
     pass
+
+
+_USAGE_ITEMS: Final = TypeAdapter(tuple[object, ...])
+
+USAGE_COUNT_FIELDS: Final = frozenset(
+    {
+        *USAGE_COUNTS,
+        "input_tokens",
+        "output_tokens",
+        "accepted_prediction_tokens",
+        "rejected_prediction_tokens",
+        "reasoning_tokens",
+        "thinking_tokens",
+        "audio_tokens",
+        "text_tokens",
+        "image_tokens",
+        "video_tokens",
+        "cached_tokens",
+        "cache_write_tokens",
+        "cache_creation_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+        "ephemeral_5m_input_tokens",
+        "ephemeral_30m_input_tokens",
+        "ephemeral_1h_input_tokens",
+        "ephemeral_12h_input_tokens",
+        "ttl_30m_tokens",
+        "ttl_12h_tokens",
+        "initial_prompt_tokens",
+        "tool_use_tokens",
+        "character_count",
+        "image_count",
+        "query_count",
+        "web_search_requests",
+        "tool_search_requests",
+        "browser_open_requests",
+        "google_maps_grounding_requests",
+        "web_search_calls",
+        "x_search_calls",
+        "code_interpreter_calls",
+        "file_search_calls",
+        "mcp_calls",
+        "document_search_calls",
+        "promptTokenCount",
+        "candidatesTokenCount",
+        "totalTokenCount",
+        "responseTokenCount",
+        "cachedContentTokenCount",
+        "toolUsePromptTokenCount",
+        "thoughtsTokenCount",
+        "tokenCount",
+        "token_count",
+        "prompt_token_count",
+        "candidates_token_count",
+        "total_token_count",
+        "prompt_cache_hit_tokens",
+        "web_fetch_requests",
+        "num_sources_used",
+        "num_server_side_tools_used",
+        "citation_tokens",
+        "num_search_queries",
+        "search_queries",
+        "invocation_count",
+        "inputTokens",
+        "outputTokens",
+        "totalTokens",
+        "promptTokens",
+        "completionTokens",
+        "cacheReadInputTokens",
+        "cacheWriteInputTokens",
+        "cacheReadInputTokenCount",
+        "cacheWriteInputTokenCount",
+        "num_input_text_tokens",
+        "num_input_image_tokens",
+        "num_output_tokens",
+        "output_image_tokens",
+        "precached_prompt_tokens",
+        "total_input_tokens",
+        "total_output_tokens",
+        "video_count",
+        "characters",
+        "input_images",
+        "generated_images",
+        "input_image_count",
+        "billable_input_image_count",
+        "text_messages",
+        "pages_processed",
+        "pages_processed_annotation",
+        "num_pages",
+        "billable_tokens",
+        "cached_input_tokens",
+        "totalInputTokens",
+        "totalOutputTokens",
+        "search_units",
+        "num_requests",
+        "prompt_cache_miss_tokens",
+        "safety_tokens",
+        "tool_search",
+        "tool_fetch",
+        "tool_image_search",
+        "image_generation_calls",
+        "x_posts_fetched",
+        "x_users_fetched",
+        "imageCount",
+        "textCount",
+    }
+)
+
+
+def usage_count(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _field_reports_a_count(field: str, value: object) -> bool:
+    return (field in USAGE_COUNT_FIELDS and usage_count(value) is not None) or reports_a_usage_count(value)
+
+
+def reports_a_usage_count(usage: object) -> bool:
+    if isinstance(usage, BaseModel):
+        return reports_a_usage_count(usage.model_dump())
+    fields: Final = as_str_mapping(usage)
+    if fields is not None:
+        return any(_field_reports_a_count(field, value) for field, value in fields.items())
+    if isinstance(usage, Sequence) and not isinstance(usage, str | bytes):
+        return any(map(reports_a_usage_count, _USAGE_ITEMS.validate_python(usage)))
+    return False
+
+
+def response_usage_source(response: object) -> UsageSource | None:
+    if isinstance(response, ImageResponse) and not response.usage_reported:
+        return "none"
+    usage: Final[object] = getattr(response, "usage", None)
+    return usage.usage_source if isinstance(usage, Usage) else None
 
 
 class StreamingChoices(OpenAIObject):
@@ -2937,6 +3137,50 @@ class ImageUsage(BaseLiteLLMOpenAIResponseObject):
     """The total number of tokens (images and text) used for the image generation."""
 
 
+def _zero_image_usage() -> ImageUsage:
+    return ImageUsage(
+        input_tokens=0,
+        input_tokens_details=ImageUsageInputTokensDetails(image_tokens=0, text_tokens=0),
+        output_tokens=0,
+        total_tokens=0,
+    )
+
+
+_IMAGE_USAGE_COUNTS: Final = ("input_tokens", "output_tokens", "total_tokens")
+_IMAGE_DETAIL_COUNT: Final = TypeAdapter(int)
+
+
+def _is_numeric_image_count(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        _IMAGE_DETAIL_COUNT.validate_python(value)
+    except ValidationError:
+        return False
+    return True
+
+
+def _image_details_report_a_numeric_string(details: object) -> bool:
+    fields: Final = as_str_mapping(details)
+    return fields is not None and any(
+        name in USAGE_COUNT_FIELDS and _is_numeric_image_count(value) for name, value in fields.items()
+    )
+
+
+def image_usage_sends_a_count(usage: object) -> bool:
+    if isinstance(usage, ImageUsage):
+        return True
+    fields: Final = as_str_mapping(usage)
+    if fields is None:
+        return False
+    return (
+        any(fields.get(count) is not None for count in _IMAGE_USAGE_COUNTS)
+        or reports_a_usage_count(fields)
+        or _image_details_report_a_numeric_string(fields.get("input_tokens_details"))
+        or _image_details_report_a_numeric_string(fields.get("output_tokens_details"))
+    )
+
+
 from openai.types.images_response import ImagesResponse as OpenAIImageResponse
 
 _IMAGE_RENDER_SETTINGS: Final = frozenset(("output_format", "size", "quality", "background"))
@@ -2944,7 +3188,25 @@ _IMAGE_RENDER_SETTINGS: Final = frozenset(("output_format", "size", "quality", "
 
 class ImageResponse(OpenAIImageResponse, BaseLiteLLMOpenAIResponseObject):
     _hidden_params: dict = {}
+    _usage_reported: bool = False
     svg_usage: ImageSVGUsage | None = None
+
+    def model_post_init(self, context: object, /) -> None:
+        super().model_post_init(context)
+        self._usage_reported = image_usage_sends_a_count(self.usage)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        super().__setattr__(name, value)
+        if name == "usage" and isinstance(value, ImageUsage):
+            self._usage_reported = image_usage_sends_a_count(value)
+
+    @property
+    def usage_reported(self) -> bool:
+        """
+        Whether the provider reported this usage. The cost path replaces `usage` with a chat usage, so the answer is
+        recorded when the reply is built and when a provider transform assigns its usage
+        """
+        return self._usage_reported
 
     @property
     def hidden_params(self) -> dict[str, object]:  # mutable-ok: API requires mutation
@@ -3012,6 +3274,7 @@ class ImageResponse(OpenAIImageResponse, BaseLiteLLMOpenAIResponseObject):
         response_ms=None,
         usage: ImageUsage | None = None,
         hidden_params: dict | None = None,
+        usage_reported: bool | None = None,
         **kwargs: object,
     ) -> None:
         if response_ms:
@@ -3035,17 +3298,9 @@ class ImageResponse(OpenAIImageResponse, BaseLiteLLMOpenAIResponseObject):
             elif isinstance(d, BaseModel):
                 _data.append(ImageObject(**d.model_dump()))
 
-        _usage: Final = usage or ImageUsage(
-            input_tokens=0,
-            input_tokens_details=ImageUsageInputTokensDetails(
-                image_tokens=0,
-                text_tokens=0,
-            ),
-            output_tokens=0,
-            total_tokens=0,
-        )
         svg_usage: Final = _parse_image_svg_usage(kwargs.get("svg_usage"))
-        super().__init__(created=created, data=_data, usage=_usage, svg_usage=svg_usage)
+        super().__init__(created=created, data=_data, usage=usage or _zero_image_usage(), svg_usage=svg_usage)
+        self._usage_reported = image_usage_sends_a_count(usage) if usage_reported is None else usage_reported
 
         self.background = kwargs.get("background", None)
         self.quality = kwargs.get("quality", None)

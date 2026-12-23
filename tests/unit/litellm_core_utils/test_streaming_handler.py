@@ -22,7 +22,7 @@ import respx
 from openai import AsyncOpenAI, AsyncStream, OpenAI, Stream
 from openai.types.chat import ChatCompletionChunk, ChatCompletionStreamOptionsParam
 from openai.types.completion import Completion
-from pydantic import BaseModel, ConfigDict, TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm import completion, verbose_logger
@@ -3580,6 +3580,22 @@ def test_calculate_total_usage_with_dict_usage_cost():
     assert getattr(usage, "cost", None) == 0.00025
 
 
+def test_calculate_total_usage_keeps_a_count_a_later_usage_left_out() -> None:
+    from litellm.litellm_core_utils.streaming_handler import calculate_total_usage
+
+    usage: Final = calculate_total_usage(
+        [
+            ModelResponseStream(
+                model="gpt-5.4-mini", choices=[], usage=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
+            ),
+            ModelResponseStream(model="gpt-5.4-mini", choices=[], usage=Usage(prompt_tokens=12)),
+        ]
+    )
+
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (12, 5, 17)
+    assert usage.usage_source == "provider"
+
+
 def test_calculate_total_usage_preserves_prompt_cache_token_details():
     """Regression for #34801: dropping `prompt_tokens_details` here re-prices OpenAI
     cache-read tokens at the uncached input rate, overstating spend."""
@@ -4886,10 +4902,13 @@ async def test_stream_without_provider_usage_falls_back_to_the_token_estimate(sy
     assembled: Final = litellm.stream_chunk_builder(chunks=collected, messages=messages)
     assert assembled is not None
     assert (assembled.usage.prompt_tokens, assembled.usage.completion_tokens) == expected
+    assert assembled.usage.usage_source == "estimated"
     last_chunk, usage_when_yielded = yielded[-1]
-    assert usage_when_yielded is not None
+    assert isinstance(usage_when_yielded, Usage)
+    assert usage_when_yielded.usage_source == "none"
     usage_after_drain: Final = last_chunk._hidden_params["usage"]
     assert (usage_after_drain.prompt_tokens, usage_after_drain.completion_tokens) == expected
+    assert usage_after_drain.usage_source == "estimated"
 
     rates: Final = litellm.model_cost[model]
     spend: Final = expected[0] * rates["input_cost_per_token"] + expected[1] * rates["output_cost_per_token"]
@@ -7293,6 +7312,7 @@ def test_interrupted_stream_without_reported_usage_logs_the_usage_a_zero_usage_r
     )
     assert all(isinstance(usage, Usage) for usage, _ in logged)
     assert logged[0] == logged[1]
+    assert tuple(usage.usage_source for usage, _ in logged) == ("none", "provider")
 
 
 @pytest.mark.parametrize(
@@ -7686,6 +7706,353 @@ def test_record_partial_usage_for_failure_keeps_cache_values_recovered_from_chun
     assert stashed.cache_creation_input_tokens == 3
     assert stashed.prompt_tokens_details is not None
     assert stashed.prompt_tokens_details.cached_tokens == 7
+
+
+_CUT_MESSAGES: Final = ({"role": "user", "content": "Tell me a long story"},)
+
+
+def _broken_stream(
+    provider: str, model: str, chunks: Sequence[object], include_usage: bool
+) -> tuple[CustomStreamWrapper, Logging]:
+    logging_obj: Final = Logging(
+        model=model,
+        messages=list(_CUT_MESSAGES),
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime.datetime(2026, 1, 1),
+        litellm_call_id="broken-stream",
+        function_id="broken-stream",
+    )
+    logging_obj.model_call_details["custom_llm_provider"] = provider
+    logging_obj.optional_params = {}
+
+    async def cut_stream() -> AsyncIterator[object]:
+        for chunk in chunks:
+            yield chunk
+        raise httpx.ReadError("the upstream closed the connection")
+
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=cut_stream(),
+        model=model,
+        custom_llm_provider=provider,
+        logging_obj=logging_obj,
+        stream_options={"include_usage": True} if include_usage else None,
+    )
+    return wrapper, logging_obj
+
+
+async def _stash_of_broken_stream(
+    provider: str, model: str, chunks: Sequence[object], include_usage: bool = False
+) -> tuple[Usage, float]:
+    wrapper, logging_obj = _broken_stream(provider, model, chunks, include_usage)
+    with pytest.raises(MidStreamFallbackError):
+        async for _ in wrapper:
+            pass
+    usage: Final = logging_obj.model_call_details["combined_usage_object"]
+    cost: Final = logging_obj.model_call_details["response_cost"]
+    await wrapper.wait_for_failure_logging(timeout=None)
+    assert isinstance(usage, Usage)
+    assert isinstance(cost, float)
+    return usage, cost
+
+
+async def _relayed_until_the_cut(wrapper: CustomStreamWrapper) -> AsyncIterator[ModelResponseStream]:
+    try:
+        async for chunk in wrapper:
+            yield chunk
+    except MidStreamFallbackError:
+        await wrapper.wait_for_failure_logging(timeout=None)
+
+
+def _cut_usage_chunks(model: str, relayed: str, *usages: Mapping[str, object]) -> tuple[object, ...]:
+    parser: Final = OpenAIChatCompletionStreamingHandler(streaming_response=None, sync_stream=True)
+    chunk: Final = {"id": "chatcmpl-cut", "object": "chat.completion.chunk", "created": 1767225600, "model": model}
+    return (
+        parser.chunk_parser(
+            {
+                **chunk,
+                "choices": [{"index": 0, "delta": {"role": "assistant", "content": relayed}, "finish_reason": None}],
+            }
+        ),
+        *(parser.chunk_parser({**chunk, "choices": [], "usage": dict(usage)}) for usage in usages),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("counting", [True, False], ids=["counter-on", "counter-off"])
+async def test_openai_stream_cut_after_output_bills_the_cached_input_its_usage_reported(
+    monkeypatch: pytest.MonkeyPatch, counting: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_token_counter", not counting)
+    model: Final = "gpt-5.4-mini"
+    relayed: Final = "Once upon a time"
+    cached: Final = 913
+    chunks: Final = _cut_usage_chunks(
+        model, relayed, {"completion_tokens": None, "prompt_tokens_details": {"cached_tokens": cached}}
+    )
+
+    usage, cost = await _stash_of_broken_stream("openai", model, chunks, include_usage=True)
+
+    rates: Final = litellm.model_cost[model]
+    billed_on_main: Final = cached * rates["cache_read_input_token_cost"] + (
+        litellm.token_counter(model=model, text=relayed, count_response_tokens=True) * rates["output_cost_per_token"]
+        if counting
+        else 0
+    )
+    assert usage.prompt_tokens_details is not None
+    assert usage.prompt_tokens_details.cached_tokens == cached
+    assert usage.prompt_tokens >= cached
+    assert cost >= billed_on_main
+
+
+@pytest.mark.asyncio
+async def test_a_cut_stream_keeps_cached_reads_when_a_later_usage_restates_the_prompt_total() -> None:
+    model: Final = "gpt-5.4-mini"
+    totals: Final = {"prompt_tokens": 1000, "completion_tokens": 37}
+    chunks: Final = _cut_usage_chunks(
+        model,
+        "Once upon a time",
+        {**totals, "prompt_tokens_details": {"cached_tokens": 913}},
+        {**totals, "prompt_tokens_details": {"text_tokens": 1000}},
+    )
+
+    usage, cost = await _stash_of_broken_stream("openai", model, chunks, include_usage=True)
+
+    rates: Final = litellm.model_cost[model]
+    assert usage.prompt_tokens_details is not None
+    assert (usage.prompt_tokens, usage.prompt_tokens_details.cached_tokens) == (1000, 913)
+    # Gemini's prompt total includes cached tokens (https://ai.google.dev/api/generate-content, read 2026-12-22).
+    assert cost == pytest.approx(
+        87 * rates["input_cost_per_token"]
+        + 913 * rates["cache_read_input_token_cost"]
+        + 37 * rates["output_cost_per_token"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_openai_stream_cut_after_output_bills_its_relayed_text_beside_the_hidden_reasoning_reported() -> None:
+    model: Final = "gpt-5.4-mini"
+    relayed: Final = "Once upon a time " * 75
+    reasoning: Final = 400
+    chunks: Final = _cut_usage_chunks(
+        model,
+        relayed,
+        {"prompt_tokens": 12, "completion_tokens": None, "completion_tokens_details": {"reasoning_tokens": reasoning}},
+    )
+
+    usage, cost = await _stash_of_broken_stream("openai", model, chunks, include_usage=True)
+
+    counted: Final = litellm.token_counter(model=model, text=relayed, count_response_tokens=True)
+    rates: Final = litellm.model_cost[model]
+    assert 0 < counted < reasoning
+    assert usage.completion_tokens_details is not None
+    assert usage.completion_tokens_details.reasoning_tokens == reasoning
+    assert usage.completion_tokens == counted + reasoning
+    assert cost == pytest.approx(
+        12 * rates["input_cost_per_token"] + (counted + reasoning) * rates["output_cost_per_token"]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("frames", "joined"),
+    [
+        pytest.param(
+            ({"prompt_tokens": 12, "completion_tokens": 37}, {"completion_tokens_details": {"audio_tokens": 37}}),
+            {"prompt_tokens": 12, "completion_tokens": 37, "completion_tokens_details": {"audio_tokens": 37}},
+            id="total-then-breakdown",
+        ),
+        pytest.param(
+            (
+                {"prompt_tokens": 12, "completion_tokens_details": {"reasoning_tokens": 411}},
+                {"completion_tokens_details": {"audio_tokens": 37}},
+            ),
+            {"prompt_tokens": 12, "completion_tokens_details": {"reasoning_tokens": 411, "audio_tokens": 37}},
+            id="disjoint-breakdowns",
+        ),
+    ],
+)
+async def test_openai_stream_cut_bills_completion_details_split_across_events_as_one_event_carrying_them(
+    frames: tuple[Mapping[str, object], ...], joined: Mapping[str, object]
+) -> None:
+    model: Final = "gpt-audio-1.5"
+
+    usage, cost = await _stash_of_broken_stream(
+        "openai", model, _cut_usage_chunks(model, "Once upon a time", *frames), include_usage=True
+    )
+    whole_usage, whole_cost = await _stash_of_broken_stream(
+        "openai", model, _cut_usage_chunks(model, "Once upon a time", joined), include_usage=True
+    )
+
+    assert usage.completion_tokens_details is not None
+    assert whole_usage.completion_tokens_details is not None
+    assert usage.completion_tokens_details.model_dump() == whole_usage.completion_tokens_details.model_dump()
+    assert (usage.prompt_tokens, usage.completion_tokens) == (whole_usage.prompt_tokens, whole_usage.completion_tokens)
+    assert cost == pytest.approx(whole_cost)
+
+
+@pytest.mark.asyncio
+async def test_openai_stream_cut_after_text_in_a_second_choice_bills_that_text() -> None:
+    model: Final = "gpt-5.4-mini"
+    parser: Final = OpenAIChatCompletionStreamingHandler(streaming_response=None, sync_stream=True)
+    chunk: Final = {"id": "chatcmpl-cut", "object": "chat.completion.chunk", "created": 1767225600, "model": model}
+    choices: Final = [
+        {"index": 0, "delta": {"role": "assistant"}, "finish_reason": None},
+        {"index": 1, "delta": {"role": "assistant", "content": "Once upon a time"}, "finish_reason": None},
+    ]
+    wrapper, logging_obj = _broken_stream(
+        "openai",
+        model,
+        (
+            parser.chunk_parser({**chunk, "choices": choices}),
+            parser.chunk_parser({**chunk, "choices": [], "usage": {"prompt_tokens": 12}}),
+        ),
+        include_usage=True,
+    )
+
+    relayed: Final = [streamed async for streamed in _relayed_until_the_cut(wrapper)]
+
+    usage: Final = logging_obj.model_call_details["combined_usage_object"]
+    counted: Final = litellm.token_counter(model=model, text="Once upon a time", count_response_tokens=True)
+    second_choice_text: Final = "".join(
+        choice.delta.content or ""
+        for choice in chain.from_iterable(streamed.choices for streamed in relayed)
+        if choice.index == 1
+    )
+    assert second_choice_text == "Once upon a time"
+    assert isinstance(usage, Usage)
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.usage_source) == (12, counted, "estimated")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first_delta",
+    ({"role": "assistant"}, {"role": "assistant", "content": "Once upon a time"}),
+    ids=("role-only", "text"),
+)
+async def test_openai_stream_cut_after_its_usage_bills_the_completion_the_provider_reported(
+    first_delta: Mapping[str, object],
+) -> None:
+    model: Final = "gpt-5.4-mini"
+    parser: Final = OpenAIChatCompletionStreamingHandler(streaming_response=None, sync_stream=True)
+    chunk: Final = {"id": "chatcmpl-cut", "object": "chat.completion.chunk", "created": 1767225600, "model": model}
+    chunks: Final = (
+        parser.chunk_parser({**chunk, "choices": [{"index": 0, "delta": dict(first_delta), "finish_reason": None}]}),
+        parser.chunk_parser(
+            {**chunk, "choices": [], "usage": {"prompt_tokens": 12, "completion_tokens": 37, "total_tokens": 49}}
+        ),
+    )
+
+    usage, _ = await _stash_of_broken_stream("openai", model, chunks, include_usage=True)
+
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (12, 37, 49)
+    assert usage.usage_source == "provider"
+
+
+@pytest.mark.asyncio
+async def test_a_stream_cut_by_a_post_call_hook_does_not_bill_the_rejected_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "post_call_rules", [_rejects_a_two])
+    model: Final = "gpt-5.4-mini"
+    parser: Final = OpenAIChatCompletionStreamingHandler(streaming_response=None, sync_stream=True)
+    chunk: Final = {"id": "chatcmpl-cut", "object": "chat.completion.chunk", "created": 1767225600, "model": model}
+    role: Final = {"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}
+    wrapper, logging_obj = _broken_stream(
+        "openai",
+        model,
+        (
+            parser.chunk_parser({**chunk, "choices": [role]}),
+            parser.chunk_parser({**chunk, "choices": [], "usage": {"prompt_tokens": 0, "completion_tokens": 5}}),
+            parser.chunk_parser({**chunk, "choices": [{**role, "delta": {"content": "2"}}]}),
+        ),
+        include_usage=True,
+    )
+
+    relayed: Final = [frame async for frame in _relayed_until_the_cut(wrapper)]
+
+    rates: Final = litellm.model_cost[model]
+    usage: Final = logging_obj.model_call_details["combined_usage_object"]
+    assert [choice.delta.content for frame in relayed for choice in frame.choices] == [None]
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens, usage.usage_source) == (
+        0,
+        5,
+        5,
+        "provider",
+    )
+    assert logging_obj.model_call_details["response_cost"] == pytest.approx(5 * rates["output_cost_per_token"])
+
+
+@pytest.mark.asyncio
+async def test_vertex_stream_cut_after_text_keeps_the_thinking_its_usage_reported() -> None:
+    model: Final = "gemini-3.8-flash"
+    parsing_logging: Final = Logging(
+        model=model,
+        messages=list(_CUT_MESSAGES),
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime.datetime(2026, 1, 1),
+        litellm_call_id="vertex-cut-parse",
+        function_id="vertex-cut-parse",
+    )
+    parsing_logging.optional_params = {}
+    parser: Final = GeminiModelResponseIterator(streaming_response=None, sync_stream=False, logging_obj=parsing_logging)
+    chunk: Final = parser.chunk_parser(
+        {
+            "candidates": [{"content": {"role": "model", "parts": [{"text": "Hi"}]}, "index": 0}],
+            "usageMetadata": {
+                "promptTokenCount": 12,
+                "candidatesTokenCount": 2,
+                "thoughtsTokenCount": 400,
+                "totalTokenCount": 414,
+            },
+            "modelVersion": model,
+        }
+    )
+
+    usage, _ = await _stash_of_broken_stream("vertex_ai", model, (chunk,))
+
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (12, 2 + 400, 414)
+    assert usage.completion_tokens_details is not None
+    assert usage.completion_tokens_details.reasoning_tokens == 400
+    assert usage.usage_source == "provider"
+
+
+@pytest.mark.asyncio
+async def test_anthropic_stream_cut_after_text_keeps_the_cache_read_its_message_start_reported() -> None:
+    model: Final = "claude-sonnet-5-5"
+    parser: Final = AnthropicModelResponseIterator(streaming_response=None, sync_stream=False)
+    start_usage: Final = {"cache_read_input_tokens": 2961, "output_tokens": 1}
+    message: Final = {"id": "msg_cut", "type": "message", "role": "assistant", "model": model, "content": []}
+    events: Final = (
+        {"type": "message_start", "message": {**message, "usage": start_usage}},
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Once upon a time"}},
+    )
+
+    usage, _ = await _stash_of_broken_stream("anthropic", model, tuple(map(parser.chunk_parser, events)))
+
+    assert usage.prompt_tokens == 2961
+    assert usage.prompt_tokens_details is not None
+    assert usage.prompt_tokens_details.cached_tokens == 2961
+
+
+def test_azure_ai_stream_usage_without_reasoning_reaches_the_parser_whatever_its_counts_hold() -> None:
+    parser: Final = AzureAIChatCompletionResponseIterator(streaming_response=iter(()), sync_stream=True)
+    chunk: Final = {"id": "c1", "created": 1, "model": "grok-4.20", "object": "chat.completion.chunk", "choices": []}
+
+    with pytest.raises(ValidationError):
+        parser.chunk_parser({**chunk, "usage": {"prompt_tokens": "not a count", "completion_tokens": 3}})
+
+
+def test_xai_fold_leaves_a_usage_without_reasoning_as_it_came_whatever_its_counts_hold() -> None:
+    from litellm.llms.xai.chat.transformation import XAIChatConfig
+
+    usage: Final = Usage().model_copy(update={"prompt_tokens": "not a count"})
+
+    XAIChatConfig.fold_reasoning_tokens_into_completion(usage)
+
+    assert usage.prompt_tokens == "not a count"
 
 
 @pytest.mark.parametrize("sync_mode", [True, False])

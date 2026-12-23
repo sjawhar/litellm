@@ -793,17 +793,21 @@ def logging_payload(
         elif isinstance(_usage, dict):
             usage = _usage
 
-    # A request that failed mid-stream has no usable response_obj usage, and a stream
-    # continued on a fallback or a success that bills a failed follow-up only has its own.
-    # combined_usage_object holds the usage of every call the row bills, so it wins in each case.
-    _combined_usage: Final = kwargs.get("combined_usage_object")
-    if (
-        not usage or "continued_partial_usage" in kwargs or "failed_attempts_billed_on_success" in kwargs
-    ) and isinstance(_combined_usage, litellm.Usage):
-        usage = _combined_usage.model_dump()
+    raw_standard_logging_payload: Final[object] = kwargs.get("standard_logging_object")
+    row_usage: Final = spend_tracking_utils.spend_row_usage(
+        cast("Mapping[str, object]", kwargs),  # cast-ok: the logging kwargs as a JSON object
+        response_obj,
+        cast("Mapping[str, object]", usage),  # cast-ok: a usage dict is a JSON object
+        as_str_mapping(raw_standard_logging_payload),
+    )
+    stored_total, stored_prompt, stored_completion = cast(  # cast-ok: a row stores a float count as sent, as main does
+        tuple[int, int, int], (row_usage.total_tokens, row_usage.prompt_tokens, row_usage.completion_tokens)
+    )
+    if row_usage.billed_usage is not None:
+        usage = row_usage.billed_usage.model_dump()
 
     id = get_spend_logs_id(call_type or "acompletion", response_obj_dict, kwargs, metadata)
-    standard_logging_payload: Final = cast(StandardLoggingPayload | None, kwargs.get("standard_logging_object", None))
+    standard_logging_payload: Final = cast(StandardLoggingPayload | None, raw_standard_logging_payload)
     standard_logging_metadata: Final = cast(  # cast-ok: excluded fields can remove metadata from the payload
         StandardLoggingMetadata,
         (standard_logging_payload.get("metadata") if standard_logging_payload is not None else None) or {},
@@ -815,13 +819,6 @@ def logging_payload(
 
     api_key = metadata.get("user_api_key", "")
 
-    standard_logging_prompt_tokens: int = 0
-    standard_logging_completion_tokens: int = 0
-    standard_logging_total_tokens: int = 0
-    if standard_logging_payload is not None:
-        standard_logging_prompt_tokens = standard_logging_payload.get("prompt_tokens", 0)
-        standard_logging_completion_tokens = standard_logging_payload.get("completion_tokens", 0)
-        standard_logging_total_tokens = standard_logging_payload.get("total_tokens", 0)
     _trusted_hash = metadata.get("user_api_key_hash")
     _key_alias = metadata.get("user_api_key_alias")
     _key_already_redacted = (
@@ -1026,6 +1023,7 @@ def logging_payload(
         ),
         kubernetes_pod_routing=kubernetes_pod_routing,
         route_call_type=route_call_type,
+        usage_source=row_usage.usage_source,
         azure_spillover=azure_spillover(
             response_headers=kwargs.get("response_headers")
             if isinstance(kwargs.get("response_headers"), Mapping)
@@ -1108,9 +1106,9 @@ def logging_payload(
             metadata=safe_dumps(clean_metadata, non_finite_as_null=True),
             cache_key=cache_key,
             spend=kwargs.get("response_cost", 0),
-            total_tokens=usage.get("total_tokens", standard_logging_total_tokens),
-            prompt_tokens=usage.get("prompt_tokens", standard_logging_prompt_tokens),
-            completion_tokens=usage.get("completion_tokens", standard_logging_completion_tokens),
+            total_tokens=stored_total,
+            prompt_tokens=stored_prompt,
+            completion_tokens=stored_completion,
             request_tags=request_tags,
             end_user=end_user_id or "",
             api_base=_api_base,

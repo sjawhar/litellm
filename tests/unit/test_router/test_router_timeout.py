@@ -6,7 +6,7 @@ import json
 import logging
 import os
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from typing import Final
@@ -45,6 +45,7 @@ from litellm.router_rust.surface.health import logged_call
 from litellm.router_utils.cooldown_handlers import is_caller_timeout_408
 from litellm.types.integrations.custom_logger import WEBSEARCH_INTERCEPTION_PREFIX, as_converted_stream
 from litellm.types.llms.openai import AllMessageValues
+from litellm.types.utils import USAGE_COUNTS
 from tests._support.rust_parallel_request_limiter import PROXY_MaxParallelRequestsHandler_v3
 from tests.test_litellm_rust.support.recording_server import ResponseSpec, recording_service
 from tests.unit.test_router.core.streaming_helpers import request_logging
@@ -1196,15 +1197,17 @@ async def test_stream_ttft_miss_after_message_start_logs_only_the_fallback_succe
 
 
 class _TTFTFailureUsageLog(CustomLogger):
-    def __init__(self) -> None:
+    def __init__(self, counts: Sequence[str] = ("prompt_tokens",)) -> None:
         super().__init__()
-        self.failures: tuple[tuple[object, object], ...] = ()
+        self.counts: Final = tuple(counts)
+        self.failures: tuple[tuple[object, ...], ...] = ()
 
     async def async_log_failure_event(
         self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
     ) -> None:
         payload: Final = as_str_mapping(kwargs.get("standard_logging_object")) or {}
-        self.failures = (*self.failures, (payload.get("model_id"), payload.get("prompt_tokens")))
+        recorded: Final = tuple(payload.get(count) for count in self.counts)
+        self.failures = (*self.failures, (payload.get("model_id"), *recorded))
 
 
 @pytest.mark.asyncio
@@ -1231,6 +1234,44 @@ async def test_stream_ttft_miss_after_message_start_bills_the_cut_attempts_promp
     assert await _ttft_answer_text(router, endpoint, litellm_logging_obj=request_logging("primary")) == "fallback"
     await stream_clock.elapse(1.0)
     assert failure_log.failures == (("ttft-primary", 500),)
+
+
+def _ttft_usage_chunk(prompt_tokens: int, completion_tokens: int) -> bytes:
+    usage: Final = {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+    }
+    chunk: Final = {"id": "chatcmpl-ttft", "object": "chat.completion.chunk", "created": 1, "model": "ttft-model"}
+    return f"data: {json.dumps({**chunk, 'choices': [], 'usage': usage})}\n\n".encode()
+
+
+@pytest.mark.asyncio
+async def test_stream_ttft_miss_after_a_role_only_frame_bills_the_counts_its_usage_reported(
+    stream_clock: _ManualClock,
+    respx_mock: respx.MockRouter,
+    ttft_httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    failure_log: Final = _TTFTFailureUsageLog(USAGE_COUNTS)
+    monkeypatch.setattr(litellm, "_async_failure_callback", [failure_log])
+
+    async def role_then_stall(_request: httpx.Request) -> httpx.Response:
+        frames: Final = (
+            (0.0, _ttft_chat_chunk({"role": "assistant"})),
+            (0.0, _ttft_usage_chunk(12, 37)),
+            (0.3, _ttft_chat_chunk({"content": "primary"}, "stop")),
+        )
+        return httpx.Response(200, stream=_TTFTByteStream(stream_clock, frames))
+
+    _ = respx_mock.post("https://ttft.invalid/v1/chat/completions").mock(
+        side_effect=[role_then_stall, httpx.Response(200, content=_ttft_answer("chat/completions", "fallback"))]
+    )
+    router: Final = _ttft_router()
+    answer: Final = await _ttft_answer_text(router, "chat/completions", litellm_logging_obj=request_logging("primary"))
+    await stream_clock.elapse(1.0)
+    assert answer == "fallback"
+    assert failure_log.failures == (("ttft-primary", 12, 37, 49),)
 
 
 def _ttft_web_search_answer(text: str) -> tuple[bytes, bytes]:
