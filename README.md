@@ -682,7 +682,6 @@ LiteLLM follows the [Google Python Style Guide](https://google.github.io/stylegu
 Our automated checks include:
 - **Ruff** for formatting, linting, and code quality
 - **basedpyright** for type checking
-- **Circular import detection**
 - **Import safety checks**
 
 

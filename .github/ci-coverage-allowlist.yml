@@ -40,7 +40,7 @@ test_paths:
     paths:
       - tests/e2e
   - reason: >-
-      The documentation and code-quality workflows execute four files in this directory by name as
+      The documentation and code-quality workflows execute three files in this directory by name as
       scripts and pytest never collects the directory, so these six run nowhere; listed individually
       so a seventh cannot inherit the exemption
     paths:

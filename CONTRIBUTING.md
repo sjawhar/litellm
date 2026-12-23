@@ -151,7 +151,6 @@ Individual linting commands:
 make format-check       # Check ruff format formatting
 make lint-ruff          # Run Ruff linting
 make lint-basedpyright  # Run basedpyright type checking
-make check-circular-imports    # Check for circular imports
 make check-import-safety       # Check import safety
 ```
 
@@ -212,7 +211,6 @@ LiteLLM follows the [Google Python Style Guide](https://google.github.io/stylegu
 Our automated quality checks include:
 - **Ruff** for formatting, linting, and code quality
 - **basedpyright** for static type checking
-- **Circular import detection**
 - **Import safety validation**
 
 All checks must pass before your PR can be merged.
@@ -226,8 +224,7 @@ If `make lint` fails:
 1. **Formatting issues**: Run `make format` to auto-fix
 2. **Ruff issues**: Check the output and fix manually
 3. **basedpyright issues**: Add proper type hints
-4. **Circular imports**: Refactor import dependencies
-5. **Import safety**: Fix any unprotected imports
+4. **Import safety**: Fix imports that prevent LiteLLM from starting
 
 ### 2. Test Failures
 
