@@ -333,6 +333,15 @@ def get_metadata_variable_name_from_kwargs(
     return "litellm_metadata" if "litellm_metadata" in kwargs else "metadata"
 
 
+_OBJECT_LIST_ADAPTER: Final = TypeAdapter(list[object])
+
+
+def string_tags(tags: object) -> tuple[str, ...]:
+    if not isinstance(tags, list):
+        return ()
+    return tuple(tag for tag in _OBJECT_LIST_ADAPTER.validate_python(tags) if isinstance(tag, str))
+
+
 def max_retries_per_request_hit(kwargs: Mapping[str, object], num_retries_per_request: int | None) -> bool:
     if num_retries_per_request is None:
         return False

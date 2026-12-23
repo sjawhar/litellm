@@ -2024,6 +2024,100 @@ async def test_ageneric_api_call_deployment_model_overrides_alias():
     ), f"Expected deployment model 'vertex_ai/gemini-2.5-flash', got '{captured['model']}'"
 
 
+def test_router_selects_deployment_without_proxy_extras():
+    import subprocess
+    import sys
+
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+sys.modules["fastapi"] = None
+from litellm import Router
+router = Router(model_list=[{
+    "model_name": "sdk-probe",
+    "litellm_params": {"model": "openai/gpt-4o"},
+    "model_info": {"id": "sdk-probe-deployment"},
+}])
+assert router.get_available_deployment("sdk-probe")["model_info"]["id"] == "sdk-probe-deployment"
+""",
+        ],
+        check=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_generic_retry_keeps_authenticated_account_when_routing_tags_change_bucket():
+    from litellm.proxy.auth.request_routing import REQUEST_ROUTING_REGISTRY
+    from litellm.types.proxy.request_routing import (
+        AccountRefusal,
+        PreflightTarget,
+        RequestRoutingContext,
+        RequestRoutingHooks,
+    )
+
+    group: Final = "gemini-test-group"
+    account: Final = "test-account"
+    model: Final = "gemini/gemini-2.5-flash"
+    admitted: Final = "admitted"
+    rejected: Final = "rejected"
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": group,
+                "litellm_params": {"model": model, "tags": [account], "order": 2},
+                "model_info": {"id": admitted},
+            },
+            {
+                "model_name": group,
+                "litellm_params": {"model": model, "tags": [account], "order": 1},
+                "model_info": {"id": rejected},
+            },
+        ],
+        num_retries=1,
+        disable_cooldowns=True,
+        enable_tag_filtering=True,
+    )
+    context: Final = RequestRoutingContext(
+        selected_account=account, provider_hint="gemini", routing_tags=(account,), inherited_tags=(account,)
+    )
+    caller: Final = UserAPIKeyAuth(request_route="/v1beta/models/gemini-test-group:generateContent").model_copy(
+        update={"routing_context": context}
+    )
+    assert caller.routing_context is context
+    attempts: Final[list[str]] = []
+
+    def preflight(_context: RequestRoutingContext, target: PreflightTarget, _route: str) -> AccountRefusal | None:
+        if target.deployment is not None and target.deployment.model_info.id == rejected:
+            return AccountRefusal("Deployment belongs to a different account.")
+        return None
+
+    async def provider(**kwargs: object) -> dict[str, str]:
+        info: Final = kwargs["model_info"]
+        assert isinstance(info, Mapping)
+        deployment_id: Final = info["id"]
+        assert isinstance(deployment_id, str)
+        attempts.append(deployment_id)
+        if len(attempts) == 1:
+            raise litellm.InternalServerError(message="Fixture requests a retry.", model=model, llm_provider="gemini")
+        return {"result": "ok"}
+
+    previous: Final = REQUEST_ROUTING_REGISTRY.get()
+    REQUEST_ROUTING_REGISTRY.set(RequestRoutingHooks(preflight=preflight))
+    try:
+        result: Final = await router._ageneric_api_call_with_fallbacks(
+            model=group,
+            original_function=provider,
+            metadata={"user_api_key_auth": caller, "tags": [account], "inherited_tags": [account]},
+        )
+    finally:
+        REQUEST_ROUTING_REGISTRY.set(previous)
+    assert result["result"] == "ok"
+    assert attempts == [admitted, admitted]
+
+
 @pytest.mark.asyncio
 async def test_ageneric_api_call_resolves_realtime_session_model():
     """

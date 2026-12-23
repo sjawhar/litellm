@@ -2,9 +2,10 @@ import hashlib
 import json
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, TypeVar
+from typing import TYPE_CHECKING, Final, TypeVar, cast
 
 if TYPE_CHECKING:
+    from litellm.proxy._types import UserAPIKeyAuth
     from litellm.types.llms.openai import OpenAIFileObject
 
 import litellm
@@ -37,6 +38,24 @@ def is_proxy_admin_request(request_kwargs: Mapping[str, object] | None) -> bool:
 
 
 _is_proxy_admin_request = is_proxy_admin_request
+
+
+def request_routing_caller(kwargs: Mapping[str, object] | None) -> "UserAPIKeyAuth | None":
+    if kwargs is None:
+        return None
+    for name in ("metadata", "litellm_metadata"):
+        metadata: Final = kwargs.get(name)
+        if not isinstance(metadata, Mapping):
+            continue
+        fields: Final = cast(Mapping[str, object], metadata)  # cast-ok: proxy metadata is keyed by field name
+        caller: Final = fields.get("user_api_key_auth")
+        if caller is None:
+            continue
+        from litellm.proxy._types import UserAPIKeyAuth  # noqa: PLC0415  # avoid loading proxy models for SDK-only requests
+
+        if isinstance(caller, UserAPIKeyAuth):
+            return caller
+    return None
 
 
 def get_request_team_id(request_kwargs: Mapping[str, object] | None) -> str | None:
