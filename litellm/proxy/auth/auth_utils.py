@@ -2148,6 +2148,14 @@ def get_model_from_request(
     """
     if request_dispatched_to_pass_through_endpoint(request):
         return None
+    if (
+        request is not None
+        and route.startswith(("/models/", "/v1/models/"))
+        and request.scope.get("method") == "GET"
+        and "model_id" in request.path_params
+    ):
+        # A listing read checks its public ID against the caller's accessible list in the handler.
+        return None
 
     candidates: Final = _extract_model_candidates_from_request(
         request_data=request_data,

@@ -36,12 +36,15 @@ if TYPE_CHECKING:
         BaseAnthropicMessagesConfig,
     )
     from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.common_utils.listing_context import ListingContext
+    from litellm.router import Router
     from litellm.types.mcp import (
         MCPPostCallResponseObject,
         MCPPreCallRequestObject,
         MCPPreCallResponseObject,
     )
-    from litellm.types.router import PreRoutingHookResponse
+    from litellm.types.proxy.model_listing import ModelInfoResponse
+    from litellm.types.router import Deployment, PreRoutingHookResponse
 
     Span = _Span
 else:
@@ -426,10 +429,10 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         user_api_key_dict: UserAPIKeyAuth,
         model_names: Sequence[str],
     ) -> Sequence[str]:
-        """Runs on the model listing routes (`/v1/models`, `/v1/models/{id}`, `/model/info`,
-        `/model_group/info`) with the public model names the route would otherwise return, so a
-        lookup of one model may offer just that name: decide per name, never by position in the
-        sequence. Return the names to keep as a sequence of strings; a name left out disappears
+        """Runs on the model listing routes (`/v1/models`, `/v1/models/{id}`, `/model/info`, and
+        `/model_group/info`) with the public model names the route would otherwise
+        return, so a lookup of one model may offer just that name: decide per name, never by position
+        in the sequence. Return the names to keep as a sequence of strings; a name left out disappears
         from every listing, any alias of it offered in the same call goes with it, and
         `/v1/models/{id}` answers 404 for it, exactly as for a model that does not exist. Names
         outside `model_names` are ignored, so a callback can only narrow the listing, never widen
@@ -438,6 +441,53 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         both names to hide it on every route.
         """
         return model_names
+
+    async def async_filter_listed_models_in_context(
+        self,
+        listing_context: "ListingContext",
+        model_names: Sequence[str],
+    ) -> Sequence[str]:
+        """`async_filter_listed_models` with the request's listing context: the caller, its routing
+        context, the route's surface (`public_list` or `deployment_info`) and the shape the route
+        answers in. A context-aware filter requires a sign-in context, otherwise the route answers
+        HTTP 500. By default this hook calls `async_filter_listed_models` with the caller.
+        `/v2/model/info` runs the filter chain only when a callback overrides this method.
+        """
+        return await self.async_filter_listed_models(listing_context.caller, model_names)
+
+    def listing_public_names(
+        self,
+        listing_context: "ListingContext",
+        llm_router: "Router | None",
+        public_names: Mapping[str, str],
+    ) -> Mapping[str, str]:
+        """The map from each name a listing route may list to the id it lists the name under, for this
+        request. LiteLLM's own map holds the team-scoped names; a name the map does not hold is listed
+        as itself, and `/v1/models/{id}` resolves an id back through the same map.
+        """
+        return public_names
+
+    def listing_model_row(
+        self,
+        listing_context: "ListingContext",
+        model_id: str,
+        llm_router: "Router | None",
+        row: "ModelInfoResponse",
+    ) -> "ModelInfoResponse":
+        """The row `/v1/models` and `/v1/models/{id}` show for the name `model_id`"""
+        return row
+
+    def listing_deployment(
+        self,
+        listing_context: "ListingContext",
+        model_name: str,
+        llm_router: "Router",
+        deployment: "Deployment | None",
+    ) -> "Deployment | None":
+        """The deployment `/v1/models/{id}` reads the listed name's provider from: LiteLLM's deployment
+        of that model group, or None for a name that is no group. None answers 404.
+        """
+        return deployment
 
     async def async_post_call_response_headers_hook(
         self,

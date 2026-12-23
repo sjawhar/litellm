@@ -132,8 +132,8 @@ REAL_ID_REQUIRED: Final = MappingProxyType(
 
 PARAMETER_ALIASES: Final = MappingProxyType(
     {
-        "/models/{model_id}": {"model_id": "model"},
-        "/v1/models/{model_id}": {"model_id": "model"},
+        "/models/{model_id:model_id}": {"model_id": "model"},
+        "/v1/models/{model_id:model_id}": {"model_id": "model"},
     }
 )
 NOT_FOUND_EXPECTED: Final = MappingProxyType(

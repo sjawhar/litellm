@@ -9,17 +9,24 @@ Pins (PR2):
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock
+import asyncio
+import weakref
+from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
+from starlette.requests import Request
 
 import litellm
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy import proxy_server
 from litellm.proxy import utils as proxy_utils
+from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.utils import create_model_info_response
-from litellm.types.router import DeploymentModelListingInfo
+from litellm.types.router import Deployment, DeploymentModelListingInfo
 
-from .conftest import normalize  # type: ignore[import-not-found]
+from .conftest import ListingContextRecorder, listing_headers, normalize  # type: ignore[import-not-found]
 
 
 def _stub_model_info_response(
@@ -514,3 +521,435 @@ def test_codex_service_tiers_resolved_via_internal_team_key(client, auth_as, pat
     assert response.status_code == 200
     (entry,) = response.json()["models"]
     assert (entry["slug"], [tier["id"] for tier in entry["service_tiers"]]) == ("gpt-4-team", ["ultrafast"])
+
+
+_PUBLIC_LIST_PATHS = ("/models", "/v1/models", "/models/plain-model", "/v1/models/plain-model")
+
+
+@pytest.mark.parametrize("path", _PUBLIC_LIST_PATHS)
+@pytest.mark.parametrize("account", [None, "a"])
+def test_lc1_a_list_callback_gets_the_requests_signed_in_routing_context(client, listing_proxy, path, account):
+    recorder = ListingContextRecorder()
+    listing_proxy(recorder)
+
+    response = client.get(path, headers=listing_headers(account))
+
+    assert response.status_code == 200, response.text
+    filter_contexts = tuple(context for step, context in recorder.seen if step == "filter")
+    assert filter_contexts
+    assert {context.routing.selected_account for context in filter_contexts} == {account}
+    assert all(context.routing is context.caller.routing_context for context in filter_contexts)
+
+
+@pytest.mark.parametrize("path", _PUBLIC_LIST_PATHS)
+def test_lc3_a_tagged_request_on_a_list_route_carries_the_public_list_surface(client, listing_proxy, path):
+    recorder = ListingContextRecorder()
+    listing_proxy(recorder)
+
+    response = client.get(path, headers=listing_headers("a"))
+
+    assert response.status_code == 200, response.text
+    assert recorder.contexts
+    assert {context.surface for context in recorder.contexts} == {"public_list"}
+
+
+@pytest.mark.parametrize(("version", "shape"), [(None, "openai"), ("2023-06-01", "anthropic"), ("", "anthropic")])
+def test_lc4_the_listing_shape_is_the_shape_the_model_list_answers_in(client, listing_proxy, version, shape):
+    recorder = ListingContextRecorder()
+    listing_proxy(recorder)
+    headers = listing_headers(**({"anthropic-version": version} if version is not None else {}))
+
+    listed = client.get("/v1/models", headers=headers)
+    read = client.get("/v1/models/plain-model", headers=headers)
+
+    assert (listed.status_code, read.status_code) == (200, 200), (listed.text, read.text)
+    assert recorder.contexts
+    assert {context.shape for context in recorder.contexts} == {shape}
+    assert ("has_more" in listed.json()) == (shape == "anthropic")
+
+
+class _AccountView(CustomLogger):
+    """A list callback keeping one memo per request on its listing context, as a deployment's callback would"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.views: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+        self.computed: list[str | None] = []
+        self.seen: list[tuple[str, object]] = []
+
+    def _view(self, listing_context) -> str:
+        if listing_context not in self.views:
+            self.computed.append(listing_context.routing.selected_account)
+            self.views[listing_context] = f"public-{listing_context.routing.selected_account}"
+        return self.views[listing_context]
+
+    def listing_public_names(self, listing_context, llm_router, public_names):
+        self.seen.append(("translation", listing_context))
+        return {**public_names, "plain-model": self._view(listing_context)}
+
+    async def async_filter_listed_models_in_context(self, listing_context, model_names):
+        self.seen.append(("filter", listing_context))
+        await asyncio.sleep(0)
+        return [name for name in model_names if name == self._view(listing_context)]
+
+    def listing_model_row(self, listing_context, model_id, llm_router, row):
+        self.seen.append(("row", listing_context))
+        return {**row, "mode": self._view(listing_context)}
+
+    def listing_deployment(self, listing_context, model_name, llm_router, deployment):
+        self.seen.append(("lookup", listing_context))
+        return deployment
+
+    def stages(self, listing_context) -> frozenset[str]:
+        return frozenset(stage for stage, seen in self.seen if seen is listing_context)
+
+
+@pytest.mark.parametrize("accounts", [("a", "b"), ("b", "a")])
+async def test_lc2_one_context_serves_every_listing_step_of_a_request_and_no_other(app, listing_proxy, accounts):
+    view = _AccountView()
+    listing_proxy(view)
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy.test") as proxy:
+        lists = await asyncio.gather(
+            *(proxy.get("/v1/models", headers=listing_headers(account)) for account in accounts)
+        )
+        reads = await asyncio.gather(
+            *(proxy.get(f"/v1/models/public-{account}", headers=listing_headers(account)) for account in accounts)
+        )
+
+    assert [response.status_code for response in (*lists, *reads)] == [200] * 4, [r.text for r in (*lists, *reads)]
+    assert [[(row["id"], row["mode"]) for row in response.json()["data"]] for response in lists] == [
+        [(f"public-{account}", f"public-{account}")] for account in accounts
+    ]
+    assert [(response.json()["id"], response.json()["mode"]) for response in reads] == [
+        (f"public-{account}", f"public-{account}") for account in accounts
+    ]
+    contexts = tuple({id(context): context for _, context in view.seen}.values())
+    assert len(contexts) == 4
+    assert sorted(view.computed) == sorted(accounts * 2)
+    assert sum(stage == "translation" for stage, _ in view.seen) == len(contexts)
+    assert sorted(view.stages(context) for context in contexts) == sorted(
+        [frozenset({"translation", "filter", "row"})] * 2 + [frozenset({"translation", "filter", "lookup", "row"})] * 2
+    )
+
+
+class _Renamer(CustomLogger):
+    def listing_public_names(self, listing_context, llm_router, public_names):
+        return {**public_names, "plain-model": "renamed-model"}
+
+
+class _RowFields(CustomLogger):
+    def listing_model_row(self, listing_context, model_id, llm_router, row):
+        return {**row, "max_input_tokens": 1234}
+
+
+class _ProviderSwap(CustomLogger):
+    def listing_deployment(self, listing_context, model_name, llm_router, deployment):
+        return Deployment(model_name=model_name, litellm_params={"model": "anthropic/claude-test"})
+
+
+class _NoDeployment(CustomLogger):
+    def listing_deployment(self, listing_context, model_name, llm_router, deployment):
+        return None
+
+
+class _HidesRenamed(CustomLogger):
+    async def async_filter_listed_models_in_context(self, listing_context, model_names):
+        return [name for name in model_names if name != "renamed-model"]
+
+
+@pytest.mark.parametrize("params", [{}, {"scope": "expand"}])
+def test_a_name_callback_renames_the_listed_id_and_the_read_answers_under_it(client, listing_proxy, params):
+    listing_proxy()
+    unextended = client.get("/v1/models", params=params, headers=listing_headers()).json()
+    listing_proxy(_Renamer())
+    renamed = client.get("/v1/models", params=params, headers=listing_headers()).json()
+    read = client.get("/v1/models/renamed-model", headers=listing_headers())
+    read_by_group = client.get("/v1/models/plain-model", headers=listing_headers())
+
+    assert [row["id"] for row in unextended["data"]] == ["plain-model"]
+    assert [row["id"] for row in renamed["data"]] == ["renamed-model"]
+    assert (read.status_code, read_by_group.status_code) == (200, 200), (read.text, read_by_group.text)
+    assert (read.json()["id"], read_by_group.json()["id"]) == ("renamed-model", "renamed-model")
+
+
+def test_a_name_left_out_under_its_listed_id_leaves_every_route(client, listing_proxy):
+    listing_proxy(_Renamer(), _HidesRenamed())
+
+    listed = client.get("/v1/models", headers=listing_headers())
+    read = client.get("/v1/models/renamed-model", headers=listing_headers())
+    groups = client.get("/model_group/info", headers=listing_headers())
+
+    assert (listed.json()["data"], read.status_code) == ([], 404)
+    assert groups.json()["data"] == []
+
+
+def test_a_router_alias_leaves_with_its_target_under_the_targets_listed_id(client, listing_proxy):
+    aliases = {"fast": "plain-model"}
+    listing_proxy(_Renamer(), model_group_alias=aliases)
+    shown = client.get("/v1/models", headers=listing_headers()).json()
+    listing_proxy(_Renamer(), _HidesRenamed(), model_group_alias=aliases)
+    hidden = client.get("/v1/models", headers=listing_headers()).json()
+
+    assert sorted(row["id"] for row in shown["data"]) == ["fast", "renamed-model"]
+    assert hidden["data"] == []
+
+
+class _RenamesRouterAlias(_Renamer):
+    def listing_public_names(self, listing_context, llm_router, public_names):
+        return {**super().listing_public_names(listing_context, llm_router, public_names), "fast": "renamed-fast"}
+
+
+def test_a_renamed_router_alias_disappears_with_its_hidden_target(client, listing_proxy):
+    aliases = {"fast": "plain-model"}
+    listing_proxy(_RenamesRouterAlias(), model_group_alias=aliases)
+    shown = client.get("/v1/models", headers=listing_headers()).json()
+    listing_proxy(_RenamesRouterAlias(), _HidesRenamed(), model_group_alias=aliases)
+    hidden = client.get("/v1/models", headers=listing_headers()).json()
+
+    assert sorted(row["id"] for row in shown["data"]) == ["renamed-fast", "renamed-model"]
+    assert hidden["data"] == []
+
+
+class _CachesRows(CustomLogger):
+    def __init__(self):
+        super().__init__()
+        self.rows = {}
+
+    def listing_model_row(self, listing_context, model_id, llm_router, row):
+        return self.rows.setdefault(model_id, row)
+
+
+def test_a_cached_model_row_keeps_distinct_ids_for_aliases(client, auth_as, listing_proxy):
+    cached = _CachesRows()
+    listing_proxy(cached)
+    with auth_as(aliases={"fast": "plain-model"}):
+        response = client.get("/v1/models")
+
+    assert response.status_code == 200, response.text
+    assert sorted(row["id"] for row in response.json()["data"]) == ["fast", "plain-model"]
+    assert cached.rows["plain-model"]["id"] == "plain-model"
+
+
+class _CollidingNames(CustomLogger):
+    def listing_public_names(self, listing_context, llm_router, public_names):
+        return {**public_names, "private-model": "shared", "public-model": "shared"}
+
+    def listing_model_row(self, listing_context, model_id, llm_router, row):
+        return {**row, "mode": model_id}
+
+
+def test_a_public_id_read_uses_the_same_discoverable_row_as_the_list(client, auth_as, listing_proxy):
+    listing_proxy(_CollidingNames(), names=("private-model", "public-model"), undiscoverable=("private-model",))
+    with auth_as(LitellmUserRoles.INTERNAL_USER, models=["private-model", "public-model"]):
+        listed = client.get("/v1/models")
+        model = client.get("/v1/models/shared")
+        exact = client.get("/v1/models/private-model")
+
+    assert listed.status_code == model.status_code == exact.status_code == 200
+    assert [(row["id"], row["mode"]) for row in listed.json()["data"]] == [("shared", "public-model")]
+    assert (model.json()["id"], model.json()["mode"]) == ("shared", "public-model")
+    assert exact.json()["mode"] == "private-model"
+
+
+def test_an_undiscoverable_model_keeps_its_known_public_id(client, auth_as, listing_proxy):
+    listing_proxy(_CollidingNames(), names=("private-model",), undiscoverable=("private-model",))
+    with auth_as(LitellmUserRoles.INTERNAL_USER, models=["private-model"]):
+        listed = client.get("/v1/models")
+        model = client.get("/v1/models/shared")
+
+    assert listed.json()["data"] == []
+    assert model.status_code == 200, model.text
+    assert (model.json()["id"], model.json()["mode"]) == ("shared", "private-model")
+
+
+def test_a_model_read_does_not_authorize_a_literal_id_as_a_batch(client, auth_as, listing_proxy):
+    listing_proxy(names=("ns/a", "b", "ns/a,b"))
+    with auth_as(LitellmUserRoles.INTERNAL_USER, models=["ns/a", "b"]):
+        known = client.get("/v1/models/ns/a")
+        forbidden = client.get("/v1/models/ns/a,b")
+
+    assert known.status_code == 200, known.text
+    assert forbidden.status_code == 404, forbidden.text
+
+
+def test_the_internal_read_route_grant_does_not_admit_google_count_posts():
+    from fastapi import HTTPException
+
+    path = "/models/google/gemma-test:countTokens"
+    caller = UserAPIKeyAuth(allowed_routes=["internal_user_routes"])
+    read = Request({"type": "http", "method": "GET", "path": path,
+                    "path_params": {"model_id": "google/gemma-test:countTokens"}})
+    count = Request({"type": "http", "method": "POST", "path": path,
+                     "path_params": {"model_name": "google/gemma-test"}})
+
+    assert RouteChecks.is_virtual_key_allowed_to_call_route(path, caller, request=read)
+    with pytest.raises(HTTPException) as refused:
+        RouteChecks.is_virtual_key_allowed_to_call_route(path, caller, request=count)
+    assert refused.value.status_code == 403
+
+
+def test_a_key_alias_cannot_restore_a_public_id_removed_by_a_filter(client, auth_as, listing_proxy):
+    class HidesFast(CustomLogger):
+        async def async_filter_listed_models(self, user_api_key_dict, model_names):
+            return [name for name in model_names if name != "fast"]
+
+    listing_proxy(_RenamesToFast(), HidesFast(), names=("plain-model", "other-model"))
+    with auth_as(aliases={"fast": "other-model"}):
+        scoped = client.get("/v1/models")
+        removed = client.get("/v1/models/fast")
+        other = client.get("/v1/models/other-model")
+
+    assert [row["id"] for row in scoped.json()["data"]] == ["other-model"]
+    assert removed.status_code == 404
+    assert other.status_code == 200, other.text
+
+
+@pytest.mark.parametrize("prefix", ["/models", "/v1/models"])
+def test_model_read_auth_does_not_parse_a_colon_id_as_a_google_model_action(prefix):
+    from litellm.proxy.auth.auth_utils import get_model_from_request
+
+    model_id = "google/gemma-test:7b"
+    path = f"{prefix}/{model_id}"
+    read = Request({"type": "http", "method": "GET", "path": path, "path_params": {"model_id": model_id}})
+    count = Request({"type": "http", "method": "POST", "path": "/models/google/gemma-test:countTokens"})
+
+    assert get_model_from_request({}, path, request=read) is None
+    assert get_model_from_request({}, count.scope["path"], request=count) == "google/gemma-test"
+
+
+class _RenamesToFast(CustomLogger):
+    def listing_public_names(self, listing_context, llm_router, public_names):
+        return {**public_names, "plain-model": "fast"}
+
+    def listing_model_row(self, listing_context, model_id, llm_router, row):
+        return {**row, "mode": model_id}
+
+
+def test_a_key_alias_named_like_a_renamed_listed_id_does_not_take_its_read(client, auth_as, listing_proxy):
+    listing_proxy(_RenamesToFast(), names=("plain-model", "other-model"))
+
+    with auth_as(aliases={"fast": "other-model"}):
+        read = client.get("/v1/models/fast")
+    with auth_as(aliases={"slow": "other-model"}):
+        aliased = client.get("/v1/models/slow")
+
+    assert (read.status_code, aliased.status_code) == (200, 200), (read.text, aliased.text)
+    assert (read.json()["id"], read.json()["mode"]) == ("fast", "plain-model")
+    assert (aliased.json()["id"], aliased.json()["mode"]) == ("slow", "other-model")
+
+
+@pytest.mark.parametrize(
+    ("path", "params"), [("/v1/models", {}), ("/v1/models", {"scope": "expand"}), ("/v1/models/plain-model", {})]
+)
+def test_a_row_callback_changes_the_row_each_public_route_shows(client, listing_proxy, path, params):
+    listing_proxy()
+    unextended = client.get(path, params=params, headers=listing_headers()).json()
+    listing_proxy(_RowFields())
+    extended = client.get(path, params=params, headers=listing_headers()).json()
+
+    rows = [response["data"][0] if "data" in response else response for response in (unextended, extended)]
+    assert rows[0].get("max_input_tokens") != 1234
+    assert rows[1] == {**rows[0], "max_input_tokens": 1234}
+
+
+def test_a_deployment_callback_decides_what_the_model_read_reads(client, listing_proxy):
+    listing_proxy()
+    unextended = client.get("/v1/models/plain-model", headers=listing_headers())
+    listing_proxy(_ProviderSwap())
+    swapped = client.get("/v1/models/plain-model", headers=listing_headers())
+    listing_proxy(_NoDeployment())
+    missing = client.get("/v1/models/plain-model", headers=listing_headers())
+
+    assert (unextended.status_code, swapped.status_code, missing.status_code) == (200, 200, 404)
+    assert (unextended.json()["owned_by"], swapped.json()["owned_by"]) == ("openai", "anthropic")
+
+
+class _RoutingReader(CustomLogger):
+    async def async_filter_listed_models_in_context(self, listing_context, model_names):
+        return model_names if listing_context.routing.selected_account is None else []
+
+
+@pytest.mark.parametrize("names", [(), ("plain-model",)])
+def test_a_callback_reading_the_routing_context_fails_closed_without_one(client, auth_as, listing_proxy, names):
+    listing_proxy(_RoutingReader(), names=names)
+
+    with auth_as():
+        response = client.get("/v1/models")
+
+    assert response.status_code == 500
+    assert response.json()["error"]["type"] == "routing_context_missing"
+
+
+@pytest.mark.parametrize("prefix", ["/models", "/v1/models"])
+@pytest.mark.parametrize("model_id", ["google/gemma-test", "ft:gpt-test:org::id"])
+def test_lc5_a_listed_id_with_a_slash_or_colon_reads_back_behind_the_same_sign_in(
+    client, listing_proxy, prefix, model_id
+):
+    listing_proxy(names=("plain-model", model_id))
+
+    listed = client.get(prefix, headers=listing_headers())
+    plain = client.get(f"{prefix}/plain-model", headers=listing_headers())
+    read = client.get(f"{prefix}/{model_id}", headers=listing_headers())
+
+    assert {row["id"] for row in listed.json()["data"]} == {"plain-model", model_id}
+    assert (plain.status_code, read.status_code) == (200, 200), (plain.text, read.text)
+    assert read.json() == {**plain.json(), "id": model_id}
+    assert client.get(f"{prefix}/{model_id}").status_code == client.get(f"{prefix}/plain-model").status_code == 401
+    assert client.get(f"{prefix}/", headers=listing_headers()).json() == listed.json()
+
+
+@pytest.mark.parametrize("prefix", ["/models", "/v1/models"])
+def test_a_trailing_slash_redirects_to_the_same_model_read(client, listing_proxy, prefix):
+    listing_proxy()
+    plain = client.get(f"{prefix}/plain-model", headers=listing_headers())
+    redirected = client.get(f"{prefix}/plain-model/", headers=listing_headers())
+
+    assert plain.status_code == redirected.status_code == 200
+    assert [response.status_code for response in redirected.history] == [307]
+    assert redirected.json() == plain.json()
+
+
+@pytest.mark.parametrize("prefix", ["/models", "/v1/models"])
+@pytest.mark.parametrize("model_id", ["plain-model", "google/gemma-test", "ft:gpt-test:org::id"])
+def test_lc5_an_internal_user_may_read_every_listed_id_form(prefix, model_id):
+    route = f"{prefix}/{model_id}"
+    request = Request({"type": "http", "method": "GET", "path": route, "headers": [],
+                       "query_string": b"", "path_params": {"model_id": model_id}})
+
+    assert (
+        RouteChecks.non_proxy_admin_allowed_routes_check(
+            user_obj=None,
+            _user_role=LitellmUserRoles.INTERNAL_USER,
+            route=route,
+            request=request,
+            valid_token=UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER),
+            request_data={},
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("grant", ["key", "project"])
+def test_read_authorizes_the_exact_row_even_if_its_id_is_a_caller_alias(
+    client, auth_as, listing_proxy, monkeypatch, grant
+):
+    from litellm.proxy import _types
+    from litellm.proxy.auth import auth_checks
+
+    permitted, restricted = "permitted-model", "restricted-model"
+    listing_proxy(names=(permitted, restricted))
+    # A catalog can offer a name that a later grant check refuses.
+    monkeypatch.setattr(proxy_utils, "get_available_models_for_user", AsyncMock(return_value=[permitted, restricted]))
+    if grant == "project":
+        project = _types.LiteLLM_ProjectTable(project_id="restricted-project", models=[permitted])
+        monkeypatch.setattr(auth_checks, "get_project_object", AsyncMock(return_value=project))
+    limits = {"models": [permitted]} if grant == "key" else {"project_id": "restricted-project"}
+    with auth_as(LitellmUserRoles.INTERNAL_USER, **limits):
+        without_alias = client.get(f"/v1/models/{restricted}")
+    with auth_as(LitellmUserRoles.INTERNAL_USER, aliases={restricted: permitted}, **limits):
+        with_alias = client.get(f"/v1/models/{restricted}")
+        allowed = client.get(f"/v1/models/{permitted}")
+
+    assert (without_alias.status_code, with_alias.status_code, allowed.status_code) == (403, 403, 200)
+    assert allowed.json()["id"] == permitted

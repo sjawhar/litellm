@@ -16,6 +16,9 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+import litellm
+from litellm.integrations.custom_logger import CustomLogger
+
 # Repo root, anchored to this file (not CWD) so the path is correct no
 # matter where pytest is invoked from. With the project installed via
 # uv this is defensive — `litellm` already resolves through site-packages
@@ -536,3 +539,99 @@ def reset_login_throttle(monkeypatch):
     _drop_throttle_keys()
     yield _drop_throttle_keys
     _drop_throttle_keys()
+
+
+# ---------------------------------------------------------------------------
+# listing_proxy — the model-listing routes behind the real sign-in, with list callbacks
+# ---------------------------------------------------------------------------
+
+LISTING_MASTER_KEY = "sk-listing-test"
+
+
+def listing_headers(account: Optional[str] = None, **extra: str) -> Dict[str, str]:
+    """The master key, and `x-litellm-tags: account:<account>` when an account is named"""
+    return {
+        "Authorization": f"Bearer {LISTING_MASTER_KEY}",
+        **({"x-litellm-tags": f"account:{account}"} if account is not None else {}),
+        **extra,
+    }
+
+
+class ListingContextRecorder(CustomLogger):
+    """A list callback that records each listing hook LiteLLM runs and the listing context it ran with"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen: List[Any] = []
+
+    @property
+    def contexts(self) -> tuple:
+        return tuple(context for _, context in self.seen)
+
+    async def async_filter_listed_models_in_context(self, listing_context, model_names):
+        self.seen.append(("filter", listing_context))
+        return model_names
+
+    def listing_public_names(self, listing_context, llm_router, public_names):
+        self.seen.append(("translation", listing_context))
+        return public_names
+
+    def listing_model_row(self, listing_context, model_id, llm_router, row):
+        self.seen.append(("row", listing_context))
+        return row
+
+    def listing_deployment(self, listing_context, model_name, llm_router, deployment):
+        self.seen.append(("lookup", listing_context))
+        return deployment
+
+
+@pytest.fixture
+def listing_proxy(monkeypatch) -> Iterator[Callable[..., Any]]:
+    """Installs a router with one OpenAI deployment per name and registers the given list callbacks as a deployment
+    registers them (`litellm.callbacks`). Sign-in is LiteLLM's own, with the master key `listing_headers` sends, and an
+    account policy that selects the account an `account:<name>` request tag names."""
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.request_routing import REQUEST_ROUTING_REGISTRY
+    from litellm.proxy.utils import ProxyLogging
+    from litellm.types.proxy.request_routing import AccountSelection, RequestRoutingHooks
+
+    def account_policy(routing_tags: tuple) -> Any:
+        names = tuple(tag.removeprefix("account:") for tag in routing_tags if tag.startswith("account:"))
+        return AccountSelection(account=names[0] if names else None)
+
+    def install(
+        *callbacks: Any,
+        names: tuple = ("plain-model",),
+        undiscoverable: tuple[str, ...] = (),
+        prisma_client: Any = None,
+        model_group_alias: Optional[Dict[str, str]] = None,
+    ) -> Any:
+        router = litellm.Router(
+            model_list=[
+                {
+                    "model_name": name,
+                    "litellm_params": {"model": "openai/gpt-4o", "api_key": "sk-fake"},
+                    "model_info": {"id": f"listing-deployment-{index}", "discoverable": name not in undiscoverable},
+                }
+                for index, name in enumerate(names)
+            ],
+            model_group_alias=model_group_alias,
+        )
+        for attr, value in (
+            ("llm_router", router),
+            ("llm_model_list", router.model_list),
+            ("prisma_client", prisma_client),
+            ("general_settings", {}),
+            ("user_model", None),
+            ("master_key", LISTING_MASTER_KEY),
+            ("user_custom_auth", None),
+        ):
+            monkeypatch.setattr(proxy_server, attr, value)
+        monkeypatch.setattr(litellm, "callbacks", list(callbacks))
+        ProxyLogging._callback_capabilities_cache.clear()
+        return router
+
+    REQUEST_ROUTING_REGISTRY.set(RequestRoutingHooks(account_policy=account_policy))
+    yield install
+    REQUEST_ROUTING_REGISTRY.set(RequestRoutingHooks())
+    ProxyLogging._callback_capabilities_cache.clear()

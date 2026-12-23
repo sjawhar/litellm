@@ -36,7 +36,6 @@ from typing import (
     Final,
     Generic,
     Literal,
-    NoReturn,
     Optional,
     Protocol,
     TypeAlias,
@@ -112,7 +111,7 @@ except ImportError:
     raise ImportError("backoff is not installed. Please install it via 'pip install backoff'")
 
 from fastapi import HTTPException, status
-from pydantic import TypeAdapter, ValidationError
+from pydantic import TypeAdapter
 
 import litellm
 import litellm.litellm_core_utils
@@ -173,6 +172,7 @@ from litellm.proxy.agent_endpoints.auth.agent_access_groups import CeilingResolv
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.callback_utils import add_guardrail_to_applied_guardrails_header, strip_callback_config
 from litellm.proxy.common_utils.config_sync_pubsub import publish_config_param_change
+from litellm.proxy.common_utils.listing_context import LISTING_HOOKS, ListingCallbacks
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.create_views import (
     create_missing_views,
@@ -1555,7 +1555,9 @@ class _CallbackCapabilities:
     # avoids the per-request ``get_custom_logger_compatible_class`` walk for
     # every string entry in ``litellm.callbacks``.
     resolved_callbacks: tuple[object, ...] = field(default_factory=tuple)
-    listed_models_filters: tuple[CustomLogger, ...] = field(default_factory=tuple)
+    listing_callbacks: tuple[CustomLogger, ...] = field(default_factory=tuple)
+    context_listing_callbacks: tuple[CustomLogger, ...] = field(default_factory=tuple)
+    listing_filters: tuple[CustomLogger, ...] = field(default_factory=tuple)
 
 
 def _overrides_hook(callback: CustomLogger, hook_name: str) -> bool:
@@ -1567,41 +1569,8 @@ def _overrides_moderation_hook(callback: CustomLogger) -> bool:
     return _overrides_hook(callback, "async_moderation_hook")
 
 
-_LISTED_MODEL_NAMES: Final = TypeAdapter(tuple[str, ...])
 _MCP_TOOL_DESCRIPTION: Final[TypeAdapter[str | None]] = TypeAdapter(str | None)
 _MCP_TOOL_INPUT_SCHEMA: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(Mapping[str, object] | None)
-
-
-@dataclass(frozen=True, slots=True)
-class MalformedListingFilterReturn:
-    callback: str
-    tag: Literal["malformed_listing_filter_return"] = "malformed_listing_filter_return"
-
-
-async def _names_kept_by_listing_callbacks(
-    callbacks: Sequence[CustomLogger],
-    user_api_key_dict: UserAPIKeyAuth,
-    model_names: tuple[str, ...],
-) -> tuple[str, ...] | MalformedListingFilterReturn:
-    if not callbacks or not model_names:
-        return model_names
-    returned: Final = await callbacks[0].async_filter_listed_models(user_api_key_dict, model_names)
-    try:
-        kept: Final = frozenset(_LISTED_MODEL_NAMES.validate_python(returned))
-    except ValidationError:
-        return MalformedListingFilterReturn(callback=type(callbacks[0]).__name__)
-    return await _names_kept_by_listing_callbacks(
-        callbacks[1:], user_api_key_dict, tuple(name for name in model_names if name in kept)
-    )
-
-
-def _raise_malformed_listing_filter_return(error: MalformedListingFilterReturn) -> NoReturn:
-    raise ProxyException(
-        message=f"{error.callback}.async_filter_listed_models must return a sequence of model names",
-        type=ProxyErrorTypes.internal_server_error,
-        param=None,
-        code=500,
-    )
 
 
 class ProxyLogging:
@@ -3324,8 +3293,21 @@ class ProxyLogging:
             has_moderation_override=has_moderation_override,
             iterator_overrides=tuple(iterator_overrides),
             resolved_callbacks=tuple(resolved_callbacks),
-            listed_models_filters=tuple(
-                callback for callback in resolved_callbacks if _overrides_hook(callback, "async_filter_listed_models")
+            listing_callbacks=tuple(
+                callback
+                for callback in resolved_callbacks
+                if any(_overrides_hook(callback, hook) for hook in LISTING_HOOKS)
+            ),
+            context_listing_callbacks=tuple(
+                callback
+                for callback in resolved_callbacks
+                if _overrides_hook(callback, "async_filter_listed_models_in_context")
+            ),
+            listing_filters=tuple(
+                callback
+                for callback in resolved_callbacks
+                if _overrides_hook(callback, "async_filter_listed_models")
+                or _overrides_hook(callback, "async_filter_listed_models_in_context")
             ),
         )
         # Limit cache to handle test churn without leaking; production
@@ -4355,18 +4337,6 @@ class ProxyLogging:
         except Exception as e:
             verbose_proxy_logger.exception("Error in post_call_response_headers_hook: %s", str(e))
         return merged_headers
-
-    async def hidden_by_listing_callbacks(
-        self, user_api_key_dict: UserAPIKeyAuth, model_names: Sequence[str]
-    ) -> frozenset[str]:
-        filters: Final = ProxyLogging.callback_capabilities().listed_models_filters
-        if not filters:
-            return frozenset()
-        candidates: Final = tuple(model_names)
-        kept: Final = await _names_kept_by_listing_callbacks(filters, user_api_key_dict, candidates)
-        if isinstance(kept, MalformedListingFilterReturn):
-            _raise_malformed_listing_filter_return(kept)
-        return frozenset(candidates).difference(kept)
 
     @staticmethod
     def _build_litellm_call_info(data: dict, response: object) -> dict[str, object]:
@@ -9524,14 +9494,27 @@ def create_model_info_response(
     fallback_type: str | None = None,
     llm_router: Optional["Router"] = None,
     get_model_info: Callable[[str], ModelInfo] = litellm.get_model_info,
+    listing_callbacks: ListingCallbacks | None = None,
 ) -> ModelInfoResponse:
     """
-    Create a standardized OpenAI-compatible model object.
+    Create a standardized OpenAI-compatible model object, as the request's list callbacks finish it.
 
     When include_metadata is true, attaches the model's configured fallbacks
     (resolved via the router under fallback_type, defaulting to "general").
     Raises HTTPException(400) for an unknown fallback_type.
     """
+    row: Final = _model_info_row(model_id, provider, include_metadata, fallback_type, llm_router, get_model_info)
+    return row if listing_callbacks is None else listing_callbacks.row(model_id, llm_router, row)
+
+
+def _model_info_row(
+    model_id: str,
+    provider: str,
+    include_metadata: bool,
+    fallback_type: str | None,
+    llm_router: Optional["Router"],
+    get_model_info: Callable[[str], ModelInfo],
+) -> ModelInfoResponse:
     from litellm.proxy.auth.model_checks import get_all_fallbacks
 
     base: Final[ModelInfoResponse] = {

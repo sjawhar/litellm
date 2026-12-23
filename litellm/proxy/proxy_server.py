@@ -407,7 +407,11 @@ from litellm.proxy.auth.model_checks import (
     get_team_models,
 )
 from litellm.proxy.auth.password_policy import validate_password_not_breached, validate_password_policy
-from litellm.proxy.auth.request_routing import REQUEST_ROUTING_REGISTRY, load_request_routing_hooks
+from litellm.proxy.auth.request_routing import (
+    REQUEST_ROUTING_REGISTRY,
+    load_request_routing_hooks,
+    require_routing_context,
+)
 from litellm.proxy.auth.user_api_key_auth import (  # noqa: F401, RUF100  # legacy module exports
     _fetch_global_spend_with_event_coordination,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     fetch_global_spend_with_event_coordination,
@@ -473,10 +477,12 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401, RUF10
     resolve_inference_model,
     safe_get_request_headers,
 )
+from litellm.proxy.common_utils.listing_context import ListingCallbacks, ListingContext, ListingSurface, listing_shape
 from litellm.proxy.common_utils.load_config_utils import get_config_from_bucket
 from litellm.proxy.common_utils.model_deprecation import collect_model_deprecations
 from litellm.proxy.common_utils.model_listing_utils import (
     ClaudeCodeRoutingNames,
+    ModelIdConvertor,
     TeamModelNameTranslator,
     alias_listing_entries,
     alias_target,
@@ -789,6 +795,7 @@ except ImportError:
     build_billing_metrics_recorder = None
     shutdown_billing_metrics_recorder = None
 from fastapi.exception_handlers import http_exception_handler
+from starlette.convertors import register_url_convertor
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.websockets import WebSocketState
 
@@ -11842,16 +11849,31 @@ class ProxyStartupEvent:
 
 
 #### API ENDPOINTS ####
+def _listing_callbacks(
+    user_api_key_dict: UserAPIKeyAuth, surface: ListingSurface, request: Request | None
+) -> ListingCallbacks:
+    capabilities: Final = ProxyLogging.callback_capabilities()
+    if capabilities.context_listing_callbacks:
+        require_routing_context(user_api_key_dict)
+    return ListingCallbacks(
+        ListingContext(user_api_key_dict, surface, listing_shape(request)),
+        capabilities.listing_callbacks,
+        capabilities.listing_filters,
+    )
+
+
 async def _names_hidden_by_listing_callbacks(
-    user_api_key_dict: UserAPIKeyAuth, model_names: Sequence[str]
+    listing_callbacks: ListingCallbacks, model_names: Sequence[str]
 ) -> frozenset[str]:
-    hidden: Final = await proxy_logging_obj.hidden_by_listing_callbacks(user_api_key_dict, model_names)
+    hidden: Final = await listing_callbacks.hidden(model_names)
     if not hidden or llm_router is None:
         return hidden
     aliases: Final = llm_router.model_group_alias
-    internal_to_public: Final = TeamModelNameTranslator.build_internal_to_public_map(llm_router, general_settings)
+    internal_to_public: Final = TeamModelNameTranslator.build_internal_to_public_map(
+        llm_router, general_settings_view(), listing_callbacks
+    )
     return hidden | frozenset(
-        alias
+        internal_to_public.get(alias, alias)
         for alias in aliases
         if (target := resolve_model_group_alias(aliases, alias)) is not None
         and internal_to_public.get(target, target) in hidden
@@ -11859,21 +11881,69 @@ async def _names_hidden_by_listing_callbacks(
 
 
 async def _entries_kept_by_listing_callbacks(
-    entries: Sequence[tuple[str, str]], user_api_key_dict: UserAPIKeyAuth
+    entries: Sequence[tuple[str, str]], listing_callbacks: ListingCallbacks
 ) -> tuple[tuple[str, str], ...]:
     hidden: Final = await _names_hidden_by_listing_callbacks(
-        user_api_key_dict, tuple(response_id for response_id, _ in entries)
+        listing_callbacks, tuple(response_id for response_id, _ in entries)
     )
     if not hidden:
         return tuple(entries)
     return tuple(entry for entry in entries if entry[0] not in hidden)
 
 
-async def _deployment_hidden_by_listing_callbacks(deployment: Deployment, user_api_key_dict: UserAPIKeyAuth) -> bool:
-    listed_name: Final = _translate_model_name_for_response(deployment.model_dump(exclude_none=True)).get("model_name")
-    if not isinstance(listed_name, str):
+def _listing_row_name(row: Mapping[str, object], names: Mapping[str, str], *, legacy_team_names: bool) -> str | None:
+    name: Final = row.get("model_name")
+    if not isinstance(name, str):
+        return None
+    if name in names:
+        return names[name]
+    if not legacy_team_names:
+        return name
+    info: Final = row.get("model_info")
+    if not isinstance(info, Mapping):
+        return name
+    team_info: Final = cast(Mapping[str, object], info)  # cast-ok: only known string keys are read
+    return _team_deployment_public_name(name, team_info.get("team_id"), team_info.get("team_public_model_name"))
+
+
+async def _rows_kept_by_listing_callbacks(
+    rows: Sequence[Mapping[str, object]], listing_callbacks: ListingCallbacks
+) -> tuple[Mapping[str, object], ...]:
+    if not listing_callbacks.filters:
+        return tuple(rows)
+    settings: Final = general_settings_view()
+    internal_to_public: Final = TeamModelNameTranslator.build_internal_to_public_map(
+        llm_router, settings, listing_callbacks
+    )
+    legacy_team_names: Final = not TeamModelNameTranslator.public_team_names_enabled(settings)
+    named_rows: Final = tuple(
+        (row, _listing_row_name(row, internal_to_public, legacy_team_names=legacy_team_names)) for row in rows
+    )
+    listed_names: Final = tuple(dict.fromkeys(name for _, name in named_rows if name is not None))
+    hidden: Final = await _names_hidden_by_listing_callbacks(listing_callbacks, listed_names)
+    return tuple(row for row, name in named_rows if name not in hidden)
+
+
+async def _deployment_hidden_by_listing_callbacks(deployment: Deployment, listing_callbacks: ListingCallbacks) -> bool:
+    if not listing_callbacks.filters:
         return False
-    return listed_name in await _names_hidden_by_listing_callbacks(user_api_key_dict, (listed_name,))
+    listed_name: Final = deployment.model_name
+    settings: Final = general_settings_view()
+    internal_to_public: Final = TeamModelNameTranslator.build_internal_to_public_map(
+        llm_router, settings, listing_callbacks
+    )
+    legacy_name: Final = (
+        listed_name
+        if TeamModelNameTranslator.public_team_names_enabled(settings)
+        else _team_deployment_public_name(
+            listed_name, deployment.model_info.team_id, deployment.model_info.team_public_model_name
+        )
+    )
+    name: Final = internal_to_public.get(listed_name, legacy_name)
+    return name in await _names_hidden_by_listing_callbacks(listing_callbacks, (name,))
+
+
+register_url_convertor("model_id", ModelIdConvertor())
 
 
 @router.get("/v1/models", dependencies=[Depends(user_api_key_auth)], tags=["model management"])
@@ -11941,9 +12011,8 @@ async def model_list(
     from litellm.types.proxy.model_listing import ModelInfoResponse
 
     http_request: Final = cast(Request | None, request)  # cast-ok: in-process callers pass no request
-    wants_anthropic_format: Final = (
-        http_request is not None and http_request.headers.get("anthropic-version") is not None
-    )
+    listing_callbacks: Final = _listing_callbacks(user_api_key_dict, "public_list", http_request)
+    wants_anthropic_format: Final = listing_callbacks.context.shape == "anthropic"
     client_headers: Final[Mapping[str, str]] = http_request.headers if http_request is not None else _EMPTY_HEADERS
     view_router_settings: Final = (
         await proxy_config.get_hierarchical_router_settings(user_api_key_dict, prisma_client, proxy_logging_obj)
@@ -12035,7 +12104,8 @@ async def model_list(
         # public name is what the client sees as the model id.
         model_data = []
         admin_entries: Final = await _entries_kept_by_listing_callbacks(
-            TeamModelNameTranslator.listing_entries(all_models, llm_router, settings), user_api_key_dict
+            TeamModelNameTranslator.listing_entries(all_models, llm_router, settings, listing_callbacks),
+            listing_callbacks,
         )
         for response_id, lookup_id in admin_entries:
             model_info = create_model_info_response(
@@ -12044,9 +12114,9 @@ async def model_list(
                 include_metadata=include_metadata or False,
                 fallback_type=fallback_type,
                 llm_router=llm_router,
+                listing_callbacks=listing_callbacks,
             )
-            model_info["id"] = response_id
-            model_data.append(model_info)
+            model_data.append({**model_info, "id": response_id})
 
         admin_listing: Final = cast(Sequence[ModelInfoResponse], model_data)  # cast-ok: rows built above
         if client_version is not None:
@@ -12099,11 +12169,14 @@ async def model_list(
     # The internal routing key drives the metadata/fallback lookup, while the
     # public name is what the client sees as the model id.
     model_data = []
+    translated_entries: Final = TeamModelNameTranslator.listing_entries(
+        all_models, llm_router, settings, listing_callbacks
+    )
+    removed_ids: Final = await _names_hidden_by_listing_callbacks(
+        listing_callbacks, tuple(response_id for response_id, _ in translated_entries)
+    )
     entries: Final = alias_listing_entries(
-        await _entries_kept_by_listing_callbacks(
-            TeamModelNameTranslator.listing_entries(all_models, llm_router, settings), user_api_key_dict
-        ),
-        caller_aliases,
+        tuple(entry for entry in translated_entries if entry[0] not in removed_ids), caller_aliases, removed_ids
     )
     for response_id, lookup_id in entries:
         model_info = create_model_info_response(
@@ -12112,9 +12185,9 @@ async def model_list(
             include_metadata=include_metadata or False,
             fallback_type=fallback_type,
             llm_router=llm_router,
+            listing_callbacks=listing_callbacks,
         )
-        model_info["id"] = response_id
-        model_data.append(model_info)
+        model_data.append({**model_info, "id": response_id})
 
     listing: Final = cast(Sequence[ModelInfoResponse], model_data)  # cast-ok: rows built above
     if client_version is not None:
@@ -12140,13 +12213,17 @@ async def model_list(
     )
 
 
+def _model_read_not_found(model_id: str) -> HTTPException:
+    return HTTPException(status_code=404, detail=f"Model '{model_id}' not found in router configuration")
+
+
 @router.get(
-    "/v1/models/{model_id}",
+    "/v1/models/{model_id:model_id}",
     dependencies=[Depends(user_api_key_auth)],
     tags=["model management"],
 )
 @router.get(
-    "/models/{model_id}",
+    "/models/{model_id:model_id}",
     dependencies=[Depends(user_api_key_auth)],
     tags=["model management"],
 )
@@ -12155,6 +12232,7 @@ async def model_info(
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
     team_id: str | None = None,
     healthy_only: bool | None = False,
+    request: Request = None,  # pyright: ignore[reportArgumentType]  # FastAPI always injects the Request; the None default only serves direct in-process callers
 ):
     """
     Retrieve information about a specific model accessible to your API key.
@@ -12173,11 +12251,7 @@ async def model_info(
 
     settings: Final = cast(dict[str, object], general_settings)  # any-ok: legacy settings
 
-    from litellm.proxy.utils import (
-        create_model_info_response,
-        get_available_models_for_user,
-        validate_model_access,
-    )
+    from litellm.proxy.utils import create_model_info_response, get_available_models_for_user
 
     all_models = await get_available_models_for_user(
         user_api_key_dict=user_api_key_dict,
@@ -12203,16 +12277,21 @@ async def model_info(
         llm_router=llm_router,
     )
     hidden_names: Final = blocked_names | unhealthy_names
-    internal_to_public: Final = TeamModelNameTranslator.build_internal_to_public_map(llm_router, settings)
+    listing_callbacks: Final = _listing_callbacks(user_api_key_dict, "public_list", request)
+    internal_to_public: Final = TeamModelNameTranslator.build_internal_to_public_map(
+        llm_router, settings, listing_callbacks
+    )
     callback_hidden_names: Final = await _names_hidden_by_listing_callbacks(
-        user_api_key_dict,
+        listing_callbacks,
         tuple(
             response_id
             for response_id, _ in TeamModelNameTranslator.listing_entries(
-                tuple(m for m in all_models if m not in hidden_names), llm_router, settings
+                tuple(m for m in all_models if m not in hidden_names), llm_router, settings, listing_callbacks
             )
         ),
     )
+    if model_id in callback_hidden_names:
+        raise _model_read_not_found(model_id)
     if hidden_names or callback_hidden_names:
         all_models = [
             m for m in all_models if m not in hidden_names and internal_to_public.get(m, m) not in callback_hidden_names
@@ -12221,38 +12300,49 @@ async def model_info(
         all_models, llm_router, user_api_key_dict, team_id or user_api_key_dict.team_id
     )
 
+    visible_lookup: Final = dict(
+        TeamModelNameTranslator.listing_entries(
+            tuple(name for name in all_models if name not in undiscoverable_names),
+            llm_router,
+            settings,
+            listing_callbacks,
+        )
+    )
     aliased_model_id: Final = alias_target(
         model_id,
         caller_alias_maps(
             user_api_key_dict.aliases, user_api_key_dict.team_model_aliases, user_api_key_dict.team_id, team_id
         ),
-        frozenset(
-            response_id
-            for response_id, _ in TeamModelNameTranslator.listing_entries(
-                tuple(m for m in all_models if m not in undiscoverable_names), llm_router, settings
-            )
-        ),
+        visible_lookup,
     )
-    resolved_model_id: Final = TeamModelNameTranslator.resolve_public_name(
-        model_id=aliased_model_id or model_id,
+    requested_id: Final = aliased_model_id or model_id
+    resolved_model_id: Final = visible_lookup.get(requested_id) or TeamModelNameTranslator.resolve_public_name(
+        model_id=requested_id,
         available_models=all_models,
         llm_router=llm_router,
         general_settings=settings,
+        listing_callbacks=listing_callbacks,
     )
 
-    # Validate that the requested model is accessible
-    validate_model_access(model_id=resolved_model_id, available_models=all_models)
+    if resolved_model_id not in all_models:
+        raise _model_read_not_found(model_id)
+    # Alias selection has already identified the row. Rewriting its key here could check another model.
+    caller_for_grants: Final = (
+        user_api_key_dict.model_copy(update={"aliases": None}) if user_api_key_dict.aliases else user_api_key_dict
+    )
+    await can_key_call_resolved_model(
+        model=resolved_model_id, llm_model_list=llm_model_list, valid_token=caller_for_grants, llm_router=llm_router
+    )
 
     # Get provider information from the router deployment
     if llm_router is None:
         raise HTTPException(status_code=500, detail="Router not initialized")
 
-    deployment: Final = llm_router.get_deployment_by_model_group_name(resolved_model_id)
+    deployment: Final = listing_callbacks.deployment(
+        resolved_model_id, llm_router, llm_router.get_deployment_by_model_group_name(resolved_model_id)
+    )
     if deployment is None:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Model '{model_id}' not found in router configuration",
-        )
+        raise _model_read_not_found(model_id)
 
     # Use the actual litellm model from the deployment to get provider info
     _, provider, _, _ = litellm.get_llm_provider(model=deployment.litellm_params.model)
@@ -12263,6 +12353,7 @@ async def model_info(
         include_metadata=False,
         fallback_type=None,
         llm_router=llm_router,
+        listing_callbacks=listing_callbacks,
     )
     response_id: Final = model_id if aliased_model_id else internal_to_public.get(resolved_model_id, model_id)
     return {**response, "id": response_id}
@@ -16051,6 +16142,7 @@ async def model_info_v2(
         False,
         description="Only return wildcard deployments, i.e. those whose `model_name` contains `*`",
     ),
+    request: Request = None,  # pyright: ignore[reportArgumentType]  # FastAPI always injects the Request; the None default only serves direct in-process callers
 ):
     """
     Paginated model metadata for proxy deployments (pricing, provider, team access).
@@ -16122,7 +16214,7 @@ async def model_info_v2(
 
     # If modelId is provided, search for the specific model
     if modelId is not None:
-        all_models, search_total_count = await _find_model_by_id(
+        all_models, _ = await _find_model_by_id(
             model_id=modelId,
             search=search,
             llm_router=llm_router,
@@ -16141,7 +16233,7 @@ async def model_info_v2(
             all_models = [m for m in all_models if _deployment_matches_allowed_model_names(m, frozenset((model,)))]
 
         # Apply search filter if provided
-        all_models, search_total_count = await _apply_search_filter_to_models(
+        all_models, _ = await _apply_search_filter_to_models(
             all_models=all_models,
             search=search or "",
             prisma_client=prisma_client,
@@ -16187,13 +16279,6 @@ async def model_info_v2(
             llm_router=llm_router,
             user_api_key_dict=user_api_key_dict,
         )
-        # Update search_total_count after teamId filter is applied
-        search_total_count = len(all_models)
-
-    # If modelId was provided, update search_total_count after filters are applied
-    # to ensure pagination reflects the final filtered result (0 or 1)
-    if modelId is not None:
-        search_total_count = len(all_models)
 
     # Apply sorting before pagination
     if sortBy:
@@ -16216,28 +16301,29 @@ async def model_info_v2(
         append_agents_to_model_info,
     )
 
-    all_models = await append_agents_to_model_info(
-        models=all_models,
-        user_api_key_dict=user_api_key_dict,
+    untranslated: Final = cast(  # cast-ok: agent rows and deployments are mappings
+        list[dict[str, object]],
+        await append_agents_to_model_info(models=all_models, user_api_key_dict=user_api_key_dict),
+    )
+    filtered: Final = tuple(
+        row
+        for row in untranslated
+        if _matches_model_info_filters(row, exclude_auto_routers, access_group, wildcard_only)
+    )
+    capabilities: Final = ProxyLogging.callback_capabilities()
+    visible_models: Final = (
+        await _rows_kept_by_listing_callbacks(
+            filtered, _listing_callbacks(user_api_key_dict, "deployment_info", request)
+        )
+        if capabilities.context_listing_callbacks
+        else filtered
     )
 
-    # `is True` because direct-call tests bypass FastAPI, so the Query default arrives as a
-    # truthy sentinel object rather than False.
-    all_models = [
-        m for m in all_models if _matches_model_info_filters(m, exclude_auto_routers, access_group, wildcard_only)
-    ]
-
-    # Update total count to include agents
-    search_total_count = len(all_models)
-
-    # Translate `model_name` to the public name for team-scoped rows.
-    all_models = [_translate_model_name_for_response(m) for m in all_models]
-
     return _paginate_models_response(
-        all_models=all_models,
+        all_models=tuple(_translate_model_name_for_response(row) for row in visible_models),
         page=page,
         size=size,
-        total_count=search_total_count,
+        total_count=len(visible_models),
         search=search,
     )
 
@@ -16723,7 +16809,19 @@ def _filter_v1_model_info_deployments(
     return [model for model in all_models if _deployment_matches_allowed_model_names(model, allowed_model_names)]
 
 
-def _translate_model_name_for_response(model: dict) -> dict:
+def _team_deployment_public_name(name: str, team_id: object, public_name: object) -> str:
+    if (
+        isinstance(team_id, str)
+        and team_id
+        and isinstance(public_name, str)
+        and public_name
+        and name.startswith(f"model_name_{team_id}_")
+    ):
+        return public_name
+    return name
+
+
+def _translate_model_name_for_response(model: Mapping[str, object]) -> Mapping[str, object]:
     """For team-scoped DB rows, replace `model_name` with the public name
     in `model_info.team_public_model_name` before returning. The DB column
     and the in-memory router index keep the internal mangled name
@@ -16735,23 +16833,22 @@ def _translate_model_name_for_response(model: dict) -> dict:
     non-rename save round-trips the internal name back -- corrupting
     `team_public_model_name` and the team ACL (see issue #28382).
     """
-    if not isinstance(model, dict):
+    model_info: Final = model.get("model_info")
+    if not isinstance(model_info, Mapping):
         return model
-    model_info: Final = model.get("model_info") or {}
-    if not isinstance(model_info, dict):
+    info: Final = cast(Mapping[str, object], model_info)  # cast-ok: only known string keys are read
+    current: Final = model.get("model_name")
+    if not isinstance(current, str):
         return model
-    team_public: Final = model_info.get("team_public_model_name")
-    team_id: Final = model_info.get("team_id")
-    if not team_public or not team_id:
-        return model
-    current: Final = model.get("model_name") or ""
-    if not current.startswith(f"model_name_{team_id}_"):
-        return model
-    return {**model, "model_name": team_public}
+    public: Final = _team_deployment_public_name(current, info.get("team_id"), info.get("team_public_model_name"))
+    return model if public == current else {**model, "model_name": public}
 
 
 def _get_proxy_model_info(model: dict) -> dict:
-    return _translate_model_name_for_response(_enrich_model_info_with_litellm_data(model=model, llm_router=llm_router))
+    return cast(  # cast-ok: enrichment and translation return a deployment dict
+        dict[str, object],
+        _translate_model_name_for_response(_enrich_model_info_with_litellm_data(model=model, llm_router=llm_router)),
+    )
 
 
 def _model_info_json_response(data: Sequence[Mapping[str, object]] | Mapping[str, object]) -> Response:
@@ -16783,6 +16880,7 @@ async def model_info_v1(
         description="Filter models by team ID. Returns models with direct_access=True or teamId in access_via_team_ids",
     ),
     healthy_only: bool | None = False,
+    request: Request = None,  # pyright: ignore[reportArgumentType]  # FastAPI always injects the Request; the None default only serves direct in-process callers
 ):
     """
     Provides more info about each model in /models, including config.yaml descriptions (except api key and api base)
@@ -16837,6 +16935,7 @@ async def model_info_v1(
         include_team_models = False
     if not isinstance(teamId, str):
         teamId = None
+    listing_callbacks: Final = _listing_callbacks(user_api_key_dict, "deployment_info", request)
 
     if user_model is not None:
         # user is trying to get specific model from litellm router
@@ -16883,7 +16982,7 @@ async def model_info_v1(
     if litellm_model_id is not None:
         # user is trying to get specific model from litellm router
         deployment_info: Final = llm_router.get_deployment(model_id=litellm_model_id)
-        if deployment_info is None or await _deployment_hidden_by_listing_callbacks(deployment_info, user_api_key_dict):
+        if deployment_info is None or await _deployment_hidden_by_listing_callbacks(deployment_info, listing_callbacks):
             raise HTTPException(
                 status_code=400,
                 detail={"error": f"Model id = {litellm_model_id} not found on litellm proxy"},
@@ -16953,10 +17052,7 @@ async def model_info_v1(
     if include_team_models:
         all_models = _filter_models_to_user_accessible(all_models)
 
-    all_models = [
-        _translate_model_name_for_response(_enrich_model_info_with_litellm_data(model=model, llm_router=llm_router))
-        for model in all_models
-    ]
+    all_models = [_enrich_model_info_with_litellm_data(model=model, llm_router=llm_router) for model in all_models]
 
     if teamId is not None and teamId.strip():
         all_models = await _filter_models_by_team_id(
@@ -16976,16 +17072,10 @@ async def model_info_v1(
         (model for model in all_models if model.get("model_name") not in hidden_names),
         user_api_key_dict,
     )
-    listed_names: Final = tuple(
-        dict.fromkeys(name for model in servable_rows if isinstance(name := model.get("model_name"), str))
-    )
-    callback_hidden_names: Final = await _names_hidden_by_listing_callbacks(user_api_key_dict, listed_names)
-    visible_models: Final = tuple(
-        model for model in servable_rows if model.get("model_name") not in callback_hidden_names
-    )
+    visible_models: Final = await _rows_kept_by_listing_callbacks(servable_rows, listing_callbacks)
 
     verbose_proxy_logger.debug("all_models: %s", visible_models)
-    return _model_info_json_response(visible_models)
+    return _model_info_json_response(tuple(_translate_model_name_for_response(row) for row in visible_models))
 
 
 @router.get(
@@ -17075,6 +17165,7 @@ _get_model_group_info: Final = get_model_group_info
 async def model_group_info(
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
     model_group: str | None = None,
+    request: Request = None,  # pyright: ignore[reportArgumentType]  # FastAPI always injects the Request; the None default only serves direct in-process callers
 ):
     """
     Get information about all the deployments on litellm proxy, including config.yaml descriptions (except api key and api base)
@@ -17280,12 +17371,17 @@ async def model_group_info(
         ),
         user_api_key_dict=user_api_key_dict,
     )
-    internal_to_public: Final = TeamModelNameTranslator.build_internal_to_public_map(llm_router, general_settings)
+    listing_callbacks: Final = _listing_callbacks(user_api_key_dict, "deployment_info", request)
+    if not listing_callbacks.filters:
+        return {"data": model_groups}
+    internal_to_public: Final = TeamModelNameTranslator.build_internal_to_public_map(
+        llm_router, general_settings_view(), listing_callbacks
+    )
     public_group_names: Final = tuple(
         internal_to_public.get(group.model_group, group.model_group) for group in model_groups
     )
     callback_hidden_names: Final = await _names_hidden_by_listing_callbacks(
-        user_api_key_dict, tuple(dict.fromkeys(public_group_names))
+        listing_callbacks, tuple(dict.fromkeys(public_group_names))
     )
 
     return {

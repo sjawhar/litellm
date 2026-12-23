@@ -19,10 +19,12 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, cast
 
 from pydantic import TypeAdapter, ValidationError
+from starlette.convertors import Convertor
 
 import litellm
 
 if TYPE_CHECKING:
+    from litellm.proxy.common_utils.listing_context import ListingCallbacks
     from litellm.router import Router
     from litellm.types.proxy.model_listing import ModelInfoResponse
 
@@ -34,6 +36,18 @@ _ONE_MILLION_SUFFIX: Final = "[1m]"
 _ONE_MILLION_TOKENS: Final = 1_000_000
 _ALIAS_ENTRIES: Final = TypeAdapter(Mapping[object, object])
 _NO_ALIASES: Final[Mapping[str, str]] = MappingProxyType({})
+
+
+class ModelIdConvertor(Convertor[str]):
+    """A nonempty model ID including slashes, with neither a leading nor a trailing slash."""
+
+    regex = r"[^/\n](?:.*[^/\n])?"
+
+    def convert(self, value: str) -> str:
+        return value
+
+    def to_string(self, value: str) -> str:
+        return value
 
 
 def configured_display_names(
@@ -211,6 +225,7 @@ def alias_target(model_id: str, aliases: CallerAliases, listed: Container[str] =
 def alias_listing_entries(
     entries: Sequence[tuple[str, str]],
     aliases: CallerAliases,
+    reserved_names: Container[str] = frozenset(),
 ) -> tuple[tuple[str, str], ...]:
     """`entries` plus one `(alias, lookup_id)` row per key or team alias whose target is
     listed. An alias colliding with a listed id keeps the listed entry."""
@@ -219,7 +234,11 @@ def alias_listing_entries(
     lookup_by_response: Final = MappingProxyType(dict(entries))
     lookup_ids: Final = frozenset(lookup_by_response.values())
     targets: Final = MappingProxyType(
-        {alias: _rewrite(alias, maps) for alias in _alias_names(own) if alias not in lookup_by_response}
+        {
+            alias: _rewrite(alias, maps)
+            for alias in _alias_names(own)
+            if alias not in lookup_by_response and alias not in reserved_names
+        }
     )
     added: Final = tuple(
         (alias, lookup_by_response.get(target, target))
@@ -269,20 +288,30 @@ class TeamModelNameTranslator:
         return None
 
     @staticmethod
-    def _is_enabled(general_settings: Mapping[str, object]) -> bool:
+    def public_team_names_enabled(general_settings: Mapping[str, object]) -> bool:
         return general_settings.get("use_team_public_model_name", True) is not False
 
     @staticmethod
     def build_internal_to_public_map(
         llm_router: Router | None,
         general_settings: Mapping[str, object],
-    ) -> dict[str, str]:
-        """Internal team routing key -> public `team_public_model_name`.
+        listing_callbacks: ListingCallbacks | None = None,
+    ) -> Mapping[str, str]:
+        """Each name a listing shows under another id -> that id: internal team routing key -> public
+        `team_public_model_name`, as the request's list callbacks finish the map.
 
-        Empty when disabled via the legacy flag, the router is absent, or the
+        LiteLLM's own part is empty when disabled via the legacy flag, the router is absent, or the
         router model list is malformed.
         """
-        if llm_router is None or not TeamModelNameTranslator._is_enabled(general_settings):
+        if listing_callbacks is None:
+            return TeamModelNameTranslator._team_public_names(llm_router, general_settings)
+        return listing_callbacks.public_names(
+            llm_router, lambda: TeamModelNameTranslator._team_public_names(llm_router, general_settings)
+        )
+
+    @staticmethod
+    def _team_public_names(llm_router: Router | None, general_settings: Mapping[str, object]) -> Mapping[str, str]:
+        if llm_router is None or not TeamModelNameTranslator.public_team_names_enabled(general_settings):
             return {}
         router_model_list: Final = llm_router.get_model_list()
         if not isinstance(router_model_list, list):
@@ -296,7 +325,7 @@ class TeamModelNameTranslator:
     @staticmethod
     def _response_to_lookup_map(
         model_names: Sequence[str],
-        internal_to_public: dict[str, str],
+        internal_to_public: Mapping[str, str],
     ) -> dict[str, str]:
         """Map each public response id to the first internal lookup id seen in
         `model_names`, preserving first-occurrence order. First-wins keeps list
@@ -315,6 +344,7 @@ class TeamModelNameTranslator:
         model_names: Sequence[str],
         llm_router: Router | None,
         general_settings: Mapping[str, object],
+        listing_callbacks: ListingCallbacks | None = None,
     ) -> list[tuple[str, str]]:
         """`(response_id, metadata_lookup_id)` for each listed model, de-duplicated
         by response_id while preserving order.
@@ -327,7 +357,9 @@ class TeamModelNameTranslator:
         internal key. Both ids are identical for unmapped names (globals,
         access-group keys).
         """
-        internal_to_public: Final = TeamModelNameTranslator.build_internal_to_public_map(llm_router, general_settings)
+        internal_to_public: Final = TeamModelNameTranslator.build_internal_to_public_map(
+            llm_router, general_settings, listing_callbacks
+        )
         if not internal_to_public:
             return [(name, name) for name in model_names]
         return list(TeamModelNameTranslator._response_to_lookup_map(model_names, internal_to_public).items())
@@ -352,6 +384,7 @@ class TeamModelNameTranslator:
         available_models: list[str],
         llm_router: Router | None,
         general_settings: Mapping[str, object],
+        listing_callbacks: ListingCallbacks | None = None,
     ) -> str:
         """Resolve a public team name back to the internal routing key the router
         indexes by, so `GET /v1/models/{id}` accepts the name the listing returns.
@@ -364,7 +397,9 @@ class TeamModelNameTranslator:
         unchanged when it is not an accessible public team name (already-internal
         names and globals pass through).
         """
-        internal_to_public: Final = TeamModelNameTranslator.build_internal_to_public_map(llm_router, general_settings)
+        internal_to_public: Final = TeamModelNameTranslator.build_internal_to_public_map(
+            llm_router, general_settings, listing_callbacks
+        )
         if not internal_to_public:
             return model_id
         return TeamModelNameTranslator._response_to_lookup_map(available_models, internal_to_public).get(

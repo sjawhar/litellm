@@ -21,11 +21,12 @@ from fastapi.testclient import TestClient
 
 import litellm
 from litellm.caching.llm_caching_handler import LLMClientCache
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy import proxy_server
 from litellm.utils import _invalidate_model_cost_lowercase_map
 
-from .conftest import normalize  # type: ignore[import-not-found]
+from .conftest import ListingContextRecorder, listing_headers, normalize  # type: ignore[import-not-found]
 
 
 @pytest.mark.parametrize(
@@ -930,3 +931,162 @@ def test_v2_model_info_access_group_paginates_over_the_filtered_set(client, auth
     assert _model_names(payload) == ["openai/*"]
     assert payload["total_count"] == 2
     assert payload["total_pages"] == 2
+
+
+_DEPLOYMENT_INFO_PATHS = ("/model/info", "/v1/model/info", "/v2/model/info", "/model_group/info")
+
+
+@pytest.mark.parametrize("path", _DEPLOYMENT_INFO_PATHS)
+@pytest.mark.parametrize("account", [None, "a"])
+def test_lc1_lc3_an_information_route_hands_its_callback_the_deployment_info_surface(
+    client, listing_proxy, mock_prisma, monkeypatch, path, account
+):
+    recorder = ListingContextRecorder()
+    listing_proxy(recorder, prisma_client=mock_prisma)
+    monkeypatch.setattr(proxy_server.proxy_config, "get_config", AsyncMock(return_value={}))
+
+    response = client.get(path, headers=listing_headers(account))
+
+    assert response.status_code == 200, response.text
+    assert recorder.contexts
+    assert {context.surface for context in recorder.contexts} == {"deployment_info"}
+    assert {context.routing.selected_account for context in recorder.contexts} == {account}
+    assert all(context.routing is context.caller.routing_context for context in recorder.contexts)
+
+
+class _HidesOneName(CustomLogger):
+    async def async_filter_listed_models(self, user_api_key_dict, model_names):
+        return [name for name in model_names if name != "hidden-model"]
+
+
+class _HidesOneNameInContext(CustomLogger):
+    async def async_filter_listed_models_in_context(self, listing_context, model_names):
+        return [name for name in model_names if name != "hidden-model"]
+
+
+def test_a_name_a_list_callback_leaves_out_leaves_the_paged_deployment_list_too(
+    client, listing_proxy, mock_prisma, monkeypatch
+):
+    monkeypatch.setattr(proxy_server.proxy_config, "get_config", AsyncMock(return_value={}))
+    names = ("plain-model", "hidden-model")
+    listing_proxy(_HidesOneName(), names=names, prisma_client=mock_prisma)
+    legacy = client.get("/v2/model/info", headers=listing_headers()).json()
+    listing_proxy(_HidesOneNameInContext(), names=names, prisma_client=mock_prisma)
+    filtered = client.get("/v2/model/info", headers=listing_headers()).json()
+
+    assert sorted(_model_names(legacy)) == ["hidden-model", "plain-model"]
+    assert (_model_names(filtered), filtered["total_count"]) == (["plain-model"], 1)
+
+
+def test_v2_runs_the_legacy_filter_when_a_context_callback_opts_in(client, listing_proxy, mock_prisma, monkeypatch):
+    monkeypatch.setattr(proxy_server.proxy_config, "get_config", AsyncMock(return_value={}))
+    listing_proxy(
+        _HidesOneName(), ListingContextRecorder(), names=("plain-model", "hidden-model"), prisma_client=mock_prisma
+    )
+
+    response = client.get("/v2/model/info", headers=listing_headers())
+
+    assert response.status_code == 200, response.text
+    assert (_model_names(response.json()), response.json()["total_count"]) == (["plain-model"], 1)
+
+
+class _TeamRowName(CustomLogger):
+    def __init__(self):
+        super().__init__()
+        self.translations = 0
+
+    def listing_public_names(self, context, router, names):
+        self.translations += 1
+        return {**names, _BYOK_INTERNAL_NAME: "account-model"}
+
+
+class _HidesTeamRow(CustomLogger):
+    async def async_filter_listed_models(self, user_api_key_dict, model_names):
+        return [model for model in model_names if model != "account-model"]
+
+
+def test_deployment_info_filters_the_team_row_by_its_routing_name(
+    client, auth_as, byok_team_router, mock_prisma, monkeypatch
+):
+    from litellm.proxy._types import LitellmUserRoles
+
+    monkeypatch.setattr(proxy_server, "prisma_client", mock_prisma)
+    mock_prisma.db.litellm_usertable.find_unique.return_value = None
+    rename = _TeamRowName()
+    with auth_as(role=LitellmUserRoles.INTERNAL_USER, user_id=None, team_id=_BYOK_TEAM_ID,
+                 team_models=[_BYOK_PUBLIC_NAME]):
+        monkeypatch.setattr(litellm, "callbacks", [rename])
+        shown = client.get("/model/info")
+        unfiltered_translations = rename.translations
+        monkeypatch.setattr(litellm, "callbacks", [rename, _HidesTeamRow()])
+        hidden = client.get("/model/info")
+
+    assert (shown.status_code, hidden.status_code) == (200, 200)
+    assert _model_names(shown.json()) == [_BYOK_PUBLIC_NAME]
+    assert _model_names(hidden.json()) == []
+    assert unfiltered_translations == 0
+
+
+def test_deployment_info_legacy_filter_sees_the_public_team_name_without_native_translation(
+    client, auth_as, byok_team_router, mock_prisma, monkeypatch
+):
+    from litellm.proxy._types import LitellmUserRoles
+
+    class HidesPublicTeamName(CustomLogger):
+        async def async_filter_listed_models(self, user_api_key_dict, model_names):
+            return [name for name in model_names if name != _BYOK_PUBLIC_NAME]
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"use_team_public_model_name": False})
+    monkeypatch.setattr(proxy_server, "prisma_client", mock_prisma)
+    mock_prisma.db.litellm_usertable.find_unique.return_value = None
+    with auth_as(role=LitellmUserRoles.INTERNAL_USER, user_id=None, team_id=_BYOK_TEAM_ID,
+                 team_models=[_BYOK_PUBLIC_NAME]):
+        shown = client.get("/model/info")
+        monkeypatch.setattr(litellm, "callbacks", [HidesPublicTeamName()])
+        hidden = client.get("/model/info")
+
+    assert (shown.status_code, hidden.status_code) == (200, 200)
+    assert _model_names(shown.json()) == [_BYOK_PUBLIC_NAME]
+    assert _model_names(hidden.json()) == []
+
+
+def test_group_info_only_translates_names_when_there_is_a_filter(client, listing_proxy):
+    rename = _TeamRowName()
+    listing_proxy(rename, names=("plain-model",))
+    shown = client.get("/model_group/info", headers=listing_headers())
+    assert shown.status_code == 200
+    assert [group["model_group"] for group in shown.json()["data"]] == ["plain-model"]
+    assert rename.translations == 0
+
+    listing_proxy(rename, _HidesOneName(), names=("plain-model", "hidden-model"))
+    filtered = client.get("/model_group/info", headers=listing_headers())
+    assert filtered.status_code == 200
+    assert [group["model_group"] for group in filtered.json()["data"]] == ["plain-model"]
+    assert rename.translations == 1
+
+
+def test_deployment_filter_respects_a_name_callback_omitting_the_team_entry(
+    client, auth_as, byok_team_router, mock_prisma, monkeypatch
+):
+    from litellm.proxy._types import LitellmUserRoles
+
+    class KeepsTheInternalName(CustomLogger):
+        def listing_public_names(self, context, router, public_names):
+            return {name: public for name, public in public_names.items() if name != _BYOK_INTERNAL_NAME}
+
+        async def async_filter_listed_models(self, user_api_key_dict, model_names):
+            return [name for name in model_names if name != _BYOK_INTERNAL_NAME]
+
+    byok_team_router.get_model_list.return_value = byok_team_router.model_list
+    monkeypatch.setattr(proxy_server, "general_settings", {"use_team_public_model_name": True})
+    monkeypatch.setattr(proxy_server, "prisma_client", mock_prisma)
+    mock_prisma.db.litellm_usertable.find_unique.return_value = None
+    with auth_as(role=LitellmUserRoles.INTERNAL_USER, user_id=None, team_id=_BYOK_TEAM_ID,
+                 team_models=[_BYOK_PUBLIC_NAME]):
+        shown = client.get("/model/info")
+        monkeypatch.setattr(litellm, "callbacks", [KeepsTheInternalName()])
+        hidden = client.get("/model/info")
+
+    assert (shown.status_code, hidden.status_code) == (200, 200)
+    assert _model_names(shown.json()) == [_BYOK_PUBLIC_NAME]
+    assert _model_names(hidden.json()) == []

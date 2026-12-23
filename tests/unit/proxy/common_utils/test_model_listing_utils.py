@@ -6,9 +6,13 @@ import pytest
 
 import litellm
 from litellm import Router
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.common_utils.listing_context import ListingCallbacks, ListingContext
 from litellm.proxy.common_utils.model_listing_utils import (
     CallerAliases,
     ClaudeCodeRoutingNames,
+    TeamModelNameTranslator,
     alias_listing_entries,
     alias_target,
     caller_alias_maps,
@@ -242,3 +246,28 @@ def test_team_public_name_uses_the_same_scope_at_list_and_request():
     )["shared"]
     assert claude_code_requested_group(shown, router, "team-a") == "shared"
     assert claude_code_requested_group(shown, router, "team-b") is None
+
+
+class _ShowsFirst(CustomLogger):
+    def listing_public_names(self, listing_context, llm_router, public_names):
+        return {**public_names, "foo": "first"}
+
+
+class _ShowsUppercase(CustomLogger):
+    def listing_public_names(self, listing_context, llm_router, public_names):
+        return {name: shown.upper() for name, shown in public_names.items()}
+
+
+def test_the_list_and_the_read_translate_names_through_every_callback_in_registration_order():
+    router = _router("foo", "bar")
+    listing_callbacks = ListingCallbacks(
+        ListingContext(UserAPIKeyAuth(), "public_list", "openai"), (_ShowsFirst(), _ShowsUppercase())
+    )
+
+    names = ["foo", "bar"]
+    entries = TeamModelNameTranslator.listing_entries(names, router, {}, listing_callbacks=listing_callbacks)
+    read = TeamModelNameTranslator.resolve_public_name("FIRST", names, router, {}, listing_callbacks=listing_callbacks)
+
+    assert entries == [("FIRST", "foo"), ("bar", "bar")]
+    assert read == "foo"
+    assert TeamModelNameTranslator.listing_entries(["foo", "bar"], router, {}) == [("foo", "foo"), ("bar", "bar")]

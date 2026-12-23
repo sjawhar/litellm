@@ -126,6 +126,7 @@ class RouteChecks:
                     if RouteChecks.check_route_access(
                         route=route,
                         allowed_routes=LiteLLMRoutes._member_map_[allowed_route].value,
+                        request=request,
                     ):
                         if (
                             allowed_route in _AUTH_ENFORCED_PASS_THROUGH_ROUTE_GROUPS
@@ -331,7 +332,9 @@ class RouteChecks:
             )
         elif (
             _user_role == LitellmUserRoles.INTERNAL_USER.value
-            and RouteChecks.check_route_access(route=route, allowed_routes=LiteLLMRoutes.internal_user_routes.value)
+            and RouteChecks.check_route_access(
+                route=route, allowed_routes=LiteLLMRoutes.internal_user_routes.value, request=request
+            )
             or user_is_org_admin(request_data=request_data, user_object=user_obj)
             and RouteChecks.check_route_access(route=route, allowed_routes=LiteLLMRoutes.org_admin_allowed_routes.value)
             or _user_role == LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value
@@ -507,7 +510,7 @@ class RouteChecks:
         return False
 
     @staticmethod
-    def _route_matches_pattern(route: str, pattern: str) -> bool:
+    def _route_matches_pattern(route: str, pattern: str, request: Request | None = None) -> bool:
         """
         Check if route matches the pattern placed in proxy/_types.py
 
@@ -524,6 +527,12 @@ class RouteChecks:
         # Ensure route is a string before attempting regex matching
         if not isinstance(route, str):
             return False
+
+        if "{model_id:model_id}" in pattern:
+            if request is None or RouteChecks.get_request_method(request) != "GET":
+                return False
+            model_id: Final = request.path_params.get("model_id")
+            return isinstance(model_id, str) and route == pattern.replace("{model_id:model_id}", model_id)
 
         def _placeholder_to_regex(match: re.Match) -> str:
             placeholder: Final = match.group(0).strip("{}")
@@ -616,7 +625,7 @@ class RouteChecks:
         return False
 
     @staticmethod
-    def check_route_access(route: str, allowed_routes: Collection[str]) -> bool:
+    def check_route_access(route: str, allowed_routes: Collection[str], request: Request | None = None) -> bool:
         """
         Check if a route has access by checking both exact matches and patterns
 
@@ -651,7 +660,8 @@ class RouteChecks:
         # returns: True
         #########################################################
         if any(  # Check pattern match
-            RouteChecks._route_matches_pattern(route=route, pattern=allowed_route) for allowed_route in allowed_routes
+            RouteChecks._route_matches_pattern(route=route, pattern=allowed_route, request=request)
+            for allowed_route in allowed_routes
         ):
             return True
 
