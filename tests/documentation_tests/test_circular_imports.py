@@ -1,21 +1,15 @@
-import os
 import ast
+import os
 import sys
-from typing import List, Tuple, Optional
+from pathlib import Path
 
 
-def find_litellm_type_hints(directory: str) -> List[Tuple[str, int, str]]:
-    """
-    Recursively search for Python files in the given directory
-    and find type hints containing 'litellm.'.
+_SKIP_DIRS = {"venv", "env", "myenv", ".venv", "__pycache__", ".pytest_cache"}
 
-    Args:
-        directory (str): The root directory to search for Python files
 
-    Returns:
-        List of tuples containing (file_path, line_number, type_hint)
-    """
-    litellm_type_hints = []
+def scan_package(directory: Path) -> tuple[list[tuple[str, int, str]], int]:
+    litellm_type_hints: list[tuple[str, int, str]] = []
+    scanned = 0
 
     def is_litellm_type_hint(node):
         """
@@ -68,7 +62,7 @@ def find_litellm_type_hints(directory: str) -> List[Tuple[str, int, str]]:
             except:
                 return False
 
-    def scan_file(file_path: str):
+    def scan_file(file_path: str) -> bool:
         """
         Scan a single Python file for LiteLLM type hints
         """
@@ -98,65 +92,41 @@ def find_litellm_type_hints(directory: str) -> List[Tuple[str, int, str]]:
                         litellm_type_hints.append(
                             (file_path, node.lineno, ast.unparse(node.returns))
                         )
+            return True
         except SyntaxError as e:
             print(f"Syntax error in {file_path}: {e}", file=sys.stderr)
         except Exception as e:
             print(f"Error processing {file_path}: {e}", file=sys.stderr)
+        return False
 
-    # Recursively walk through directory
     for root, dirs, files in os.walk(directory):
-        # Remove virtual environment and cache directories from search
-        dirs[:] = [
-            d
-            for d in dirs
-            if not any(
-                venv in d
-                for venv in [
-                    "venv",
-                    "env",
-                    "myenv",
-                    ".venv",
-                    "__pycache__",
-                    ".pytest_cache",
-                ]
-            )
-        ]
-
+        dirs[:] = [name for name in dirs if name not in _SKIP_DIRS]
         for file in files:
             if file.endswith(".py"):
-                full_path = os.path.join(root, file)
-                # Skip files in virtual environment or cache directories
-                if not any(
-                    venv in full_path
-                    for venv in [
-                        "venv",
-                        "env",
-                        "myenv",
-                        ".venv",
-                        "__pycache__",
-                        ".pytest_cache",
-                    ]
-                ):
-                    scan_file(full_path)
+                scanned += scan_file(os.path.join(root, file))
 
-    return litellm_type_hints
+    return litellm_type_hints, scanned
 
 
-def main():
-    # Get directory from command line argument or use current directory
-    directory = "./litellm/"
+def main() -> int:
+    repo = Path(__file__).resolve().parents[2]
+    directory = repo / "litellm"
+    results, scanned = scan_package(directory)
+    if not scanned:
+        print(f"No Python files scanned in {directory}", file=sys.stderr)
+        return 1
 
-    # Find LiteLLM type hints
-    results = find_litellm_type_hints(directory)
-
-    # Print results
     if results:
         print("LiteLLM Type Hints Found:")
         for file_path, line_num, type_hint in results:
-            print(f"{file_path}:{line_num} - {type_hint}")
+            relative_path = Path(file_path).relative_to(repo).as_posix()
+            print(f"./{relative_path}:{line_num} - {type_hint}")
     else:
         print("No LiteLLM type hints found.")
 
+    print(f"Scanned {scanned} Python files. Annotations are diagnostics only; this check does not detect import cycles.")
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
