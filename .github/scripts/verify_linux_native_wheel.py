@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import argparse
+import base64
+import csv
+import hashlib
 import importlib.util
 import os
 import re
@@ -7,14 +11,25 @@ import subprocess
 import sys
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
+from email.parser import BytesHeaderParser
 from itertools import product
 from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
 from types import MappingProxyType, ModuleType
 from typing import Final, Protocol
 
 EXPECTED_PYTHON_TAG: Final = "cp310"
 EXPECTED_ABI_TAG: Final = "abi3"
 EXPECTED_PLATFORM_TAG: Final = "linux_x86_64"
+GATEWAY_PLATFORM_TAG: Final = "manylinux_2_39_x86_64"
+WOLFI_SYSTEM_LIBRARIES: Final = frozenset(
+    ("ld-linux-x86-64.so.2", "libc.so.6", "libdl.so.2", "libgcc_s.so.1", "libm.so.6", "libpthread.so.0", "librt.so.1")
+)
+
+
+class _Options(argparse.Namespace):
+    wheel: Path
+    gateway_profile: str | None
 
 
 class CommandRunner(Protocol):
@@ -65,6 +80,47 @@ def _load_native_module(native_path: Path) -> ModuleType | None:
     return native_module
 
 
+def _gateway_archive_error(archive: zipfile.ZipFile, dist_info: str, version: str) -> str | None:
+    names: Final = tuple(member.filename for member in archive.infolist() if not member.is_dir())
+    record: Final = f"{dist_info}/RECORD"
+    required: Final = frozenset((record, f"{dist_info}/METADATA", f"{dist_info}/WHEEL"))
+    if not required <= frozenset(names) or len(names) != len(frozenset(names)):
+        return "gateway wheel must contain one copy of each file, including METADATA, WHEEL and RECORD"
+    if any(name.startswith("/") or "\\" in name or ".." in PurePosixPath(name).parts for name in names):
+        return "gateway wheel contains an unsafe archive path"
+    metadata: Final = BytesHeaderParser().parsebytes(archive.read(f"{dist_info}/METADATA"))
+    if (
+        not metadata["Metadata-Version"]
+        or metadata.get_all("Name") != ["litellm"]
+        or metadata.get_all("Version") != [version]
+        or version == "0.0.0"
+    ):
+        return "gateway wheel METADATA must identify the full LiteLLM package and match the filename"
+    wheel_metadata: Final = BytesHeaderParser().parsebytes(archive.read(f"{dist_info}/WHEEL"))
+    if wheel_metadata["Wheel-Version"] != "1.0" or wheel_metadata["Root-Is-Purelib"] != "false":
+        return "gateway wheel must declare Wheel-Version 1.0 and Root-Is-Purelib false"
+    rows: Final = tuple(csv.reader(archive.read(record).decode("utf-8").splitlines(), strict=True))
+    if any(len(row) != 3 for row in rows) or sorted(row[0] for row in rows) != sorted(names):
+        return "gateway wheel RECORD must list each file exactly once"
+    for name, digest, size in rows:
+        if name == record:
+            if digest or size:
+                return "gateway wheel RECORD must not contain its own hash or size"
+            continue
+        if _record_entry_matches(archive, name, digest, size):
+            continue
+        return f"RECORD mismatch for {name}"
+    return None
+
+
+def _record_entry_matches(archive: zipfile.ZipFile, name: str, digest: str, size: str) -> bool:
+    if size != str(archive.getinfo(name).file_size):
+        return False
+    with archive.open(name) as contents:
+        actual: Final = hashlib.file_digest(contents, "sha256").digest()
+    return digest == "sha256=" + base64.urlsafe_b64encode(actual).decode("ascii").rstrip("=")
+
+
 def main(
     argv: Sequence[str] | None = None,
     environment: Mapping[str, str] | None = None,
@@ -73,13 +129,15 @@ def main(
 ) -> int:
     arguments: Final = tuple(sys.argv if argv is None else argv)
     resolved_environment: Final = os.environ if environment is None else environment
-    if len(arguments) != 2:
-        sys.stderr.write(f"usage: {Path(arguments[0]).name} WHEEL\n")
-        return 2
-
-    wheel: Final = Path(arguments[1])
+    parser: Final = argparse.ArgumentParser(prog=Path(arguments[0]).name)
+    parser.add_argument("--gateway-profile", choices=("validation", "release"))
+    parser.add_argument("wheel", type=Path)
+    options: Final = parser.parse_args(arguments[1:], namespace=_Options())
+    wheel: Final = options.wheel
+    gateway_profile: Final = options.gateway_profile
+    expected_platform_tag: Final = GATEWAY_PLATFORM_TAG if gateway_profile else EXPECTED_PLATFORM_TAG
     wheel_tags: Final = wheel.stem.rsplit("-", maxsplit=3)
-    if len(wheel_tags) != 4:
+    if wheel.suffix != ".whl" or len(wheel_tags) != 4:
         sys.stderr.write(f"cannot parse wheel tags from {wheel.name}\n")
         return 1
 
@@ -123,6 +181,11 @@ def main(
         if len(native_members) != 1:
             sys.stderr.write(f"expected one native extension, found {len(native_members)}\n")
             return 1
+        if gateway_profile:
+            archive_error: Final = _gateway_archive_error(archive, expected_dist_info_directory, wheel_identity[1])
+            if archive_error is not None:
+                sys.stderr.write(f"{archive_error}\n")
+                return 1
 
         unexpected_members: Final = tuple(
             member.filename
@@ -132,10 +195,8 @@ def main(
         )
         native_member: Final = native_members[0]
         uncompressed_wheel_size: Final = sum(member.file_size for member in wheel_members)
-        native_path: Final = wheel.parent / "native" / Path(native_member.filename).name
-        native_path.parent.mkdir(parents=True, exist_ok=True)
+        native_filename: Final = Path(native_member.filename).name
         native_bytes: Final = archive.read(native_member)
-        native_path.write_bytes(native_bytes)
         duplicated_vocabularies: Final = tuple(
             member.filename
             for member in wheel_members
@@ -177,7 +238,7 @@ def main(
             f"| Python ABI | `{python_tag}-{abi_tag}` |",
             f"| Rust compiler | `{rustc_version}` |",
             f"| Maturin | `{maturin_version}` |",
-            "| Cargo profile | `release` |",
+            f"| Cargo profile | `{gateway_profile or 'release'}` |",
             "",
             "| Artifact | Size |",
             "| --- | ---: |",
@@ -189,37 +250,49 @@ def main(
         )
     )
     summary_path: Final = resolved_environment.get("GITHUB_STEP_SUMMARY")
-    if summary_path is None:
-        sys.stdout.write(size_report)
-    else:
-        Path(summary_path).write_text(size_report)
 
-    sections: Final = run_command(
-        ("readelf", "--sections", "--wide", str(native_path)),
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout
+    with TemporaryDirectory() as temporary_directory:
+        native_path: Final = Path(temporary_directory) / native_filename
+        native_path.write_bytes(native_bytes)
+        sections: Final = run_command(
+            ("readelf", "--sections", "--wide", str(native_path)),
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        dynamic_symbols: Final = run_command(
+            ("readelf", "--dyn-syms", "--wide", str(native_path)),
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        if gateway_profile:
+            dynamic_section: Final = run_command(
+                ("readelf", "--dynamic", "--wide", str(native_path)),
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+            needed: Final = frozenset(re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", dynamic_section))
+            if "libc.so.6" not in needed or not needed <= WOLFI_SYSTEM_LIBRARIES:
+                sys.stderr.write(f"unexpected Wolfi native shared libraries: {', '.join(sorted(needed))}\n")
+                return 1
+            sys.stdout.write(f"Wolfi native shared libraries: {', '.join(sorted(needed))}\n")
+        native_module: Final = load_native_module(native_path)
     debug_sections: Final = tuple(section for section in (".debug_", ".zdebug_") if section in sections)
     debug_sections_absent: Final = not debug_sections
     static_symbol_table_absent: Final = ".symtab" not in sections
 
-    dynamic_symbols: Final = run_command(
-        ("readelf", "--dyn-syms", "--wide", str(native_path)),
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout
     extension_entry_point_present: Final = "PyInit__native" in dynamic_symbols
-    native_module: Final = load_native_module(native_path)
     native_module_loads: Final = native_module is not None
     panic_test_hook_absent: Final = native_module is not None and not hasattr(native_module, "_panic_for_test")
-    native_size_limit: Final = 48_000_000
+    # The validation build disables link-time optimization, which leaves a larger extension.
+    native_size_limit: Final = 64_000_000 if gateway_profile == "validation" else 48_000_000
     native_size_within_limit: Final = native_member.file_size <= native_size_limit
     validations: Final = (
         (f"Python tag is {EXPECTED_PYTHON_TAG}", python_tag == EXPECTED_PYTHON_TAG),
         (f"ABI tag is {EXPECTED_ABI_TAG}", abi_tag == EXPECTED_ABI_TAG),
-        (f"Platform tag is {EXPECTED_PLATFORM_TAG}", platform_tag == EXPECTED_PLATFORM_TAG),
+        (f"Platform tag is {expected_platform_tag}", platform_tag == expected_platform_tag),
         ("Wheel dist-info directory matches the filename", dist_info_directories == expected_dist_info_directories),
         (
             "Required dist-info files are present exactly once",
@@ -241,7 +314,9 @@ def main(
         + tuple(f"| {label} | Yes | {'O' if passed else 'X'} |" for label, passed in validations)
         + ("",)
     )
-    if summary_path is not None:
+    if summary_path is None:
+        sys.stdout.write(verified_report)
+    else:
         Path(summary_path).write_text(verified_report)
 
     invalid_dist_info_files: Final = any(count != 1 for count in dist_info_file_counts.values())
@@ -257,19 +332,23 @@ def main(
             ),
             (abi_tag != EXPECTED_ABI_TAG, f"unexpected ABI tag: expected {EXPECTED_ABI_TAG}, found {abi_tag}"),
             (
-                platform_tag != EXPECTED_PLATFORM_TAG,
-                f"unexpected platform tag: expected {EXPECTED_PLATFORM_TAG}, found {platform_tag}",
+                platform_tag != expected_platform_tag,
+                f"unexpected platform tag: expected {expected_platform_tag}, found {platform_tag}",
             ),
             (
                 dist_info_directories != expected_dist_info_directories,
-                f"unexpected dist-info directories: expected {expected_dist_info_directory}, "
-                f"found {', '.join(sorted(dist_info_directories))}",
+                (
+                    f"unexpected dist-info directories: expected {expected_dist_info_directory}, "
+                    f"found {', '.join(sorted(dist_info_directories))}"
+                ),
             ),
             (invalid_dist_info_files, f"required dist-info file counts are invalid: {dist_info_file_counts}"),
             (
                 not invalid_dist_info_files and not wheel_metadata_tags_match,
-                f"WHEEL tags do not match filename: expected {', '.join(sorted(expanded_filename_tags))}, "
-                f"found {', '.join(sorted(wheel_metadata_tags))}",
+                (
+                    f"WHEEL tags do not match filename: expected {', '.join(sorted(expanded_filename_tags))}, "
+                    f"found {', '.join(sorted(wheel_metadata_tags))}"
+                ),
             ),
             (
                 native_module is not None and not panic_test_hook_absent,
@@ -277,8 +356,10 @@ def main(
             ),
             (
                 not native_size_within_limit,
-                f"native extension exceeds {native_size_limit / 1_000_000:.0f} MB: "
-                f"{native_member.file_size / 1_000_000:.2f} MB",
+                (
+                    f"native extension exceeds {native_size_limit / 1_000_000:.0f} MB: "
+                    f"{native_member.file_size / 1_000_000:.2f} MB"
+                ),
             ),
             (bool(unexpected_members), f"wheel contains unexpected build artifacts: {', '.join(unexpected_members)}"),
         )

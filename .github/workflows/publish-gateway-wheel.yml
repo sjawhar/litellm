@@ -1,0 +1,150 @@
+name: Publish gateway native wheel
+
+on:
+  push:
+    branches:
+      - 'release/1.106/**'
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  wheel:
+    name: ${{ matrix.job }}
+    if: github.repository == 'theorem-labs/litellm' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write # Request the release workflow's signing identity.
+      attestations: write # Record the signed wheel provenance in this repository.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - job: wheel-validation
+            profile: validation
+            artifact: gateway-wheel-validation
+          - job: wheel-release-profile-control
+            profile: release
+            artifact: gateway-wheel-release-profile-control
+    env:
+      CUT_COMMIT: ${{ github.sha }}
+      RELEASE_REF: ${{ github.ref }}
+      RUST_PROFILE: ${{ matrix.profile }}
+      PLATFORM: linux/amd64
+      BUILD_TARGET: gateway-wheel-artifact
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Build the full LiteLLM wheel
+        id: build
+        shell: bash
+        env:
+          WHEEL_DIR: ${{ runner.temp }}/gateway-wheel
+        run: |
+          test "$(git rev-parse HEAD)" = "$CUT_COMMIT"
+          mapfile -t builder < <(grep '^ARG LITELLM_BUILD_IMAGE=' docker/Dockerfile.non_root)
+          if [[ ${#builder[@]} != 1 || ! ${builder[0]} =~ ^ARG\ LITELLM_BUILD_IMAGE=[^[:space:]@]+@sha256:[0-9a-f]{64}$ ]]; then
+            echo 'Expected one digest-pinned LITELLM_BUILD_IMAGE default' >&2
+            exit 1
+          fi
+          builder_image=${builder[0]#*=}
+          docker buildx build --file docker/Dockerfile.non_root --platform "$PLATFORM" --target "$BUILD_TARGET" \
+            --build-arg "LITELLM_RUST_PROFILE=$RUST_PROFILE" --output "type=local,dest=$WHEEL_DIR" .
+          shopt -s nullglob
+          wheels=("$WHEEL_DIR"/litellm-*.whl)
+          if [[ ${#wheels[@]} != 1 ]]; then
+            echo 'Expected exactly one exported LiteLLM wheel' >&2
+            exit 1
+          fi
+          wheel=${wheels[0]}
+          echo "wheel=$wheel" >> "$GITHUB_OUTPUT"
+          jq -n --arg release_ref "$RELEASE_REF" --arg cut_commit "$CUT_COMMIT" --arg platform "$PLATFORM" \
+            --arg rust_profile "$RUST_PROFILE" --arg builder_image "$builder_image" --arg build_target "$BUILD_TARGET" \
+            '$ARGS.named' > "$RUNNER_TEMP/gateway-wheel-predicate.json"
+
+      - name: Verify the exported wheel in Wolfi CPython 3.13
+        shell: bash
+        env:
+          WHEEL: ${{ steps.build.outputs.wheel }}
+          WHEEL_DIR: ${{ runner.temp }}/gateway-wheel
+        run: |
+          docker buildx build --file docker/Dockerfile.non_root --platform "$PLATFORM" --target builder-base \
+            --load --tag litellm-gateway-wheel-check .
+          docker run --network none --read-only --tmpfs /tmp:exec,nosuid,nodev --rm \
+            --mount "type=bind,src=$PWD,dst=/source,readonly" \
+            --mount "type=bind,src=$WHEEL_DIR,dst=/wheels,readonly" \
+            --env RUST_PROFILE --env RELEASE_WHEEL_COMMIT_SHA="$CUT_COMMIT" \
+            litellm-gateway-wheel-check sh -ec '
+              python3.13 -B /source/.github/scripts/verify_linux_native_wheel.py --gateway-profile "$RUST_PROFILE" "$1"
+              python3.13 -B /source/tests/unit/rust_bridge/native_route_wheel_test.py "$1"
+            ' sh "/wheels/${WHEEL##*/}"
+
+      - name: Attest the verified wheel
+        id: attest
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-path: ${{ steps.build.outputs.wheel }}
+          predicate-type: https://github.com/theorem-labs/litellm/attestations/gateway-wheel-build/v1
+          predicate-path: ${{ runner.temp }}/gateway-wheel-predicate.json
+
+      - name: Stage the attestation and checksum beside the wheel
+        shell: bash
+        env:
+          WHEEL: ${{ steps.build.outputs.wheel }}
+          WHEEL_DIR: ${{ runner.temp }}/gateway-wheel
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          test -s "$BUNDLE"
+          cp "$BUNDLE" "$WHEEL.sigstore.json"
+          cd "$WHEEL_DIR"
+          sha256sum -- "${WHEEL##*/}" > "${WHEEL##*/}.sha256"
+
+      - uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # v4.6.1
+        with:
+          name: ${{ matrix.artifact }}-${{ github.sha }}
+          path: ${{ runner.temp }}/gateway-wheel/
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    name: Publish the validation wheel
+    needs: wheel
+    if: github.repository == 'theorem-labs/litellm' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # Publish the checked wheel and its provenance as release assets.
+    steps:
+      - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v4.2.1
+        with:
+          name: gateway-wheel-validation-${{ github.sha }}
+          path: ${{ runner.temp }}/gateway-wheel
+
+      - name: Publish the exact-cut assets without moving latest
+        shell: bash
+        working-directory: ${{ runner.temp }}/gateway-wheel
+        env:
+          CUT_COMMIT: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          wheels=(litellm-*.whl)
+          if [[ ${#wheels[@]} != 1 ]]; then
+            echo 'Expected exactly one verified validation wheel' >&2
+            exit 1
+          fi
+          wheel=${wheels[0]}
+          test -s "$wheel.sigstore.json"
+          sha256sum --strict --check -- "$wheel.sha256"
+          gh release create "gateway-wheel/$CUT_COMMIT" "$wheel" "$wheel.sha256" "$wheel.sigstore.json" \
+            --repo theorem-labs/litellm --target "$CUT_COMMIT" --latest=false \
+            --title "Gateway validation wheel for $CUT_COMMIT" \
+            --notes "Linux AMD64 native LiteLLM wheel built and tested on Wolfi CPython 3.13."

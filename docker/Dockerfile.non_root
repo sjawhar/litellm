@@ -9,6 +9,7 @@ ARG UI_BUILD_IMAGE=node:24.19-alpine3.24@sha256:d32cdf619f63fe0471182d08996dd516
 # Checksum from https://www.pgbouncer.org/downloads/ (the Wolfi repo only carries 1.24.x)
 ARG PGBOUNCER_VERSION=1.26.0
 ARG PGBOUNCER_SHA256=afd25dd61ee6775d37b40629b87ce08736b3e6955f3057bb212e410fbf21c71d
+ARG LITELLM_WHEEL_STAGE=wheel-source
 
 # Retries of network fetches. Each RUN that fetches from the network defines
 # the same shell function, fetch, at its start, and runs each fetching command
@@ -371,6 +372,19 @@ RUN fetch() { \
 
 FROM builder-base AS wheel
 
+COPY --chmod=0755 <<'PROXY_SYNC' /usr/local/bin/litellm-proxy-sync
+#!/bin/sh
+exec uv sync --frozen --no-default-groups --no-editable \
+  --extra proxy \
+  --extra proxy-runtime \
+  --group admin-mcp \
+  --extra extra_proxy \
+  --extra semantic-router \
+  --extra saml \
+  --extra bedrock-realtime \
+  --python python3.13 "$@"
+PROXY_SYNC
+
 # Copy dependency metadata first for layer caching
 COPY pyproject.toml uv.lock ./
 COPY enterprise/pyproject.toml enterprise/
@@ -401,25 +415,11 @@ RUN --mount=type=cache,target=/app/.cache/uv,id=litellm-uv-cache \
         sleep "$w"; n=$((n + 1)); \
       done; \
     }; \
-    fetch 360 python-dependencies sh -c 'rm -rf /app/.venv && uv sync --frozen --no-install-project --no-install-workspace --no-default-groups --no-editable \
-    --extra proxy \
-    --extra proxy-runtime \
-    --group admin-mcp \
-    --extra extra_proxy \
-    --extra semantic-router \
-    --extra saml \
-    --extra bedrock-realtime \
-    --python python3.13'
+    fetch 360 python-dependencies sh -c 'rm -rf /app/.venv && \
+      litellm-proxy-sync --no-install-project --no-install-workspace'
 
 # Copy full source tree
 COPY . .
-# Replace the tree rather than overlaying it, so removed sources cannot remain
-# in the wheel build beside the native stage's cached target.
-RUN rm -rf /app/litellm-rust
-COPY --from=rust-native /app/litellm-rust/ /app/litellm-rust/
-COPY --from=rust-native /root/.cargo/ /root/.cargo/
-RUN find /app/litellm-rust -path /app/litellm-rust/target -prune -o -type f -exec touch -d @946684800 {} + && \
-    find /app/litellm-rust -path /app/litellm-rust/target -prune -o -type f -name Cargo.toml -exec touch -d @946684801 {} +
 
 # Replace the committed UI bundle with the one built from this exact source.
 # Clearing first drops the committed bundle's content-hashed chunks that COPY
@@ -434,6 +434,16 @@ RUN mkdir -p /var/lib/litellm/ui /var/lib/litellm/assets && \
     cp -r /app/litellm/proxy/_experimental/out/. /var/lib/litellm/ui/ && \
     cp /app/litellm/proxy/logo.png /var/lib/litellm/assets/logo.png && \
     touch /var/lib/litellm/ui/.litellm_ui_ready
+
+FROM wheel AS wheel-source
+
+# Replace the tree rather than overlaying it, so removed sources cannot remain
+# in the wheel build beside the native stage's cached target.
+RUN rm -rf /app/litellm-rust
+COPY --from=rust-native /app/litellm-rust/ /app/litellm-rust/
+COPY --from=rust-native /root/.cargo/ /root/.cargo/
+RUN find /app/litellm-rust -path /app/litellm-rust/target -prune -o -type f -exec touch -d @946684800 {} + && \
+    find /app/litellm-rust -path /app/litellm-rust/target -prune -o -type f -name Cargo.toml -exec touch -d @946684801 {} +
 
 # Cargo can rebuild when its inputs change, so the wheel build keeps the same
 # bound as the native build. uv records a local package only after its files
@@ -457,20 +467,44 @@ RUN --mount=type=cache,target=/app/.cache/uv,id=litellm-uv-cache \
       done; \
     }; \
     native_stamp="$(stat -c '%s:%y' /app/litellm-rust/target/release/lib_native.so)" || exit $?; \
-    fetch 3000 litellm-build uv sync --frozen --no-default-groups --no-editable \
-      --no-install-package litellm-enterprise \
-      --extra proxy \
-      --extra proxy-runtime \
-      --group admin-mcp \
-      --extra extra_proxy \
-      --extra semantic-router \
-      --extra saml \
-      --extra bedrock-realtime \
-      --python python3.13 || exit $?; \
+    fetch 3000 litellm-build litellm-proxy-sync --no-install-package litellm-enterprise || exit $?; \
     native_after="$(stat -c '%s:%y' /app/litellm-rust/target/release/lib_native.so)" || exit $?; \
     if [ "$native_stamp" != "$native_after" ]; then echo "Rust bridge output size or mtime changed during wheel build" >&2; exit 1; fi
 
-FROM wheel AS builder
+# A provided context replaces this empty stage; an omitted context stays local.
+FROM scratch AS native-wheel
+
+FROM wheel AS wheel-prebuilt
+
+RUN --mount=type=cache,target=/app/.cache/uv,id=litellm-uv-cache \
+    fetch() { \
+      b=$1; l=$2; shift 2; n=1; \
+      for w in 10 20 40 60 -; do \
+        t=$(date +%s); \
+        setsid "$@" & p=$!; \
+        (sleep "$b"; kill -TERM "-$p"; sleep 5; kill -KILL "-$p") 2>/dev/null & d=$!; \
+        wait "$p"; s=$?; \
+        kill "$d" 2>/dev/null; kill -KILL "-$p" 2>/dev/null; \
+        [ "$s" -eq 0 ] && return 0; \
+        why=""; [ $(( $(date +%s) - t )) -ge "$b" ] && why=", stopped at its bound of $b s"; \
+        if [ "$w" = - ]; then echo "fetch: $l: all 5 attempts failed, the last with status $s$why" >&2; return "$s"; fi; \
+        echo "fetch: $l: attempt $n of 5 failed with status $s$why; attempt $((n + 1)) in $w s" >&2; \
+        sleep "$w"; n=$((n + 1)); \
+      done; \
+    }; \
+    fetch 360 litellm-workspace litellm-proxy-sync --no-install-project --no-install-package litellm-enterprise
+
+RUN --network=none --mount=type=bind,from=native-wheel,target=/wheels <<'INSTALL'
+set -eu
+set -- /wheels/litellm-*.whl
+if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
+    echo 'Expected exactly one LiteLLM wheel in the native-wheel context' >&2
+    exit 1
+fi
+uv pip install --python /app/.venv/bin/python --no-index --no-deps --no-build "$1"
+INSTALL
+
+FROM ${LITELLM_WHEEL_STAGE} AS builder
 
 # Keep Prisma's update-check cache out of the image.
 ENV CHECKPOINT_DISABLE=1
@@ -499,6 +533,36 @@ RUN fetch() { \
 
 RUN sed -i 's/\r$//' docker/entrypoint.sh && chmod +x docker/entrypoint.sh && \
     sed -i 's/\r$//' docker/prod_entrypoint.sh && chmod +x docker/prod_entrypoint.sh
+
+FROM rust-profile AS gateway-wheel-build
+
+COPY . .
+RUN rm -rf litellm/proxy/_experimental/out
+COPY --from=ui-builder /ui/out/. litellm/proxy/_experimental/out/
+
+ARG LITELLM_RUST_PROFILE=validation
+RUN --mount=type=cache,target=/app/.cache/uv,id=litellm-gateway-wheel-uv \
+    fetch() { \
+      b=$1; l=$2; shift 2; n=1; \
+      for w in 10 20 40 60 -; do \
+        t=$(date +%s); \
+        setsid "$@" & p=$!; \
+        (sleep "$b"; kill -TERM "-$p"; sleep 5; kill -KILL "-$p") 2>/dev/null & d=$!; \
+        wait "$p"; s=$?; \
+        kill "$d" 2>/dev/null; kill -KILL "-$p" 2>/dev/null; \
+        [ "$s" -eq 0 ] && return 0; \
+        why=""; [ $(( $(date +%s) - t )) -ge "$b" ] && why=", stopped at its bound of $b s"; \
+        if [ "$w" = - ]; then echo "fetch: $l: all 5 attempts failed, the last with status $s$why" >&2; return "$s"; fi; \
+        echo "fetch: $l: attempt $n of 5 failed with status $s$why; attempt $((n + 1)) in $w s" >&2; \
+        sleep "$w"; n=$((n + 1)); \
+      done; \
+    }; \
+    . /tmp/litellm-rust-profile.sh && \
+    fetch 3000 gateway-wheel uv build --wheel --python /usr/bin/python3.13 \
+      --config-setting 'maturin.build-args=--locked --compatibility manylinux_2_39' --out-dir /gateway-wheel
+
+FROM scratch AS gateway-wheel-artifact
+COPY --from=gateway-wheel-build /gateway-wheel/*.whl /
 
 FROM $LITELLM_RUNTIME_IMAGE AS runtime
 ARG LITELLM_RELEASE_TAG=""
