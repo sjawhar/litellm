@@ -6,17 +6,18 @@ Tests for LiteLLM proxy realtime WebRTC HTTP endpoints:
 
 import json
 import time
-from collections.abc import Awaitable
-from typing import Protocol
+from collections.abc import Awaitable, Iterator
+from typing import Final, Protocol
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 
-
+import litellm
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.auth.request_routing import REQUEST_ROUTING_REGISTRY, with_sign_in_routing
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     decrypt_value_helper,
@@ -26,6 +27,7 @@ from litellm.proxy.realtime_endpoints.endpoints import (
     _decode_realtime_token_payload,
     _encode_realtime_token_payload,
 )
+from litellm.types.proxy.request_routing import AccountSelection, RequestRoutingContext, RequestRoutingHooks
 
 # --- Unit tests: token encode/decode helpers ---
 
@@ -534,6 +536,251 @@ async def test_realtime_calls_replays_transcription_session_type(
         captured["session"]["audio"]["input"]["transcription"]["model"]
         == "gpt-realtime-whisper"
     )
+
+
+class RecordingProxyLogging:
+    def __init__(self) -> None:
+        self.pre_call_callers: tuple[UserAPIKeyAuth, ...] = ()
+        self.failure_callers: tuple[UserAPIKeyAuth, ...] = ()
+
+    async def pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, data: dict[str, object], call_type: str
+    ) -> dict[str, object]:
+        self.pre_call_callers = (*self.pre_call_callers, user_api_key_dict)
+        return data
+
+    async def post_call_failure_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, original_exception: Exception, request_data: dict[str, object]
+    ) -> None:
+        self.failure_callers = (*self.failure_callers, user_api_key_dict)
+
+
+def _account_named_for_tags(routing_tags: tuple[str, ...]) -> AccountSelection:
+    return AccountSelection(account="account-for-" + "+".join(routing_tags), provider_hint="openai")
+
+
+@pytest.fixture
+def account_policy_naming_tags() -> Iterator[None]:
+    previous: Final = REQUEST_ROUTING_REGISTRY.get()
+    REQUEST_ROUTING_REGISTRY.set(RequestRoutingHooks(account_policy=_account_named_for_tags))
+    yield
+    REQUEST_ROUTING_REGISTRY.set(previous)
+
+
+def _realtime_call_token(user_id: str, team_id: str) -> str:
+    return encrypt_value_helper(
+        _encode_realtime_token_payload(
+            ephemeral_key="fake_upstream_epk",
+            model_id="gpt-4o-realtime-preview",
+            user_id=user_id,
+            team_id=team_id,
+            expires_at=int(time.time()) + 3600,
+        )
+    )
+
+
+def test_realtime_calls_pre_call_hook_receives_the_call_routing_context(
+    proxy_app: FastAPI,
+    mock_add_litellm_data: AddLitellmDataToRequest,
+    account_policy_naming_tags: None,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    async def answering_route_request(**kwargs: object) -> Awaitable[httpx.Response]:
+        async def answer() -> httpx.Response:
+            return httpx.Response(201, content=b"v=0\r\n", headers={"content-type": "application/sdp"})
+
+        return answer()
+
+    proxy_logging: Final = RecordingProxyLogging()
+    monkeypatch.setattr("litellm.proxy.proxy_server.route_request", answering_route_request)
+    monkeypatch.setattr("litellm.proxy.proxy_server.add_litellm_data_to_request", mock_add_litellm_data)
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging)
+
+    response: Final = TestClient(proxy_app).post(
+        "/v1/realtime/calls",
+        headers={
+            "Authorization": f"Bearer {_realtime_call_token('realtime-user', 'realtime-team')}",
+            "x-litellm-tags": "realtime-browser",
+        },
+        content=b"v=0\r\n",
+    )
+
+    assert response.status_code == 201, response.text
+    assert [(caller.user_id, caller.team_id, caller.routing_context) for caller in proxy_logging.pre_call_callers] == [
+        (
+            "realtime-user",
+            "realtime-team",
+            RequestRoutingContext(
+                selected_account="account-for-realtime-browser",
+                routing_tags=("realtime-browser",),
+                inherited_tags=(),
+                provider_hint="openai",
+            ),
+        )
+    ], "the pre-call hook must see the routing context sign-in prepared for this call"
+
+
+def test_realtime_calls_failure_hook_receives_the_call_routing_context(
+    proxy_app: FastAPI,
+    mock_add_litellm_data: AddLitellmDataToRequest,
+    account_policy_naming_tags: None,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    async def failing_route_request(**kwargs: object) -> None:
+        raise HTTPException(status_code=404, detail={"error": "realtime: Invalid model name"})
+
+    proxy_logging: Final = RecordingProxyLogging()
+    monkeypatch.setattr("litellm.proxy.proxy_server.route_request", failing_route_request)
+    monkeypatch.setattr("litellm.proxy.proxy_server.add_litellm_data_to_request", mock_add_litellm_data)
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging)
+
+    response: Final = TestClient(proxy_app).post(
+        "/v1/realtime/calls",
+        headers={
+            "Authorization": f"Bearer {_realtime_call_token('realtime-user', 'realtime-team')}",
+            "x-litellm-tags": "realtime-browser",
+        },
+        content=b"v=0\r\n",
+    )
+
+    assert response.status_code == 404, response.text
+    assert [(caller.user_id, caller.team_id, caller.routing_context) for caller in proxy_logging.failure_callers] == [
+        (
+            "realtime-user",
+            "realtime-team",
+            RequestRoutingContext(
+                selected_account="account-for-realtime-browser",
+                routing_tags=("realtime-browser",),
+                inherited_tags=(),
+                provider_hint="openai",
+            ),
+        )
+    ], "the failure hook must see the routing context sign-in prepared for this call"
+
+
+@pytest.fixture
+def realtime_call_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[str, dict[str, object]]]:
+    from litellm.proxy import proxy_server
+
+    calls: Final[list[tuple[str, dict[str, object]]]] = []
+
+    async def answer(*, openai_ephemeral_key: str, metadata: dict[str, object], **kwargs: object) -> httpx.Response:
+        calls.append((openai_ephemeral_key, metadata))
+        return httpx.Response(201, content=b"v=0\r\n", headers={"content-type": "application/sdp"})
+
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "llm_router", None)
+    monkeypatch.setattr(proxy_server, "user_model", "gpt-4o-realtime-preview")
+    monkeypatch.setattr(litellm, "arealtime_calls", answer)
+    return calls
+
+
+@pytest.mark.parametrize("issuer", ["client_secrets", "transcription_sessions"])
+def test_realtime_call_dispatch_replays_issued_caller_tags(
+    proxy_app: FastAPI,
+    realtime_call_dispatch: list[tuple[str, dict[str, object]]],
+    account_policy_naming_tags: None,
+    monkeypatch: pytest.MonkeyPatch,
+    issuer: str,
+) -> None:
+    async def sign_in(request: Request) -> UserAPIKeyAuth:
+        return await with_sign_in_routing(
+            UserAPIKeyAuth(user_id="realtime-user", team_id="realtime-team", team_metadata={"tags": ["account:team"]}),
+            request,
+            await request.json(),
+            request.url.path,
+        )
+
+    async def create_client_secret(**kwargs: object) -> httpx.Response:
+        return httpx.Response(200, json={"value": "upstream_ephemeral_key"})
+
+    async def create_transcription_session(**kwargs: object) -> httpx.Response:
+        return httpx.Response(
+            200, json={"id": "session-id", "client_secret": {"value": "upstream_ephemeral_key"}}
+        )
+
+    proxy_logging: Final = RecordingProxyLogging()
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging)
+    monkeypatch.setattr(litellm, "acreate_realtime_client_secret", create_client_secret)
+    monkeypatch.setattr(litellm, "acreate_realtime_transcription_session", create_transcription_session)
+    monkeypatch.setitem(proxy_app.dependency_overrides, user_api_key_auth, sign_in)
+
+    client: Final = TestClient(proxy_app)
+    issued: Final = client.post(
+        f"/v1/realtime/{issuer}",
+        headers={"Authorization": "Bearer sk-test-master-key", "x-litellm-tags": "issuing-browser, nightly"},
+        json={"model": "gpt-4o-realtime-preview" if issuer == "client_secrets" else "gpt-realtime-whisper"},
+    )
+    assert issued.status_code == 200, issued.text
+    response: Final = issued.json()
+    secret: Final = response if issuer == "client_secrets" else response["client_secret"]
+
+    redeemed: Final = client.post(
+        "/v1/realtime/calls",
+        headers={"Authorization": f"Bearer {secret['value']}", "x-litellm-tags": "redeeming-browser"},
+        content=b"v=0\r\n",
+    )
+
+    assert redeemed.status_code == 201, redeemed.text
+    [(ephemeral_key, metadata)] = realtime_call_dispatch
+    assert ephemeral_key == "upstream_ephemeral_key"
+    assert metadata["caller_tags"] == ("issuing-browser", "nightly")
+    assert metadata["tags"] == ["account:team", "issuing-browser", "nightly"]
+    assert metadata["inherited_tags"] == ("account:team",)
+    assert [caller.routing_context for caller in proxy_logging.pre_call_callers] == [
+        RequestRoutingContext(
+            selected_account="account-for-account:team+issuing-browser+nightly",
+            routing_tags=("account:team", "issuing-browser", "nightly"),
+            inherited_tags=("account:team",),
+            provider_hint="openai",
+        )
+    ] * 2
+
+
+@pytest.mark.parametrize("legacy_format", ["raw", "without-routing", "without-caller-tags"])
+def test_realtime_call_dispatch_keeps_legacy_token_routing(
+    proxy_app: FastAPI,
+    realtime_call_dispatch: list[tuple[str, dict[str, object]]],
+    account_policy_naming_tags: None,
+    monkeypatch: pytest.MonkeyPatch,
+    legacy_format: str,
+) -> None:
+    issued_routing: Final = {
+        "routing": {
+            "selected_account": "team-account",
+            "routing_tags": ["account:team"],
+            "inherited_tags": ["account:team"],
+            "provider_hint": "openai",
+        }
+    }
+    payload: Final = {
+        "v": "realtime_v1",
+        "ephemeral_key": "upstream_ephemeral_key",
+        "model_id": "gpt-4o-realtime-preview",
+        **(issued_routing if legacy_format == "without-caller-tags" else {}),
+    }
+    encrypted_token: Final = encrypt_value_helper(
+        "upstream_ephemeral_key" if legacy_format == "raw" else json.dumps(payload)
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", RecordingProxyLogging())
+
+    redeemed: Final = TestClient(proxy_app).post(
+        "/v1/realtime/calls",
+        headers={"Authorization": f"Bearer {encrypted_token}", "x-litellm-tags": "redeeming-browser"},
+        content=b"v=0\r\n",
+    )
+
+    assert redeemed.status_code == 201, redeemed.text
+    [(ephemeral_key, metadata)] = realtime_call_dispatch
+    assert ephemeral_key == "upstream_ephemeral_key"
+    if legacy_format == "without-caller-tags":
+        assert metadata["caller_tags"] == ()
+        assert metadata["tags"] == ["account:team"]
+    else:
+        assert metadata["caller_tags"] == ("redeeming-browser",)
+        assert metadata["tags"] == ["redeeming-browser"]
 
 
 # --- transcription_sessions endpoint ---

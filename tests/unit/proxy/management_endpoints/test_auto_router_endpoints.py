@@ -42,6 +42,7 @@ from litellm.types.management_endpoints.auto_router_endpoints import (
 )
 from litellm.types.router import Deployment
 from litellm.types.utils import Choices, Message, ModelResponse
+from tests.unit.proxy.auth.signed_in import signed_in
 
 ROUTING_HTTP_REQUEST: Final = Request(
     {"type": "http", "method": "POST", "path": "/auto_router/test_routing", "headers": []}
@@ -3444,27 +3445,20 @@ async def test_member_billable_preview_checks_and_charges_destination_team(
 
     import litellm
     from litellm.proxy import proxy_server
-    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 
     auth_module: Final = importlib.import_module("litellm.proxy.auth.user_api_key_auth")
-    actor: Final = _configure_member_preview(monkeypatch).model_copy(update={"metadata": {"tags": ["key-tag"]}})
+    key: Final = _configure_member_preview(monkeypatch).model_copy(update={"metadata": {"tags": ["key-tag"]}})
     router: Final = RecordingRouter("SIMPLE")
     monkeypatch.setattr(proxy_server, "llm_router", router)
 
-    async def check_and_tag(
+    async def check(
         user_api_key_auth_obj: UserAPIKeyAuth, request: Request, request_data: dict[str, object], route: str
     ) -> None:
         assert route == "/auto_router/test_routing"
-        LiteLLMProxyRequestSetup.apply_client_tag_policy_pre_auth(
-            request=request, request_data=request_data, user_api_key_dict=user_api_key_auth_obj
-        )
-        LiteLLMProxyRequestSetup.apply_key_tags_pre_auth(
-            request_data=request_data, user_api_key_dict=user_api_key_auth_obj
-        )
         if over_budget:
             raise litellm.BudgetExceededError(current_cost=2, max_budget=1)
 
-    checks: Final = AsyncMock(side_effect=check_and_tag)
+    checks: Final = AsyncMock(side_effect=check)
     monkeypatch.setattr(auth_module, "run_centralized_common_checks", checks)
     http_request: Final = Request(
         {
@@ -3479,6 +3473,7 @@ async def test_member_billable_preview_checks_and_charges_destination_team(
         classifier_type="llm",
         classifier_llm_config={"model": "cheap-model"},
     )
+    actor: Final = await signed_in(key, http_request, data.model_dump(exclude_none=True))
     if over_budget:
         with pytest.raises(litellm.BudgetExceededError):
             await preview_auto_router_routing(data, actor, http_request)

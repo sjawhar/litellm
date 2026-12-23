@@ -3147,6 +3147,7 @@ async def test_chat_request_carrying_litellm_metadata_still_routes_on_proxy_merg
 
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+    from tests.unit.proxy.auth.signed_in import signed_in
 
     router = _team_a_and_default_router()
     data = {
@@ -3155,11 +3156,14 @@ async def test_chat_request_carrying_litellm_metadata_still_routes_on_proxy_merg
         "litellm_metadata": {"trace_id": "abc"},
         **body_extra,
     }
+    request: Final = _chat_completions_request_mock()
 
     request_kwargs = await add_litellm_data_to_request(
         data=data,
-        request=_chat_completions_request_mock(),
-        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", metadata={}, team_metadata=team_metadata),
+        request=request,
+        user_api_key_dict=await signed_in(
+            UserAPIKeyAuth(api_key="hashed-key", metadata={}, team_metadata=team_metadata), request, data
+        ),
         proxy_config=MagicMock(),
         general_settings={},
         version="test-version",

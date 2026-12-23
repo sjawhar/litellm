@@ -24,6 +24,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.types.agents import AgentCaller
+from tests.unit.proxy.auth.signed_in import signed_in
 
 
 @pytest.mark.parametrize("headers,expected", [
@@ -1580,10 +1581,15 @@ class TestMCPRequestHandler:
         assert mcp_servers == expected_result["mcp_servers"]
 
         # Test the full process_mcp_request method
-        mock_auth_result = UserAPIKeyAuth(
-            api_key=expected_result["api_key"],
-            user_id="test-user-id",
-            team_id="test-team-id",
+        mock_auth_result = await signed_in(
+            UserAPIKeyAuth(
+                api_key=expected_result["api_key"],
+                user_id="test-user-id",
+                team_id="test-team-id",
+            ),
+            None,
+            {},
+            route="/mcp",
         )
 
         with patch(
@@ -6298,7 +6304,8 @@ class TestMCPDcrBridgeDelegateAdmission:
             ) = await MCPRequestHandler.process_mcp_request(scope)
 
         mock_auth.assert_not_called()
-        assert auth_result == UserAPIKeyAuth()
+        assert auth_result.routing_context is not None
+        assert auth_result.model_copy(update={"routing_context": None, "routing_caller_tags": ()}) == UserAPIKeyAuth()
         assert mcp_server_auth_headers == {}
 
     @pytest.mark.parametrize(
@@ -7237,7 +7244,12 @@ class TestMCPDcrBridgeDelegateAdmission:
             "path": "/mcp/bridge_delegate_server",
             "headers": [(b"authorization", b"Bearer sk-valid-litellm-key")],
         }
-        admitted = UserAPIKeyAuth(api_key="hashed-key", user_id="litellm-key-user")
+        admitted = await signed_in(
+            UserAPIKeyAuth(api_key="hashed-key", user_id="litellm-key-user"),
+            None,
+            {},
+            route="/mcp/bridge_delegate_server",
+        )
 
         with (
             patch(  # test-quality-ok: supply standard key admission through the auth boundary
@@ -7552,10 +7564,15 @@ class TestMCPDcrBridgeDualCredential:
         upstream token is injected per-server, while the envelope bearer is scrubbed from
         every egress header context."""
         envelope = self._DELEGATE._mint_bridge_envelope(key_hash=self._KEY_HASH)
-        explicit_auth = self._DELEGATE._reloaded_key(
-            api_key=None if mapped_jwt else self._KEY_HASH,
-            token=self._KEY_HASH,
-            user_id=None if mapped_jwt else "explicit-key-user",
+        explicit_auth = await signed_in(
+            self._DELEGATE._reloaded_key(
+                api_key=None if mapped_jwt else self._KEY_HASH,
+                token=self._KEY_HASH,
+                user_id=None if mapped_jwt else "explicit-key-user",
+            ),
+            None,
+            {},
+            route="/mcp/bridge_delegate_server",
         )
         presented_token = "aaa.bbb.ccc" if mapped_jwt else "sk-explicit-key"
         with (

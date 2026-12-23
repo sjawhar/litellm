@@ -5,6 +5,7 @@ from typing import Annotated, Final
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import JsonValue, TypeAdapter
 
+from litellm.litellm_core_utils.core_helpers import get_metadata_variable_name_from_kwargs
 from litellm.llms.anthropic.prompt_cache_prediction import (
     TokenCounter,
     count_prompt_tokens,
@@ -14,6 +15,7 @@ from litellm.llms.anthropic.prompt_cache_prediction import (
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import can_key_call_resolved_model
 from litellm.proxy.auth.auth_utils import get_cache_prediction_deployments
+from litellm.proxy.auth.request_routing import require_routing_context
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
     _read_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -24,7 +26,6 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (  # noqa: F401  # l
     PROXY_MaxParallelRequestsHandler_v3,
     _PROXY_MaxParallelRequestsHandler_v3,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
 )
-from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.management_endpoints.prompt_cache_prediction import (
     CachePredictionArm,
@@ -53,15 +54,19 @@ def _capacity_counter(
     return count
 
 
-def _capacity_request_data(
-    http_request: Request, caller: UserAPIKeyAuth, request_data: Mapping[str, object]
-) -> Mapping[str, object]:
-    # The parsed-body cache retains only original top-level keys. Replay the
-    # shared idempotent tag merges on limiter-only data when auth added metadata.
-    data: Final = dict(request_data)
-    LiteLLMProxyRequestSetup.apply_client_tag_policy_pre_auth(http_request, data, caller)  # pyright: ignore[reportUnknownMemberType]  # legacy tag owner takes the validated capacity dictionary
-    LiteLLMProxyRequestSetup.apply_key_tags_pre_auth(data, caller)  # pyright: ignore[reportUnknownMemberType]  # legacy tag owner merges trusted key tags into capacity metadata
-    return MappingProxyType(data)
+def _capacity_request_data(caller: UserAPIKeyAuth, request_data: Mapping[str, object]) -> Mapping[str, object]:
+    # The parsed-body cache retains only original top-level keys, so the limiter reads the tags sign-in prepared
+    bucket: Final = get_metadata_variable_name_from_kwargs(request_data)
+    metadata: Final = request_data.get(bucket)
+    return MappingProxyType(
+        {
+            **request_data,
+            bucket: {
+                **(metadata if isinstance(metadata, Mapping) else {}),
+                "tags": list(require_routing_context(caller).routing_tags),
+            },
+        }
+    )
 
 
 @router.post(
@@ -136,7 +141,7 @@ async def predict_cache_cost(
             cache_rebuild_penalty=None,
         )
     request_data: Final = _capacity_request_data(
-        http_request, user_api_key_dict, _REQUEST_DATA.validate_python(await read_request_body(http_request))
+        user_api_key_dict, _REQUEST_DATA.validate_python(await read_request_body(http_request))
     )
     stay: Final = await predict_arm(
         current,

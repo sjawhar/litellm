@@ -32,6 +32,7 @@ from litellm.proxy.utils import ProxyLogging
 from litellm.router import Router
 from litellm.types.llms.openai import HttpxBinaryResponseContent
 from litellm.types.utils import LiteLLMBatch
+from tests.unit.proxy.auth.signed_in import signed_in_override
 
 client = TestClient(app)
 
@@ -103,7 +104,7 @@ def test_retrieve_batch_passes_model_for_bedrock_encoded_id(
     _setup_proxy(monkeypatch, bedrock_router)
 
     user_key = UserAPIKeyAuth(api_key="test-key")
-    app.dependency_overrides[user_api_key_auth] = lambda: user_key
+    app.dependency_overrides[user_api_key_auth] = signed_in_override(user_key)
 
     encoded_batch_id = _encoded_bedrock_batch_id()
     captured_kwargs: dict = {}
@@ -140,7 +141,7 @@ def test_retrieve_batch_response_id_is_re_encoded_with_model(
     _setup_proxy(monkeypatch, bedrock_router)
 
     user_key = UserAPIKeyAuth(api_key="test-key")
-    app.dependency_overrides[user_api_key_auth] = lambda: user_key
+    app.dependency_overrides[user_api_key_auth] = signed_in_override(user_key)
 
     encoded_batch_id = _encoded_bedrock_batch_id()
 
@@ -176,7 +177,7 @@ def test_file_content_routes_to_bedrock_for_encoded_output_file_id(
     _setup_proxy(monkeypatch, bedrock_router)
 
     user_key = UserAPIKeyAuth(api_key="test-key")
-    app.dependency_overrides[user_api_key_auth] = lambda: user_key
+    app.dependency_overrides[user_api_key_auth] = signed_in_override(user_key)
 
     encoded_file_id = encode_file_id_with_model(
         file_id=BEDROCK_OUTPUT_S3_URI, model=BEDROCK_MODEL, id_type="file"

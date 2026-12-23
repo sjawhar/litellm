@@ -10,6 +10,7 @@ Run checks for:
 """
 
 import asyncio
+import inspect
 import math
 import re
 import time
@@ -153,6 +154,7 @@ from litellm.repositories.table_repositories import (
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
 from litellm.router import Router
+from litellm.router_utils.pattern_match_deployments import current_provider_hint, provider_hint_scope
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
 from litellm.types.proxy.model_access_group_budget import ModelAccessGroupBudget
 from litellm.types.router import DeploymentTypedDict
@@ -449,7 +451,7 @@ def _log_budget_lookup_failure(entity: str, error: Exception) -> None:
     )
 
 
-def _get_router_zero_cost_cache(llm_router: Router) -> dict[str, bool] | None:
+def _get_router_zero_cost_cache(llm_router: Router) -> dict[tuple[str, str | None], bool] | None:
     """
     Return the router's per-instance zero-cost cache, or ``None`` for objects
     that don't expose one (e.g. ``MagicMock`` stand-ins in unit tests).
@@ -485,10 +487,11 @@ def is_model_cost_zero(model: str | list[str] | None, llm_router: Router | None)
     model_list: Final = [model] if isinstance(model, str) else model
 
     zero_cost_cache: Final = _get_router_zero_cost_cache(llm_router)
+    provider_hint: Final = current_provider_hint()
 
     for model_name in model_list:
         if zero_cost_cache is not None:
-            cached = zero_cost_cache.get(model_name)
+            cached = zero_cost_cache.get((model_name, provider_hint))
             if cached is not None:
                 if cached is False:
                     return False
@@ -502,7 +505,7 @@ def is_model_cost_zero(model: str | list[str] | None, llm_router: Router | None)
                 # Conservative approach: assume it has cost
                 verbose_proxy_logger.debug("No model group info found for %s, assuming it has cost", model_name)
                 if zero_cost_cache is not None:
-                    zero_cost_cache[model_name] = False
+                    zero_cost_cache[(model_name, provider_hint)] = False
                 return False
 
             # Check costs for this model
@@ -519,7 +522,7 @@ def is_model_cost_zero(model: str | list[str] | None, llm_router: Router | None)
                     output_cost,
                 )
                 if zero_cost_cache is not None:
-                    zero_cost_cache[model_name] = False
+                    zero_cost_cache[(model_name, provider_hint)] = False
                 return False
 
             # If either cost is non-zero, return False
@@ -528,7 +531,7 @@ def is_model_cost_zero(model: str | list[str] | None, llm_router: Router | None)
                     "Model %s has non-zero cost (input: %s, output: %s)", model_name, input_cost, output_cost
                 )
                 if zero_cost_cache is not None:
-                    zero_cost_cache[model_name] = False
+                    zero_cost_cache[(model_name, provider_hint)] = False
                 return False
 
             # Costs are 0 — verify this is from explicit configuration,
@@ -544,7 +547,7 @@ def is_model_cost_zero(model: str | list[str] | None, llm_router: Router | None)
                     safe_name,
                 )
                 if zero_cost_cache is not None:
-                    zero_cost_cache[model_name] = False
+                    zero_cost_cache[(model_name, provider_hint)] = False
                 return False
 
             if _has_explicit_positive_cost(served_deployments):
@@ -553,7 +556,7 @@ def is_model_cost_zero(model: str | list[str] | None, llm_router: Router | None)
                     safe_name,
                 )
                 if zero_cost_cache is not None:
-                    zero_cost_cache[model_name] = False
+                    zero_cost_cache[(model_name, provider_hint)] = False
                 return False
 
             if _has_ptu_flat_cost(served_deployments):
@@ -563,7 +566,7 @@ def is_model_cost_zero(model: str | list[str] | None, llm_router: Router | None)
                     safe_name,
                 )
                 if zero_cost_cache is not None:
-                    zero_cost_cache[model_name] = False
+                    zero_cost_cache[(model_name, provider_hint)] = False
                 return False
 
             verbose_proxy_logger.debug(
@@ -573,7 +576,7 @@ def is_model_cost_zero(model: str | list[str] | None, llm_router: Router | None)
                 output_cost,
             )
             if zero_cost_cache is not None:
-                zero_cost_cache[model_name] = True
+                zero_cost_cache[(model_name, provider_hint)] = True
 
         except Exception as e:
             # If we can't determine the cost, assume it has cost (conservative approach)
@@ -1200,25 +1203,10 @@ async def common_checks(
         team_membership_loaded=team_membership_loaded,
     )
 
-    # Run before apply_key_tags_pre_auth injects key metadata.tags into request_body.
     _reject_clientside_metadata_tags_check(general_settings, request_body, route)
 
     # If this is a free model, skip all budget checks
     if not skip_all_budget_checks:
-        # Key metadata.tags are injected into request_body here so the tag budget
-        # check can read them; this mutation must run before the gathered checks.
-        if valid_token is not None:
-            from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
-
-            LiteLLMProxyRequestSetup.pre_seed_litellm_metadata_for_route(
-                request_data=request_body,
-                route=route,
-            )
-
-            LiteLLMProxyRequestSetup.apply_key_tags_pre_auth(
-                request_data=request_body,
-                user_api_key_dict=valid_token,
-            )
 
         async def _user_max_budget_check() -> None:
             # 4.1 personal budget
@@ -1286,7 +1274,6 @@ async def common_checks(
                     proxy_logging_obj=proxy_logging_obj,
                 ),
                 _tag_max_budget_check(
-                    request_body=request_body,
                     prisma_client=prisma_client,
                     user_api_key_cache=user_api_key_cache,
                     proxy_logging_obj=proxy_logging_obj,
@@ -3338,7 +3325,7 @@ async def _get_team_object_from_user_api_key_cache(
     if response is None:
         raise Exception
 
-    _response: Final = LiteLLM_TeamTableCachedObj.model_validate(response.dict())
+    _response: Final = LiteLLM_TeamTableCachedObj.model_validate(response.model_dump())
 
     # Load object_permission if object_permission_id exists but object_permission is not loaded
     if _response.object_permission_id and not _response.object_permission:
@@ -5174,6 +5161,14 @@ async def stamp_matched_model_access_groups(
     return matched
 
 
+def token_provider_hint(valid_token: UserAPIKeyAuth) -> str | None:
+    """The provider hint of the request ``valid_token`` signed in for, else the one already in force"""
+    # getattr: proxy tests pass MagicMock(spec=UserAPIKeyAuth) (test_common_request_processing.py), which has no
+    # pydantic fields, so plain attribute access raises there
+    routing: Final = getattr(valid_token, "routing_context", None)
+    return routing.provider_hint if routing is not None else current_provider_hint()
+
+
 async def can_key_call_model(
     model: str | list[str],
     llm_model_list: Sequence[object] | None,
@@ -5182,7 +5177,7 @@ async def can_key_call_model(
     prisma_client: DatabaseClient | None = None,
 ) -> Literal[True]:
     """
-    Checks if token can call a given model
+    Checks if token can call a given model, with the provider hint of the request the token signed in for in force
 
     1. First checks native key-level model permissions (current implementation)
     2. If not allowed natively, falls back to access_group_ids on the key
@@ -5193,6 +5188,16 @@ async def can_key_call_model(
     Raises:
         - Exception: If token not allowed to call model
     """
+    with provider_hint_scope(token_provider_hint(valid_token)):
+        return await _can_key_call_model_in_scope(model, valid_token, llm_router, prisma_client)
+
+
+async def _can_key_call_model_in_scope(
+    model: str | list[str],
+    valid_token: UserAPIKeyAuth,
+    llm_router: litellm.Router | None,
+    prisma_client: DatabaseClient | None,
+) -> Literal[True]:
     key_models: Final = _resolve_key_models_for_auth_check(valid_token=valid_token)
     try:
         return can_object_call_model(
@@ -5226,6 +5231,18 @@ async def can_key_call_model(
 
 
 async def can_key_call_resolved_model(
+    model: str,
+    llm_model_list: Sequence[object] | None,
+    valid_token: UserAPIKeyAuth,
+    llm_router: litellm.Router | None,
+) -> None:
+    """The key, team, member, user, project and agent checks of ``model``, with the provider hint of the request the
+    token signed in for in force: a check after sign-in runs outside sign-in's scope"""
+    with provider_hint_scope(token_provider_hint(valid_token)):
+        await _can_key_call_resolved_model_in_scope(model, llm_model_list, valid_token, llm_router)
+
+
+async def _can_key_call_resolved_model_in_scope(
     model: str,
     llm_model_list: Sequence[object] | None,
     valid_token: UserAPIKeyAuth,
@@ -5812,7 +5829,7 @@ async def is_valid_fallback_model(
 
     Help catch invalid fallback models.
     """
-    await route_request(
+    pending_call: Final = await route_request(
         data={
             "model": model,
             "messages": [{"role": "user", "content": "Who was Alexander?"}],
@@ -5821,6 +5838,8 @@ async def is_valid_fallback_model(
         user_model=user_model,
         route_type="acompletion",  # route type shouldn't affect the fallback model check
     )
+    if inspect.iscoroutine(pending_call):
+        pending_call.close()
 
     return True
 
@@ -6795,23 +6814,24 @@ _organization_max_budget_check: Final = organization_max_budget_check
 
 
 async def _tag_max_budget_check(
-    request_body: dict,
     prisma_client: PrismaClient | None,
     user_api_key_cache: UserApiKeyCache,
     proxy_logging_obj: ProxyLogging,
     valid_token: UserAPIKeyAuth | None,
 ):
     """
-    Check if any tags in the request are over their max budget.
+    Check if any tag the request's sign-in prepared (its routing tags) is over its max budget.
 
     Raises:
         BudgetExceededError if any tag is over its max budget.
         Triggers a budget alert if any tag is over its max budget.
     """
-    from litellm.proxy.common_utils.http_parsing_utils import get_tags_from_request_body
+    if prisma_client is None or valid_token is None:
+        return
+    from litellm.proxy.auth.request_routing import require_routing_context
 
     await tag_max_budget_check_for_tags(
-        tags=get_tags_from_request_body(request_body=request_body),
+        tags=require_routing_context(valid_token).routing_tags,
         prisma_client=prisma_client,
         user_api_key_cache=user_api_key_cache,
         proxy_logging_obj=proxy_logging_obj,

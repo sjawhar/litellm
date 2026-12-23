@@ -15,6 +15,7 @@ from litellm.proxy.proxy_server import app
 from litellm.proxy.utils import ProxyLogging
 from litellm.router import Router
 from litellm.types.utils import LiteLLMBatch
+from tests.unit.proxy.auth.signed_in import signed_in_override
 
 from fastapi.testclient import TestClient
 
@@ -102,7 +103,7 @@ class TestBatchEndpointTeamOverride:
             api_key="test-key",
             team_metadata=team_metadata,
         )
-        app.dependency_overrides[user_api_key_auth] = lambda: user_key
+        app.dependency_overrides[user_api_key_auth] = signed_in_override(user_key)
 
         captured_kwargs = {}
 
@@ -210,7 +211,7 @@ class TestBatchEndpointPolicyMetadata:
             team_alias="batch-team",
             key_alias="batch-key",
         )
-        app.dependency_overrides[user_api_key_auth] = lambda: user_key
+        app.dependency_overrides[user_api_key_auth] = signed_in_override(user_key)
 
         captured_kwargs = {}
 
@@ -261,7 +262,7 @@ class TestBatchEndpointTeamValidation:
             api_key="test-key",
             team_metadata=team_metadata,
         )
-        app.dependency_overrides[user_api_key_auth] = lambda: user_key
+        app.dependency_overrides[user_api_key_auth] = signed_in_override(user_key)
 
         async def mock_acreate_batch(**kwargs):
             return _make_batch_response()

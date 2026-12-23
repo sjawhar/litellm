@@ -16,6 +16,7 @@ import litellm
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.proxy_server import app
+from tests.unit.proxy.auth.signed_in import signed_in_override
 
 
 @pytest.fixture
@@ -26,7 +27,7 @@ def client_internal_user_viewer():
         user_role=LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value,
     )
     original_overrides = app.dependency_overrides.copy()
-    app.dependency_overrides[user_api_key_auth] = lambda: mock_auth
+    app.dependency_overrides[user_api_key_auth] = signed_in_override(mock_auth)
     try:
         yield TestClient(app)
     finally:
@@ -41,7 +42,7 @@ def client_internal_user():
         user_role=LitellmUserRoles.INTERNAL_USER.value,
     )
     original_overrides = app.dependency_overrides.copy()
-    app.dependency_overrides[user_api_key_auth] = lambda: mock_auth
+    app.dependency_overrides[user_api_key_auth] = signed_in_override(mock_auth)
     try:
         yield TestClient(app)
     finally:

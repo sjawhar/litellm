@@ -15,6 +15,7 @@ from litellm.integrations.vector_store_integrations.vector_store_pre_call_hook i
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.vector_stores.vector_store_registry import LiteLLM_ManagedVectorStore, VectorStoreRegistry
+from tests.unit.proxy.auth.signed_in import signed_in_override
 
 _KB_ID: Final = "T37J8R4WTM"
 _KB_URL: Final = f"https://bedrock-agent-runtime.us-west-2.amazonaws.com/knowledgebases/{_KB_ID}/retrieve"
@@ -263,7 +264,7 @@ async def test_proxy_http_response_keeps_the_kb_search_results_in_provider_speci
             num_retries=0,
         ),
     )
-    monkeypatch.setitem(proxy_server.app.dependency_overrides, user_api_key_auth, _authorized_key)
+    monkeypatch.setitem(proxy_server.app.dependency_overrides, user_api_key_auth, signed_in_override(_authorized_key()))
 
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(proxy_server.app), base_url="http://kb-proxy.test"

@@ -15,6 +15,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import assemblyai_proxy_route
 from litellm.types.utils import StandardLoggingPayload
+from tests.unit.proxy.auth.signed_in import signed_in
 
 _KEY: Final = "synthetic-assemblyai-key"
 _UPSTREAM: Final = "https://api.assemblyai.com/v2/transcript"
@@ -98,25 +99,28 @@ async def test_assemblyai_transcribe_create_poll_delete(
     )
     admin: Final = UserAPIKeyAuth(api_key="sk-master", user_role=LitellmUserRoles.PROXY_ADMIN)
     create_body: Final = {"audio_url": _AUDIO_URL, "speech_models": ["universal-2"]}
+    create_request: Final = _request("POST", "/assemblyai/v2/transcript", json.dumps(create_body).encode())
+    poll_request: Final = _request("GET", "/assemblyai/v2/transcript/tr_1")
+    delete_request: Final = _request("DELETE", "/assemblyai/v2/transcript/tr_1")
 
     create: Final = await assemblyai_proxy_route(
         endpoint="v2/transcript",
-        request=_request("POST", "/assemblyai/v2/transcript", json.dumps(create_body).encode()),
+        request=create_request,
         fastapi_response=Response(),
-        user_api_key_dict=admin,
+        user_api_key_dict=await signed_in(admin, create_request, create_body),
     )
     await _wait_for_success_log(recorder)
     poll: Final = await assemblyai_proxy_route(
         endpoint="v2/transcript/tr_1",
-        request=_request("GET", "/assemblyai/v2/transcript/tr_1"),
+        request=poll_request,
         fastapi_response=Response(),
-        user_api_key_dict=admin,
+        user_api_key_dict=await signed_in(admin, poll_request, {}),
     )
     delete: Final = await assemblyai_proxy_route(
         endpoint="v2/transcript/tr_1",
-        request=_request("DELETE", "/assemblyai/v2/transcript/tr_1"),
+        request=delete_request,
         fastapi_response=Response(),
-        user_api_key_dict=admin,
+        user_api_key_dict=await signed_in(admin, delete_request, {}),
     )
 
     assert isinstance(create, Response) and isinstance(poll, Response) and isinstance(delete, Response)
@@ -154,11 +158,13 @@ async def test_assemblyai_transcribe_with_non_admin_key_logs_key_identity(
         user_role=LitellmUserRoles.INTERNAL_USER,
     )
 
+    body: Final = {"audio_url": _AUDIO_URL}
+    request: Final = _request("POST", "/assemblyai/v2/transcript", json.dumps(body).encode())
     response: Final = await assemblyai_proxy_route(
         endpoint="v2/transcript",
-        request=_request("POST", "/assemblyai/v2/transcript", json.dumps({"audio_url": _AUDIO_URL}).encode()),
+        request=request,
         fastapi_response=Response(),
-        user_api_key_dict=non_admin,
+        user_api_key_dict=await signed_in(non_admin, request, body),
     )
     logged: Final = await _wait_for_success_log(recorder)
 

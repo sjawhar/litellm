@@ -24,6 +24,7 @@ from litellm.proxy.management_endpoints import prompt_cache_prediction as endpoi
 from litellm.proxy.utils import InternalUsageCache
 from litellm.types.management_endpoints.prompt_cache_prediction import CachePredictionResponse
 from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
+from tests.unit.proxy.auth.signed_in import signed_in, signed_in_override
 
 
 _PROVIDER_KEY: Final = "cache-prediction-test-provider-key"
@@ -227,7 +228,7 @@ def _app(
             PROXY_MaxParallelRequestsHandler_v3(usage_cache) if isinstance(limiter, str) else limiter
         )
         monkeypatch.setattr(proxy_server, "proxy_logging_obj", _ProxyLogging(usage_cache, configured_limiter))
-        app.dependency_overrides[endpoint.user_api_key_auth] = lambda: caller
+        app.dependency_overrides[endpoint.user_api_key_auth] = signed_in_override(caller)
     return app
 
 
@@ -421,7 +422,9 @@ async def test_each_count_preserves_auth_cached_request_tag_limits(
     monkeypatch: pytest.MonkeyPatch, metadata_key: str
 ) -> None:
     calls: Final = asyncio.Queue[str]()
-    caller: Final = UserAPIKeyAuth(api_key=_CALLER, metadata={"tag_rpm_limit": {"cache-cost": 1}})
+    caller: Final = UserAPIKeyAuth(
+        api_key=_CALLER, metadata={"tags": ["cache-cost"], "tag_rpm_limit": {"cache-cost": 1}}
+    )
 
     async def count(model: str, api_key: str, body: Mapping[str, JsonValue]) -> int | None:
         calls.put_nowait(model)
@@ -429,8 +432,8 @@ async def test_each_count_preserves_auth_cached_request_tag_limits(
 
     async def authenticated_request(request: Request) -> UserAPIKeyAuth:
         data: Final = await read_request_body(request)
-        safe_set_request_parsed_body(request, {**data, metadata_key: {"tags": ["cache-cost"]}})
-        return caller
+        safe_set_request_parsed_body(request, {**data, metadata_key: {}})
+        return await signed_in(caller, request, data)
 
     app: Final = _app(monkeypatch, DualCache(), caller=caller, counts=count)
     app.dependency_overrides[endpoint.user_api_key_auth] = authenticated_request

@@ -22,6 +22,7 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.route_llm_request import ProxyMissingRequiredParamError
 from litellm.proxy.search_endpoints.endpoints import router, search
+from tests.unit.proxy.auth.signed_in import signed_in, signed_in_override
 
 TAVILY_SEARCH_URL: Final = "https://api.tavily.com/search"
 TAVILY_RESULT: Final = {"title": "LiteLLM", "url": "https://docs.litellm.ai", "content": "LLM gateway"}
@@ -41,7 +42,7 @@ def _client(caller: UserAPIKeyAuth) -> TestClient:
     app: Final = FastAPI()
     app.include_router(router)
     app.add_exception_handler(ProxyException, proxy_server.openai_exception_handler)
-    app.dependency_overrides[user_api_key_auth] = lambda: caller
+    app.dependency_overrides[user_api_key_auth] = signed_in_override(caller)
     return TestClient(app, raise_server_exceptions=False)
 
 
@@ -172,10 +173,11 @@ async def test_search_with_only_a_query_falls_back_to_the_proxy_default_model(mo
     router.asearch = AsyncMock(return_value=search_result)
     monkeypatch.setattr(proxy_server, "llm_router", router)
 
+    request: Final = _json_request({"query": "litellm"})
     response = await search(
-        request=_json_request({"query": "litellm"}),
+        request=request,
         fastapi_response=MagicMock(),
-        user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
+        user_api_key_dict=await signed_in(UserAPIKeyAuth(api_key="sk-test"), request, {"query": "litellm"}),
     )
 
     assert response == search_result, response

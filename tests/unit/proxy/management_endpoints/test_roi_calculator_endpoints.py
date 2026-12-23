@@ -31,6 +31,7 @@ from litellm.proxy.roi_calculator.estimator import estimator_options
 from litellm.proxy.roi_calculator.sample import sample_report
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 from litellm.types.roi_calculator import ROIReport, ROISettings, ROISummaryResponse, ROISyncStatus
+from tests.unit.proxy.auth.signed_in import signed_in
 
 _JSON_HEADERS: Final = MappingProxyType({"content-type": "application/json"})
 
@@ -50,10 +51,13 @@ async def test_only_internal_estimator_transport_can_mark_persisted_spend(path: 
 
     @app.post(path)
     async def log_request(request: Request) -> Mapping[str, object]:
+        request_body: Final = await request.json()
         data: Final = await add_litellm_data_to_request(
-            data=await request.json(),
+            data=request_body,
             request=request,
-            user_api_key_dict=UserAPIKeyAuth(api_key="test-key", metadata={"litellm_roi_estimator": True}),
+            user_api_key_dict=await signed_in(
+                UserAPIKeyAuth(api_key="test-key", metadata={"litellm_roi_estimator": True}), request, request_body
+            ),
             proxy_config=ProxyConfig(),
         )
         payload: Final = get_logging_payload(

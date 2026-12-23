@@ -37,6 +37,7 @@ from fastapi import HTTPException
 from pydantic import TypeAdapter
 
 from litellm._logging import verbose_logger
+from litellm.router_utils.pattern_match_deployments import provider_hint_scope
 
 # Guard imports that require the mcp package
 try:
@@ -994,23 +995,7 @@ async def _run_budget_checks(
 
     global_proxy_spend: Final = getattr(litellm, "_global_proxy_spend", None)
 
-    # Build request body and merge x-litellm-tags from MCP headers BEFORE
-    # common_checks runs. _tag_max_budget_check inside common_checks only
-    # inspects request_body; without this pre-merge, header-supplied tags
-    # bypass per-tag budget enforcement (mirroring the regular auth path).
     request_body: Final[dict[str, object]] = {"model": model}
-    try:
-        from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
-
-        LiteLLMProxyRequestSetup.apply_client_tag_policy_pre_auth(
-            request=dummy_request,
-            request_data=request_body,
-            user_api_key_dict=user_api_key_auth,
-        )
-    except Exception:
-        # Non-fatal: tag merge is defense-in-depth; don't block sampling
-        # if the merge utility is unavailable or fails.
-        pass
 
     try:
         await common_checks(
@@ -1054,6 +1039,26 @@ def _build_sampling_request(
         raw_headers=raw_headers,
         client_ip=client_ip,
     )
+
+
+async def _with_sampling_routing(
+    model: str,
+    user_api_key_auth: "UserAPIKeyAuth",
+    raw_headers: dict[str, str] | None,
+    client_ip: str | None,
+) -> "UserAPIKeyAuth":
+    """The session's auth object with the routing context of the sampling call it makes to /chat/completions"""
+    from litellm.proxy.auth.request_routing import sign_in_routing, with_routing
+    from litellm.proxy.proxy_server import llm_router
+
+    prepared: Final = await sign_in_routing(
+        request=_build_sampling_request(raw_headers=raw_headers, client_ip=client_ip),
+        request_data={"model": model},
+        route="/chat/completions",
+        user_api_key_dict=user_api_key_auth,
+        llm_router=llm_router,
+    )
+    return with_routing(user_api_key_auth, prepared)
 
 
 async def _build_completion_kwargs(
@@ -1188,23 +1193,27 @@ async def handle_sampling_create_message(
             params.model_preferences,
         )
 
-        access_denial: Final = await _check_model_access(model, user_api_key_auth)
-        if access_denial is not None:
-            return access_denial
+        from litellm.proxy.auth.request_routing import require_routing_context
 
-        budget_denial: Final = await _run_budget_checks(
-            model=model,
-            user_api_key_auth=user_api_key_auth,
-            raw_headers=raw_headers,
-            client_ip=client_ip,
-        )
-        if budget_denial is not None:
-            return budget_denial
+        sampling_auth: Final = await _with_sampling_routing(model, user_api_key_auth, raw_headers, client_ip)
+        with provider_hint_scope(require_routing_context(sampling_auth).provider_hint):
+            access_denial: Final = await _check_model_access(model, sampling_auth)
+            if access_denial is not None:
+                return access_denial
+
+            budget_denial: Final = await _run_budget_checks(
+                model=model,
+                user_api_key_auth=sampling_auth,
+                raw_headers=raw_headers,
+                client_ip=client_ip,
+            )
+            if budget_denial is not None:
+                return budget_denial
 
         completion_kwargs: Final = await _build_completion_kwargs(
             params=params,
             model=model,
-            user_api_key_auth=user_api_key_auth,
+            user_api_key_auth=sampling_auth,
             raw_headers=raw_headers,
             client_ip=client_ip,
         )
@@ -1220,7 +1229,7 @@ async def handle_sampling_create_message(
 
         response: Final[_SamplingCompletionResponse] = await _run_guardrails_and_call_llm(
             completion_kwargs=completion_kwargs,
-            user_api_key_auth=user_api_key_auth,
+            user_api_key_auth=sampling_auth,
         )
 
         result: Final = _convert_openai_response_to_mcp_result(response=response, model_name=model)

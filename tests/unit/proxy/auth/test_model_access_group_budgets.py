@@ -8,6 +8,7 @@ unioned rather than ranked.
 """
 
 from types import SimpleNamespace
+from typing import Final
 from unittest.mock import patch
 
 import pytest
@@ -38,6 +39,7 @@ from litellm.proxy.common_utils.user_api_key_cache import (
     team_membership_reservation_cache_key,
 )
 from litellm.proxy.utils import ProxyLogging
+from tests.unit.proxy.auth.signed_in import signed_in
 
 TEAM_ID = "team-1"
 USER_ID = "user-1"
@@ -521,8 +523,9 @@ async def _common_checks_with_over_budget_group(*, skip_budget_checks: bool) -> 
             "litellm.proxy.proxy_server.get_current_spend", read
         ),
     ):
+        request_body: Final = {"model": "gpt-4o", "messages": []}
         return await common_checks(
-            request_body={"model": "gpt-4o", "messages": []},
+            request_body=request_body,
             team_object=None,
             user_object=None,
             end_user_object=None,
@@ -531,7 +534,12 @@ async def _common_checks_with_over_budget_group(*, skip_budget_checks: bool) -> 
             route="/v1/chat/completions",
             llm_router=Router(model_list=MODEL_LIST),
             proxy_logging_obj=ProxyLogging(user_api_key_cache=cache),
-            valid_token=UserAPIKeyAuth(api_key="hashed", models=["tier-a"], user_id=USER_ID),
+            valid_token=await signed_in(
+                UserAPIKeyAuth(api_key="hashed", models=["tier-a"], user_id=USER_ID),
+                None,
+                request_body,
+                route="/v1/chat/completions",
+            ),
             request=SimpleNamespace(
                 method="POST", headers={}, query_params={}, url=SimpleNamespace(path="/v1/chat/completions")
             ),

@@ -26,6 +26,7 @@ from litellm.constants import (
     OTEL_SERVICE_NAME_METADATA_KEYS,
     PRE_CALL_EXECUTED_GUARDRAILS_KEY,
     ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY,
+    ROUTING_PROVIDER_HINT_METADATA_KEY,
     ROUTING_REQUEST_TAGS_METADATA_KEY,
     SESSION_DEPLOYMENT_AFFINITY_TTL_METADATA_KEY,
     SESSION_ID_GENERATED_METADATA_KEY,
@@ -62,6 +63,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.auth_utils import get_request_route
+from litellm.proxy.auth.request_routing import require_routing_context
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.callback_utils import (
     decrypt_callback_vars,
@@ -70,6 +72,7 @@ from litellm.proxy.common_utils.callback_utils import (
 )
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
     _safe_get_request_headers,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    resolve_inference_model,
     safe_get_request_headers,
 )
 from litellm.proxy.spend_tracking.carried_budget_state import carried_budget_metadata
@@ -371,6 +374,7 @@ _UNTRUSTED_METADATA_CONTROL_FIELDS: Final = (
     SESSION_DEPLOYMENT_AFFINITY_TTL_METADATA_KEY,
     CONSUMED_REQUEST_TAGS_METADATA_KEY,
     ROUTING_REQUEST_TAGS_METADATA_KEY,
+    ROUTING_PROVIDER_HINT_METADATA_KEY,
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
     "standard_logging_object",
     "litellm_roi_estimator",
@@ -495,7 +499,7 @@ def _invalid_metadata_type_error(field: str, value: object) -> ProxyException:
     )
 
 
-def _normalized_metadata_object(field: str, value: object) -> Mapping[str, object]:
+def normalized_metadata_object(field: str, value: object) -> Mapping[str, object]:
     """Return ``value`` as a metadata object or raise a 400 like OpenAI does.
 
     A JSON string that parses to an object is accepted because multipart/form-data
@@ -508,23 +512,6 @@ def _normalized_metadata_object(field: str, value: object) -> Mapping[str, objec
     if isinstance(value, str) and isinstance((parsed := safe_json_loads(value)), dict):
         return parsed
     raise _invalid_metadata_type_error(field=field, value=value)
-
-
-def _normalized_metadata_slot(
-    request_data: MutableMapping[str, object], metadata_variable_name: str
-) -> dict[str, object]:
-    """Return the request's metadata slot as a dict, normalising it in place first.
-
-    Metadata can arrive as a JSON string (multipart/form-data, ``extra_body``). Parsing it here keeps
-    existing entries alive through a merge instead of silently overwriting them with an empty dict.
-    """
-    raw: Final = request_data.get(metadata_variable_name)
-    if isinstance(raw, dict):
-        return raw
-    parsed: Final = safe_json_loads(raw) if isinstance(raw, str) else None
-    normalized: Final[dict[str, object]] = parsed if isinstance(parsed, dict) else {}
-    request_data[metadata_variable_name] = normalized
-    return normalized
 
 
 def _strip_untrusted_request_header_controls(
@@ -1909,12 +1896,6 @@ class LiteLLMProxyRequestSetup:
                     if k in SupportedCacheControls:
                         data["cache"][k] = v
 
-        ## KEY-LEVEL SPEND LOGS / TAGS
-        if "tags" in key_metadata and key_metadata["tags"] is not None:
-            data[_metadata_variable_name]["tags"] = LiteLLMProxyRequestSetup.merge_tags(
-                request_tags=data[_metadata_variable_name].get("tags"),
-                tags_to_add=key_metadata["tags"],
-            )
         if "disable_global_guardrails" in key_metadata and isinstance(key_metadata["disable_global_guardrails"], bool):
             data[_metadata_variable_name]["disable_global_guardrails"] = key_metadata["disable_global_guardrails"]
         if "spend_logs_metadata" in key_metadata and isinstance(key_metadata["spend_logs_metadata"], dict):
@@ -1949,25 +1930,13 @@ class LiteLLMProxyRequestSetup:
         user_api_key_dict: UserAPIKeyAuth, metadata: dict[str, object]
     ) -> dict[str, object]:
         team_metadata: Final = user_api_key_dict.team_metadata or MappingProxyType({})
-        project_metadata: Final = user_api_key_dict.project_metadata or MappingProxyType({})
-        request_tags: Final = metadata.get("tags")
-        team_tags: Final = team_metadata.get("tags")
-        project_tags: Final = project_metadata.get("tags")
         disable_global_guardrails: Final = team_metadata.get("disable_global_guardrails")
         opted_out_global_guardrails: Final = team_metadata.get("opted_out_global_guardrails")
         spend_logs_metadata: Final = LiteLLMProxyRequestSetup._merge_spend_logs_metadata(
             team_spend_logs_metadata=team_metadata.get("spend_logs_metadata"),
             request_spend_logs_metadata=metadata.get("spend_logs_metadata"),
         )
-        tags: Final = LiteLLMProxyRequestSetup.merge_tags(
-            request_tags=LiteLLMProxyRequestSetup.merge_tags(
-                request_tags=request_tags if isinstance(request_tags, list) else None,
-                tags_to_add=team_tags if isinstance(team_tags, list) else None,
-            ),
-            tags_to_add=project_tags if isinstance(project_tags, list) else None,
-        )
         controls: Final = (
-            ("tags", tags or None),
             ("spend_logs_metadata", spend_logs_metadata),
             (
                 "disable_global_guardrails",
@@ -1990,32 +1959,6 @@ class LiteLLMProxyRequestSetup:
         if team_values is None and request_values is None:
             return None
         return {**(team_values or {}), **(request_values or {})}
-
-    @staticmethod
-    def merge_tags(request_tags: list | None, tags_to_add: list | None) -> list:
-        """
-        Helper function to merge two lists of tags, ensuring no duplicates.
-
-        Args:
-            request_tags (Optional[list]): List of tags from the original request
-            tags_to_add (Optional[list]): List of tags to add
-
-        Returns:
-            list: Combined list of unique tags
-        """
-        final_tags: Final = []
-
-        if request_tags and isinstance(request_tags, list):
-            final_tags.extend(request_tags)
-
-        if tags_to_add and isinstance(tags_to_add, list):
-            for tag in tags_to_add:
-                if tag not in final_tags:
-                    final_tags.append(tag)
-
-        return final_tags
-
-    _merge_tags = merge_tags
 
     @staticmethod
     def add_team_based_callbacks_from_config(
@@ -2044,123 +1987,6 @@ class LiteLLMProxyRequestSetup:
             success_callback=team_config.get("success_callback", None),
             failure_callback=team_config.get("failure_callback", None),
             callback_vars=callback_vars_dict,
-        )
-
-    @staticmethod
-    def add_request_tag_to_metadata(
-        llm_router: Router | None,
-        headers: dict,
-        data: dict,
-    ) -> list[str] | None:
-        tags = None
-
-        # Check request headers for tags
-        if "x-litellm-tags" in headers:
-            if isinstance(headers["x-litellm-tags"], str):
-                _tags: Final = headers["x-litellm-tags"].split(",")
-                tags = [tag.strip() for tag in _tags]
-            elif isinstance(headers["x-litellm-tags"], list):
-                tags = headers["x-litellm-tags"]
-        # Check request body for tags
-        if "tags" in data and isinstance(data["tags"], list):
-            tags = data["tags"]
-
-        return tags
-
-    @staticmethod
-    def pre_seed_litellm_metadata_for_route(
-        request_data: dict,
-        route: str,
-    ) -> None:
-        """Pre-seed ``litellm_metadata`` for routes that track tags there.
-
-        Routes in ``LITELLM_METADATA_ROUTES`` (e.g. Bedrock, ``/v1/messages``,
-        responses, batches, files) store request-scoped tag metadata in
-        ``litellm_metadata`` rather than the provider-facing ``metadata``
-        field. ``get_metadata_variable_name_from_kwargs`` picks the target
-        based on whether ``litellm_metadata`` is present, so it must be
-        seeded BEFORE any tag merge runs; otherwise header tags from
-        ``apply_client_tag_policy_pre_auth`` land in ``metadata`` while
-        key tags from ``apply_key_tags_pre_auth`` and the read in
-        ``_tag_max_budget_check`` resolve to ``litellm_metadata``, leaving
-        header tags invisible to per-tag budget enforcement.
-        """
-        if any(metadata_route in route for metadata_route in LITELLM_METADATA_ROUTES):
-            request_data.setdefault("litellm_metadata", {})
-
-    @staticmethod
-    def apply_key_tags_pre_auth(
-        request_data: dict,
-        user_api_key_dict: UserAPIKeyAuth,
-    ) -> None:
-        """Merge key metadata tags into request_data before _tag_max_budget_check."""
-        key_metadata: Final = user_api_key_dict.metadata
-        if not key_metadata:
-            return
-
-        key_tags: Final = key_metadata.get("tags")
-        if not key_tags or not isinstance(key_tags, list):
-            return
-
-        _metadata_variable_name: Final = get_metadata_variable_name_from_kwargs(request_data)
-        metadata: Final = _normalized_metadata_slot(request_data, _metadata_variable_name)
-
-        existing_tags: Final = metadata.get("tags")
-        metadata["tags"] = LiteLLMProxyRequestSetup.merge_tags(
-            request_tags=existing_tags if isinstance(existing_tags, list) else None,
-            tags_to_add=key_tags,
-        )
-
-    @staticmethod
-    def apply_client_tag_policy_pre_auth(
-        request: Request,
-        request_data: dict,
-        user_api_key_dict: UserAPIKeyAuth,
-    ) -> None:
-        """
-        Merge ``x-litellm-tags`` header tags into ``request_data`` BEFORE
-        auth budget gates run, so ``_tag_max_budget_check`` (which only
-        inspects ``request_data``) sees them. Without this, header-tagged
-        requests silently bypass per-tag budget enforcement.
-
-        Why: ``add_litellm_data_to_request`` runs the equivalent merge
-        post-auth, after ``_tag_max_budget_check`` has already executed.
-        Header-supplied tags merged there are invisible to that check.
-        Running the merge here closes that gap; the post-auth merge in
-        ``add_litellm_data_to_request`` remains as defense-in-depth.
-
-        How to apply: invoked from the auth chain just before
-        ``common_checks``. Mutates ``request_data`` in place; idempotent
-        when followed by ``add_litellm_data_to_request``.
-        """
-        # No allow_client_tags opt-in: caller-supplied tags always flow
-        # into metadata.tags (see add_litellm_data_to_request). The pre-auth
-        # merge mirrors that so _tag_max_budget_check sees the same tags.
-        headers: Final = safe_get_request_headers(request=request)
-        raw_header_tags: Final = headers.get("x-litellm-tags")
-        if not raw_header_tags:
-            return
-
-        if isinstance(raw_header_tags, str):
-            header_tags: list[str] = [t.strip() for t in raw_header_tags.split(",") if t.strip()]
-        elif isinstance(raw_header_tags, list):
-            header_tags = [t for t in raw_header_tags if isinstance(t, str) and t]
-        else:
-            return
-
-        if not header_tags:
-            return
-
-        # Match the metadata key that get_tags_from_request_body will read
-        # from (litellm_metadata vs metadata) so the merged tags are visible
-        # to _tag_max_budget_check.
-        _metadata_variable_name: Final = get_metadata_variable_name_from_kwargs(request_data)
-        metadata: Final = _normalized_metadata_slot(request_data, _metadata_variable_name)
-
-        existing_tags: Final = metadata.get("tags")
-        metadata["tags"] = LiteLLMProxyRequestSetup.merge_tags(
-            request_tags=existing_tags if isinstance(existing_tags, list) else None,
-            tags_to_add=header_tags,
         )
 
 
@@ -2234,6 +2060,8 @@ async def add_litellm_data_to_request(
     from litellm.proxy.proxy_server import llm_router, premium_user
     from litellm.types.proxy.litellm_pre_call_utils import RedactedDict, SecretFields
 
+    routing: Final = require_routing_context(user_api_key_dict)
+
     # Strip internal-only keys from user input before the proxy sets its own.
     # These keys are injected by the proxy itself below — user-supplied values
     # must not be trusted.
@@ -2250,7 +2078,7 @@ async def add_litellm_data_to_request(
         if data.get(_metadata_field) is not None
     }
     for _metadata_field, _raw_metadata in _raw_metadata_by_field.items():
-        data[_metadata_field] = _normalized_metadata_object(_metadata_field, _raw_metadata)
+        data[_metadata_field] = normalized_metadata_object(_metadata_field, _raw_metadata)
     # Strip spoofable auth metadata from user-supplied metadata dict
     _user_metadata = data.get("metadata")
     if isinstance(_user_metadata, dict):
@@ -2507,11 +2335,6 @@ async def add_litellm_data_to_request(
         for key, value in data["litellm_metadata"].items():
             if key not in data[_metadata_variable_name]:
                 data[_metadata_variable_name][key] = value
-        if _metadata_variable_name == "metadata":
-            data["metadata"]["tags"] = LiteLLMProxyRequestSetup._merge_tags(  # pyright: ignore[reportPrivateUsage]  # same-module helper, budget blocks the unsuppressed idiom sibling call sites use
-                request_tags=data["metadata"].get("tags"),
-                tags_to_add=data["litellm_metadata"].get("tags"),
-            )
     if _metadata_variable_name == "metadata":
         data.pop("litellm_metadata", None)
 
@@ -2539,25 +2362,7 @@ async def add_litellm_data_to_request(
         metadata=data[_metadata_variable_name],
     )
     team_metadata: Final = user_api_key_dict.team_metadata or {}
-    project_metadata: Final = user_api_key_dict.project_metadata or {}
-
-    # inherited_tags: every tag key/team/project policy contributed, read
-    # directly from those three sources rather than snapshotted off the shared
-    # "tags" list. A pre-auth pass (apply_client_tag_policy_pre_auth, run from
-    # user_api_key_auth for _tag_max_budget_check) may already have merged the
-    # caller's own header tags into that same list before this function ever
-    # runs, so a snapshot taken here -- at any point in this function -- would
-    # misattribute caller-supplied tags as policy-backed. tag_based_routing.py's
-    # allow_fail_open reads this (rather than subtracting caller_tags from the
-    # final merged set) so a caller can't strip an inherited "!"/"&"
-    # constraint's protection just by resubmitting its exact value alongside a
-    # conflicting one.
-    _key_tags: Final = (key_metadata or MappingProxyType({})).get("tags") or ()
-    _team_tags: Final = team_metadata.get("tags") or ()
-    _project_tags: Final = project_metadata.get("tags") or ()
-    data[_metadata_variable_name]["inherited_tags"] = tuple(  # rebind-ok: matches this file's data[...] mutation idiom
-        dict.fromkeys((*_key_tags, *_team_tags, *_project_tags))
-    )
+    data[_metadata_variable_name]["inherited_tags"] = routing.inherited_tags  # rebind-ok: matches file idiom
 
     ## TEAM-LEVEL METADATA
     data = LiteLLMProxyRequestSetup.add_management_endpoint_metadata_to_request_metadata(
@@ -2659,42 +2464,16 @@ async def add_litellm_data_to_request(
     if should_auto_drop_params_for_agentic_cli(user_agent, data, proxy_config):
         data["drop_params"] = True
 
-    # Merge caller-supplied tags (x-litellm-tags header, data["tags"] root-level)
-    # into request metadata for tag-based routing and spend attribution.
-    tags: Final = LiteLLMProxyRequestSetup.add_request_tag_to_metadata(
-        llm_router=llm_router,
-        headers=_headers,
-        data=data,
-    )
-
-    if tags is not None:
-        data[_metadata_variable_name]["tags"] = LiteLLMProxyRequestSetup.merge_tags(
-            request_tags=data[_metadata_variable_name].get("tags"),
-            tags_to_add=tags,
-        )
-
-    _caller_body_metadata: Final = data.get("metadata") if _metadata_variable_name != "metadata" else None
-    _caller_body_tags: Final = (
-        _caller_body_metadata.get("tags")
-        if isinstance(_caller_body_metadata, dict) and isinstance(_caller_body_metadata.get("tags"), list)
-        else None
-    )
-    if _caller_body_tags:
-        data[_metadata_variable_name]["tags"] = LiteLLMProxyRequestSetup.merge_tags(  # rebind-ok: matches file idiom
-            request_tags=data[_metadata_variable_name].get("tags"),
-            tags_to_add=_caller_body_tags,
-        )
-
-    # caller_tags: exactly what this request itself supplied (x-litellm-tags header,
-    # body "tags", or body "metadata.tags" on litellm_metadata routes), never
-    # anything from key/team/project metadata. Read directly from the header and
-    # body values here, the same way inherited_tags above is read directly from
-    # key/team/project metadata -- neither is derived by inspecting the shared
-    # "tags" list, which a pre-auth pass (apply_client_tag_policy_pre_auth) may
-    # have already merged caller header tags into before this function runs.
-    data[_metadata_variable_name]["caller_tags"] = tuple(  # rebind-ok: matches file idiom
-        dict.fromkeys((*(tags or ()), *(_caller_body_tags or ())))
-    )
+    # The tags sign-in prepared once (request_routing): the request's own, the key's, team's and project's. The tag
+    # filter routes by their snapshot, so a later edit of `tags` changes neither the account nor the deployment.
+    if routing.routing_tags:
+        data[_metadata_variable_name]["tags"] = list(routing.routing_tags)  # rebind-ok: matches file idiom
+    else:
+        data[_metadata_variable_name].pop("tags", None)
+    data[_metadata_variable_name][ROUTING_REQUEST_TAGS_METADATA_KEY] = routing.routing_tags  # rebind-ok: file idiom
+    if routing.provider_hint is not None:
+        data[_metadata_variable_name][ROUTING_PROVIDER_HINT_METADATA_KEY] = routing.provider_hint  # rebind-ok: idiom
+    data[_metadata_variable_name]["caller_tags"] = user_api_key_dict.routing_caller_tags  # rebind-ok: file idiom
 
     # Team Callbacks controls
     callback_settings_obj: Final = get_dynamic_logging_metadata(
@@ -2728,16 +2507,9 @@ async def add_litellm_data_to_request(
     # Save pre-alias model name for credential override lookup
     _pre_alias_model: Final = data.get("model")
 
-    # Team Model Aliases
-    _update_model_if_team_alias_exists(
-        data=data,
-        user_api_key_dict=user_api_key_dict,
-    )
-
-    # Key Model Aliases
-    _update_model_if_key_alias_exists(
-        data=data,
-        user_api_key_dict=user_api_key_dict,
+    apply_request_setup_model_aliases(
+        cast(dict[str, object], data),  # cast-ok: parsed request object
+        user_api_key_dict,
     )
 
     data[_metadata_variable_name]["litellm_roi_estimator"] = (
@@ -2787,6 +2559,36 @@ def _warn_stale_team_alias_once(warning_key: str, message: str, *args: str) -> N
     while len(_STALE_TEAM_ALIAS_WARNING_KEYS) > _MAX_STALE_ALIAS_WARNING_KEYS:
         _STALE_TEAM_ALIAS_WARNING_KEYS.popitem(last=False)
     verbose_proxy_logger.warning(message, *args)
+
+
+def apply_request_setup_model_aliases(
+    data: dict[str, object],  # mutable-ok: request setup rewrites this payload in place
+    user_api_key_dict: UserAPIKeyAuth,
+) -> None:
+    _update_model_if_team_alias_exists(data, user_api_key_dict)
+    _update_model_if_key_alias_exists(data, user_api_key_dict)
+
+
+def resolve_request_dispatch_model(
+    body_model: object,
+    general_settings: Mapping[str, object],
+    user_model: str | None,
+    endpoint_model: object,
+    user_api_key_dict: UserAPIKeyAuth,
+    *,
+    image_edit: bool = False,
+) -> object:
+    resolved: Final = resolve_inference_model(
+        body_model, general_settings, user_model, endpoint_model, kind="image_edit" if image_edit else "completion"
+    )
+    if not isinstance(resolved, str):
+        return resolved
+    dispatch_name: Final = litellm.model_alias_map.get(resolved, resolved)
+    key_aliases: Final[object] = user_api_key_dict.aliases
+    if not isinstance(key_aliases, dict):
+        return dispatch_name
+    alias_map: Final = cast(Mapping[str, object], key_aliases)  # cast-ok: persisted alias table
+    return alias_map.get(dispatch_name, dispatch_name)
 
 
 def _update_model_if_team_alias_exists(

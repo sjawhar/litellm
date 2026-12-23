@@ -16,6 +16,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.auth_checks import common_checks, get_team_membership
+from tests.unit.proxy.auth.signed_in import signed_in
 
 
 @pytest.mark.asyncio
@@ -86,7 +87,7 @@ async def test_team_member_budget_check_exceeds_budget():
                 route="/chat/completions",
                 llm_router=None,
                 proxy_logging_obj=mock_proxy_logging_obj,
-                valid_token=valid_token,
+                valid_token=await signed_in(valid_token, None, request_body, route="/chat/completions"),
                 request=mock_request,
             )
 
@@ -163,7 +164,7 @@ async def test_team_member_budget_check_within_budget():
             route="/chat/completions",
             llm_router=None,
             proxy_logging_obj=mock_proxy_logging_obj,
-            valid_token=valid_token,
+            valid_token=await signed_in(valid_token, None, request_body, route="/chat/completions"),
             request=mock_request,
         )
 
@@ -235,7 +236,7 @@ async def test_team_member_budget_check_no_budget_set():
             route="/chat/completions",
             llm_router=None,
             proxy_logging_obj=mock_proxy_logging_obj,
-            valid_token=valid_token,
+            valid_token=await signed_in(valid_token, None, request_body, route="/chat/completions"),
             request=mock_request,
         )
 
@@ -299,7 +300,7 @@ async def test_team_member_budget_check_no_team_membership():
             route="/chat/completions",
             llm_router=None,
             proxy_logging_obj=mock_proxy_logging_obj,
-            valid_token=valid_token,
+            valid_token=await signed_in(valid_token, None, request_body, route="/chat/completions"),
             request=mock_request,
         )
 
@@ -363,7 +364,7 @@ async def test_team_member_budget_check_blocks_regenerated_key_after_old_key_exh
                 route="/chat/completions",
                 llm_router=None,
                 proxy_logging_obj=mock_proxy_logging_obj,
-                valid_token=regenerated_token,
+                valid_token=await signed_in(regenerated_token, None, request_body, route="/chat/completions"),
                 request=mock_request,
             )
 
@@ -429,7 +430,7 @@ async def test_team_member_budget_check_personal_key_not_team():
             route="/chat/completions",
             llm_router=None,
             proxy_logging_obj=mock_proxy_logging_obj,
-            valid_token=valid_token,
+            valid_token=await signed_in(valid_token, None, request_body, route="/chat/completions"),
             request=mock_request,
         )
 

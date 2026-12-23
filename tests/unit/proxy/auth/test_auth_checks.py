@@ -459,6 +459,39 @@ async def test_is_valid_fallback_model():
     assert "Invalid" in str(e)
 
 
+@pytest.mark.asyncio
+async def test_valid_fallback_check_disposes_unstarted_provider_call():
+    import gc
+    import warnings
+
+    from litellm import Router
+    from litellm.proxy.auth.auth_checks import is_valid_fallback_model
+
+    async def unawaited_control():
+        return None
+
+    with warnings.catch_warnings(record=True) as observed:
+        warnings.simplefilter("always", RuntimeWarning)
+        control = unawaited_control()
+        del control
+        gc.collect()
+    assert any("never awaited" in str(warning.message) for warning in observed)
+
+    router = Router(
+        model_list=[
+            {
+                "model_name": "fallback-validation-test",
+                "litellm_params": {"model": "openai/fallback-validation-test"},
+            }
+        ]
+    )
+    with warnings.catch_warnings(record=True) as observed:
+        warnings.simplefilter("always", RuntimeWarning)
+        assert await is_valid_fallback_model("fallback-validation-test", router, None) is True
+        gc.collect()
+    assert not [str(warning.message) for warning in observed if "never awaited" in str(warning.message)]
+
+
 @pytest.mark.parametrize(
     "token_spend, max_budget, expect_budget_error",
     [

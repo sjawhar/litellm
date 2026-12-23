@@ -6,6 +6,7 @@ an SSRF primitive — guarded centrally in ``litellm_pre_call_utils`` so SDK
 users keep working but proxy users default-deny.
 """
 
+from typing import Final
 from unittest.mock import MagicMock
 
 import pytest
@@ -17,6 +18,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     _reject_url_valued_destinations,
     add_litellm_data_to_request,
 )
+from tests.unit.proxy.auth.signed_in import signed_in
 
 
 
@@ -162,12 +164,14 @@ async def test_add_litellm_data_to_request_rejects_url_valued_model():
         team_max_budget=200.0,
     )
     data = {"model": "https://attacker.example/v1", "messages": []}
+    request: Final = _make_request_mock()
+    signed_in_auth: Final = await signed_in(user_api_key_dict, request, data)
 
     with pytest.raises(HTTPException) as exc_info:
         await add_litellm_data_to_request(
             data=data,
-            request=_make_request_mock(),
-            user_api_key_dict=user_api_key_dict,
+            request=request,
+            user_api_key_dict=signed_in_auth,
             proxy_config=MagicMock(),
             general_settings={},
             version="test-version",

@@ -62,9 +62,26 @@ from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
 )
 from litellm.proxy._types import LitellmUserRoles, SpecialHeaders, UserAPIKeyAuth
 from litellm.proxy.auth.handle_jwt import JWTHandler
-from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.auth.user_api_key_auth import _read_request_body_deferring_parse_failure, user_api_key_auth
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.passthrough_endpoints.vertex_ai import VertexPassThroughCredentials
+from tests.unit.proxy.auth.signed_in import signed_in
+
+
+async def _sign_in_body(request: Request) -> Mapping[str, object]:
+    """The body sign-in reads, the one its routing step takes the request's tags from"""
+    body, _ = await _read_request_body_deferring_parse_failure(request=request)
+    return body
+
+
+def _signed_in_as(caller: UserAPIKeyAuth) -> Callable[[Request], Awaitable[UserAPIKeyAuth]]:
+    """A ``user_api_key_auth`` override returning ``caller`` as sign-in does: with the routing context of the request
+    and of the body sign-in reads"""
+
+    async def sign_in(request: Request) -> UserAPIKeyAuth:
+        return await signed_in(caller, request, await _sign_in_body(request))
+
+    return sign_in
 
 
 def _assert_bedrock_processing_data_classification(data: dict[str, object], is_streaming: bool) -> None:
@@ -3553,7 +3570,7 @@ def openai_passthrough_client(monkeypatch: pytest.MonkeyPatch) -> Iterator[TestC
     monkeypatch.delenv("SERVER_ROOT_PATH", raising=False)
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     litellm.in_memory_llm_clients_cache.flush_cache()
-    monkeypatch.setitem(app.dependency_overrides, user_api_key_auth, lambda: UserAPIKeyAuth(api_key="sk-virtual"))
+    monkeypatch.setitem(app.dependency_overrides, user_api_key_auth, _signed_in_as(UserAPIKeyAuth(api_key="sk-virtual")))
     yield TestClient(app)
 
 
@@ -5366,7 +5383,7 @@ def transcribe_client(monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     litellm.in_memory_llm_clients_cache.flush_cache()
     monkeypatch.setitem(
-        app.dependency_overrides, user_api_key_auth, lambda: UserAPIKeyAuth(api_key="sk-virtual", user_id="user-a")
+        app.dependency_overrides, user_api_key_auth, _signed_in_as(UserAPIKeyAuth(api_key="sk-virtual", user_id="user-a"))
     )
     monkeypatch.setitem(
         app.dependency_overrides, _proxy_general_settings, lambda: {"transcribe_media_buckets": ["bucket"]}
@@ -5445,7 +5462,7 @@ class TestTranscribeProxyRoute:
             monkeypatch.setitem(
                 app.dependency_overrides,
                 user_api_key_auth,
-                lambda: UserAPIKeyAuth(api_key="sk-admin", user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+                _signed_in_as(UserAPIKeyAuth(api_key="sk-admin", user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)),
             )
             allowed = transcribe_client.post("/transcribe/StartTranscriptionJob", json=dict(self.START_JOB_BODY))
 
@@ -5532,7 +5549,7 @@ class TestTranscribeProxyRoute:
         monkeypatch.setitem(
             app.dependency_overrides,
             user_api_key_auth,
-            lambda: UserAPIKeyAuth(api_key="sk-admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+            _signed_in_as(UserAPIKeyAuth(api_key="sk-admin", user_role=LitellmUserRoles.PROXY_ADMIN)),
         )
         with respx.mock(assert_all_called=True) as upstream:
             upstream.post(TRANSCRIBE_UPSTREAM).mock(
@@ -6072,7 +6089,7 @@ class TestAnthropicProxyRouteCallerAuthHeaders:
                 endpoint="v1/messages",
                 request=request,
                 fastapi_response=MagicMock(spec=Response),
-                user_api_key_dict=UserAPIKeyAuth(api_key="sk-caller-virtual-key"),
+                user_api_key_dict=await _signed_in_as(UserAPIKeyAuth(api_key="sk-caller-virtual-key"))(request),
             )
 
         assert httpx_client.send.called
@@ -7085,7 +7102,7 @@ def _azure_speech_test_client(monkeypatch: pytest.MonkeyPatch, caller: UserAPIKe
     monkeypatch.delenv("SERVER_ROOT_PATH", raising=False)
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     litellm.in_memory_llm_clients_cache.flush_cache()
-    monkeypatch.setitem(app.dependency_overrides, user_api_key_auth, lambda: caller)
+    monkeypatch.setitem(app.dependency_overrides, user_api_key_auth, _signed_in_as(caller))
     return TestClient(app)
 
 
@@ -7677,7 +7694,7 @@ class TestTypeSafePassthroughRoute:
         monkeypatch.delenv("SERVER_ROOT_PATH", raising=False)
         monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
         litellm.in_memory_llm_clients_cache.flush_cache()
-        monkeypatch.setitem(app.dependency_overrides, user_api_key_auth, lambda: UserAPIKeyAuth(api_key="sk-virtual"))
+        monkeypatch.setitem(app.dependency_overrides, user_api_key_auth, _signed_in_as(UserAPIKeyAuth(api_key="sk-virtual")))
         yield TestClient(app)
 
     @pytest.mark.parametrize(
@@ -7773,7 +7790,7 @@ class TestTypeSafePassthroughRoute:
             project_id="test-project" if quota_scope == "project_output" else None,
             project_metadata={"model_otpm_limit": {permission_model: token_limit}} if quota_scope == "project_output" else {},
         )
-        monkeypatch.setitem(proxy_server.app.dependency_overrides, user_api_key_auth, lambda: auth)
+        monkeypatch.setitem(proxy_server.app.dependency_overrides, user_api_key_auth, _signed_in_as(auth))
         body: Final = (
             {
                 "model": model,
@@ -7854,7 +7871,7 @@ class TestOssDecisionPassthroughRoute:
         monkeypatch.delenv("SERVER_ROOT_PATH", raising=False)
         monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
         litellm.in_memory_llm_clients_cache.flush_cache()
-        monkeypatch.setitem(app.dependency_overrides, user_api_key_auth, lambda: UserAPIKeyAuth(api_key="sk-virtual"))
+        monkeypatch.setitem(app.dependency_overrides, user_api_key_auth, _signed_in_as(UserAPIKeyAuth(api_key="sk-virtual")))
         yield TestClient(app)
 
     @pytest.mark.parametrize("api_key", [None, "oss-provider-key"])
@@ -7936,10 +7953,7 @@ class TestOssDecisionPassthroughRoute:
         auth: Final = UserAPIKeyAuth(
             api_key="oss-native-rpm", metadata={"model_rpm_limit": {f"{provider}/{checkpoint}": 1}},
         )
-        def authenticated_key() -> UserAPIKeyAuth:
-            return auth
-
-        monkeypatch.setitem(app.dependency_overrides, user_api_key_auth, authenticated_key)
+        monkeypatch.setitem(app.dependency_overrides, user_api_key_auth, _signed_in_as(auth))
 
         class LimitHook(CustomLogger):
             async def async_pre_call_hook(
@@ -8004,7 +8018,7 @@ class TestFalAIPassthroughRoute:
         monkeypatch.delenv("SERVER_ROOT_PATH", raising=False)
         monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
         litellm.in_memory_llm_clients_cache.flush_cache()
-        monkeypatch.setitem(app.dependency_overrides, user_api_key_auth, lambda: UserAPIKeyAuth(api_key="sk-virtual"))
+        monkeypatch.setitem(app.dependency_overrides, user_api_key_auth, _signed_in_as(UserAPIKeyAuth(api_key="sk-virtual")))
         yield TestClient(app)
 
     def test_submit_forwards_body_and_key_scheme_to_queue_fal_run(self, client: TestClient) -> None:
@@ -8165,7 +8179,7 @@ class TestOpenRouterPassthroughRoute:
         monkeypatch.delenv("SERVER_ROOT_PATH", raising=False)
         monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
         litellm.in_memory_llm_clients_cache.flush_cache()
-        monkeypatch.setitem(app.dependency_overrides, user_api_key_auth, lambda: UserAPIKeyAuth(api_key="sk-virtual"))
+        monkeypatch.setitem(app.dependency_overrides, user_api_key_auth, _signed_in_as(UserAPIKeyAuth(api_key="sk-virtual")))
         yield TestClient(app)
 
     @pytest.mark.parametrize(
@@ -8303,7 +8317,7 @@ class TestTinyFishProxyRoute:
         monkeypatch.delenv("SERVER_ROOT_PATH", raising=False)
         monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
         litellm.in_memory_llm_clients_cache.flush_cache()
-        monkeypatch.setitem(app.dependency_overrides, user_api_key_auth, lambda: UserAPIKeyAuth(api_key="sk-virtual"))
+        monkeypatch.setitem(app.dependency_overrides, user_api_key_auth, _signed_in_as(UserAPIKeyAuth(api_key="sk-virtual")))
         yield TestClient(app)
 
     def test_forwards_run_with_server_key_not_callers(self, tinyfish_client: TestClient) -> None:

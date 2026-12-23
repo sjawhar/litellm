@@ -24,6 +24,7 @@ from litellm.proxy._experimental.mcp_server.tool_search import (
 from litellm.proxy._types import LiteLLM_ObjectPermissionTable, UserAPIKeyAuth
 from litellm.types.mcp import MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
+from tests.unit.proxy.auth.signed_in import signed_in
 
 AUTH = UserAPIKeyAuth(api_key="key")
 
@@ -121,7 +122,7 @@ async def test_proxy_scope_exception_emits_failure_log(monkeypatch: pytest.Monke
         await mcp_operations._dispatch_virtual_mcp_tool(
             name="call_tool",
             arguments=arguments,
-            user_api_key_auth=auth,
+            user_api_key_auth=await signed_in(auth, None, {}, route="/mcp/proxy"),
             client_ip=None,
             mcp_servers=["ungranted"],
             mcp_proxy_mode=True,

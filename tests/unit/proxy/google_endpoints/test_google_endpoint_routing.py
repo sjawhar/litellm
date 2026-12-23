@@ -12,6 +12,7 @@ from fastapi import Request, Response
 from fastapi.datastructures import Headers
 from litellm.proxy.proxy_server import initialize
 from litellm.utils import ModelResponse
+from tests.unit.proxy.auth.signed_in import signed_in
 
 
 @pytest.fixture
@@ -107,7 +108,9 @@ async def test_google_generate_content_with_slashes_in_model_name(
                 request=mock_request,
                 model_name="bedrock/claude-sonnet-3.7",
                 fastapi_response=mock_response,
-                user_api_key_dict=mock_user_api_key_dict,
+                user_api_key_dict=await signed_in(
+                    mock_user_api_key_dict, mock_request, json.loads(await mock_request.body())
+                ),
             )
 
             mock_agenerate_content.assert_called_once()

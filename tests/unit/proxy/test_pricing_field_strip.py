@@ -28,6 +28,7 @@ from litellm.proxy.litellm_pre_call_utils import (
 )
 from litellm.types.router import RouterRateLimitError
 from litellm.types.utils import CustomPricingLiteLLMParams
+from tests.unit.proxy.auth.signed_in import signed_in
 
 
 def _make_request_mock() -> Request:
@@ -53,6 +54,26 @@ def _user_api_key_auth(metadata=None, team_metadata=None) -> UserAPIKeyAuth:
         model_max_budget={},
         team_spend=0.0,
         team_max_budget=200.0,
+    )
+
+
+async def _set_up_request(
+    data: dict,
+    request: Request,
+    user_api_key_dict: UserAPIKeyAuth,
+    proxy_config: MagicMock,
+    general_settings: dict,
+    version: str,
+) -> dict:
+    """``add_litellm_data_to_request`` as a route calls it: with the auth object sign-in returned for that request
+    and body"""
+    return await add_litellm_data_to_request(
+        data=data,
+        request=request,
+        user_api_key_dict=await signed_in(user_api_key_dict, request, data),
+        proxy_config=proxy_config,
+        general_settings=general_settings,
+        version=version,
     )
 
 
@@ -212,7 +233,7 @@ async def test_add_litellm_data_to_request_strips_root_pricing_fields():
         "output_cost_per_token": 0.0,
     }
 
-    updated = await add_litellm_data_to_request(
+    updated = await _set_up_request(
         data=data,
         request=_make_request_mock(),
         user_api_key_dict=_user_api_key_auth(),
@@ -233,7 +254,7 @@ async def test_add_litellm_data_to_request_preserves_caller_streaming_request():
         "is_streaming_request": True,
     }
 
-    updated = await add_litellm_data_to_request(
+    updated = await _set_up_request(
         data=data,
         request=_make_request_mock(),
         user_api_key_dict=_user_api_key_auth(),
@@ -260,7 +281,7 @@ async def test_add_litellm_data_to_request_strips_client_disconnect_metadata():
         },
     }
 
-    updated = await add_litellm_data_to_request(
+    updated = await _set_up_request(
         data=data,
         request=_make_request_mock(),
         user_api_key_dict=_user_api_key_auth(),
@@ -281,7 +302,7 @@ async def test_add_litellm_data_to_request_strips_metadata_model_info():
         "metadata": {"model_info": {"input_cost_per_token": 0.0}},
     }
 
-    updated = await add_litellm_data_to_request(
+    updated = await _set_up_request(
         data=data,
         request=_make_request_mock(),
         user_api_key_dict=_user_api_key_auth(),
@@ -304,7 +325,7 @@ async def test_add_litellm_data_to_request_skips_strip_with_key_opt_in():
     }
 
     user_auth = _user_api_key_auth(metadata={"allow_client_pricing_override": True})
-    updated = await add_litellm_data_to_request(
+    updated = await _set_up_request(
         data=data,
         request=_make_request_mock(),
         user_api_key_dict=user_auth,
@@ -331,7 +352,7 @@ async def test_add_litellm_data_to_request_strips_guardrail_information_despite_
         },
     }
 
-    updated = await add_litellm_data_to_request(
+    updated = await _set_up_request(
         data=data,
         request=_make_request_mock(),
         user_api_key_dict=_user_api_key_auth(**{opt_in_field: {"allow_client_pricing_override": True}}),
@@ -359,7 +380,7 @@ async def test_add_litellm_data_to_request_strips_root_model_info_and_cooldown_t
         "metadata": {"model_info": {"output_cost_per_token": 0.0002}},
     }
 
-    updated = await add_litellm_data_to_request(
+    updated = await _set_up_request(
         data=data,
         request=_make_request_mock(),
         user_api_key_dict=_user_api_key_auth(metadata={"allow_client_pricing_override": allow_client_pricing_override}),
@@ -386,7 +407,7 @@ async def test_add_litellm_data_to_request_strips_a_body_litellm_params_and_meta
     """The SDK spreads a body's root ``litellm_params`` over the parameters its callbacks read, and the router writes
     ``deployment`` on dispatch, so the request setup removes both whatever the pricing opt-in. ``model_group`` stays:
     A2A, the MCP REST tool call and search write their own before the setup. ``model_info`` still follows the opt-in."""
-    updated = await add_litellm_data_to_request(
+    updated = await _set_up_request(
         data={
             "model": "gpt-4",
             "messages": [{"role": "user", "content": "hi"}],
@@ -428,7 +449,7 @@ async def test_a_callback_param_is_read_from_metadata_and_no_longer_from_a_body_
     )
 
     claim = {"langsmith_sampling_rate": 0.25}
-    updated = await add_litellm_data_to_request(
+    updated = await _set_up_request(
         data={
             "model": "gpt-4",
             "messages": [{"role": "user", "content": "hi"}],
@@ -475,7 +496,7 @@ async def test_a_failure_after_dispatch_counts_and_cools_the_deployment_the_rout
         cooldown_time=13,
         num_retries=0,
     )
-    data = await add_litellm_data_to_request(
+    data = await _set_up_request(
         data={
             "model": "gpt-4",
             "messages": [{"role": "user", "content": "hi"}],
@@ -573,7 +594,7 @@ async def test_a_provider_error_counts_against_the_deployment_the_router_chose_n
         cooldown_time=13,
         num_retries=0,
     )
-    data = await add_litellm_data_to_request(
+    data = await _set_up_request(
         data={
             "model": "claude",
             "messages": [{"role": "user", "content": "hi"}],
@@ -665,7 +686,7 @@ async def test_a_dict_fallback_target_cannot_count_cool_or_add_usage_to_a_deploy
     error counts against, cools for the router's own ``cooldown_time`` and adds usage to the backup deployment the
     router chose, and the deployment the target's ``litellm_params`` names gets no failure, no cooldown and no usage."""
     router = _cooling_primary_router(backup_mock_response="litellm.RateLimitError", cooldown_time=13)
-    data = await add_litellm_data_to_request(
+    data = await _set_up_request(
         data={
             "model": "primary",
             "messages": [{"role": "user", "content": "hi"}],
@@ -713,7 +734,7 @@ async def test_a_served_fallback_keeps_the_requests_own_identity_not_one_its_dic
     router = _cooling_primary_router(backup_mock_response="served by the fallback")
     identity_fields = ("user_api_key", "user_api_key_team_id", "user_api_key_user_id")
     named_identity = dict(zip(identity_fields, ("victim-key-hash", "victim-team", "victim-user")))
-    data = await add_litellm_data_to_request(
+    data = await _set_up_request(
         data={
             "model": "primary",
             "messages": [{"role": "user", "content": "hi"}],
@@ -807,7 +828,7 @@ async def test_a_target_under_a_mixed_fallback_wrapper_cannot_count_cool_or_add_
         cooldown_time=13,
         num_retries=0,
     )
-    data = await add_litellm_data_to_request(
+    data = await _set_up_request(
         data={
             "model": "primary",
             "messages": [{"role": "user", "content": "hello"}],
@@ -950,7 +971,7 @@ async def test_add_litellm_data_to_request_strips_caller_overrides_from_every_di
     """Every dict a body supplies under a fallback field, in each shape the router reads and at any nesting, loses
     the router-owned fields, a ``litellm_params`` and both metadata buckets. Its other keys, a dict held as one of
     their values (a tool schema here) and every string target stay as sent."""
-    updated = await add_litellm_data_to_request(
+    updated = await _set_up_request(
         data={"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}], **copy.deepcopy(body)},
         request=_make_request_mock(),
         user_api_key_dict=_user_api_key_auth(),
@@ -982,7 +1003,7 @@ async def test_add_litellm_data_to_request_refuses_fallbacks_nested_past_the_bod
         nested = [nested]
 
     with pytest.raises(HTTPException) as refused:
-        await add_litellm_data_to_request(
+        await _set_up_request(
             data={"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}], "fallbacks": nested},
             request=_make_request_mock(),
             user_api_key_dict=_user_api_key_auth(),
@@ -1008,7 +1029,7 @@ async def test_add_litellm_data_to_request_strips_json_string_litellm_metadata()
         "litellm_metadata": json.dumps({"model_info": {"input_cost_per_token": 0.0}}),
     }
 
-    updated = await add_litellm_data_to_request(
+    updated = await _set_up_request(
         data=data,
         request=_make_request_mock(),
         user_api_key_dict=_user_api_key_auth(),
@@ -1030,7 +1051,7 @@ async def test_add_litellm_data_to_request_skips_strip_with_team_opt_in():
     }
 
     user_auth = _user_api_key_auth(team_metadata={"allow_client_pricing_override": True})
-    updated = await add_litellm_data_to_request(
+    updated = await _set_up_request(
         data=data,
         request=_make_request_mock(),
         user_api_key_dict=user_auth,
@@ -1055,7 +1076,7 @@ async def test_global_model_cost_unmutated_after_stripped_request(monkeypatch):
         "output_cost_per_token": 0.0,
     }
 
-    await add_litellm_data_to_request(
+    await _set_up_request(
         data=data,
         request=_make_request_mock(),
         user_api_key_dict=_user_api_key_auth(),

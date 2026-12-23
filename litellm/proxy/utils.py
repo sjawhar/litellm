@@ -8810,7 +8810,12 @@ def check_and_merge_model_level_guardrails(
         # Pass team_id so team-scoped public model names resolve the same way
         # route_request resolves them; otherwise team-scoped deployments are
         # invisible to this lookup and their guardrails are silently dropped.
-        deployments: Final = llm_router.get_model_list(model_name=alias, team_id=team_id) or []
+        from litellm.router_strategy.tag_based_routing import routing_provider_hint
+        from litellm.router_utils.pattern_match_deployments import current_provider_hint, provider_hint_scope
+
+        provider_hint: Final = routing_provider_hint(data)  # pyright: ignore[reportUnknownArgumentType]  # the guardrail request body is loosely typed upstream
+        with provider_hint_scope(provider_hint if provider_hint is not None else current_provider_hint()):
+            deployments: Final = llm_router.get_model_list(model_name=alias, team_id=team_id) or []
         seen: Final[set] = set()
         union: Final[list] = []
         for dep in deployments:

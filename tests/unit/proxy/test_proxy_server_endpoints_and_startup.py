@@ -46,6 +46,7 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import RequestRateLimiterSt
 from litellm.proxy.proxy_server import app, initialize, openai_exception_handler
 from litellm.utils import _invalidate_model_cost_lowercase_map
 from tests._master_key import MASTER_KEY
+from tests.unit.proxy.auth.signed_in import signed_in_override
 
 PUBLICLY_KNOWN_KEY: Final = "sk-" + "1234"
 
@@ -10342,7 +10343,7 @@ class TestLazyFeatureMiddleware:
         litellm.in_memory_llm_clients_cache.flush_cache()
         feat = next(f for f in LAZY_FEATURES if f.name == "llm_passthrough")
         target_app = FastAPI()
-        target_app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(api_key="sk-virtual")
+        target_app.dependency_overrides[user_api_key_auth] = signed_in_override(UserAPIKeyAuth(api_key="sk-virtual"))
         mw = LazyFeatureMiddleware(target_app, fastapi_app=target_app, features=(feat,))
 
         with respx.mock() as upstream:

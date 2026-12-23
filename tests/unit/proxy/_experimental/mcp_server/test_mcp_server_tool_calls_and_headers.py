@@ -39,6 +39,7 @@ from litellm.proxy._types import (
 )
 from litellm.types.mcp import MCPAuth
 from litellm.types.mcp_server.mcp_server_manager import MCPOAuthMetadata, MCPServer, PinnedMCPTool
+from tests.unit.proxy.auth.signed_in import signed_in
 
 
 def test_mcp_available_on_sdk2():
@@ -226,7 +227,7 @@ async def test_mcp_server_tool_call_strips_custom_litellm_key_header(_mcp_reques
         pytest.skip("MCP server not available")
 
     set_auth_context(
-        UserAPIKeyAuth(api_key="test_key", user_id="test_user"),
+        await signed_in(UserAPIKeyAuth(api_key="test_key", user_id="test_user"), None, {}, route="/mcp"),
         raw_headers={"x-company-key": "sk-proxy-secret", "x-nuid": "nuid-1"},
         client_ip="1.2.3.4",
     )

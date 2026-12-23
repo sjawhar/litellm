@@ -16,6 +16,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     pass_through_request,
 )
+from tests.unit.proxy.auth.signed_in import signed_in
 
 
 class TestCustomLogger(CustomLogger):
@@ -89,29 +90,34 @@ async def test_passthrough_logging_payload_for_a_route_no_provider_handler_claim
     }
     TARGET_METHOD = "POST"
 
+    request = Request(
+        scope={
+            "type": "http",
+            "method": TARGET_METHOD,
+            "path": "/v1/moderations",
+            "query_string": b"",
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"authorization", b"Bearer sk-test-passthrough"),
+            ],
+        },
+    )
     result = await pass_through_request(
-        request=Request(
-            scope={
-                "type": "http",
-                "method": TARGET_METHOD,
-                "path": "/v1/moderations",
-                "query_string": b"",
-                "headers": [
-                    (b"content-type", b"application/json"),
-                    (b"authorization", b"Bearer sk-test-passthrough"),
-                ],
-            },
-        ),
+        request=request,
         target=TARGET_URL,
         custom_headers={
             "Content-Type": "application/json",
             "Authorization": "Bearer sk-test-passthrough",
         },
-        user_api_key_dict=UserAPIKeyAuth(
-            api_key="test",
-            user_id="test",
-            team_id="test",
-            end_user_id="test",
+        user_api_key_dict=await signed_in(
+            UserAPIKeyAuth(
+                api_key="test",
+                user_id="test",
+                team_id="test",
+                end_user_id="test",
+            ),
+            request,
+            {},
         ),
         custom_body=REQUEST_BODY,
         forward_headers=False,

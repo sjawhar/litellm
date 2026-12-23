@@ -14,9 +14,11 @@ from fastapi.testclient import TestClient
 from httpx import Response
 
 import litellm
+from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.proxy_server import app
 from litellm.types.llms.openai import ResponsesAPIResponse
 from tests._master_key import MASTER_KEY
+from tests.unit.proxy.auth.signed_in import signed_in_override
 
 
 @pytest.mark.asyncio
@@ -306,7 +308,6 @@ class TestResponsesAPIEndpoints(unittest.TestCase):
         2. Returns chat completions format response
         3. Transforms streaming responses correctly
         """
-        from litellm.types.llms.openai import ResponsesAPIResponse
         from litellm.types.utils import ResponseOutputMessage, ResponseOutputText
 
         mock_auth.return_value = MagicMock(
@@ -368,7 +369,6 @@ class TestResponsesAPIEndpoints(unittest.TestCase):
         This ensures the spend header reflects updated spend including the current request,
         even though spend tracking updates happen asynchronously after the response.
         """
-        from litellm.types.llms.openai import ResponsesAPIResponse
         from litellm.types.utils import ResponseOutputMessage, ResponseOutputText
 
         # Create mock user API key with initial spend
@@ -1002,7 +1002,491 @@ class TestResponsesWSFirstFrameModelAuth:
             request=request,
             request_data={"model": "gpt-4o-mini"},
             route="/v1/responses",
+            reserve_budget=True,
         )
+
+
+@pytest.fixture
+def responses_ws_routing_gateway(monkeypatch):
+    from fastapi import FastAPI
+
+    from litellm import Router
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.request_routing import REQUEST_ROUTING_REGISTRY
+    from litellm.proxy.response_api_endpoints.endpoints import router
+    from litellm.types.proxy.request_routing import AccountSelection, PreflightRefusal, RequestRoutingHooks
+
+    deployments = [
+        {
+            "model_name": "own-model",
+            "litellm_params": {"model": "openai/gpt-5.6", "api_key": "own-key", "tags": ["account:own"]},
+            "model_info": {"id": "own-deployment"},
+        },
+        {
+            "model_name": "own-alternate",
+            "litellm_params": {"model": "openai/gpt-5.6", "api_key": "own-key", "tags": ["account:own"]},
+            "model_info": {"id": "own-alternate-deployment"},
+        },
+        {
+            "model_name": "other-model",
+            "litellm_params": {"model": "openai/gpt-5.6", "api_key": "other-key", "tags": ["account:other"]},
+            "model_info": {"id": "other-deployment"},
+        },
+    ]
+    llm_router = Router(model_list=deployments)
+    seen = []
+    stages = []
+
+    def account_policy(tags):
+        return AccountSelection(account="own")
+
+    def preflight(context, target, route):
+        seen.append((context.selected_account, target.kind, target.model, route))
+        if target.deployment is not None and f"account:{context.selected_account}" not in (
+            target.deployment.litellm_params.tags or []
+        ):
+            return PreflightRefusal(f"{target.model} belongs to another account")
+        return None
+
+    class Processing:
+        def __init__(self, data):
+            self.data = data
+
+        async def common_processing_pre_call_logic(self, **kwargs):
+            stages.append("pre-call")
+            return self.data, MagicMock()
+
+    async def route_request(*, data, **kwargs):
+        stages.append("dispatch")
+
+        async def serve():
+            await data["websocket"].send_text(json.dumps({"type": "dispatched", "model": data["model"]}))
+
+        return serve()
+
+    monkeypatch.setattr(proxy_server, "llm_router", llm_router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", llm_router.get_model_list())
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "master_key", None)
+    monkeypatch.setattr(proxy_server, "user_custom_auth", None)
+    monkeypatch.setattr(litellm, "enable_post_custom_auth_checks", False, raising=False)
+    monkeypatch.setattr(REQUEST_ROUTING_REGISTRY, "_hooks", RequestRoutingHooks(account_policy, preflight))
+    monkeypatch.setattr(
+        "litellm.proxy.response_api_endpoints.endpoints.ProxyBaseLLMRequestProcessing", Processing
+    )
+    monkeypatch.setattr("litellm.proxy.route_llm_request.route_request", route_request)
+    test_app = FastAPI()
+    test_app.include_router(router)
+    return TestClient(test_app), seen, stages
+
+
+@pytest.mark.parametrize("auth_mode", ["no-auth", "custom-auth"])
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("deployment", ["other-deployment", "own-deployment"])
+def test_responses_ws_first_frame_preflights_deployment_before_dispatch(
+    responses_ws_routing_gateway, monkeypatch, auth_mode, nested, deployment
+):
+    from starlette.websockets import WebSocketDisconnect
+
+    from litellm.proxy import proxy_server
+
+    client, seen, stages = responses_ws_routing_gateway
+    if auth_mode == "custom-auth":
+        async def custom_auth(request, api_key):
+            return UserAPIKeyAuth(api_key=api_key)
+
+        monkeypatch.setattr(proxy_server, "master_key", "master-key")
+        monkeypatch.setattr(proxy_server, "user_custom_auth", custom_auth)
+
+    frame = (
+        {"type": "response.create", "response": {"model": deployment, "input": "hello"}}
+        if nested
+        else {"type": "response.create", "model": deployment, "input": "hello"}
+    )
+    with client.websocket_connect("/v1/responses", headers={"Authorization": "Bearer test-key"}) as socket:
+        socket.send_json(frame)
+        event = socket.receive_json()
+        if deployment == "other-deployment":
+            assert event["type"] == "error"
+            assert "other-deployment belongs to another account" in event["error"]["message"]
+            with pytest.raises(WebSocketDisconnect) as closed:
+                socket.receive_json()
+            assert closed.value.code == 1008
+        else:
+            assert event == {"type": "dispatched", "model": "own-deployment"}
+
+    assert seen == [("own", "deployment_id", deployment, "/v1/responses")]
+    assert stages == ([] if deployment == "other-deployment" else ["pre-call", "dispatch"])
+
+
+@pytest.mark.parametrize("deployment", ["other-deployment", "own-deployment"])
+def test_mounted_responses_ws_first_frame_preflights_deployment(responses_ws_routing_gateway, deployment: str) -> None:
+    from starlette.websockets import WebSocketDisconnect
+
+    client, seen, stages = responses_ws_routing_gateway
+    mounted_client: Final = TestClient(client.app, root_path="/gateway")
+    with mounted_client.websocket_connect(
+        "/gateway/v1/responses", headers={"Authorization": "Bearer test-key"}
+    ) as socket:
+        socket.send_json({"type": "response.create", "model": deployment, "input": "hello"})
+        event: Final = socket.receive_json()
+        if deployment == "other-deployment":
+            assert event["type"] == "error"
+            assert "other-deployment belongs to another account" in event["error"]["message"]
+            with pytest.raises(WebSocketDisconnect) as closed:
+                socket.receive_json()
+            assert closed.value.code == 1008
+        else:
+            assert event == {"type": "dispatched", "model": "own-deployment"}
+
+    assert seen == [("own", "deployment_id", deployment, "/v1/responses")]
+    assert stages == ([] if deployment == "other-deployment" else ["pre-call", "dispatch"])
+
+
+def test_responses_ws_query_deployment_is_preflighted_once(responses_ws_routing_gateway):
+    client, seen, stages = responses_ws_routing_gateway
+    with client.websocket_connect(
+        "/v1/responses?model=own-deployment", headers={"Authorization": "Bearer test-key"}
+    ) as socket:
+        socket.send_json({"type": "response.create", "model": "own-deployment", "input": "hello"})
+        assert socket.receive_json() == {"type": "dispatched", "model": "own-deployment"}
+
+    assert seen == [("own", "deployment_id", "own-deployment", "/v1/responses")]
+    assert stages == ["pre-call", "dispatch"]
+
+
+async def _responses_ws_alias_auth(request, api_key):
+    return UserAPIKeyAuth(
+        api_key=api_key,
+        router_settings={
+            "model_group_alias": {
+                "foreign-alias": "other-deployment",
+                "own-alias": "own-alternate-deployment",
+            }
+        },
+    )
+
+
+@pytest.mark.parametrize("query", ["", "?model=own-deployment"])
+def test_responses_ws_first_frame_preflights_key_router_settings_alias(
+    responses_ws_routing_gateway, monkeypatch, query
+):
+    from litellm.proxy import proxy_server
+
+    client, seen, stages = responses_ws_routing_gateway
+    monkeypatch.setattr(proxy_server, "master_key", "master-key")
+    monkeypatch.setattr(proxy_server, "user_custom_auth", _responses_ws_alias_auth)
+    with client.websocket_connect(f"/v1/responses{query}", headers={"Authorization": "Bearer test-key"}) as socket:
+        socket.send_json({"type": "response.create", "model": "foreign-alias", "input": "hello"})
+        event = socket.receive_json()
+        assert event["type"] == "error"
+        assert "other-deployment belongs to another account" in event["error"]["message"]
+
+    assert seen == [
+        *([("own", "deployment_id", "own-deployment", "/v1/responses")] if query else []),
+        ("own", "deployment_id", "other-deployment", "/v1/responses"),
+    ]
+    assert stages == []
+
+
+@pytest.mark.parametrize("deployment", ["other-deployment", "own-alternate-deployment"])
+@pytest.mark.parametrize("nested", [False, True])
+def test_responses_ws_query_model_authorizes_a_different_first_frame_before_dispatch(
+    responses_ws_routing_gateway, deployment, nested
+):
+    from starlette.websockets import WebSocketDisconnect
+
+    client, seen, stages = responses_ws_routing_gateway
+    frame = (
+        {"type": "response.create", "response": {"model": deployment, "input": "hello"}}
+        if nested
+        else {"type": "response.create", "model": deployment, "input": "hello"}
+    )
+    with client.websocket_connect(
+        "/v1/responses?model=own-deployment", headers={"Authorization": "Bearer test-key"}
+    ) as socket:
+        socket.send_json(frame)
+        event = socket.receive_json()
+        if deployment == "other-deployment":
+            assert event["type"] == "error"
+            assert "other-deployment belongs to another account" in event["error"]["message"]
+            with pytest.raises(WebSocketDisconnect) as closed:
+                socket.receive_json()
+            assert closed.value.code == 1008
+        else:
+            assert event == {"type": "dispatched", "model": "own-deployment"}
+
+    assert seen == [
+        ("own", "deployment_id", "own-deployment", "/v1/responses"),
+        ("own", "deployment_id", deployment, "/v1/responses"),
+    ]
+    assert stages == ([] if deployment == "other-deployment" else ["pre-call", "dispatch"])
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("use_alias", [False, True])
+def test_responses_ws_managed_later_frames_refuse_other_accounts_and_allow_switches(
+    responses_ws_routing_gateway, monkeypatch, nested, use_alias
+):
+    from litellm.proxy import proxy_server
+    from litellm.responses.streaming_iterator import ManagedResponsesWebSocketHandler
+
+    client, seen, stages = responses_ws_routing_gateway
+    if use_alias:
+        monkeypatch.setattr(proxy_server, "master_key", "master-key")
+        monkeypatch.setattr(proxy_server, "user_custom_auth", _responses_ws_alias_auth)
+    rejected_model = "foreign-alias" if use_alias else "other-deployment"
+    allowed_model = "own-alias" if use_alias else "own-alternate-deployment"
+
+    async def aresponses(*, model, **kwargs):
+        async def stream():
+            yield {"type": "response.completed", "response": {"id": "response-test", "model": model, "output": []}}
+
+        return stream()
+
+    async def route_request(*, data, **kwargs):
+        stages.append("dispatch")
+
+        async def serve():
+            handler = ManagedResponsesWebSocketHandler(
+                websocket=data["websocket"],
+                model="openai/gpt-5.6",
+                logging_obj=MagicMock(),
+                user_api_key_dict=data["user_api_key_dict"],
+                litellm_metadata={"model_group": data["model"]},
+                first_message=data["first_message"],
+            )
+            await handler.run()
+
+        return serve()
+
+    monkeypatch.setattr(litellm, "aresponses", aresponses)
+    monkeypatch.setattr("litellm.proxy.route_llm_request.route_request", route_request)
+    with client.websocket_connect(
+        "/v1/responses?model=own-deployment", headers={"Authorization": "Bearer test-key"}
+    ) as socket:
+        socket.send_json({"type": "response.create", "model": "own-deployment", "input": "hello"})
+        assert socket.receive_json()["response"]["model"] == "openai/gpt-5.6"
+        rejected = (
+            {"type": "response.create", "response": {"model": rejected_model, "input": "hello"}}
+            if nested
+            else {"type": "response.create", "model": rejected_model, "input": "hello"}
+        )
+        socket.send_json(rejected)
+        error = socket.receive_json()
+        assert error["type"] == "error"
+        assert "other-deployment belongs to another account" in error["error"]["message"]
+        socket.send_json({"type": "response.create", "model": allowed_model, "input": "hello"})
+        assert socket.receive_json()["response"]["model"] == allowed_model
+
+    assert seen == [
+        ("own", "deployment_id", "own-deployment", "/v1/responses"),
+        ("own", "deployment_id", "other-deployment", "/v1/responses"),
+        ("own", "deployment_id", "own-alternate-deployment", "/v1/responses"),
+    ]
+    assert stages == ["pre-call", "dispatch"]
+
+
+def test_responses_ws_native_relay_keeps_masking_authorized_model_switches(
+    responses_ws_routing_gateway, monkeypatch
+):
+    from litellm.responses.streaming_iterator import ResponsesWebSocketStreaming
+
+    client, seen, stages = responses_ws_routing_gateway
+
+    async def route_request(*, data, **kwargs):
+        stages.append("dispatch")
+
+        async def send(message):
+            await data["websocket"].send_text(json.dumps({"type": "forwarded", "frame": json.loads(message)}))
+
+        backend = MagicMock()
+        backend.send = AsyncMock(side_effect=send)
+
+        async def serve():
+            relay = ResponsesWebSocketStreaming(
+                websocket=data["websocket"],
+                backend_ws=backend,
+                logging_obj=MagicMock(),
+                authorized_model="provider-own-model",
+                first_message=data["first_message"],
+            )
+            await relay.client_to_backend()
+
+        return serve()
+
+    monkeypatch.setattr("litellm.proxy.route_llm_request.route_request", route_request)
+    with client.websocket_connect(
+        "/v1/responses?model=own-deployment", headers={"Authorization": "Bearer test-key"}
+    ) as socket:
+        socket.send_json({"type": "response.create", "model": "own-deployment", "input": "first"})
+        assert socket.receive_json()["frame"]["model"] == "provider-own-model"
+        socket.send_json({"type": "response.create", "model": "own-alternate-deployment", "input": "allowed"})
+        assert socket.receive_json()["frame"]["model"] == "provider-own-model"
+        socket.send_json({"type": "response.create", "model": "other-deployment", "input": "denied"})
+        error = socket.receive_json()
+        assert error["type"] == "error"
+        assert "other-deployment belongs to another account" in error["error"]["message"]
+        socket.send_json({"type": "response.create", "model": "own-deployment", "input": "after denial"})
+        forwarded = socket.receive_json()["frame"]
+        assert forwarded["model"] == "provider-own-model"
+        assert forwarded["input"] == "after denial"
+
+    assert seen == [
+        ("own", "deployment_id", "own-deployment", "/v1/responses"),
+        ("own", "deployment_id", "own-alternate-deployment", "/v1/responses"),
+        ("own", "deployment_id", "other-deployment", "/v1/responses"),
+    ]
+    assert stages == ["pre-call", "dispatch"]
+
+
+def test_responses_ws_query_model_does_not_expand_key_model_permissions(
+    responses_ws_routing_gateway, monkeypatch
+):
+    from litellm.caching import DualCache
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LitellmUserRoles
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.utils import ProxyLogging
+
+    client, seen, stages = responses_ws_routing_gateway
+    cache = UserApiKeyCache()
+
+    async def custom_auth(request, api_key):
+        return UserAPIKeyAuth(
+            api_key=api_key, token="key-token", models=["own-deployment"], user_role=LitellmUserRoles.PROXY_ADMIN
+        )
+
+    monkeypatch.setattr(proxy_server, "master_key", "master-key")
+    monkeypatch.setattr(proxy_server, "user_custom_auth", custom_auth)
+    monkeypatch.setattr(proxy_server, "general_settings", {"custom_auth_run_common_checks": True})
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(proxy_server, "spend_counter_cache", DualCache())
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=cache))
+
+    with client.websocket_connect(
+        "/v1/responses?model=own-deployment", headers={"Authorization": "Bearer test-key"}
+    ) as socket:
+        socket.send_json({"type": "response.create", "model": "own-alternate-deployment", "input": "hello"})
+        assert socket.receive_json()["type"] == "error"
+
+    assert seen == [
+        ("own", "deployment_id", "own-deployment", "/v1/responses"),
+        ("own", "deployment_id", "own-alternate-deployment", "/v1/responses"),
+    ]
+    assert stages == []
+
+
+@pytest.mark.asyncio
+async def test_responses_ws_switched_model_preserves_existing_budget_reservation(monkeypatch):
+    from fastapi import Request
+
+    from litellm.caching import DualCache
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LitellmUserRoles, ProxyException
+    from litellm.proxy.auth.request_routing import REQUEST_ROUTING_REGISTRY
+    from litellm.proxy.common_utils.realtime_utils import realtime_request_body
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.response_api_endpoints.endpoints import _enforce_responses_ws_first_frame_model_auth
+    from litellm.proxy.spend_tracking.budget_reservation import (
+        release_unbound_budget_reservation,
+        reserve_budget_for_request,
+    )
+    from litellm.proxy.utils import ProxyLogging
+    from litellm.types.proxy.request_routing import PreflightRefusal, RequestRoutingContext, RequestRoutingHooks
+
+    cache = UserApiKeyCache()
+    counter_cache = DualCache()
+    logging = ProxyLogging(user_api_key_cache=cache)
+    token = UserAPIKeyAuth(
+        token="websocket-budget-token",
+        models=["gpt-5.6"],
+        max_budget=100.0,
+        spend=0.0,
+        user_role=LitellmUserRoles.PROXY_ADMIN,
+    ).model_copy(
+        update={
+            "routing_context": RequestRoutingContext(
+                selected_account=None, routing_tags=(), inherited_tags=(), provider_hint=None
+            )
+        }
+    )
+    monkeypatch.setattr(proxy_server, "master_key", "master-key")
+    monkeypatch.setattr(proxy_server, "user_custom_auth", None)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(proxy_server, "spend_counter_cache", counter_cache)
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", logging)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "llm_router", None)
+    monkeypatch.setattr(proxy_server, "llm_model_list", [])
+    monkeypatch.setattr(REQUEST_ROUTING_REGISTRY, "_hooks", RequestRoutingHooks())
+    reserve_kwargs = {
+        "route": "/v1/responses",
+        "llm_router": None,
+        "valid_token": token,
+        "team_object": None,
+        "user_object": None,
+        "prisma_client": None,
+        "user_api_key_cache": cache,
+        "proxy_logging_obj": logging,
+    }
+    counter_key = "spend:key:websocket-budget-token"
+    assert await reserve_budget_for_request(
+        request_body=json.loads(realtime_request_body(None)), **reserve_kwargs
+    ) is None
+    assert counter_cache.in_memory_cache.get_cache(key=counter_key) is None
+
+    reservation = await reserve_budget_for_request(
+        request_body={"model": "gpt-5.6", "input": "hello", "max_output_tokens": 16}, **reserve_kwargs
+    )
+    assert reservation is not None
+    token.budget_reservation = reservation
+    amount = counter_cache.in_memory_cache.get_cache(key=counter_key)
+    assert amount is not None and amount > 0
+    request = Request(
+        {"type": "http", "method": "POST", "path": "/v1/responses", "query_string": b"", "headers": []}
+    )
+    await _enforce_responses_ws_first_frame_model_auth(
+        request=request,
+        model="gpt-5.6",
+        user_api_key_dict=token,
+        llm_router=None,
+        reserve_budget=False,
+    )
+
+    assert token.budget_reservation is reservation
+    assert counter_cache.in_memory_cache.get_cache(key=counter_key) == pytest.approx(amount)
+    router = litellm.Router(
+        model_list=[
+            {
+                "model_name": "other-model",
+                "litellm_params": {"model": "openai/gpt-5.6", "api_key": "other-key"},
+                "model_info": {"id": "other-deployment"},
+            }
+        ]
+    )
+
+    def refuse_other_account(context, target, route):
+        return PreflightRefusal("another account") if target.model == "other-deployment" else None
+
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(REQUEST_ROUTING_REGISTRY, "_hooks", RequestRoutingHooks(preflight=refuse_other_account))
+    denied_request = Request(
+        {"type": "http", "method": "POST", "path": "/v1/responses", "query_string": b"", "headers": []}
+    )
+    with pytest.raises(ProxyException, match="another account"):
+        await _enforce_responses_ws_first_frame_model_auth(
+            request=denied_request,
+            model="other-deployment",
+            user_api_key_dict=token,
+            llm_router=router,
+            reserve_budget=False,
+        )
+    assert token.budget_reservation is reservation
+    assert counter_cache.in_memory_cache.get_cache(key=counter_key) == pytest.approx(amount)
+    await release_unbound_budget_reservation(reservation)
 
 
 class TestReadWSModelFromFirstFrameErrors:
@@ -1194,10 +1678,7 @@ class TestManagedResponsesSameProvider:
         assert "custom_llm_provider" not in call_kwargs
 
 
-def _auth_override():
-    from litellm.proxy._types import UserAPIKeyAuth
-
-    return UserAPIKeyAuth(api_key="sk-test-cursor", user_id="cursor-user")
+_auth_override: Final = signed_in_override(UserAPIKeyAuth(api_key="sk-test-cursor", user_id="cursor-user"))
 
 
 def test_cursor_chat_completions_messages_body_uses_chat_pipeline():
@@ -1208,9 +1689,8 @@ def test_cursor_chat_completions_messages_body_uses_chat_pipeline():
     ``messages`` to ``input`` (the pre-fix behavior) produced items the Responses API
     rejects. Asserts acompletion is called with the exact messages and aresponses is
     never touched."""
-    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-
     import litellm.proxy.proxy_server as ps
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 
     messages = [
         {"role": "user", "content": "read a file"},
@@ -1293,13 +1773,12 @@ def test_cursor_chat_completions_input_body_uses_responses_pipeline_and_strips_s
 
     from openai.types.responses import ResponseOutputMessage, ResponseOutputText
 
+    import litellm.proxy.proxy_server as ps
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
     from litellm.proxy.common_utils.http_parsing_utils import (
         read_request_body as real_read_request_body,
     )
     from litellm.types.llms.openai import ResponsesAPIResponse
-
-    import litellm.proxy.proxy_server as ps
 
     captured_requests = []
 
@@ -1372,9 +1851,8 @@ def test_cursor_models_route_delegates_to_model_list():
     for lack of a Cursor API key, so BYOK verification fails before any chat request
     is sent. Both /cursor/models and /cursor/v1/models must serve the standard model
     list instead."""
-    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-
     import litellm.proxy.proxy_server as ps
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 
     model_payload = {"data": [{"id": "gpt-5.6", "object": "model"}], "object": "list"}
 
@@ -1436,8 +1914,8 @@ class TestNestFlatChatTools:
 class TestCursorMessagesArmToolNormalization:
     @pytest.mark.asyncio
     async def test_flat_custom_tool_nested_before_chat_completion_delegation(self):
-        from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
         from litellm.proxy._types import UserAPIKeyAuth
+        from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 
         seen = {}
 
@@ -1499,8 +1977,8 @@ class TestCursorMessagesArmToolNormalization:
 
     @pytest.mark.asyncio
     async def test_messages_body_without_flat_tools_leaves_parsed_body_cache_untouched(self):
-        from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
         from litellm.proxy._types import UserAPIKeyAuth
+        from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 
         seen = {}
 
@@ -1700,10 +2178,10 @@ class TestNormalizeToolDialectCoversBothFields:
 class TestCursorInputArmFlattening:
     @pytest.mark.asyncio
     async def test_nested_chat_shapes_in_input_body_reach_aresponses_flattened(self):
-        from litellm.proxy._types import UserAPIKeyAuth
-        from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
         from openai.types.responses import ResponseOutputMessage, ResponseOutputText
 
+        from litellm.proxy._types import UserAPIKeyAuth
+        from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
         from litellm.types.llms.openai import ResponsesAPIResponse
 
         mock_response = ResponsesAPIResponse(
@@ -1722,7 +2200,7 @@ class TestCursorInputArmFlattening:
             ],
         )
 
-        app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(api_key=MASTER_KEY)
+        app.dependency_overrides[user_api_key_auth] = signed_in_override(UserAPIKeyAuth(api_key=MASTER_KEY))
         try:
             with patch("litellm.proxy.proxy_server.llm_router") as mock_router:
                 mock_router.aresponses = AsyncMock(return_value=mock_response)
@@ -1802,7 +2280,7 @@ class TestChatCompletionsBodyDetection:
             ],
         )
 
-        app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(api_key=MASTER_KEY)
+        app.dependency_overrides[user_api_key_auth] = signed_in_override(UserAPIKeyAuth(api_key=MASTER_KEY))
         try:
             with patch("litellm.proxy.proxy_server.llm_router") as mock_router:
                 mock_router.aresponses = AsyncMock(return_value=mock_response)
@@ -2039,7 +2517,7 @@ class TestCursorModelSuffixResolutionEndToEnd:
         mock_router = _router_serving_only("claude-opus-5")
         mock_router.aresponses = AsyncMock(return_value=mock_response)
 
-        app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(api_key=MASTER_KEY)
+        app.dependency_overrides[user_api_key_auth] = signed_in_override(UserAPIKeyAuth(api_key=MASTER_KEY))
         try:
             with patch("litellm.proxy.proxy_server.llm_router", new=mock_router):
                 client = TestClient(app)
@@ -2160,11 +2638,11 @@ class TestCursorVariantResolvedBeforeAuth:
     router already serves must reach auth untouched."""
 
     def _run_with_recording_auth(self, mock_router, request_model: str):
+        from fastapi import Request
+
         from litellm.proxy._types import UserAPIKeyAuth
         from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
         from litellm.proxy.common_utils.http_parsing_utils import read_request_body
-
-        from fastapi import Request
 
         bodies_seen_by_auth = []
 

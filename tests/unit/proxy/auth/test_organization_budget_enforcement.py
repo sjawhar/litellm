@@ -25,6 +25,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.auth_checks import common_checks
 from litellm.proxy.utils import ProxyLogging
+from tests.unit.proxy.auth.signed_in import signed_in
 
 
 @pytest.mark.asyncio
@@ -92,7 +93,7 @@ async def test_organization_budget_exceeded_blocks_request():
                         route="/v1/chat/completions",
                         llm_router=None,
                         proxy_logging_obj=mock_proxy_logging,
-                        valid_token=valid_token,
+                        valid_token=await signed_in(valid_token, mock_request, {"model": "gpt-4"}),
                         request=mock_request,
                     )
 
@@ -169,7 +170,7 @@ async def test_multiple_teams_exceed_organization_budget():
                         route="/v1/chat/completions",
                         llm_router=None,
                         proxy_logging_obj=mock_proxy_logging,
-                        valid_token=valid_token,
+                        valid_token=await signed_in(valid_token, mock_request, {"model": "gpt-4"}),
                         request=mock_request,
                     )
 
@@ -241,7 +242,7 @@ async def test_organization_budget_fields_are_checked():
                         route="/v1/chat/completions",
                         llm_router=None,
                         proxy_logging_obj=mock_proxy_logging,
-                        valid_token=valid_token,
+                        valid_token=await signed_in(valid_token, mock_request, {"model": "gpt-4"}),
                         request=mock_request,
                     )
 
@@ -290,7 +291,7 @@ async def test_both_team_and_org_budget_enforced():
                     route="/v1/chat/completions",
                     llm_router=None,
                     proxy_logging_obj=mock_proxy_logging,
-                    valid_token=valid_token_team,
+                    valid_token=await signed_in(valid_token_team, mock_request, {"model": "gpt-4"}),
                     request=mock_request,
                 )
             assert "Team" in str(exc_info.value.message)
@@ -340,7 +341,7 @@ async def test_both_team_and_org_budget_enforced():
                         route="/v1/chat/completions",
                         llm_router=None,
                         proxy_logging_obj=mock_proxy_logging,
-                        valid_token=valid_token_org,
+                        valid_token=await signed_in(valid_token_org, mock_request, {"model": "gpt-4"}),
                         request=mock_request,
                     )
 

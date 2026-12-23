@@ -16,6 +16,7 @@ from typing import (
     Protocol,
     TypeAlias,
     TypeVar,
+    cast,  # noqa: TID251  # existing request dictionaries have untyped fields
     overload,
     runtime_checkable,
 )
@@ -84,6 +85,7 @@ from litellm.proxy.auth.auth_checks import (
     can_key_call_resolved_model,
     request_skips_budget_checks,
     tag_max_budget_check_for_tags,
+    token_provider_hint,
 )
 from litellm.proxy.auth.auth_utils import check_response_size_is_safe, get_request_route
 from litellm.proxy.bug_report_config import build_proxy_bug_report
@@ -95,7 +97,6 @@ from litellm.proxy.common_utils.error_body_call_id import JSON_OBJECT, error_bod
 from litellm.proxy.common_utils.http_parsing_utils import (
     get_client_requested_model,
     get_tags_from_request_body,
-    resolve_inference_model,
 )
 from litellm.proxy.common_utils.openai_error_payload import (
     LITELLM_CALL_ID_HEADER,
@@ -128,6 +129,7 @@ from litellm.responses.streaming_iterator import partial_responses_incomplete_ev
 from litellm.router import Router
 from litellm.router_utils.add_retry_fallback_headers import get_hidden_params_dict
 from litellm.router_utils.common_utils import resolve_model_group_alias
+from litellm.router_utils.pattern_match_deployments import provider_hint_scope
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.router import RouterRateLimitError
 from litellm.types.router_weights import validate_router_weights
@@ -251,6 +253,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     add_litellm_data_to_request,
     refresh_proxy_server_request_body_snapshot,
     reject_url_valued_destination,
+    resolve_request_dispatch_model,
     sanitize_for_log,
 )
 from litellm.proxy.policy_engine.response_retrieval import attach_post_call_pipelines_to_retrieval
@@ -2133,12 +2136,13 @@ class ProxyBaseLLMRequestProcessing:
         if isinstance(model, str):
             reject_url_valued_destination("model", model)
 
-        self.data["model"] = resolve_inference_model(
-            self.data.get("model"),
-            general_settings,
+        self.data["model"] = resolve_request_dispatch_model(
+            cast(object, self.data.get("model")),  # cast-ok: untyped request model
+            cast(Mapping[str, object], general_settings),  # cast-ok: parsed proxy settings
             user_model,
             model,
-            kind="image_edit" if route_type == "aimage_edit" else "completion",
+            user_api_key_dict,
+            image_edit=route_type == "aimage_edit",
         )
 
         # override with user settings, these are params passed via cli
@@ -2150,21 +2154,6 @@ class ProxyBaseLLMRequestProcessing:
             self.data["max_tokens"] = user_max_tokens
         if user_api_base:
             self.data["api_base"] = user_api_base
-
-        ### MODEL ALIAS MAPPING ###
-        # check if model name in model alias map
-        # get the actual model name
-        if isinstance(self.data["model"], str) and self.data["model"] in litellm.model_alias_map:
-            self.data["model"] = litellm.model_alias_map[self.data["model"]]
-
-        # Check key-specific aliases
-        if (
-            isinstance(self.data["model"], str)
-            and user_api_key_dict.aliases
-            and isinstance(user_api_key_dict.aliases, dict)
-            and self.data["model"] in user_api_key_dict.aliases
-        ):
-            self.data["model"] = user_api_key_dict.aliases[self.data["model"]]
 
         # Apply hierarchical router_settings (Key > Team)
         # Global router_settings are already on the Router object itself.
@@ -2244,44 +2233,50 @@ class ProxyBaseLLMRequestProcessing:
         # model_info when allow_client_pricing_override is set, so a caller
         # could otherwise spoof an unguarded model_info.id while requesting
         # a guarded alias and bypass guardrails (veria-ai HIGH on #29654).
-        merged_for_requested: Final = (
-            self.data
-            if rate_limited_model is None
-            else check_and_merge_model_level_guardrails(
-                data=self.data, llm_router=llm_router, trust_client_model_info=False, model_alias=rate_limited_model
+        # The model checks, guardrail lookups and hooks below run after sign-in returned, so they get the provider hint
+        # of the request the token signed in for
+        with provider_hint_scope(token_provider_hint(user_api_key_dict)):
+            merged_for_requested: Final = (
+                self.data
+                if rate_limited_model is None
+                else check_and_merge_model_level_guardrails(
+                    data=self.data,
+                    llm_router=llm_router,
+                    trust_client_model_info=False,
+                    model_alias=rate_limited_model,
+                )
             )
-        )
-        self.data = check_and_merge_model_level_guardrails(
-            data=merged_for_requested,
-            llm_router=llm_router,
-            trust_client_model_info=False,
-        )
+            self.data = check_and_merge_model_level_guardrails(
+                data=merged_for_requested,
+                llm_router=llm_router,
+                trust_client_model_info=False,
+            )
 
-        # An auto router with its own compression policy is authoritative for this
-        # request: suppress every other compression guardrail and arm whichever one
-        # the policy names for the model call, before those guardrails get a chance
-        # to run below.
-        await _arm_auto_router_compression(data=self.data, llm_router=llm_router)
+            # An auto router with its own compression policy is authoritative for this
+            # request: suppress every other compression guardrail and arm whichever one
+            # the policy names for the model call, before those guardrails get a chance
+            # to run below.
+            await _arm_auto_router_compression(data=self.data, llm_router=llm_router)
 
-        if self._tags_before_guardrails is None:
-            self._tags_before_guardrails = frozenset(get_tags_from_request_body(request_body=self.data))
-        prefetch_model = self.data.get("model")
-        if llm_router is not None and isinstance(prefetch_model, str):
-            llm_router.arm_routing_read_prefetch(prefetch_model, self.data)
-        self.data = await proxy_logging_obj.pre_call_hook(
-            user_api_key_dict=user_api_key_dict,
-            data=self.data,
-            call_type=route_type,
-            skip_guardrails=skip_guardrails,
-        )
-        await _enforce_guardrail_added_tag_budgets(
-            data=self.data,
-            tags_before_guardrails=self._tags_before_guardrails,
-            route=get_request_route(request=request),
-            llm_router=llm_router,
-            user_api_key_dict=user_api_key_dict,
-            proxy_logging_obj=proxy_logging_obj,
-        )
+            if self._tags_before_guardrails is None:
+                self._tags_before_guardrails = frozenset(get_tags_from_request_body(request_body=self.data))
+            prefetch_model = self.data.get("model")
+            if llm_router is not None and isinstance(prefetch_model, str):
+                llm_router.arm_routing_read_prefetch(prefetch_model, self.data)
+            self.data = await proxy_logging_obj.pre_call_hook(
+                user_api_key_dict=user_api_key_dict,
+                data=self.data,
+                call_type=route_type,
+                skip_guardrails=skip_guardrails,
+            )
+            await _enforce_guardrail_added_tag_budgets(
+                data=self.data,
+                tags_before_guardrails=self._tags_before_guardrails,
+                route=get_request_route(request=request),
+                llm_router=llm_router,
+                user_api_key_dict=user_api_key_dict,
+                proxy_logging_obj=proxy_logging_obj,
+            )
         if route_type == "aget_responses":
             attach_post_call_pipelines_to_retrieval(
                 data=self.data,

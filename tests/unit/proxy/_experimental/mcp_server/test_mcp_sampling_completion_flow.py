@@ -19,6 +19,7 @@ from litellm.proxy._experimental.mcp_server.sampling_handler import (
     _run_guardrails_and_call_llm,
     handle_sampling_create_message,
 )
+from litellm.proxy._types import UserAPIKeyAuth
 
 
 def _params(**overrides):
@@ -132,7 +133,7 @@ class TestRunGuardrailsAndCallLlm:
 
 class TestHandleSamplingCreateMessagePipeline:
     async def test_should_return_message_result_on_success(self):
-        auth = SimpleNamespace(user_id="u1", api_key="sk-test", token="tok")
+        auth = UserAPIKeyAuth(user_id="u1", api_key="sk-test", token="tok")
         response = SimpleNamespace(
             choices=[
                 SimpleNamespace(
@@ -184,7 +185,7 @@ class TestHandleSamplingCreateMessagePipeline:
     async def test_should_reraise_known_proxy_exceptions(self):
         from litellm.exceptions import RateLimitError
 
-        auth = SimpleNamespace(user_id="u1", api_key="sk-test", token="tok")
+        auth = UserAPIKeyAuth(user_id="u1", api_key="sk-test", token="tok")
         with (
             patch(
                 "litellm.proxy._experimental.mcp_server.sampling_handler._resolve_model_from_preferences",
@@ -217,7 +218,7 @@ class TestHandleSamplingCreateMessagePipeline:
                 )
 
     async def test_should_return_error_data_on_unexpected_failure(self):
-        auth = SimpleNamespace(user_id="u1", api_key="sk-test", token="tok")
+        auth = UserAPIKeyAuth(user_id="u1", api_key="sk-test", token="tok")
         with (
             patch(
                 "litellm.proxy._experimental.mcp_server.sampling_handler._resolve_model_from_preferences",

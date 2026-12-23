@@ -2140,7 +2140,7 @@ def test_router_get_model_access_groups_team_only_models():
 
 def test_cached_get_model_group_info():
     """
-    Test that _cached_get_model_group_info caches results and
+    Test that cached_model_group_info caches results and
     invalidates on deployment changes.
     """
     from litellm.types.router import Deployment, LiteLLM_Params
@@ -2156,12 +2156,12 @@ def test_cached_get_model_group_info():
     )
 
     # First call should compute and cache
-    result1 = router._cached_get_model_group_info("gpt-4")
+    result1 = router.cached_model_group_info("gpt-4")
     assert result1 is not None
     assert result1.tpm == 1000
 
     # Second call should hit cache (same object)
-    result2 = router._cached_get_model_group_info("gpt-4")
+    result2 = router.cached_model_group_info("gpt-4")
     assert result1 is result2
 
     # Add a deployment — cache should be invalidated
@@ -2172,7 +2172,7 @@ def test_cached_get_model_group_info():
             model_info={"tpm": 2000, "rpm": 200},
         )
     )
-    result3 = router._cached_get_model_group_info("gpt-4")
+    result3 = router.cached_model_group_info("gpt-4")
     assert result3 is not result2
     assert result3 is not None
     assert result3.tpm == 3000  # 1000 + 2000
@@ -2180,7 +2180,7 @@ def test_cached_get_model_group_info():
     # Delete a deployment — cache should be invalidated
     deployment_id = router.model_list[-1]["model_info"]["id"]
     router.delete_deployment(id=deployment_id)
-    result4 = router._cached_get_model_group_info("gpt-4")
+    result4 = router.cached_model_group_info("gpt-4")
     assert result4 is not result3
     assert result4 is not None
     assert result4.tpm == 1000
@@ -2195,13 +2195,13 @@ def test_cached_get_model_group_info():
             },
         ]
     )
-    result5 = router._cached_get_model_group_info("gpt-4")
+    result5 = router.cached_model_group_info("gpt-4")
     assert result5 is not result4
     assert result5 is not None
     assert result5.tpm == 5000
 
     # Verify cache still works after invalidation
-    result6 = router._cached_get_model_group_info("gpt-4")
+    result6 = router.cached_model_group_info("gpt-4")
     assert result5 is result6
 
 
@@ -2232,7 +2232,7 @@ def test_model_group_info_cost_from_db_model_info():
     with patch.object(
         router, "get_deployment_model_info", side_effect=Exception("not found")
     ):
-        result = router._cached_get_model_group_info("my-custom-model")
+        result = router.cached_model_group_info("my-custom-model")
         assert result is not None
         assert result.input_cost_per_token == 0.0001
         assert result.output_cost_per_token == 0.0002
@@ -2262,7 +2262,7 @@ def test_model_group_info_cost_none_when_db_model_info_has_no_cost():
     with patch.object(
         router, "get_deployment_model_info", side_effect=Exception("not found")
     ):
-        result = router._cached_get_model_group_info("my-custom-model-no-cost")
+        result = router.cached_model_group_info("my-custom-model-no-cost")
         assert result is not None
         assert result.input_cost_per_token is None
         assert result.output_cost_per_token is None
@@ -20252,6 +20252,31 @@ def test_access_windows_apply_to_specific_deployment_calls():
         request_kwargs={"metadata": {"user_api_key_team_id": "team-a"}},
     )
     assert [d["model_info"]["id"] for d in deployments] == ["reserved-specific"]
+
+
+def test_specific_provider_model_respects_the_callers_model_grant():
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    provider_model = "openai/gpt-4o"
+    router = Router(
+        model_list=[
+            {
+                "model_name": provider_model,
+                "litellm_params": {"model": provider_model, "api_key": "authorized-key"},
+                "model_info": {"id": "authorized"},
+            },
+            {
+                "model_name": "private-group",
+                "litellm_params": {"model": provider_model, "api_key": "private-key"},
+                "model_info": {"id": "private"},
+            },
+        ]
+    )
+    caller = UserAPIKeyAuth(models=[provider_model])
+    _, deployments = router._common_checks_available_deployment(
+        model=provider_model, specific_deployment=True, request_kwargs={"metadata": {"user_api_key_auth": caller}}
+    )
+    assert [deployment["model_info"]["id"] for deployment in deployments] == ["authorized"]
 
 
 def test_access_windows_apply_to_wildcard_early_resolve():

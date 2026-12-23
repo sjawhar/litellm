@@ -20,6 +20,7 @@ from litellm.proxy._experimental.mcp_server.server import (
 )
 from litellm.proxy._types import LiteLLM_ObjectPermissionTable, UserAPIKeyAuth
 from litellm.types.mcp import MCPPostCallResponseObject
+from tests.unit.proxy.auth.signed_in import signed_in
 
 
 def _mcp_request_ctx(**overrides):
@@ -65,7 +66,7 @@ class TestMCPLogger(CustomLogger):
         print(f"Captured standard_logging_payload: {payload}")
 
 
-def _set_authorized_user(server_ids):
+async def _set_authorized_user(server_ids):
     """Configure auth context with permission to call the specified servers."""
     server_list = list(server_ids)
     user_auth = UserAPIKeyAuth(
@@ -76,7 +77,7 @@ def _set_authorized_user(server_ids):
             mcp_servers=server_list,
         ),
     )
-    set_auth_context(user_api_key_auth=user_auth, mcp_servers=server_list)
+    set_auth_context(user_api_key_auth=await signed_in(user_auth, None, {}, route="/mcp"), mcp_servers=server_list)
 
 
 @pytest.mark.asyncio
@@ -147,7 +148,7 @@ async def test_mcp_cost_tracking():
             ),
         ):
 
-            _set_authorized_user(local_mcp_server_manager.get_all_mcp_server_ids())
+            await _set_authorized_user(local_mcp_server_manager.get_all_mcp_server_ids())
 
             print(
                 "tool_name_to_mcp_server_name_mapping",
@@ -298,7 +299,7 @@ async def test_mcp_cost_tracking_per_tool():
             ),
         ):
 
-            _set_authorized_user(local_mcp_server_manager.get_all_mcp_server_ids())
+            await _set_authorized_user(local_mcp_server_manager.get_all_mcp_server_ids())
 
             print(
                 "tool_name_to_mcp_server_name_mapping",
@@ -456,7 +457,7 @@ async def test_mcp_tool_call_hook():
             ),
         ):
 
-            _set_authorized_user(local_mcp_server_manager.get_all_mcp_server_ids())
+            await _set_authorized_user(local_mcp_server_manager.get_all_mcp_server_ids())
 
             print(
                 "tool_name_to_mcp_server_name_mapping",

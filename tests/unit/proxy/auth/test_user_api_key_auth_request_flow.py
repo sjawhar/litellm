@@ -69,12 +69,14 @@ from litellm.proxy.auth.user_api_key_auth import (
 from litellm.proxy.spend_tracking.carried_budget_state import carried_budget_metadata
 from tests.unit.proxy.db.fake_prisma_engine import engine_call
 from tests._master_key import MASTER_KEY
+from tests.unit.proxy.auth.signed_in import signed_in
 
 
 class _RoutingRequest:
     def __init__(self, headers=None, query_params=None):
         self.headers = headers or {}
         self.query_params = query_params or {}
+        self.path_params = {}
         self.state = SimpleNamespace()
 
 
@@ -1596,16 +1598,20 @@ async def test_db_virtual_key_auth_sets_via_virtual_key_marker():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_allowed", [True, False])
-async def test_auth_prefetches_referenced_objects_only_after_the_key_may_call_the_model(model_allowed):
-    """A request denied by the key's model list must not pay for the team/user/org MGET or DB join."""
+async def test_auth_reads_team_and_project_before_the_key_may_call_the_model(model_allowed):
+    """The routing step reads the team's and project's tags before the key's model check, so the prefetch, the team
+    read, the project read and the routing step run first, also on a request the key check refuses"""
     from fastapi import Request
     from starlette.datastructures import URL
 
+    from litellm.proxy.auth import user_api_key_auth as auth_module
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth_builder
     from litellm.proxy.proxy_server import hash_token
 
     api_key = "sk-prefetch-order-test"
-    valid_token = UserAPIKeyAuth(api_key=api_key, token=hash_token(api_key), user_id="u1", team_id="t1")
+    valid_token = UserAPIKeyAuth(
+        api_key=api_key, token=hash_token(api_key), user_id="u1", team_id="t1", project_id="p1"
+    )
 
     mock_cache = AsyncMock()
     mock_cache.async_get_cache = AsyncMock(return_value=None)
@@ -1642,24 +1648,41 @@ async def test_auth_prefetches_referenced_objects_only_after_the_key_may_call_th
         request = Request(scope={"type": "http"})
         request._url = URL(url="/chat/completions")
 
+        reads: Final = MagicMock()
         with (
             patch(  # test-quality-ok: the builder has no DI seam for the key lookup; stands in for the DB
                 "litellm.proxy.auth.resolvers.store.IdentityStore._resolve_key",
                 new_callable=AsyncMock,
                 return_value=valid_token,
             ),
-            patch(  # test-quality-ok: the observable is whether the prefetch runs before or after this check
+            patch(  # test-quality-ok: the observable is whether the reads run before or after this check
                 "litellm.proxy.auth.user_api_key_auth.enforce_key_and_fallback_model_access",
                 new_callable=AsyncMock,
                 side_effect=None if model_allowed else denied,
-            ),
-            patch(  # test-quality-ok: counting prefetch calls on a denied request IS the regression being pinned
+            ) as mock_key_check,
+            patch(  # test-quality-ok: the order of the prefetch and the key check IS what this test pins
                 "litellm.proxy.auth.user_api_key_auth.prefetch_auth_objects", new_callable=AsyncMock
             ) as mock_prefetch,
             patch(  # test-quality-ok: no DB in this test; the user lookup must not fail the allowed path
                 "litellm.proxy.auth.user_api_key_auth.get_user_object", new_callable=AsyncMock, return_value=None
             ),
+            patch(  # test-quality-ok: records when the real team read runs
+                "litellm.proxy.auth.user_api_key_auth.get_team_object",
+                new=AsyncMock(wraps=auth_module.get_team_object),
+            ) as mock_team_read,
+            patch(  # test-quality-ok: no DB in this test; stands in for the project row lookup
+                "litellm.proxy.auth.user_api_key_auth.get_project_object", new_callable=AsyncMock, return_value=None
+            ) as mock_project_read,
+            patch(  # test-quality-ok: records when the real routing step runs
+                "litellm.proxy.auth.user_api_key_auth.prepare_request_routing",
+                new=AsyncMock(wraps=auth_module.prepare_request_routing),
+            ) as mock_routing,
         ):
+            reads.attach_mock(mock_prefetch, "prefetch")
+            reads.attach_mock(mock_team_read, "team_read")
+            reads.attach_mock(mock_project_read, "project_read")
+            reads.attach_mock(mock_routing, "routing")
+            reads.attach_mock(mock_key_check, "key_check")
             call = user_api_key_auth_builder(
                 request=request,
                 api_key=f"Bearer {api_key}",
@@ -1671,13 +1694,16 @@ async def test_auth_prefetches_referenced_objects_only_after_the_key_may_call_th
             )
             if model_allowed:
                 assert isinstance(await call, UserAPIKeyAuth)
-                mock_prefetch.assert_awaited_once()
-                assert mock_prefetch.await_args.kwargs["refs"].team_id == "t1"
             else:
                 with pytest.raises(ProxyException) as exc:
                     await call
                 assert exc.value.type == ProxyErrorTypes.key_model_access_denied
-                mock_prefetch.assert_not_awaited()
+            mock_prefetch.assert_awaited_once()
+            assert mock_prefetch.await_args.kwargs["refs"].team_id == "t1"
+            reads_in_order: Final = [
+                name for name, _, kwargs in reads.mock_calls if kwargs.get("check_cache_only") is not True
+            ]
+            assert reads_in_order[:5] == ["prefetch", "team_read", "project_read", "routing", "key_check"]
     finally:
         for attr, val in _original_values.items():
             setattr(_proxy_server_mod, attr, val)
@@ -4651,19 +4677,15 @@ async def test_centralized_common_checks_runs_for_standard_auth():
         "/v1/messages",
     ],
 )
-async def test_centralized_common_checks_routes_header_tags_to_litellm_metadata(route):
-    """GH#30629: on LITELLM_METADATA_ROUTES the tag-budget read resolves to
-    litellm_metadata, so the litellm_metadata pre-seed must run before
-    apply_client_tag_policy_pre_auth merges x-litellm-tags. Otherwise header tags
-    land in metadata and silently escape _tag_max_budget_check. This guards the
-    pre-seed call site in _run_centralized_common_checks; dropping it routes header
-    tags back into metadata.
+async def test_centralized_common_checks_see_header_tags_on_litellm_metadata_routes(route):
+    """GH#30629: on LITELLM_METADATA_ROUTES an x-litellm-tags header must reach _tag_max_budget_check. Sign-in
+    prepares the request's tags once and the check reads them off the token common_checks receives, so the request
+    data reaches common_checks as the caller sent it, with no litellm_metadata seeded and no tag merged into it
     """
     import litellm.proxy.proxy_server as _proxy_server_mod
     from fastapi import Request
     from starlette.datastructures import URL
 
-    token = UserAPIKeyAuth(api_key="sk-test", user_id="u1")
     request = Request(
         scope={
             "type": "http",
@@ -4674,6 +4696,7 @@ async def test_centralized_common_checks_routes_header_tags_to_litellm_metadata(
     )
     request._url = URL(url=route)
     request_data: dict = {"model": "us.anthropic.claude-sonnet-4-6"}
+    token: Final = await signed_in(UserAPIKeyAuth(api_key="sk-test", user_id="u1"), request, request_data)
 
     attrs = _proxy_attrs_for_centralized_checks(user_custom_auth=None)
     originals = {a: getattr(_proxy_server_mod, a, None) for a in attrs}
@@ -4684,7 +4707,7 @@ async def test_centralized_common_checks_routes_header_tags_to_litellm_metadata(
             patch(
                 "litellm.proxy.auth.user_api_key_auth.common_checks",
                 new_callable=AsyncMock,
-            ),
+            ) as mock_checks,
             patch(
                 "litellm.proxy.auth.user_api_key_auth._reserve_budget_after_common_checks",
                 new_callable=AsyncMock,
@@ -4700,8 +4723,9 @@ async def test_centralized_common_checks_routes_header_tags_to_litellm_metadata(
         for k, v in originals.items():
             setattr(_proxy_server_mod, k, v)
 
-    assert request_data["litellm_metadata"]["tags"] == ["tenant:acme"]
-    assert "metadata" not in request_data
+    checked: Final = mock_checks.await_args.kwargs
+    assert checked["valid_token"].routing_context.routing_tags == ("tenant:acme",)
+    assert checked["request_body"] == {"model": "us.anthropic.claude-sonnet-4-6"}
 
 
 @pytest.mark.asyncio
@@ -4715,9 +4739,12 @@ async def test_centralized_common_checks_carries_team_and_user_budget_state_on_t
     import litellm.proxy.proxy_server as _proxy_server_mod
 
     reset_at = datetime(2026, 10, 1, tzinfo=timezone.utc)
-    token = UserAPIKeyAuth(api_key="sk-test", token="hashed", team_id="t1", user_id="u1")
     request = Request(scope={"type": "http"})
     request._url = URL(url="/chat/completions")
+    request_data: Final = {"model": "gpt-5.4-mini"}
+    token: Final = await signed_in(
+        UserAPIKeyAuth(api_key="sk-test", token="hashed", team_id="t1", user_id="u1"), request, request_data
+    )
 
     user_api_key_cache = DualCache()
     await user_api_key_cache.async_set_cache(
@@ -4747,7 +4774,7 @@ async def test_centralized_common_checks_carries_team_and_user_budget_state_on_t
             await run_centralized_common_checks(
                 user_api_key_auth_obj=token,
                 request=request,
-                request_data={"model": "gpt-5.4-mini"},
+                request_data=request_data,
                 route="/chat/completions",
             )
     finally:
@@ -5111,12 +5138,18 @@ async def test_centralized_checks_enforce_token_end_user_budget_against_row_spen
     the load admits a customer who is already double their budget.
     """
     mock_prisma = _unrestricted_end_user_prisma(spend=100.0)
-    token = UserAPIKeyAuth(
-        api_key="sk-test",
-        token="hashed-token",
-        user_id="u1",
-        end_user_id="customer-1",
-        end_user_max_budget=50.0,
+    request: Final = _chat_request()
+    request_data: Final = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}]}
+    token: Final = await signed_in(
+        UserAPIKeyAuth(
+            api_key="sk-test",
+            token="hashed-token",
+            user_id="u1",
+            end_user_id="customer-1",
+            end_user_max_budget=50.0,
+        ),
+        request,
+        request_data,
     )
 
     with _custom_auth_end_user_world(mock_prisma):
@@ -5133,11 +5166,8 @@ async def test_centralized_checks_enforce_token_end_user_budget_against_row_spen
         ):
             await run_centralized_common_checks(
                 user_api_key_auth_obj=token,
-                request=_chat_request(),
-                request_data={
-                    "model": "gpt-4o-mini",
-                    "messages": [{"role": "user", "content": "hi"}],
-                },
+                request=request,
+                request_data=request_data,
                 route="/chat/completions",
             )
 
@@ -5149,11 +5179,17 @@ async def test_centralized_checks_enforce_token_end_user_budget_against_row_spen
 async def test_centralized_checks_skip_end_user_lookup_without_a_token_budget():
     """The companion case: with no token budget an unrestricted end user costs zero row reads."""
     mock_prisma = _unrestricted_end_user_prisma(spend=100.0)
-    token = UserAPIKeyAuth(
-        api_key="sk-test",
-        token="hashed-token",
-        user_id="u1",
-        end_user_id="customer-1",
+    request: Final = _chat_request()
+    request_data: Final = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}]}
+    token: Final = await signed_in(
+        UserAPIKeyAuth(
+            api_key="sk-test",
+            token="hashed-token",
+            user_id="u1",
+            end_user_id="customer-1",
+        ),
+        request,
+        request_data,
     )
 
     with _custom_auth_end_user_world(mock_prisma):
@@ -5169,11 +5205,8 @@ async def test_centralized_checks_skip_end_user_lookup_without_a_token_budget():
         ):
             await run_centralized_common_checks(
                 user_api_key_auth_obj=token,
-                request=_chat_request(),
-                request_data={
-                    "model": "gpt-4o-mini",
-                    "messages": [{"role": "user", "content": "hi"}],
-                },
+                request=request,
+                request_data=request_data,
                 route="/chat/completions",
             )
 
@@ -5350,14 +5383,15 @@ async def test_team_key_vector_store_access_when_team_cannot_be_resolved(
         "litellm.proxy.auth.user_api_key_auth.get_team_object", AsyncMock(side_effect=team_lookup_error)
     )
 
+    request_data: Final = {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": "what is in this KB?"}],
+        "retrieval_config": {"vector_store_id": "KBSTOREA", "custom_llm_provider": "bedrock"},
+    }
     checks: Final = run_centralized_common_checks(
-        user_api_key_auth_obj=token,
+        user_api_key_auth_obj=await signed_in(token, request, request_data),
         request=request,
-        request_data={
-            "model": "gpt-4o-mini",
-            "messages": [{"role": "user", "content": "what is in this KB?"}],
-            "retrieval_config": {"vector_store_id": "KBSTOREA", "custom_llm_provider": "bedrock"},
-        },
+        request_data=request_data,
         route="/v1/rag/query",
     )
     if not denied:
@@ -5434,14 +5468,15 @@ async def test_keyless_team_member_vector_store_access_uses_only_the_resolved_te
         ),
     )
 
+    request_data: Final = {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": "what is in this KB?"}],
+        "retrieval_config": {"vector_store_id": "KBSTOREA", "custom_llm_provider": "bedrock"},
+    }
     checks: Final = run_centralized_common_checks(
-        user_api_key_auth_obj=token,
+        user_api_key_auth_obj=await signed_in(token, request, request_data),
         request=request,
-        request_data={
-            "model": "gpt-4o-mini",
-            "messages": [{"role": "user", "content": "what is in this KB?"}],
-            "retrieval_config": {"vector_store_id": "KBSTOREA", "custom_llm_provider": "bedrock"},
-        },
+        request_data=request_data,
         route="/v1/rag/query",
     )
     if not denied:
@@ -5501,14 +5536,15 @@ async def test_keyless_proxy_admin_keeps_personal_vector_store_grants_under_deny
         ),
     )
 
+    request_data: Final = {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": "what is in this KB?"}],
+        "retrieval_config": {"vector_store_id": "KBSTOREA", "custom_llm_provider": "bedrock"},
+    }
     checks: Final = run_centralized_common_checks(
-        user_api_key_auth_obj=token,
+        user_api_key_auth_obj=await signed_in(token, request, request_data),
         request=request,
-        request_data={
-            "model": "gpt-4o-mini",
-            "messages": [{"role": "user", "content": "what is in this KB?"}],
-            "retrieval_config": {"vector_store_id": "KBSTOREA", "custom_llm_provider": "bedrock"},
-        },
+        request_data=request_data,
         route="/v1/rag/query",
     )
     if not denied:
@@ -6652,16 +6688,21 @@ async def test_centralized_common_checks_inherits_org_identity(
 
     from litellm.proxy._types import LiteLLM_TeamTableCachedObj
 
-    token = UserAPIKeyAuth(
-        api_key="sk-test",
-        user_id="u",
-        team_id=team_id,
-        org_id=key_org_id,
-        organization_alias=existing_alias,
-        organization_rpm_limit=existing_rpm,
-    )
     request = Request(scope={"type": "http"})
     request._url = URL(url="/chat/completions")
+    request_data: Final = {"model": "gpt-4o"}
+    token: Final = await signed_in(
+        UserAPIKeyAuth(
+            api_key="sk-test",
+            user_id="u",
+            team_id=team_id,
+            org_id=key_org_id,
+            organization_alias=existing_alias,
+            organization_rpm_limit=existing_rpm,
+        ),
+        request,
+        request_data,
+    )
 
     fetched_team = (
         LiteLLM_TeamTableCachedObj(team_id="t1", organization_id=team_org_id) if team_id is not None else None
@@ -6716,14 +6757,14 @@ async def test_centralized_common_checks_inherits_org_identity(
                     await run_centralized_common_checks(
                         user_api_key_auth_obj=token,
                         request=request,
-                        request_data={"model": "gpt-4o"},
+                        request_data=request_data,
                         route="/chat/completions",
                     )
             else:
                 await run_centralized_common_checks(
                     user_api_key_auth_obj=token,
                     request=request,
-                    request_data={"model": "gpt-4o"},
+                    request_data=request_data,
                     route="/chat/completions",
                 )
 
@@ -9306,6 +9347,60 @@ async def test_claude_view_never_reinterprets_explicit_names(monkeypatch, layer)
     assert data["model"] == ("foo" if layer == "unclaimed" else encoded)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "outer_hint", "decodes"),
+    [("openai", "anthropic", True), (None, "openai", False)],
+    ids=["selected-provider", "no-selected-provider"],
+)
+async def test_authorization_normalizes_model_with_signed_in_provider(
+    monkeypatch: pytest.MonkeyPatch, provider: str | None, outer_hint: str, decodes: bool
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.request_routing import PreparedRouting, with_routing
+    from litellm.proxy.auth.user_api_key_auth import _authorize_authenticated_request
+    from litellm.router_utils.pattern_match_deployments import current_provider_hint, provider_hint_scope
+    from litellm.types.proxy.request_routing import RequestRoutingContext
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "openai/routing-scope-*",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "sk-fake"},
+            }
+        ]
+    )
+    for name, value in {
+        **_proxy_attrs_for_centralized_checks(master_key=None),
+        "llm_router": router,
+    }.items():
+        monkeypatch.setattr(proxy_server, name, value)
+
+    source: Final = "routing-scope-probe"
+    encoded: Final = "claude-router-" + source.encode().hex()
+    route: Final = "/v1/messages"
+    data: Final = {"model": encoded}
+    request: Final = _alias_request(route, data)
+    token: Final = with_routing(
+        UserAPIKeyAuth(),
+        PreparedRouting(
+            context=RequestRoutingContext(
+                selected_account="selected-account" if provider else None,
+                routing_tags=(),
+                inherited_tags=(),
+                provider_hint=provider,
+            ),
+            caller_tags=(),
+        ),
+    )
+
+    with provider_hint_scope(outer_hint):
+        await _authorize_authenticated_request(token, request, data, route, "sk-test")
+        assert current_provider_hint() == outer_hint
+
+    assert await request.json() == {"model": source if decodes else encoded}
+
+
 ISSUER_ONE = "https://issuer-one.example.com"
 ISSUER_TWO = "https://issuer-two.example.com"
 
@@ -9853,7 +9948,7 @@ async def test_router_settings_model_group_alias_authorizes_target_for_team(monk
     request = _alias_request(route, data)
     authorize = partial(
         _authorize_authenticated_request,
-        user_api_key_auth_obj=token,
+        user_api_key_auth_obj=await signed_in(token, request, data),
         request=request,
         request_data=data,
         route=route,
@@ -10184,13 +10279,15 @@ async def test_managed_agent_cannot_bypass_grants_with_server_default(
     }.items():
         monkeypatch.setattr(proxy_server, name, value)
     data = {"messages": [{"role": "user", "content": "hi"}], **({"model": requested} if requested else {})}
+    request: Final = _alias_request(route, data)
     auth = UserAPIKeyAuth(agent_id="managed")
     auth.managed_agent_context = ManagedAgentContext(
         agent_id="managed", binding_revision="revision", mode="autonomous"
     )
+    signed: Final = await signed_in(auth, request, data)
     if not grant_default:
         with pytest.raises(ProxyException) as denied:
-            await _authorize_authenticated_request(auth, _alias_request(route, data), data, route, "persisted-key")
+            await _authorize_authenticated_request(signed, request, data, route, "persisted-key")
         assert denied.value.code == "403"
         assert "forbidden-model" in denied.value.message
         return
@@ -10199,10 +10296,7 @@ async def test_managed_agent_cannot_bypass_grants_with_server_default(
         new_callable=AsyncMock,
     ) as reserve:
         reserve.return_value = None
-        assert (
-            await _authorize_authenticated_request(auth, _alias_request(route, data), data, route, "persisted-key")
-            is None
-        )
+        assert await _authorize_authenticated_request(signed, request, data, route, "persisted-key") is None
     reserve.assert_awaited_once()
     assert reserve.call_args.kwargs["request_body"]["model"] == "forbidden-model"
 
@@ -10413,3 +10507,68 @@ async def test_auto_register_mapping_insert_emits_a_postgres_insert_event_for_th
         "auto_register_jwt_mapping",
         {"table_name": "LiteLLM_JWTKeyMapping"},
     )
+
+
+@pytest.mark.asyncio
+async def test_the_sign_in_tag_budget_check_counts_the_team_and_project_tags(monkeypatch: pytest.MonkeyPatch):
+    """Spend tracking charges a request under its own tags and its key's, team's and project's, so the tag budget
+    check at sign-in reads all of them: a team or project tag over its budget refuses the request"""
+    import litellm.proxy.auth.auth_checks as auth_checks_module
+    from fastapi import Request
+
+    from litellm.caching.in_memory_cache import InMemoryCache
+    from litellm.proxy._types import LiteLLM_ProjectTableCachedObj, LiteLLM_TeamTableCachedObj, hash_token
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.utils import ProxyLogging
+
+    cache: Final = UserApiKeyCache(in_memory_cache=InMemoryCache())
+    await cache.async_set_cache(
+        key=hash_token("sk-tag-budget"),
+        value=UserAPIKeyAuth(
+            token=hash_token("sk-tag-budget"),
+            models=[],
+            team_id="tag-budget-team",
+            project_id="tag-budget-project",
+            metadata={"tags": ["key-tag"]},
+        ),
+    )
+    await cache.async_set_cache(
+        key="team_id:tag-budget-team",
+        value=LiteLLM_TeamTableCachedObj(team_id="tag-budget-team", metadata={"tags": ["team-tag"]}),
+    )
+    await cache.async_set_cache(
+        key="project_id:tag-budget-project",
+        value=LiteLLM_ProjectTableCachedObj(project_id="tag-budget-project", metadata={"tags": ["project-tag"]}),
+    )
+    prisma: Final = MagicMock(name="prisma_client")
+    prisma.db.query_first = AsyncMock(return_value=None)
+    checked: Final = AsyncMock(return_value=None)
+    monkeypatch.setattr(auth_checks_module, "tag_max_budget_check_for_tags", checked)
+    for name, value in (
+        ("prisma_client", prisma),
+        ("user_api_key_cache", cache),
+        ("proxy_logging_obj", ProxyLogging(user_api_key_cache=cache)),
+        ("general_settings", {}),
+        ("master_key", "sk-tag-budget-master"),
+        ("llm_router", None),
+        ("llm_model_list", None),
+        ("user_custom_auth", None),
+    ):
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
+    body: Final = json.dumps(
+        {"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}], "tags": ["request-tag"]}
+    ).encode()
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "query_string": b"",
+            "headers": [(b"content-type", b"application/json")],
+        }
+    )
+    request._body = body
+
+    await user_api_key_auth(request=request, api_key="Bearer sk-tag-budget")
+
+    assert set(checked.await_args.kwargs["tags"]) == {"request-tag", "key-tag", "team-tag", "project-tag"}

@@ -1710,12 +1710,12 @@ async def test_async_callback_filter_deployments(model_list):
 
 
 def test_cached_get_model_group_info(model_list):
-    """Test if the '_cached_get_model_group_info' function is working correctly with LRU cache"""
+    """Test if the 'cached_model_group_info' function is working correctly with LRU cache"""
     router = Router(model_list=model_list)
 
-    result1 = router._cached_get_model_group_info("gpt-5-mini")
+    result1 = router.cached_model_group_info("gpt-5-mini")
 
-    result2 = router._cached_get_model_group_info("gpt-5-mini")
+    result2 = router.cached_model_group_info("gpt-5-mini")
 
     assert result1 == result2
 

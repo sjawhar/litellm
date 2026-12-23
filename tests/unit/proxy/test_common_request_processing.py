@@ -66,6 +66,7 @@ from litellm.proxy._types import UserAPIKeyAuth as ProxyUserAPIKeyAuth
 from litellm.proxy.utils import ProxyLogging
 from litellm.router import Router
 from litellm.router_utils.add_retry_fallback_headers import prepare_response_for_header_attachment
+from tests.unit.proxy.auth.signed_in import signed_in
 
 
 def test_attach_guardrail_information_copies_recorded_entries_onto_model_response():
@@ -7125,11 +7126,12 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
     ) -> tuple[ProxyBaseLLMRequestProcessing, tuple[dict[str, object], LiteLLMLoggingObj]]:
         proxy_logging_obj, router, proxy_config, _ = rig
         processor = ProxyBaseLLMRequestProcessing(data=data)
+        request: Final = self._chat_request()
         result = await processor._pre_call_with_fallbacks(
-            request=self._chat_request(),
+            request=request,
             general_settings={},
             proxy_logging_obj=proxy_logging_obj,
-            user_api_key_dict=user_api_key_dict,
+            user_api_key_dict=await signed_in(user_api_key_dict, request, data),
             version=None,
             proxy_config=proxy_config,
             user_model=None,
@@ -7190,12 +7192,13 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
 
         await self._pre_call(dict(request), key, rig)
         processor = ProxyBaseLLMRequestProcessing(data=dict(request))
+        chat_request: Final = self._chat_request()
         with pytest.raises(ProxyRateLimitError) as exc_info:
             await processor._pre_call_with_fallbacks(
-                request=self._chat_request(),
+                request=chat_request,
                 general_settings={},
                 proxy_logging_obj=rig[0],
-                user_api_key_dict=key,
+                user_api_key_dict=await signed_in(key, chat_request, request),
                 version=None,
                 proxy_config=rig[2],
                 user_model=None,
@@ -8164,16 +8167,20 @@ async def test_saved_weights_override_caller_input_and_preserve_key_precedence(
         return_value=SimpleNamespace(router_settings={"weights": {"group": {"team": 100}}})
     ))
     forged = {"group": {"caller": 100}}
-    processor = ProxyBaseLLMRequestProcessing(data={
+    body: Final = {
         "model": "group", "weights": forged, "_router_weights": forged,
         "router_settings_override": {"weights": forged},
-    })
+    }
+    processor = ProxyBaseLLMRequestProcessing(data=dict(body))
     logging = MagicMock(spec=ProxyLogging)
     logging.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
+    request: Final = Request({"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": []})
     data, _ = await processor.common_processing_pre_call_logic(
-        request=Request({"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": []}),
+        request=request,
         general_settings={},
-        user_api_key_dict=ProxyUserAPIKeyAuth(api_key="hash", team_id="team-a", router_settings=key_settings),
+        user_api_key_dict=await signed_in(
+            ProxyUserAPIKeyAuth(api_key="hash", team_id="team-a", router_settings=key_settings), request, body
+        ),
         proxy_logging_obj=logging,
         proxy_config=proxy_server.ProxyConfig(),
         route_type="acompletion",

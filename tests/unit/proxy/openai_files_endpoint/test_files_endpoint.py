@@ -1,13 +1,13 @@
 import json
+from collections.abc import Callable, Iterator
 from typing import Final, List, Optional
 from unittest.mock import ANY, AsyncMock, MagicMock
 
+import httpx
 import pytest
 import respx
-import httpx
 from fastapi.testclient import TestClient
 from pytest_mock import MockerFixture
-
 
 import litellm
 from litellm import Router
@@ -29,6 +29,7 @@ client = TestClient(app)
 from litellm.caching.caching import DualCache
 from litellm.proxy.proxy_server import hash_token
 from litellm.proxy.utils import ProxyLogging
+from tests.unit.proxy.auth.signed_in import signed_in_override
 
 VALID_BATCH_LINE = (
     b'{"custom_id": "req-1", "method": "POST", "url": "/v1/chat/completions",'
@@ -358,9 +359,9 @@ def test_mock_create_audio_file(mocker: MockerFixture, monkeypatch, llm_router: 
         "litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging_obj
     )
 
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user"
-    )
+    ))
 
     try:
         # Create a simple test file content
@@ -448,9 +449,9 @@ def test_create_file_batch_streams_from_upload_spool(monkeypatch, llm_router: Ro
         )
 
     monkeypatch.setattr(fe, "route_create_file", fake_route_create_file)
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user"
-    )
+    ))
 
     content = (
         b'{"custom_id":"r-0","method":"POST","url":"/v1/chat/completions",'
@@ -505,9 +506,9 @@ def test_target_storage_invokes_storage_backend(
     monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", llm_router)
     setup_proxy_logging_object(monkeypatch, llm_router)
 
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user"
-    )
+    ))
 
     async_mock = mocker.AsyncMock(
         return_value=OpenAIFileObject(
@@ -564,9 +565,9 @@ def test_target_storage_with_target_models(
     monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", llm_router)
     setup_proxy_logging_object(monkeypatch, llm_router)
 
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user"
-    )
+    ))
 
     async_mock = mocker.AsyncMock(
         return_value=OpenAIFileObject(
@@ -647,9 +648,9 @@ def batch_upload_seams(mocker: MockerFixture, monkeypatch):
     monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", llm_router)
     setup_proxy_logging_object(monkeypatch, llm_router)
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user"
-    )
+    ))
     uploaded = OpenAIFileObject(
         id="file-kept",
         object="file",
@@ -717,9 +718,9 @@ def test_batch_upload_for_a_litellm_executed_model_the_key_cannot_call_is_refuse
     import litellm.proxy.proxy_server as ps
 
     stored, provider_upload, upstream_files_route = batch_upload_seams
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         user_id="restricted-user", models=["gemini-2.0-flash"]
-    )
+    ))
 
     response = _upload_batch_file(headers, form)
 
@@ -825,9 +826,9 @@ def test_upload_with_an_explicit_target_storage_still_refuses_a_key_without_the_
     import litellm.proxy.proxy_server as ps
 
     stored, provider_upload, upstream_files_route = batch_upload_seams
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         user_id="restricted-user", models=["gemini-2.0-flash"]
-    )
+    ))
 
     response = _upload_batch_file({}, {"target_model_names": "my-vllm", "target_storage": "azure_storage"})
 
@@ -1557,9 +1558,9 @@ def test_managed_files_with_loadbalancing(
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
 
     # Override auth to avoid dependence on shared proxy state in parallel CI
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         api_key="test-key", user_role=LitellmUserRoles.PROXY_ADMIN
-    )
+    ))
 
     try:
         # Create batch file content
@@ -1787,9 +1788,9 @@ def test_create_file_with_deep_nested_litellm_metadata(
         "litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging_obj
     )
 
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user"
-    )
+    ))
 
     try:
         test_file_content = b'{"custom_id": "req-1", "method": "POST", "url": "/v1/chat/completions", "body": {"model": "gpt-3.5-turbo"}}'
@@ -1908,7 +1909,7 @@ def _post_file_with_team_metadata(
     )
 
     user_key = UserAPIKeyAuth(api_key="test-key", team_metadata=team_metadata)
-    app.dependency_overrides[user_api_key_auth] = lambda: user_key
+    app.dependency_overrides[user_api_key_auth] = signed_in_override(user_key)
 
     test_file = ("mydata.jsonl", VALID_BATCH_LINE, "application/jsonl")
     try:
@@ -2012,7 +2013,7 @@ def _post_file_raw(
     )
 
     user_key = UserAPIKeyAuth(api_key="test-key", team_metadata=team_metadata)
-    app.dependency_overrides[user_api_key_auth] = lambda: user_key
+    app.dependency_overrides[user_api_key_auth] = signed_in_override(user_key)
 
     test_file = ("mydata.jsonl", VALID_BATCH_LINE, "application/jsonl")
     try:
@@ -2120,11 +2121,11 @@ def test_get_file_content_streams_openai_direct_path(
         AsyncMock(return_value=(False, None, None, None)),
     )
 
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         api_key="test-key",
         user_role=LitellmUserRoles.PROXY_ADMIN,
         user_id="test-user",
-    )
+    ))
 
     try:
         response = client.get(
@@ -2171,11 +2172,11 @@ def test_get_file_content_forwards_upstream_download_headers(monkeypatch, llm_ro
         )
     )
 
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         api_key="test-key",
         user_role=LitellmUserRoles.PROXY_ADMIN,
         user_id="test-user",
-    )
+    ))
     try:
         response: Final = client.get(
             "/v1/files/file-abc123/content",
@@ -2244,11 +2245,11 @@ def test_get_file_content_routed_provider_skips_streaming_when_resolved_provider
         ),
     )
 
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         api_key="test-key",
         user_role=LitellmUserRoles.PROXY_ADMIN,
         user_id="test-user",
-    )
+    ))
 
     try:
         response = client.get(
@@ -2308,11 +2309,11 @@ def test_get_file_content_non_openai_provider_skips_streaming_handler(
         AsyncMock(return_value=(False, None, None, None)),
     )
 
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         api_key="test-key",
         user_role=LitellmUserRoles.PROXY_ADMIN,
         user_id="test-user",
-    )
+    ))
 
     try:
         response = client.get(
@@ -2347,9 +2348,9 @@ def test_require_managed_files_rejects_missing_target_model_names(
 
     mock_acreate_file = mocker.patch("litellm.acreate_file", new=mocker.AsyncMock())
 
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user"
-    )
+    ))
 
     try:
         response = client.post(
@@ -2430,9 +2431,9 @@ def test_require_managed_files_allows_managed_file_upload(
 
     mock_acreate_file = mocker.patch("litellm.acreate_file", new=mocker.AsyncMock())
 
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user"
-    )
+    ))
 
     try:
         response = client.post(
@@ -2472,9 +2473,9 @@ def test_require_managed_files_rejects_model_param_bypass(
 
     mock_acreate_file = mocker.patch("litellm.acreate_file", new=mocker.AsyncMock())
 
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user"
-    )
+    ))
 
     try:
         response = client.post(
@@ -2560,9 +2561,9 @@ def test_require_managed_files_accepts_target_model_names_bracket_form(
 
     proxy_logging_obj.proxy_hook_mapping["managed_files"] = DummyManagedFiles()
 
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user"
-    )
+    ))
 
     try:
         response = client.post(
@@ -2648,9 +2649,9 @@ def test_require_managed_files_accepts_repeated_target_model_names_bracket_form(
 
     proxy_logging_obj.proxy_hook_mapping["managed_files"] = DummyManagedFiles()
 
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user"
-    )
+    ))
 
     try:
         response = client.post(
@@ -2711,11 +2712,11 @@ def test_list_files_resolves_wildcard_deployment_credentials(
 
     monkeypatch.setattr(litellm, "afile_list", _mock_afile_list)
 
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         api_key="test-key",
         user_role=LitellmUserRoles.PROXY_ADMIN,
         user_id="test-user",
-    )
+    ))
 
     try:
         response = client.get(
@@ -2729,6 +2730,376 @@ def test_list_files_resolves_wildcard_deployment_credentials(
     assert captured_kwargs.get("api_key") == "wildcard-openai-key"
     assert captured_kwargs.get("custom_llm_provider") == "openai"
     proxy_logging_obj.post_call_failure_hook.assert_not_called()
+
+
+@pytest.fixture
+def account_files_gateway(mocker: MockerFixture, monkeypatch):
+    import litellm.proxy.proxy_server as ps
+    from litellm.proxy.auth.request_routing import REQUEST_ROUTING_REGISTRY
+    from litellm.types.proxy.request_routing import AccountSelection, PreflightRefusal, RequestRoutingHooks
+
+    router = Router(
+        model_list=[
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_key": f"{name}-key", "tags": [name]},
+                "model_info": {"id": f"{name}-deployment"},
+            }
+            for name in ("red", "blue")
+        ],
+        enable_tag_filtering=True,
+        tag_routing_prefix="account:",
+    )
+    logging = setup_proxy_logging_object(monkeypatch, router)
+    monkeypatch.setattr(ps, "master_key", "master-key")
+    monkeypatch.setattr(ps, "prisma_client", None)
+    monkeypatch.setattr(ps, "llm_router", router)
+    monkeypatch.setattr(ps, "llm_model_list", router.model_list)
+    monkeypatch.setattr(app, "dependency_overrides", {})
+    logging.update_request_status = mocker.AsyncMock(return_value=None)
+    logging.post_call_success_hook = mocker.AsyncMock(return_value=[])
+    logging.post_call_failure_hook = mocker.AsyncMock(side_effect=lambda *a, **k: k.get("original_exception"))
+    observed: Final[list[str]] = []
+
+    async def file_list(**kwargs):
+        observed.append(kwargs["api_key"])
+        return []
+
+    def account_policy(tags):
+        name = next(tag.removeprefix("account:") for tag in tags if tag.startswith("account:"))
+        return AccountSelection(account=name, provider_hint="openai")
+
+    def preflight(context, target, route):
+        if target.deployment is not None and context.selected_account not in (target.deployment.litellm_params.tags or []):
+            return PreflightRefusal("deployment belongs to a different account")
+        return None
+
+    monkeypatch.setattr(litellm, "afile_list", file_list)
+    previous = REQUEST_ROUTING_REGISTRY.get()
+    REQUEST_ROUTING_REGISTRY.set(RequestRoutingHooks(account_policy=account_policy, preflight=preflight))
+    try:
+        yield observed
+    finally:
+        REQUEST_ROUTING_REGISTRY.set(previous)
+
+
+def test_list_files_routes_bare_model_to_the_selected_account(account_files_gateway):
+    for name in ("red", "blue"):
+        response = client.get(
+            "/v1/files?target_model_names=unknown-files-model",
+            headers={"Authorization": "Bearer master-key", "x-litellm-tags": f"account:{name}"},
+        )
+        assert response.status_code == 200, response.text
+    assert account_files_gateway == ["red-key", "blue-key"]
+
+
+def test_list_files_refuses_another_accounts_deployment(account_files_gateway):
+    response = client.get(
+        "/v1/files?target_model_names=blue-deployment",
+        headers={"Authorization": "Bearer master-key", "x-litellm-tags": "account:red"},
+    )
+    assert response.status_code == 403, response.text
+    assert account_files_gateway == []
+
+
+@pytest.mark.parametrize("surface", ["files", "router"])
+async def test_account_candidate_policy_selects_deployment_by_id_not_tag_spelling(surface: str) -> None:
+    from litellm.proxy.auth.request_routing import REQUEST_ROUTING_REGISTRY
+    from litellm.proxy.openai_files_endpoints.common_utils import get_authorized_credentials_for_model
+    from litellm.types.proxy.request_routing import (
+        PreflightRefusal,
+        PreflightTarget,
+        RequestRoutingContext,
+        RequestRoutingHooks,
+    )
+
+    route: Final = "/v1/files" if surface == "files" else "/v1/messages"
+    model_name: Final = "gpt-4o"
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "openai/*",
+                "litellm_params": {
+                    "model": "openai/*", "api_key": credential, "tags": ["independent-routing-label"]
+                },
+                "model_info": {"id": deployment_id},
+            }
+            for deployment_id, credential in [("other", "other-key"), ("selected", "selected-key")]
+        ],
+        enable_tag_filtering=True,
+    )
+    context: Final = RequestRoutingContext(
+        selected_account="red",
+        routing_tags=("independent-routing-label",),
+        inherited_tags=(),
+        provider_hint="openai",
+    )
+    caller: Final = UserAPIKeyAuth(request_route=route).model_copy(update={"routing_context": context})
+    seen: Final[list[tuple[str, str | None, str, str]]] = []
+
+    def preflight(ctx: RequestRoutingContext, target: PreflightTarget, route: str) -> PreflightRefusal | None:
+        if target.deployment is None:
+            return PreflightRefusal("The candidate has no deployment")
+        deployment_id: Final = target.deployment.model_info.id
+        seen.append((target.kind, deployment_id, target.model, route))
+        return (
+            None
+            if ctx.selected_account == "red" and deployment_id == "selected"
+            else PreflightRefusal("Deployment does not serve this account")
+        )
+
+    previous: Final = REQUEST_ROUTING_REGISTRY.get()
+    REQUEST_ROUTING_REGISTRY.set(RequestRoutingHooks(preflight=preflight))
+    try:
+        if surface == "files":
+            credentials: Final = await get_authorized_credentials_for_model(router, model_name, caller)
+            selected_key = credentials["api_key"]
+        else:
+            deployment: Final = await router.async_get_available_deployment(
+                model=model_name,
+                request_kwargs={"metadata": {"tags": ["independent-routing-label"], "user_api_key_auth": caller}},
+            )
+            selected_key = deployment["litellm_params"]["api_key"]
+    finally:
+        REQUEST_ROUTING_REGISTRY.set(previous)
+    assert selected_key == "selected-key"
+    assert seen == [
+        ("account_candidate", "other", model_name, route),
+        ("account_candidate", "selected", model_name, route),
+    ]
+
+
+@pytest.fixture
+def account_candidate_table() -> Iterator[Callable[[dict[str, str]], None]]:
+    from litellm.proxy.auth.request_routing import REQUEST_ROUTING_REGISTRY
+    from litellm.types.proxy.request_routing import (
+        PreflightRefusal,
+        PreflightTarget,
+        RequestRoutingContext,
+        RequestRoutingHooks,
+    )
+
+    def install(accounts: dict[str, str]) -> None:
+        def preflight(context: RequestRoutingContext, target: PreflightTarget, _route: str) -> PreflightRefusal | None:
+            if target.kind != "account_candidate" or target.deployment is None:
+                return None
+            deployment_id: Final = target.deployment.model_info.id
+            if deployment_id is not None and context.selected_account == accounts.get(deployment_id):
+                return None
+            return PreflightRefusal("Deployment does not serve this account")
+
+        REQUEST_ROUTING_REGISTRY.set(RequestRoutingHooks(preflight=preflight))
+
+    previous: Final = REQUEST_ROUTING_REGISTRY.get()
+    try:
+        yield install
+    finally:
+        REQUEST_ROUTING_REGISTRY.set(previous)
+
+
+@pytest.mark.parametrize(
+    ("team_id", "team_tag", "expected_key"),
+    [(None, "red", "shared-key"), ("owner", "red", "team-key"), ("owner", "blue", "shared-key")],
+)
+async def test_account_file_credentials_use_the_filled_wildcard_and_respect_team_ownership(
+    team_id: str | None, team_tag: str, expected_key: str, account_candidate_table: Callable[[dict[str, str]], None]
+) -> None:
+    from litellm.proxy.openai_files_endpoints.common_utils import get_authorized_credentials_for_model
+    from litellm.types.proxy.request_routing import RequestRoutingContext
+
+    account_candidate_table({"team-red": team_tag, "shared-red": "red"})
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_key": "team-key", "tags": [team_tag]},
+                "model_info": {"id": "team-red", "team_id": "owner", "team_public_model_name": "openai/*"},
+            },
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_key": "shared-key", "tags": ["red"]},
+                "model_info": {"id": "shared-red"},
+            },
+        ],
+        enable_tag_filtering=True,
+        tag_routing_prefix="account:",
+    )
+    auth: Final = UserAPIKeyAuth(team_id=team_id).model_copy(
+        update={
+            "routing_context": RequestRoutingContext(
+                selected_account="red", routing_tags=("account:red",), inherited_tags=(), provider_hint="openai"
+            )
+        }
+    )
+    credentials: Final = await get_authorized_credentials_for_model(router, "gpt-4o", auth)
+    assert (credentials["model"], credentials["api_key"]) == ("openai/gpt-4o", expected_key)
+
+
+async def test_an_account_file_lookup_never_uses_the_default_account(
+    account_candidate_table: Callable[[dict[str, str]], None],
+) -> None:
+    from litellm.proxy.openai_files_endpoints.common_utils import get_authorized_credentials_for_model
+    from litellm.types.proxy.request_routing import RequestRoutingContext
+
+    account_candidate_table({"pool": "blue"})
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "shared-model",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "pool-key", "tags": ["default"]},
+                "model_info": {"id": "pool"},
+            },
+        ],
+        enable_tag_filtering=True,
+        tag_routing_prefix="account:",
+    )
+    auth: Final = UserAPIKeyAuth().model_copy(
+        update={
+            "routing_context": RequestRoutingContext(
+                selected_account="red", routing_tags=("account:red",), inherited_tags=(), provider_hint="openai"
+            )
+        }
+    )
+    with pytest.raises(litellm.BadRequestError):
+        await get_authorized_credentials_for_model(router, "shared-model", auth)
+
+
+async def test_a_spend_tag_suffix_cannot_choose_a_file_credentials_account(
+    account_candidate_table: Callable[[dict[str, str]], None],
+) -> None:
+    from litellm.proxy.openai_files_endpoints.common_utils import get_authorized_credentials_for_model
+    from litellm.types.proxy.request_routing import RequestRoutingContext
+
+    account_candidate_table({"other-key": "blue", "red-key": "red"})
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "shared-model",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": name, "tags": [tag]},
+                "model_info": {"id": name},
+            }
+            for name, tag in (("other-key", "lane:red"), ("red-key", "red"))
+        ],
+        enable_tag_filtering=True,
+    )
+    auth: Final = UserAPIKeyAuth().model_copy(
+        update={
+            "routing_context": RequestRoutingContext(
+                selected_account="red", routing_tags=("red", "lane:red"), inherited_tags=(), provider_hint="openai"
+            )
+        }
+    )
+    credentials: Final = await get_authorized_credentials_for_model(router, "shared-model", auth)
+    assert credentials["api_key"] == "red-key"
+
+
+@pytest.mark.parametrize(
+    ("key_models", "team_models"), [(["own-grant"], []), (["own-grant"], ["*"]), (["*"], ["own-grant"])],
+    ids=["key-grant", "key-grant-with-broad-team", "team-grant-with-broad-key"],
+)
+@pytest.mark.parametrize("model_name", ["shared-model", "openai/*"])
+async def test_account_file_credentials_apply_the_same_model_grant_as_dispatch(
+    model_name: str,
+    account_candidate_table: Callable[[dict[str, str]], None],
+    key_models: list[str],
+    team_models: list[str],
+) -> None:
+    from litellm.proxy.openai_files_endpoints.common_utils import get_authorized_credentials_for_model
+    from litellm.types.proxy.request_routing import RequestRoutingContext
+
+    account_candidate_table({"other-grant": "red", "own-grant": "red"})
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": model_name,
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": name, "tags": ["red"]},
+                "model_info": {"id": name, "access_groups": [name]},
+            }
+            for name in ("other-grant", "own-grant")
+        ],
+        enable_tag_filtering=True,
+        tag_routing_prefix="account:",
+    )
+    auth: Final = UserAPIKeyAuth(models=key_models, team_models=team_models).model_copy(
+        update={
+            "routing_context": RequestRoutingContext(
+                selected_account="red", routing_tags=("account:red",), inherited_tags=(), provider_hint="openai"
+            )
+        }
+    )
+    request_name: Final = "gpt-4o" if model_name == "openai/*" else model_name
+    credentials: Final = await get_authorized_credentials_for_model(router, request_name, auth)
+    assert credentials["api_key"] == "own-grant"
+
+
+def test_list_files_credentials_ignore_request_tags_when_no_account_is_selected(
+    account_files_gateway: list[str], monkeypatch: pytest.MonkeyPatch
+):
+    import litellm.proxy.proxy_server as ps
+    from litellm.proxy.auth.request_routing import REQUEST_ROUTING_REGISTRY
+    from litellm.types.proxy.request_routing import RequestRoutingHooks
+
+    named = Router(
+        model_list=[
+            {
+                "model_name": "shared-files-model",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_key": f"{name}-key",
+                    "tags": [f"account:{name}"],
+                },
+                "model_info": {"id": f"{name}-named"},
+            }
+            for name in ("red", "blue")
+        ],
+        enable_tag_filtering=True,
+    )
+    monkeypatch.setattr(ps, "llm_router", named)
+    monkeypatch.setattr(ps, "llm_model_list", named.model_list)  # pyright: ignore[reportUnknownArgumentType]  # bare list on Router
+    REQUEST_ROUTING_REGISTRY.set(RequestRoutingHooks())
+
+    for headers in ({"x-litellm-tags": "account:blue"}, {}):
+        response = client.get(
+            "/v1/files?target_model_names=shared-files-model",
+            headers={"Authorization": "Bearer master-key", **headers},
+        )
+        assert response.status_code == 200, response.text
+
+    assert len(account_files_gateway) == 2
+    assert len(set(account_files_gateway)) == 1
+
+
+def test_list_files_resolves_an_untagged_group_for_a_tagged_request_when_no_account_is_selected(
+    account_files_gateway: list[str], monkeypatch: pytest.MonkeyPatch
+):
+    import litellm.proxy.proxy_server as ps
+    from litellm.proxy.auth.request_routing import REQUEST_ROUTING_REGISTRY
+    from litellm.types.proxy.request_routing import RequestRoutingHooks
+
+    untagged = Router(
+        model_list=[
+            {
+                "model_name": "plain-files-model",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "plain-key"},
+                "model_info": {"id": "plain-deployment"},
+            }
+        ],
+    )
+    monkeypatch.setattr(ps, "llm_router", untagged)
+    monkeypatch.setattr(ps, "llm_model_list", untagged.model_list)  # pyright: ignore[reportUnknownArgumentType]  # bare list on Router
+    REQUEST_ROUTING_REGISTRY.set(RequestRoutingHooks())
+
+    response = client.get(
+        "/v1/files?target_model_names=plain-files-model",
+        headers={"Authorization": "Bearer master-key", "x-litellm-tags": "spend-only"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert account_files_gateway == ["plain-key"]
 
 
 def test_list_files_by_model_returns_an_openai_page_for_a_provider_listing(
@@ -2764,11 +3135,11 @@ def test_list_files_by_model_returns_an_openai_page_for_a_provider_listing(
 
     monkeypatch.setattr(litellm, "afile_list", _mock_afile_list)
 
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         api_key="test-key",
         user_role=LitellmUserRoles.PROXY_ADMIN,
         user_id="test-user",
-    )
+    ))
 
     try:
         response = client.get(
@@ -2823,11 +3194,11 @@ def test_list_files_model_routing_does_not_forward_custom_llm_provider_twice(
         ),
     )
 
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         api_key="test-key",
         user_role=LitellmUserRoles.PROXY_ADMIN,
         user_id="test-user",
-    )
+    ))
 
     try:
         response = client.get(
@@ -2882,13 +3253,13 @@ def test_list_files_without_target_model_names_uses_team_openai_deployment(
 
     monkeypatch.setattr(litellm, "afile_list", _mock_afile_list)
 
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         api_key="test-key",
         user_role=LitellmUserRoles.INTERNAL_USER,
         user_id="test-user",
         team_id="test-team",
         team_models=["openai/*"],
-    )
+    ))
 
     try:
         response = client.get(
@@ -2941,11 +3312,11 @@ def test_unscoped_list_files_uses_managed_file_store(
     monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", llm_router)
     provider_list = mocker.patch.object(litellm, "afile_list", new=mocker.AsyncMock())
 
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         api_key="test-key",
         user_role=LitellmUserRoles.INTERNAL_USER,
         user_id="test-user",
-    )
+    ))
 
     try:
         response = client.get(
@@ -3002,11 +3373,11 @@ def test_unscoped_list_files_forwards_limit_and_after_to_the_managed_file_store(
     monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", llm_router)
     provider_list = mocker.patch.object(litellm, "afile_list", new=mocker.AsyncMock())
 
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         api_key="test-key",
         user_role=LitellmUserRoles.INTERNAL_USER,
         user_id="test-user",
-    )
+    ))
 
     try:
         response = client.get(
@@ -3045,11 +3416,11 @@ def _setup_unscoped_list_files_route(mocker, monkeypatch, llm_router: Router, af
     monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", llm_router)
     mocker.patch.object(litellm, "afile_list", new=mocker.AsyncMock())
 
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         api_key="test-key",
         user_role=LitellmUserRoles.INTERNAL_USER,
         user_id="test-user",
-    )
+    ))
     return managed_files
 
 
@@ -3347,13 +3718,13 @@ def test_list_files_restricted_team_does_not_leak_global_openai_credentials(
 
     monkeypatch.setattr(litellm, "afile_list", _mock_afile_list)
 
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         api_key="test-key",
         user_role=LitellmUserRoles.INTERNAL_USER,
         user_id="test-user",
         team_id="anthropic-only-team",
         team_models=["claude-opus-4-6"],
-    )
+    ))
 
     try:
         response = client.get(
@@ -3417,13 +3788,13 @@ def test_list_files_prefers_team_byok_over_global_openai_deployment(
 
     monkeypatch.setattr(litellm, "afile_list", _mock_afile_list)
 
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         api_key="test-key",
         user_role=LitellmUserRoles.INTERNAL_USER,
         user_id="test-user",
         team_id="test-team",
         team_models=["team-gpt-4o"],
-    )
+    ))
 
     try:
         response = client.get(
@@ -3484,13 +3855,13 @@ def test_list_files_with_all_proxy_models_team_uses_openai_deployment(
 
     monkeypatch.setattr(litellm, "afile_list", _mock_afile_list)
 
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         api_key="test-key",
         user_role=LitellmUserRoles.INTERNAL_USER,
         user_id="test-user",
         team_id="test-team",
         team_models=[SpecialModelNames.all_proxy_models.value],
-    )
+    ))
 
     try:
         response = client.get(
@@ -3581,11 +3952,11 @@ def test_create_file_provider_only_resolves_named_vertex_credentials(
 
     monkeypatch.setattr(litellm, "acreate_file", _mock_acreate_file)
 
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         api_key="test-key",
         user_role=LitellmUserRoles.PROXY_ADMIN,
         user_id="test-user",
-    )
+    ))
 
     try:
         response = client.post(
@@ -3635,11 +4006,11 @@ def test_get_file_provider_only_resolves_named_vertex_credentials(
 
     monkeypatch.setattr(litellm, "afile_retrieve", _mock_afile_retrieve)
 
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         api_key="test-key",
         user_role=LitellmUserRoles.PROXY_ADMIN,
         user_id="test-user",
-    )
+    ))
 
     try:
         response = client.get(
@@ -3688,11 +4059,11 @@ def test_get_file_content_provider_only_resolves_named_vertex_credentials(
 
     monkeypatch.setattr(litellm, "afile_content", _mock_afile_content)
 
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         api_key="test-key",
         user_role=LitellmUserRoles.PROXY_ADMIN,
         user_id="test-user",
-    )
+    ))
 
     try:
         response = client.get(
@@ -3743,11 +4114,11 @@ def test_delete_file_provider_only_resolves_named_vertex_credentials(
 
     monkeypatch.setattr(litellm, "afile_delete", _mock_afile_delete)
 
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         api_key="test-key",
         user_role=LitellmUserRoles.PROXY_ADMIN,
         user_id="test-user",
-    )
+    ))
 
     try:
         response = client.delete(
@@ -3824,13 +4195,13 @@ def test_create_file_provider_only_skips_other_team_vertex_deployment(
 
     monkeypatch.setattr(litellm, "acreate_file", _mock_acreate_file)
 
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         api_key="test-key",
         user_role=LitellmUserRoles.INTERNAL_USER,
         user_id="test-user",
         team_id="team-a",
         team_models=["gemini-2.5-pro"],
-    )
+    ))
 
     try:
         response = client.post(
@@ -3898,14 +4269,14 @@ def _list_files_captured_kwargs(
 
     monkeypatch.setattr(litellm, "afile_list", _mock_afile_list)
 
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         api_key="test-key",
         user_role=LitellmUserRoles.INTERNAL_USER,
         user_id="test-user",
         team_id="team-a",
         team_models=["team-gpt", "claude-opus-4-6"],
         models=key_models,
-    )
+    ))
 
     try:
         response = client.get(
@@ -3977,9 +4348,9 @@ def test_require_managed_files_rejects_raw_provider_file_id(
 
     mock_call = mocker.patch(patched_litellm_call, new=mocker.AsyncMock())
 
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         user_role=LitellmUserRoles.INTERNAL_USER, user_id="attacker-user"
-    )
+    ))
 
     try:
         response = getattr(client, http_method)(
@@ -4063,11 +4434,11 @@ def test_get_file_content_model_routed_attaches_trusted_model_credentials(monkey
     )
     encoded_id = base64.urlsafe_b64encode(unified_id.encode()).decode().rstrip("=")
 
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         api_key="test-key",
         user_role=LitellmUserRoles.PROXY_ADMIN,
         user_id="test-user",
-    )
+    ))
     try:
         response = client.get(
             f"/v1/files/{encoded_id}/content",
@@ -4172,9 +4543,9 @@ def test_raw_provider_file_id_retrieve_allowed_when_managed_files_not_required(
         ),
     )
 
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         user_role=LitellmUserRoles.INTERNAL_USER, user_id="some-user"
-    )
+    ))
 
     try:
         response = client.get(
@@ -4212,9 +4583,9 @@ def _setup_batch_upload_endpoint(monkeypatch, llm_router: Router) -> list:
         )
 
     monkeypatch.setattr(fe, "route_create_file", fake_route_create_file)
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user"
-    )
+    ))
     return forwarded_calls
 
 
@@ -4330,12 +4701,12 @@ def test_create_file_batch_uploads_over_daily_limit_get_429_and_only_valid_files
 
     forwarded_calls = _setup_batch_upload_endpoint(monkeypatch, llm_router)
     _pin_file_usage_clock(monkeypatch)
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         api_key="hashed-caller-key",
         user_role=LitellmUserRoles.INTERNAL_USER,
         user_id="test-user",
         metadata={"max_batch_file_uploads_per_day": 2},
-    )
+    ))
 
     try:
         invalid = _upload_batch(b"not json\n")
@@ -4385,9 +4756,9 @@ def test_get_file_content_over_per_minute_download_limit_gets_429_per_file(monke
         "litellm.proxy.openai_files_endpoints.files_endpoints.handle_model_based_routing",
         AsyncMock(return_value=(False, None, None, None)),
     )
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         api_key="hashed-caller-key", user_role=LitellmUserRoles.INTERNAL_USER, user_id="test-user"
-    )
+    ))
 
     try:
         same_file = [
@@ -4427,9 +4798,9 @@ def test_download_counters_for_many_files_do_not_evict_rate_limit_state(monkeypa
         "litellm.proxy.openai_files_endpoints.files_endpoints.handle_model_based_routing",
         AsyncMock(return_value=(False, None, None, None)),
     )
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         api_key="hashed-caller-key", user_role=LitellmUserRoles.INTERNAL_USER, user_id="test-user"
-    )
+    ))
     rate_limit_cache: Final = proxy_logging.internal_usage_cache.dual_cache
     rate_limit_window_key: Final = "{api_key:hashed-caller-key}:window"
     rate_limit_cache.set_cache(key=rate_limit_window_key, value=12345, local_only=True, ttl=60)
@@ -4602,9 +4973,9 @@ def test_batch_upload_runs_guardrails_on_each_record(
         )
 
     monkeypatch.setattr(fe, "route_create_file", fake_route_create_file)
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user"
-    )
+    ))
     try:
         resp = _batch_upload(client, content, purpose)
         assert resp.status_code == expected_status, resp.text
@@ -4657,9 +5028,9 @@ def test_batch_upload_redacts_per_record(monkeypatch, llm_router: Router):
         )
 
     monkeypatch.setattr(fe, "route_create_file", fake_route_create_file)
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user"
-    )
+    ))
 
     def _row(custom_id, content):
         return _json.dumps(
@@ -4801,9 +5172,9 @@ def test_batch_upload_closes_the_spools_it_opened(monkeypatch, llm_router: Route
         )
 
     monkeypatch.setattr(fe, "route_create_file", fake_route_create_file)
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user"
-    )
+    ))
 
     def _row(custom_id, content):
         return _json.dumps(
@@ -4894,11 +5265,12 @@ def _setup_unscoped_list_files_route_over_real_hook(
     """Wire GET /v1/files to a real managed-files hook over `rows`, with no provider
     credentials in the process. The neighbouring setup stubs the hook with a
     MagicMock, so it cannot see anything past the route's argument plumbing."""
-    import litellm.proxy.proxy_server as ps
-    from litellm.proxy._types import LitellmUserRoles
     from litellm_enterprise.proxy.hooks.managed_files import (
         PROXY_LiteLLMManagedFiles,
     )
+
+    import litellm.proxy.proxy_server as ps
+    from litellm.proxy._types import LitellmUserRoles
 
     for env_var in ("OPENAI_API_KEY", "OPENAI_ADMIN_KEY", "OPENAI_ORGANIZATION"):
         monkeypatch.delenv(env_var, raising=False)
@@ -4921,11 +5293,11 @@ def _setup_unscoped_list_files_route_over_real_hook(
 
     provider_list = mocker.patch.object(litellm, "afile_list", new=mocker.AsyncMock())
 
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         api_key="test-key",
         user_role=LitellmUserRoles.INTERNAL_USER,
         user_id="test-user",
-    )
+    ))
     return proxy_logging_obj, provider_list
 
 
@@ -5341,11 +5713,11 @@ def test_list_files_target_model_names_passes_trusted_bedrock_credentials(
 
     monkeypatch.setattr(litellm, "afile_list", _mock_afile_list)
 
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         api_key="test-key",
         user_role=LitellmUserRoles.PROXY_ADMIN,
         user_id="test-user",
-    )
+    ))
 
     try:
         response = client.get(
@@ -5393,11 +5765,11 @@ def test_delete_file_answers_400_for_an_id_outside_the_configured_bucket(mocker:
     proxy_logging_obj.post_call_success_hook = mocker.AsyncMock(return_value=[])
     proxy_logging_obj.post_call_failure_hook = mocker.AsyncMock()
 
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         api_key="test-key",
         user_role=LitellmUserRoles.PROXY_ADMIN,
         user_id="test-user",
-    )
+    ))
     foreign_file_id: Final = quote("s3://other-bucket/litellm-bedrock-files/job-123/input.jsonl", safe="")
 
     try:
@@ -5470,12 +5842,12 @@ def test_delete_file_answers_403_for_a_raw_cloud_id_from_a_non_admin_key(
     afile_delete = mocker.AsyncMock()
     monkeypatch.setattr(litellm, "afile_delete", afile_delete)
 
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         api_key="test-key",
         user_role=LitellmUserRoles.INTERNAL_USER,
         user_id="test-user",
         models=["bedrock-claude", "vertex-gemini"],
-    )
+    ))
 
     try:
         response = client.delete(
@@ -5520,11 +5892,11 @@ def test_delete_file_forwards_a_raw_cloud_id_from_a_proxy_admin_key(mocker: Mock
 
     monkeypatch.setattr(litellm, "afile_delete", _mock_afile_delete)
 
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         api_key="test-key",
         user_role=LitellmUserRoles.PROXY_ADMIN,
         user_id="test-user",
-    )
+    ))
 
     try:
         response = client.delete(
@@ -5545,8 +5917,9 @@ def _setup_managed_file_route_answering_404(
 ) -> None:
     """Wire the single-file routes to a managed file store that knows no file, the way the
     managed files hook answers once a file has been deleted or was never the caller's."""
-    import litellm.proxy.proxy_server as ps
     from fastapi import HTTPException
+
+    import litellm.proxy.proxy_server as ps
     from litellm.llms.base_llm.files.transformation import BaseFileEndpoints
     from litellm.proxy._types import LitellmUserRoles
 
@@ -5561,11 +5934,11 @@ def _setup_managed_file_route_answering_404(
     proxy_logging_obj.proxy_hook_mapping["managed_files"] = managed_files
     monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", llm_router)
 
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         api_key="test-key",
         user_role=LitellmUserRoles.INTERNAL_USER,
         user_id="test-user",
-    )
+    ))
 
 
 def _call_managed_file_route(method: str, path: str) -> httpx.Response:
@@ -5671,11 +6044,11 @@ def _setup_managed_file_stored_in_an_unknown_storage_backend(
     )
     monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", llm_router)
 
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         api_key="test-key",
         user_role=LitellmUserRoles.INTERNAL_USER,
         user_id="test-user",
-    )
+    ))
 
 
 def test_get_file_content_keeps_the_status_of_a_rejection_raised_inside_the_route(
@@ -5735,9 +6108,9 @@ def test_get_file_model_routed_id_forwards_deployment_provider(mocker: MockerFix
         )
 
     monkeypatch.setattr(litellm, "afile_retrieve", _mock_afile_retrieve)
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(UserAPIKeyAuth(
         api_key="test-key", user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user"
-    )
+    ))
     encoded_id = encode_file_id_with_model("7a13fa8e-fcf8-42c5-aa61-c93c10e2c7df", "mistral-ocr")
 
     try:
@@ -5812,7 +6185,7 @@ def test_model_routed_file_ops_reject_key_without_model_grant(
 
     upstream = mocker.AsyncMock(side_effect=AssertionError("provider must not be called"))
     monkeypatch.setattr(litellm, litellm_fn, upstream)
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: _restricted_key(["claude-opus-4-6"])
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(_restricted_key(["claude-opus-4-6"]))
     encoded_id = encode_file_id_with_model("7a13fa8e-fcf8-42c5-aa61-c93c10e2c7df", "mistral-ocr")
 
     try:
@@ -5840,7 +6213,7 @@ def test_list_files_header_model_rejects_key_without_model_grant(mocker: MockerF
 
     upstream = mocker.AsyncMock(side_effect=AssertionError("provider must not be called"))
     monkeypatch.setattr(litellm, "afile_list", upstream)
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: _restricted_key(["claude-opus-4-6"])
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(_restricted_key(["claude-opus-4-6"]))
 
     try:
         response = client.get(
@@ -5881,7 +6254,7 @@ def test_model_routed_file_retrieve_allows_key_with_model_grant(mocker: MockerFi
         )
 
     monkeypatch.setattr(litellm, "afile_retrieve", _mock_afile_retrieve)
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: _restricted_key(["mistral-ocr"])
+    app.dependency_overrides[ps.user_api_key_auth] = signed_in_override(_restricted_key(["mistral-ocr"]))
     encoded_id = encode_file_id_with_model("7a13fa8e-fcf8-42c5-aa61-c93c10e2c7df", "mistral-ocr")
 
     try:

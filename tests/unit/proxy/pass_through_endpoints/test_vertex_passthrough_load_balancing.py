@@ -15,6 +15,7 @@ from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     HttpPassThroughEndpointHelpers,
 )
 from litellm.types.router import DeploymentTypedDict
+from tests.unit.proxy.auth.signed_in import signed_in
 
 
 @pytest.mark.asyncio
@@ -780,6 +781,7 @@ async def test_vertex_passthrough_attributes_the_call_to_the_resolved_deployment
         "headers": [],
         "query_string": b"",
     })
+    body: Final = {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}
     mock_handler = MagicMock()
     mock_handler.get_default_base_target_url.return_value = "https://aiplatform.googleapis.com"
 
@@ -803,7 +805,7 @@ async def test_vertex_passthrough_attributes_the_call_to_the_resolved_deployment
             user_api_key_dict=user_api_key_dict,
             passthrough_logging_payload=MagicMock(),
             logging_obj=MagicMock(),
-            _parsed_body={"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
+            _parsed_body=dict(body),
             litellm_call_id="lit-1761-call-id",
         )
 
@@ -826,7 +828,7 @@ async def test_vertex_passthrough_attributes_the_call_to_the_resolved_deployment
         patch(  # test-quality-ok: the route calls auth directly rather than through Depends
             "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.user_api_key_auth",
             new_callable=AsyncMock,
-            return_value=UserAPIKeyAuth(api_key="hashed-key"),
+            return_value=await signed_in(UserAPIKeyAuth(api_key="hashed-key"), mock_request, body),
         ),
     ):
         mock_pt_router.get_vertex_credentials.return_value = MagicMock()

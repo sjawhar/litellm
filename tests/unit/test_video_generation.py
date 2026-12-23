@@ -2399,6 +2399,7 @@ async def test_edit_and_extension_read_cached_body_after_auth_consumes_stream(
     import litellm.proxy.video_endpoints.endpoints as endpoints
     from litellm.proxy._types import ProxyException, UserAPIKeyAuth
     from litellm.proxy.common_utils.http_parsing_utils import read_request_body
+    from tests.unit.proxy.auth.signed_in import signed_in
 
     body = urlencode(form).encode()
     stream = {"sent": False}
@@ -2423,14 +2424,14 @@ async def test_edit_and_extension_read_cached_body_after_auth_consumes_stream(
         receive,
     )
 
-    await read_request_body(request=request)
+    signed_in_key = await signed_in(UserAPIKeyAuth(api_key="sk-9876"), request, await read_request_body(request=request))
 
     handler = getattr(endpoints, handler_name)
     with pytest.raises(ProxyException) as exc_info:
         await handler(
             request=request,
             fastapi_response=Response(),
-            user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876"),
+            user_api_key_dict=signed_in_key,
         )
 
     message = str(exc_info.value)

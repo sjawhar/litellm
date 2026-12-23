@@ -3227,13 +3227,6 @@ PROXY_ALIAS_CASES: Final = (
         False,
     ),
     (
-        'litellm.proxy.litellm_pre_call_utils',
-        'LiteLLMProxyRequestSetup',
-        '_merge_tags',
-        'merge_tags',
-        False,
-    ),
-    (
         'litellm.proxy.management_endpoints.common_utils',
         '',
         '_check_disable_global_guardrails_caller_permission',

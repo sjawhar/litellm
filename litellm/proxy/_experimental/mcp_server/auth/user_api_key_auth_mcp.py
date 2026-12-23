@@ -59,6 +59,7 @@ from litellm.proxy.agent_endpoints.auth.agent_access_groups import (
 from litellm.proxy.agent_endpoints.auth.agent_caller import agent_caller_auth
 from litellm.proxy.agent_endpoints.auth.managed_authorization import managed_agent_policy
 from litellm.proxy.auth.ip_address_utils import IPAddressUtils
+from litellm.proxy.auth.request_routing import with_sign_in_routing
 from litellm.proxy.auth.user_api_key_auth import (  # noqa: F401  # legacy module exports
     _get_bearer_token_or_received_api_key,  # pyright: ignore[reportPrivateUsage]  # shared x-litellm-api-key parser lives with user_api_key_auth
     _run_centralized_common_checks,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -631,6 +632,10 @@ class MCPRequestHandler:
                         bearer_presented=False,
                     )
 
+            validated_user_api_key_auth = await with_sign_in_routing(  # rebind-ok: each admission arm binds it above
+                validated_user_api_key_auth, request, await read_request_body(request=request), request_route
+            )
+
             # Scrub gateway-shaped credentials and the exact LiteLLM credential that admitted this request.
             raw_headers = dict(headers)
             from litellm.proxy.proxy_server import general_settings
@@ -892,13 +897,15 @@ class MCPRequestHandler:
         if header_key is None:
             raise HTTPException(status_code=500, detail="Server misconfigured: MCP server has no routable name")
         admitted: Final = await MCPRequestHandler._reload_admitted_principal(result.identity)
-        await MCPRequestHandler._enforce_admitted_live_policy(admitted=admitted, request=request, route=route)
+        routed: Final = await MCPRequestHandler._enforce_admitted_live_policy(
+            admitted=admitted, request=request, route=route
+        )
         injected: Final = {header_key: {"Authorization": result.upstream_authorization.get_secret_value()}}
         new_headers: Final = {
             **(mcp_server_auth_headers or {}),
             **injected,
         }
-        return admitted, new_headers
+        return routed, new_headers
 
     @staticmethod
     async def _open_dcr_bridge_envelope(
@@ -1073,7 +1080,7 @@ class MCPRequestHandler:
                 try:
                     admitted: Final = await MCPRequestHandler.reload_admitted_user(result.principal.user_id)
                     admitted.mcp_session_resource_server_id = result.principal.resource_server_id
-                    await MCPRequestHandler._enforce_admitted_live_policy(
+                    routed: Final = await MCPRequestHandler._enforce_admitted_live_policy(
                         admitted=admitted, request=request, route=route
                     )
                 except HTTPException as exc:
@@ -1085,7 +1092,7 @@ class MCPRequestHandler:
                     if exc.status_code == 401:
                         raise _gateway_dcr_challenge(request, route, mcp_servers, invalid_token=True) from exc
                     raise
-                return admitted
+                return routed
             case SessionBearerInvalid():
                 raise _gateway_dcr_challenge(request, route, mcp_servers, invalid_token=True)
             case NotSessionBearer():
@@ -1374,7 +1381,7 @@ class MCPRequestHandler:
             raise HTTPException(status_code=401, detail="Invalid or expired credential")
 
     @staticmethod
-    async def _enforce_admitted_live_policy(admitted: UserAPIKeyAuth, request: Request, route: str) -> None:
+    async def _enforce_admitted_live_policy(admitted: UserAPIKeyAuth, request: Request, route: str) -> UserAPIKeyAuth:
         """Run the standard pipeline's authorization checks over the admitted identity.
 
         Mirrors the ``user_api_key_auth`` wrapper between the builder and its return: clear the
@@ -1395,16 +1402,21 @@ class MCPRequestHandler:
         failure to 401 was misleading: it told an over-budget but validly-authenticated caller their
         credential was invalid, which on a DCR client reads as broken auth and can trigger a
         pointless re-authorize loop that cannot fix a budget problem, and it masked a DB outage as an
-        auth error."""
+        auth error.
+
+        Returns the admitted identity with the routing context sign-in prepares for this request, the one the checks
+        read."""
         from litellm.proxy.auth.route_checks import RouteChecks
 
         admitted.budget_reservation = None
+        request_data: Final = await read_request_body(request=request)
         try:
-            RouteChecks.should_call_route(route=route, valid_token=admitted, request=request)
+            routed: Final = await with_sign_in_routing(admitted, request, request_data, route)
+            RouteChecks.should_call_route(route=route, valid_token=routed, request=request)
             await run_centralized_common_checks(
-                user_api_key_auth_obj=admitted,
+                user_api_key_auth_obj=routed,
                 request=request,
-                request_data=await read_request_body(request=request),
+                request_data=request_data,
                 route=route,
             )
         except (HTTPException, ProxyException):
@@ -1414,6 +1426,7 @@ class MCPRequestHandler:
         except Exception as e:  # noqa: BLE001  # untyped gate failure: retryable 503 for a DB outage, else fail closed 401
             MCPRequestHandler._raise_503_if_db_unavailable(e)
             raise HTTPException(status_code=401, detail="Invalid or expired credential") from None
+        return routed
 
     @staticmethod
     def _admitted_key_is_active(key_object: UserAPIKeyAuth) -> bool:

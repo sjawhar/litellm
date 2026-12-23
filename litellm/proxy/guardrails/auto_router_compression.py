@@ -157,14 +157,14 @@ async def arm_pre_call(
         return
 
     from litellm.router_strategy.tag_based_routing import (
-        get_tags_from_request_kwargs,
+        routing_request_tags,
     )
 
     policy: Final = policy_for_model(
         llm_router=llm_router,
         model_alias=model_alias,
         request_kwargs=data,
-        request_tags=get_tags_from_request_kwargs(data),
+        request_tags=routing_request_tags(data),
     )
     if policy is None:
         return

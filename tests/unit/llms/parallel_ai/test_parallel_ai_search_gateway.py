@@ -20,6 +20,7 @@ from litellm.proxy import proxy_server
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.types.utils import LlmProviders
+from tests.unit.proxy.auth.signed_in import signed_in_override
 
 PARALLEL_SEARCH_URL: Final = "https://api.parallel.ai/v1/search"
 
@@ -31,14 +32,13 @@ def client() -> TestClient:
 
 @pytest.fixture
 def auth_as() -> Iterator[None]:
-    async def _authorized_request() -> UserAPIKeyAuth:
-        return UserAPIKeyAuth(
+    previous: Final = proxy_server.app.dependency_overrides.get(user_api_key_auth)
+    proxy_server.app.dependency_overrides[user_api_key_auth] = signed_in_override(
+        UserAPIKeyAuth(
             api_key="hashed-sk-test",
             user_id="parallel-test-user",
         )
-
-    previous: Final = proxy_server.app.dependency_overrides.get(user_api_key_auth)
-    proxy_server.app.dependency_overrides[user_api_key_auth] = _authorized_request
+    )
     try:
         yield
     finally:

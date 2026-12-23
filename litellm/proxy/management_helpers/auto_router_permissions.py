@@ -26,6 +26,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     can_project_access_model,
     can_team_access_model,
     check_team_member_model_access,  # pyright: ignore[reportPrivateUsage]  # shared membership authorization owner
+    token_provider_hint,
 )
 from litellm.proxy.auth.team_grants import team_model_aliases
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
@@ -39,6 +40,7 @@ from litellm.router_strategy.complexity_router.config import (
     resolve_complexity_router_config_write,
 )
 from litellm.router_utils.auto_router_model_naming import classify_strategy_router_model, strategy_router_dependencies
+from litellm.router_utils.pattern_match_deployments import provider_hint_scope
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.management_endpoints.auto_router_endpoints import RequestComplexityRouterConfig
 from litellm.types.router import Deployment, updateDeployment
@@ -191,54 +193,55 @@ async def authorize_member_auto_router_dependencies(
             }
         )
     )
-    for dependency, model, deployments in (
-        (
-            dependency,
-            dependency.model_name,
-            llm_router.get_model_list(model_name=dependency.model_name, team_id=team.team_id),
-        )
-        for dependency in dependencies
-    ):
-        if dependency.role != "evaluation" and (
-            not deployments
-            or any(
-                classify_strategy_router_model(
-                    _RouterConfigSource.model_validate(deployment["litellm_params"]).model or ""
-                )
-                is not None
-                for deployment in deployments
+    with provider_hint_scope(token_provider_hint(user_api_key_dict)):
+        for dependency, model, deployments in (
+            (
+                dependency,
+                dependency.model_name,
+                llm_router.get_model_list(model_name=dependency.model_name, team_id=team.team_id),
             )
+            for dependency in dependencies
         ):
-            raise HTTPException(status_code=400, detail=f"Auto-router target {model!r} must be a configured model.")
-        await can_team_access_model(
-            model=model,
-            team_object=team,
-            llm_router=llm_router,
-            team_model_aliases=alias_dict,
-            prisma_client=prisma_client,
-        )
-        await can_key_call_model(
-            model=model,
-            llm_model_list=None,
-            valid_token=scoped_actor,
-            llm_router=llm_router,
-            prisma_client=prisma_client,
-        )
-        await check_team_member_model_access(
-            model=model,
-            team_object=team,
-            valid_token=scoped_actor,
-            llm_router=llm_router,
-            prisma_client=None,
-            user_api_key_cache=user_api_key_cache,
-            proxy_logging_obj=proxy_logging_obj,
-            team_membership=objects.membership,
-            team_membership_loaded=True,
-        )
-        if objects.organization is not None:
-            can_org_access_model(model=model, org_object=objects.organization, llm_router=llm_router)
-        if objects.project is not None:
-            can_project_access_model(model=model, project_object=objects.project, llm_router=llm_router)
+            if dependency.role != "evaluation" and (
+                not deployments
+                or any(
+                    classify_strategy_router_model(
+                        _RouterConfigSource.model_validate(deployment["litellm_params"]).model or ""
+                    )
+                    is not None
+                    for deployment in deployments
+                )
+            ):
+                raise HTTPException(status_code=400, detail=f"Auto-router target {model!r} must be a configured model.")
+            await can_team_access_model(
+                model=model,
+                team_object=team,
+                llm_router=llm_router,
+                team_model_aliases=alias_dict,
+                prisma_client=prisma_client,
+            )
+            await can_key_call_model(
+                model=model,
+                llm_model_list=None,
+                valid_token=scoped_actor,
+                llm_router=llm_router,
+                prisma_client=prisma_client,
+            )
+            await check_team_member_model_access(
+                model=model,
+                team_object=team,
+                valid_token=scoped_actor,
+                llm_router=llm_router,
+                prisma_client=None,
+                user_api_key_cache=user_api_key_cache,
+                proxy_logging_obj=proxy_logging_obj,
+                team_membership=objects.membership,
+                team_membership_loaded=True,
+            )
+            if objects.organization is not None:
+                can_org_access_model(model=model, org_object=objects.organization, llm_router=llm_router)
+            if objects.project is not None:
+                can_project_access_model(model=model, project_object=objects.project, llm_router=llm_router)
 
 
 async def _load_member_auto_router_dependency_objects(

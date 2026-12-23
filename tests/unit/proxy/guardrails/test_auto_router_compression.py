@@ -5,6 +5,7 @@ from typing import Any
 
 import pytest
 
+from litellm.constants import ROUTING_REQUEST_TAGS_METADATA_KEY
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.proxy.guardrails import auto_router_compression
 from litellm.proxy.guardrails.auto_router_compression import (
@@ -302,6 +303,51 @@ class TestArmPreCall:
 
         assert "123-45-6789" not in json.dumps(data.get("metadata", {}))
         assert not hasattr(auto_router_compression, "_routing_messages_snapshot")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("snapshot", "armed", "suppressed"),
+        [
+            pytest.param(
+                {ROUTING_REQUEST_TAGS_METADATA_KEY: ("eu",)}, "headroom-eu", "headroom-us", id="sign-in-snapshot"
+            ),
+            pytest.param({}, "headroom-us", "headroom-eu", id="no-snapshot-reads-live-tags"),
+        ],
+    )
+    async def test_arming_follows_the_sign_in_tag_snapshot_not_tags_edited_after_it(
+        self, monkeypatch, snapshot, armed, suppressed
+    ):
+        import litellm
+        from litellm.proxy.guardrails import guardrail_registry
+
+        monkeypatch.setitem(guardrail_registry.guardrail_class_registry, "headroom", _RecordingCompressionGuardrail)
+        guardrails = (
+            _RecordingCompressionGuardrail(guardrail_name="headroom-eu"),
+            _RecordingCompressionGuardrail(guardrail_name="headroom-us"),
+        )
+        for guardrail in guardrails:
+            litellm.logging_callback_manager.add_litellm_callback(guardrail)
+        router = _FakeRouter(
+            [
+                _marker({"auto_router_model_compression": "headroom-eu"}, tags=["eu"]),
+                _marker({"auto_router_model_compression": "headroom-us"}, tags=["us"]),
+            ]
+        )
+        data = {
+            "model": "smart-router",
+            "messages": [{"role": "user", "content": "hi"}],
+            "metadata": {"tags": ["us"], **snapshot},
+        }
+        try:
+            await arm_pre_call(data=data, llm_router=router)
+            assert (
+                data["metadata"].get("guardrails"),
+                auto_router_compression.model_hop_compression_armed(),
+                auto_router_compression.suppressed_compression_guardrails(),
+            ) == ([armed], True, frozenset({suppressed})), data["metadata"]
+        finally:
+            for guardrail in guardrails:
+                litellm.logging_callback_manager.remove_callback_from_all_lists(guardrail)
 
 
 class TestMessagesForRouting:

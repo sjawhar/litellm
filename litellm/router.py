@@ -83,6 +83,7 @@ from litellm.litellm_core_utils.core_helpers import (
     get_metadata_variable_name_from_kwargs,
     get_or_create_metadata_bucket,
     get_parent_otel_span_from_kwargs,
+    string_tags,
 )
 from litellm.litellm_core_utils.coroutine_checker import coroutine_checker
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
@@ -151,9 +152,15 @@ from litellm.router_strategy.lowest_tpm_rpm import LowestTPMLoggingHandler
 from litellm.router_strategy.lowest_tpm_rpm_v2 import LowestTPMLoggingHandler_v2, PrefetchedUsage
 from litellm.router_strategy.simple_shuffle import simple_shuffle
 from litellm.router_strategy.tag_based_routing import (
+    TAG_ROUTING_INPUT_KEYS,
+    carried_tag_routing_inputs,
     get_deployments_for_tag,
+    get_tag_metadata_variable_name_from_kwargs,
     get_tags_from_request_kwargs,
     is_valid_deployment_tag,
+    metadata_defaults_under_routing_inputs,
+    routing_provider_hint,
+    routing_request_tags,
 )
 from litellm.router_utils.access_windows import access_windows_config_error, filter_reserved_deployments
 from litellm.router_utils.add_retry_fallback_headers import (
@@ -366,12 +373,13 @@ from litellm.utils import (
     set_live_deployment_replay,
 )
 
-from .router_utils.pattern_match_deployments import PatternMatchRouter
+from .router_utils.pattern_match_deployments import PatternMatchRouter, current_provider_hint, provider_hint_scope
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span as _Span
 
     from litellm.exceptions import MidStreamFallbackError
+    from litellm.proxy._types import UserAPIKeyAuth
     from litellm.responses.streaming_iterator import (
         BaseResponsesAPIStreamingIterator,
     )
@@ -398,6 +406,7 @@ if TYPE_CHECKING:
         ResponseInputParam,
         ResponsesAPIResponse,
     )
+    from litellm.types.proxy.request_routing import RequestRoutingContext
 
     Span = _Span
 else:
@@ -1175,7 +1184,7 @@ class Router:
         # ``_cached_get_model_group_info`` and dies with the router (no
         # ``id()``-reuse risk after GC). See
         # ``litellm.proxy.auth.auth_checks._is_model_cost_zero``.
-        self._zero_cost_cache: dict[str, bool] = {}
+        self._zero_cost_cache: dict[tuple[str, str | None], bool] = {}
         self.cached_deployment_model_info = lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)(
             self.get_deployment_model_info
         )
@@ -4127,7 +4136,8 @@ class Router:
             kwargs.setdefault(key, value)
 
         # 3) merge in metadata, this handles inserting this as either "metadata" or "litellm_metadata"
-        kwargs.setdefault(metadata_variable_name, {}).update(metadata_defaults)
+        bucket: Final = kwargs.setdefault(metadata_variable_name, {})
+        bucket.update(metadata_defaults_under_routing_inputs(defaults=metadata_defaults, bucket=bucket))
 
     def _handle_clientside_credential(
         self, deployment: dict, kwargs: dict, function_name: str | None = None
@@ -4184,6 +4194,15 @@ class Router:
         if "tool_choice" not in kwargs and dep_params.get("tool_choice") is not None:
             kwargs["tool_choice"] = dep_params["tool_choice"]
 
+    @staticmethod
+    def _replace_metadata_keys(
+        bucket: dict[str, object], replacement: Mapping[str, object], keys: tuple[str, ...]
+    ) -> None:
+        """Make `bucket` hold exactly `replacement`'s value for each of `keys`, and no value where it has none"""
+        for key in keys:
+            bucket.pop(key, None)
+        bucket.update({key: replacement[key] for key in keys if key in replacement})
+
     def _update_kwargs_with_deployment(
         self,
         deployment: dict,
@@ -4238,6 +4257,11 @@ class Router:
         refund_stale_reservation_before_retry(self.cache, kwargs)
         set_io_token_rate_limit_request_kwargs(kwargs, store_in_context=deployment_has_io_token_limits(deployment))
 
+        carried_routing_inputs: Final = carried_tag_routing_inputs(kwargs, target_bucket=metadata_variable_name)
+        if carried_routing_inputs is not None:
+            self._replace_metadata_keys(
+                kwargs[metadata_variable_name], carried_routing_inputs, keys=TAG_ROUTING_INPUT_KEYS
+            )
         kwargs[metadata_variable_name].setdefault(
             ROUTING_REQUEST_TAGS_METADATA_KEY,
             tuple(get_tags_from_request_kwargs(kwargs, metadata_variable_name=metadata_variable_name)),
@@ -11053,6 +11077,53 @@ class Router:
             return wildcard_deployment
         return None
 
+    async def get_account_credential_deployment(
+        self, model: str, routing_context: "RequestRoutingContext", caller: "UserAPIKeyAuth"
+    ) -> Deployment:
+        admission: Final = self._account_candidate_policy(caller)
+        if admission is None:
+            raise litellm.BadRequestError(
+                message="Account-scoped credential lookup requires a registered account candidate policy.",
+                model=model,
+                llm_provider="",
+            )
+        request_kwargs: Final = {
+            "enable_tag_filtering": True,
+            "metadata": {
+                "user_api_key_team_id": caller.team_id,
+                "user_api_key_auth": caller,
+                "tags": list(routing_context.routing_tags),
+                "inherited_tags": list(routing_context.inherited_tags),
+            },
+        }
+        with provider_hint_scope(routing_context.provider_hint):
+            resolved_name, resolved = cast(  # cast-ok: the shared resolver returns deployment dictionaries
+                tuple[str, list[dict[str, object]] | dict[str, object]],
+                self._common_checks_available_deployment(
+                    model=model, request_kwargs=request_kwargs, admission=admission
+                ),
+            )
+        candidates: Final = [resolved] if isinstance(resolved, dict) else resolved
+        eligible: Final = tuple(
+            cast(  # cast-ok: the blocked-deployment filter keeps its input type
+                list[dict[str, object]], self._filter_blocked_deployments(candidates)
+            )
+        )
+        narrowed: Final = await get_deployments_for_tag(
+            llm_router_instance=self,
+            model=resolved_name,
+            healthy_deployments=eligible,  # pyright: ignore[reportArgumentType]  # dict implements the tag filter protocol
+            request_kwargs=request_kwargs,  # pyright: ignore[reportArgumentType]  # dict implements the tag filter protocol
+        )
+        chosen: Final = next(iter(narrowed), None)
+        if chosen is None:
+            raise litellm.BadRequestError(
+                message=f"No deployment of '{model}' is available for the selected account.",
+                model=model,
+                llm_provider="",
+            )
+        return Deployment.model_validate(chosen)
+
     def get_deployment_credentials_with_provider(
         self, model_id: str, team_id: str | None = None
     ) -> dict[str, Any] | None:
@@ -11085,7 +11156,10 @@ class Router:
         deployment: Final = self.get_credential_deployment(model_id=model_id, team_id=team_id)
         if deployment is None:
             return None
+        return self.credentials_for_deployment(deployment)
 
+    @staticmethod
+    def credentials_for_deployment(deployment: Deployment) -> dict[str, object]:
         # Get basic credentials
         credentials: Final = CredentialLiteLLMParams.model_validate(
             deployment.litellm_params.model_dump(exclude_none=True)
@@ -11772,19 +11846,20 @@ class Router:
         return total_itpm, total_otpm
 
     @lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)
-    def _cached_get_model_group_info(self, model_group: str) -> ModelGroupInfo | None:
+    def _cached_get_model_group_info(self, model_group: str, provider_hint: str | None) -> ModelGroupInfo | None:
         """
         Cached version of get_model_group_info, uses @lru_cache wrapper
 
         This is a speed optimization, since set_response_headers makes a call to get_model_group_info on every request
         """
-        return self.get_model_group_info(model_group)
+        with provider_hint_scope(provider_hint):
+            return self.get_model_group_info(model_group)
 
     def cached_model_group_info(self, model_group: str) -> ModelGroupInfo | None:
-        return self._cached_get_model_group_info(model_group)
+        return self._cached_get_model_group_info(model_group, current_provider_hint())
 
     async def get_remaining_model_group_usage(self, model_group: str) -> dict[str, int]:
-        model_group_info: Final = self._cached_get_model_group_info(model_group)
+        model_group_info: Final = self.cached_model_group_info(model_group)
 
         returned_dict: Final[dict[str, int]] = {}
 
@@ -11959,12 +12034,18 @@ class Router:
         return self._deployment_ids(self.get_all_deployments(model_name=resolved, team_id=team_id))
 
     @staticmethod
-    def _deployment_ids(deployments: Sequence[Mapping[str, object]]) -> frozenset[str]:
+    def _deployment_id(deployment: Mapping[str, object]) -> str | None:
+        model_info: Final = deployment.get("model_info")
+        if not isinstance(model_info, Mapping):
+            return None
+        fields: Final = cast(Mapping[str, object], model_info)  # cast-ok: model info keys are field names
+        chosen: Final = fields.get("id")
+        return str(chosen) if chosen is not None else None
+
+    @classmethod
+    def _deployment_ids(cls, deployments: Sequence[Mapping[str, object]]) -> frozenset[str]:
         return frozenset(
-            str(model_info["id"])
-            for deployment in deployments
-            for model_info in (deployment.get("model_info"),)
-            if isinstance(model_info, Mapping) and model_info.get("id") is not None
+            model_id for deployment in deployments if (model_id := cls._deployment_id(deployment)) is not None
         )
 
     def has_model_id(self, candidate_id: str) -> bool:
@@ -13118,11 +13199,73 @@ class Router:
         """
         return [m for m in self.model_list if m["litellm_params"]["model"] == model]
 
+    def _account_pattern_deployments(
+        self, model: str, team_id: str | None, admission: Callable[[str, DeploymentTypedDict], bool]
+    ) -> list[DeploymentTypedDict]:  # mutable-ok: router candidate lists share the existing resolver contract
+        team_router: Final = self.team_pattern_routers.get(team_id) if team_id is not None else None
+        team_patterns: Final = (
+            self._deployments_for_account(
+                model,
+                cast(  # cast-ok: pattern routers return expanded router deployment dictionaries
+                    list[DeploymentTypedDict], team_router.get_deployments_by_pattern(model)
+                ),
+                team_id,
+                admission,
+            )
+            if team_router is not None
+            else []
+        )
+        return team_patterns or self._deployments_for_account(
+            model,
+            cast(  # cast-ok: pattern routers return expanded router deployment dictionaries
+                list[DeploymentTypedDict], self.pattern_router.get_deployments_by_pattern(model)
+            ),
+            team_id,
+            admission,
+        )
+
+    def _deployments_for_account(
+        self,
+        model: str,
+        deployments: Sequence[DeploymentTypedDict],
+        team_id: str | None,
+        admission: Callable[[str, DeploymentTypedDict], bool],
+    ) -> list[DeploymentTypedDict]:  # mutable-ok: router candidate lists share the existing resolver contract
+        return [
+            deployment
+            for deployment in deployments
+            if self.deployment_usable_by_team(deployment, team_id) and admission(model, deployment)
+        ]
+
+    @staticmethod
+    def _request_routing_caller(kwargs: Mapping[str, object] | None) -> "UserAPIKeyAuth | None":
+        if kwargs is None:
+            return None
+        from litellm.proxy._types import UserAPIKeyAuth  # noqa: PLC0415  # proxy imports the router
+
+        metadata: Final = kwargs.get(get_tag_metadata_variable_name_from_kwargs(kwargs))
+        if not isinstance(metadata, Mapping):
+            return None
+        fields: Final = cast(Mapping[str, object], metadata)  # cast-ok: proxy metadata is keyed by field name
+        caller: Final = fields.get("user_api_key_auth")
+        return caller if isinstance(caller, UserAPIKeyAuth) else None
+
+    @staticmethod
+    def _account_candidate_policy(
+        caller: "UserAPIKeyAuth | None",
+    ) -> Callable[[str, DeploymentTypedDict], bool] | None:
+        if caller is None or caller.routing_context is None or caller.routing_context.selected_account is None:
+            return None
+        from litellm.proxy.auth.request_routing import account_candidate_policy  # noqa: PLC0415  # proxy imports router
+
+        return account_candidate_policy(caller)
+
     def _try_early_resolve_deployments_for_model_not_in_names(
         self,
         model: str,
         request_team_id: str | None,
         include_team_models: bool = False,
+        admission: Callable[[str, DeploymentTypedDict], bool] | None = None,
     ) -> tuple[str, list | dict] | None:
         """
         When ``model`` is not in ``self.model_names``, try team routes, pattern routes,
@@ -13142,19 +13285,18 @@ class Router:
             if team_deployments:
                 return model, team_deployments
 
-        pattern_deployments = self.pattern_router.get_deployments_by_pattern(
-            model=model,
-        )
+        if admission is not None:
+            patterns: Final = self._account_pattern_deployments(model, request_team_id, admission)
+            return (model, patterns) if patterns else None
 
+        pattern_deployments: Final = self.pattern_router.get_deployments_by_pattern(model=model)
         if pattern_deployments:
             return model, pattern_deployments
 
         if request_team_id is not None and request_team_id in self.team_pattern_routers:
-            pattern_deployments = self.team_pattern_routers[request_team_id].get_deployments_by_pattern(
-                model=model,
-            )
-            if pattern_deployments:
-                return model, pattern_deployments
+            team_patterns: Final = self.team_pattern_routers[request_team_id].get_deployments_by_pattern(model=model)
+            if team_patterns:
+                return model, team_patterns
 
         if self.default_deployment is not None:
             # Shallow copy with nested litellm_params copy (100x+ faster than deepcopy)
@@ -13219,6 +13361,8 @@ class Router:
         input: str | list | None = None,
         specific_deployment: bool | None = False,
         request_kwargs: dict | None = None,
+        *,
+        admission: Callable[[str, DeploymentTypedDict], bool] | None = None,
     ) -> tuple[str, list | dict]:
         """
         Common checks for 'get_available_deployment' across sync + async call.
@@ -13230,41 +13374,96 @@ class Router:
         - List, if multiple models chosen
         - Dict, if specific model chosen
         """
+        kwargs: Final = cast(dict[str, object] | None, request_kwargs)  # cast-ok: router request kwargs
+        policy: Final = admission or self._account_candidate_policy(self._request_routing_caller(kwargs))
+        provider_hint: Final = routing_provider_hint(kwargs) if kwargs is not None else None
+        resolve: Final = self._available_deployments_for_model
+        if provider_hint is None:
+            name, resolved = cast(  # cast-ok: the legacy resolver returns deployment dictionaries
+                tuple[str, list[dict[str, object]] | dict[str, object]],
+                resolve(model, specific_deployment, kwargs, policy),
+            )
+        else:
+            with provider_hint_scope(provider_hint):
+                name, resolved = cast(  # cast-ok: the legacy resolver returns deployment dictionaries
+                    tuple[str, list[dict[str, object]] | dict[str, object]],
+                    resolve(model, specific_deployment, kwargs, policy),
+                )
+        if policy is None:
+            return name, resolved
+        pool: Final = cast(  # cast-ok: the shared resolver returns deployment dictionaries
+            list[DeploymentTypedDict], [resolved] if isinstance(resolved, dict) else resolved
+        )
+        candidate_model: Final = model if isinstance(resolved, dict) else name
+        eligible: Final = self._deployments_for_account(candidate_model, pool, get_request_team_id(kwargs), policy)
+        if not eligible:
+            raise litellm.BadRequestError(
+                message=f"No deployment of '{model}' is available for the selected account.",
+                model=model,
+                llm_provider="",
+            )
+        return name, cast(  # cast-ok: deployment typed dictionaries are dicts at runtime
+            list[dict[str, object]] | dict[str, object], eligible[0] if isinstance(resolved, dict) else eligible
+        )
 
+    def resolve_deployment_or_group(self, model: str) -> tuple[str, Deployment | None]:
+        if model not in self.model_names and self.has_model_id(model):
+            return model, self.get_deployment(model_id=model)
+        return self.get_model_from_alias(model=model) or model, None
+
+    def _available_deployments_for_model(
+        self,
+        model: str,
+        specific_deployment: bool | None,
+        request_kwargs: dict | None,
+        admission: Callable[[str, DeploymentTypedDict], bool] | None = None,
+    ) -> tuple[str, list | dict]:
         request_team_id: Final = get_request_team_id(request_kwargs)
         # check if aliases set on litellm model alias map
         if specific_deployment is True:
-            return model, self._drop_strategy_markers(
-                model,
-                self._filter_reserved_deployments(
-                    model=model,
-                    healthy_deployments=self._get_deployment_by_litellm_model(model=model),
-                    request_team_id=request_team_id,
-                ),
+            specific: Final = cast(  # cast-ok: the exact-provider lookup returns router deployment dictionaries
+                list[DeploymentTypedDict], self._get_deployment_by_litellm_model(model=model)
             )
-        elif model not in self.model_names and self.has_model_id(model):
-            deployment: Final = self.get_deployment(model_id=model)
-            if deployment is not None:
-                deployment_model: Final = deployment.litellm_params.model
-                return deployment_model, cast(  # cast-ok: contract requires a plain dict for a single deployment
-                    dict,
-                    self._filter_reserved_deployments(
-                        model=deployment_model,
-                        healthy_deployments=(
-                            cast(  # cast-ok: model_dump of a router deployment
-                                DeploymentTypedDict, deployment.model_dump(exclude_none=True)
-                            ),
-                        ),
-                        request_team_id=request_team_id,
-                    )[0],
+            kwargs: Final = cast(Mapping[str, object] | None, request_kwargs)  # cast-ok: router request kwargs
+            if specific and self._request_routing_caller(kwargs) is not None:
+                _, eligible = self._available_deployments_for_model(model, False, request_kwargs, admission)
+                pool: Final = cast(  # cast-ok: the shared resolver returns router deployment dictionaries
+                    Sequence[DeploymentTypedDict], (eligible,) if isinstance(eligible, dict) else eligible
                 )
-            raise ValueError(
-                f"LiteLLM Router: Trying to call specific deployment, but Model ID :{model} does not exist in Model ID map"
+                allowed_ids: Final = self._deployment_ids(pool)
+                matching: Final = tuple(
+                    candidate
+                    for candidate in specific
+                    if self._deployment_id(candidate) in allowed_ids
+                    and self.deployment_usable_by_team(candidate, request_team_id)
+                )
+                if not matching:
+                    raise litellm.PermissionDeniedError(
+                        message="The requested provider deployment is outside the authorized model group.",
+                        model=model,
+                        llm_provider="",
+                        response=httpx.Response(403, request=httpx.Request("POST", "http://localhost")),
+                    )
+                return model, self._drop_strategy_markers(model, matching)
+            return model, self._drop_strategy_markers(
+                model, self._filter_reserved_deployments(model, specific, request_team_id)
             )
-
-        _model_from_alias: Final = self.get_model_from_alias(model=model)
-        if _model_from_alias is not None:
-            model = _model_from_alias
+        resolved_name, deployment = self.resolve_deployment_or_group(model)
+        if deployment is not None:
+            deployment_model: Final = deployment.litellm_params.model
+            return deployment_model, cast(  # cast-ok: contract requires a plain dict for a single deployment
+                dict,
+                self._filter_reserved_deployments(
+                    model=deployment_model,
+                    healthy_deployments=(
+                        cast(  # cast-ok: model_dump of a router deployment
+                            DeploymentTypedDict, deployment.model_dump(exclude_none=True)
+                        ),
+                    ),
+                    request_team_id=request_team_id,
+                )[0],
+            )
+        model = resolved_name
 
         _routing_group_deployments: Final = self._get_routing_group_deployments(model=model, team_id=request_team_id)
         if _routing_group_deployments is None:
@@ -13272,6 +13471,7 @@ class Router:
                 model=model,
                 request_team_id=request_team_id,
                 include_team_models=is_proxy_admin_request(request_kwargs),
+                admission=admission,
             )
             if early is not None:
                 if not isinstance(early[1], list):
@@ -13291,7 +13491,12 @@ class Router:
                     early[0],
                     self._filter_reserved_deployments(
                         model=early[0],
-                        healthy_deployments=early[1],
+                        healthy_deployments=self._filter_deployments_by_model_access_groups(
+                            model=early[0],
+                            healthy_deployments=early[1],
+                            request_kwargs=request_kwargs,
+                            request_team_id=request_team_id,
+                        ),
                         request_team_id=request_team_id,
                     ),
                 )
@@ -13423,51 +13628,46 @@ class Router:
         request_kwargs: dict | None,
         request_team_id: str | None,
     ) -> list:
-        """
-        Restrict candidate deployments to caller-authorized model access groups.
-
-        This is only applied when:
-        - request metadata includes `user_api_key_auth`, and
-        - caller permissions for this model are access-group-only
-          (no explicit model, wildcard, or all-proxy grants).
-        """
+        """Require each access-group-only grant independently; a broad team grant cannot enlarge a key grant."""
         if not healthy_deployments or request_kwargs is None:
             return healthy_deployments
 
-        metadata: Final = request_kwargs.get("metadata") or {}
-        litellm_metadata: Final = request_kwargs.get("litellm_metadata") or {}
-        user_api_key_auth: Final = metadata.get("user_api_key_auth") or litellm_metadata.get("user_api_key_auth")
-        if user_api_key_auth is None:
+        kwargs: Final = cast(Mapping[str, object], request_kwargs)  # cast-ok: router request kwargs
+        caller: Final = self._request_routing_caller(kwargs)
+        if caller is None:
             return healthy_deployments
 
-        object_models: Final = set(getattr(user_api_key_auth, "models", []) or [])
-        object_team_models: Final = set(getattr(user_api_key_auth, "team_models", []) or [])
-        allowed_models: Final = object_models | object_team_models
-        if not allowed_models:
+        key_models: Final = frozenset(string_tags(caller.models))
+        team_models: Final = frozenset(string_tags(caller.team_models))
+        direct: Final = frozenset((model, "*", "all-proxy-models"))
+        key_restricted: Final = (
+            bool(key_models) and "all-team-models" not in key_models and key_models.isdisjoint(direct)
+        )
+        team_restricted: Final = bool(team_models) and team_models.isdisjoint(direct)
+        if not key_restricted and not team_restricted:
             return healthy_deployments
 
-        # If caller has direct model/wildcard/all-proxy access, do not constrain
-        # deployment choice by access group.
-        if model in allowed_models or "*" in allowed_models or "all-proxy-models" in allowed_models:
-            return healthy_deployments
-
-        access_groups_for_model: Final = self.get_model_access_groups(model_name=model, team_id=request_team_id)
-        if len(access_groups_for_model) == 0:
-            return healthy_deployments
-
-        allowed_access_groups: Final = set(access_groups_for_model.keys()) & allowed_models
-        if not allowed_access_groups:
-            # No overlap means this request was not authorized via model access
-            # group membership for this model, so do not force group filtering.
+        covering_groups: Final = self.get_model_access_groups(model_name=model, team_id=request_team_id).keys()
+        key_groups: Final = key_models.intersection(covering_groups) if key_restricted else frozenset[str]()
+        team_groups: Final = team_models.intersection(covering_groups) if team_restricted else frozenset[str]()
+        if not key_groups and not team_groups:
             return healthy_deployments
 
         filtered_deployments: Final = []
         for deployment in healthy_deployments:
             deployment_model_info = deployment.get("model_info") or {}
             deployment_access_groups = set(deployment_model_info.get("access_groups", []) or [])
-            if deployment_access_groups & allowed_access_groups:
+            if (not key_groups or not key_groups.isdisjoint(deployment_access_groups)) and (
+                not team_groups or not team_groups.isdisjoint(deployment_access_groups)
+            ):
                 filtered_deployments.append(deployment)
 
+        if not filtered_deployments:
+            raise litellm.BadRequestError(
+                message="No deployment of this model is permitted by the key and team model grants.",
+                model=model,
+                llm_provider="",
+            )
         return filtered_deployments
 
     async def async_get_healthy_deployments(
@@ -13590,7 +13790,7 @@ class Router:
             model=model,
             request_kwargs=request_kwargs,
             healthy_deployments=healthy_deployments,
-            metadata_variable_name=self._get_metadata_variable_name_from_kwargs(request_kwargs),
+            metadata_variable_name=get_tag_metadata_variable_name_from_kwargs(request_kwargs),
         )
 
         # narrow to whatever `self.routing_plugins` left in candidate_models
@@ -14198,7 +14398,7 @@ class Router:
         if not candidates:
             return None
 
-        request_tags: Final = get_tags_from_request_kwargs(request_kwargs)
+        request_tags: Final = routing_request_tags(request_kwargs)
         if request_tags:
             for tagged in candidates:
                 if tagged.tags and is_valid_deployment_tag(
@@ -14431,7 +14631,7 @@ class Router:
             llm_router=self,
             model_alias=registered_model_name,
             request_kwargs=request_kwargs,
-            request_tags=get_tags_from_request_kwargs(request_kwargs),
+            request_tags=routing_request_tags(request_kwargs),
         )
         # Shared compression already ran in the pre-call hook, so reuse it rather than
         # compressing twice. Conditional on arming having actually happened: only the
@@ -14480,7 +14680,7 @@ class Router:
             value=self._consumed_request_tags_stamp(
                 selected_strategy=selected_strategy,
                 pre_routing_hook_response=pre_routing_hook_response,
-                request_tags=get_tags_from_request_kwargs(request_kwargs),
+                request_tags=routing_request_tags(request_kwargs),
             ),
         )
 
@@ -14663,6 +14863,11 @@ class Router:
                     bucket.pop(key, None)
             return
 
+        if key == CONSUMED_REQUEST_TAGS_METADATA_KEY:
+            selected_metadata: Final = request_kwargs.get(get_tag_metadata_variable_name_from_kwargs(request_kwargs))
+            if isinstance(selected_metadata, dict):
+                selected_metadata[key] = value
+                return
         _, metadata_bucket = get_or_create_metadata_bucket(request_kwargs)
         metadata_bucket[key] = value
 

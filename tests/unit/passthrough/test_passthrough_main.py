@@ -7,6 +7,7 @@ import pytest
 import litellm
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.passthrough.main import allm_passthrough_route, llm_passthrough_route
+from tests.unit.proxy.auth.signed_in import signed_in
 
 
 def test_llm_passthrough_route():
@@ -207,6 +208,7 @@ def mock_request():
             self.request_body = request_body or {}
             self.url = httpx.URL("http://localhost:8000/test")
             self.scope = {"type": "http", "method": method, "path": "/test"}
+            self.path_params = {"endpoint": "test"}
 
         async def body(self) -> bytes:
             return bytes(json.dumps(self.request_body), "utf-8")
@@ -297,7 +299,7 @@ async def test_pass_through_request_stream_param_override(mock_request, mock_use
             request=request,
             target="https://api.anthropic.com/v1/messages",
             custom_headers={"Authorization": "Bearer test-key"},
-            user_api_key_dict=mock_user_api_key_dict,
+            user_api_key_dict=await signed_in(mock_user_api_key_dict, request, request_body),
             stream=None,  # This should be overridden by request body
         )
 
@@ -391,7 +393,7 @@ async def test_pass_through_request_stream_param_no_override(mock_request, mock_
             request=request,
             target="https://api.anthropic.com/v1/messages",
             custom_headers={"Authorization": "Bearer test-key"},
-            user_api_key_dict=mock_user_api_key_dict,
+            user_api_key_dict=await signed_in(mock_user_api_key_dict, request, request_body),
             stream=False,  # Should be used since no stream in request body
         )
 

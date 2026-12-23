@@ -275,7 +275,6 @@ async def reserve_budget_for_request(
         return None
 
     counters: Final = await _get_budget_counters(
-        request_body=request_body,
         valid_token=valid_token,
         team_object=team_object,
         user_object=user_object,
@@ -485,7 +484,6 @@ async def release_unbound_budget_reservation(budget_reservation: Mapping[str, ob
 
 
 async def _get_budget_counters(
-    request_body: dict,
     valid_token: UserAPIKeyAuth,
     team_object: LiteLLM_TeamTable | None,
     user_object: LiteLLM_UserTable | None,
@@ -572,7 +570,7 @@ async def _get_budget_counters(
 
     counters.extend(
         await _get_tag_budget_counters(
-            request_body=request_body,
+            valid_token=valid_token,
             prisma_client=prisma_client,
             user_api_key_cache=user_api_key_cache,
             proxy_logging_obj=proxy_logging_obj,
@@ -646,15 +644,17 @@ async def _get_end_user_budget_counter(
 
 
 async def _get_tag_budget_counters(
-    request_body: dict,
+    valid_token: UserAPIKeyAuth,
     prisma_client: PrismaClient | None,
     user_api_key_cache: UserApiKeyCache,
     proxy_logging_obj: ProxyLogging,
 ) -> list[_BudgetCounter]:
     from litellm.proxy.auth.auth_checks import get_tag_objects_batch
-    from litellm.proxy.common_utils.http_parsing_utils import get_tags_from_request_body
+    from litellm.proxy.auth.request_routing import require_routing_context
 
-    tag_names: Final = _dedupe_tags(get_tags_from_request_body(request_body=request_body))
+    if prisma_client is None:
+        return []
+    tag_names: Final = _dedupe_tags(list(require_routing_context(valid_token).routing_tags))
     if not tag_names:
         return []
 

@@ -4,11 +4,39 @@ Class to handle llm wildcard routing and regex pattern matching
 
 import copy
 import re
+from collections.abc import Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from re import Match
 from typing import Final
 
 from litellm._logging import verbose_router_logger
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
+
+_PROVIDER_HINT: Final[ContextVar[str | None]] = ContextVar("litellm_request_provider_hint", default=None)
+
+
+@contextmanager
+def provider_hint_scope(provider_hint: str | None) -> Generator[None]:
+    """The provider a bare model name that names none of its own resolves to, for the request this scope covers"""
+    token: Final = _PROVIDER_HINT.set(provider_hint)
+    try:
+        yield
+    finally:
+        _PROVIDER_HINT.reset(token)
+
+
+def bind_provider_hint(provider_hint: str | None) -> None:
+    """Set the hint for the rest of the enclosing provider_hint_scope, which restores the earlier hint on exit"""
+    _PROVIDER_HINT.set(provider_hint)
+
+
+def current_provider_hint() -> str | None:
+    return _PROVIDER_HINT.get()
+
+
+def _bare_name_provider_hint(model: str | None) -> str | None:
+    return _PROVIDER_HINT.get() if model and "/" not in model else None
 
 
 class PatternUtils:
@@ -220,7 +248,7 @@ class PatternMatchRouter:
         Returns:
             bool: True if pattern exists, False otherwise
         """
-        provider: Final = custom_llm_provider or inferred_provider(model)
+        provider: Final = custom_llm_provider or inferred_provider(model) or _bare_name_provider_hint(model)
         return self.route(model) or self.route(f"{provider}/{model}")
 
     def get_deployments_by_pattern(self, model: str, custom_llm_provider: str | None = None) -> list[dict]:

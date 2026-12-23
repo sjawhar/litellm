@@ -3,6 +3,7 @@ import os
 import re
 import sys
 from collections.abc import Collection, Iterator, Mapping
+from dataclasses import dataclass
 from functools import lru_cache
 from logging import Logger
 from typing import Any, Final, Protocol
@@ -33,6 +34,7 @@ from litellm.llms.nvidia_nim.passthrough.transformation import nvidia_nim_model_
 from litellm.proxy._types import *
 from litellm.proxy.common_utils.http_parsing_utils import extract_nested_form_metadata
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
+    LITELLM_ADAPTER_PASS_THROUGH_ENDPOINT_MARKER,
     LITELLM_PASS_THROUGH_ENDPOINT_MARKER,
 )
 from litellm.types.router import CONFIGURABLE_CLIENTSIDE_AUTH_PARAMS, Deployment, server_owned_wif_fields_present
@@ -554,6 +556,19 @@ def request_fallback_model_names(request_body: Mapping[str, object]) -> tuple[st
             if (name := fallback_target_model_name(target)) is not None
         )
     )
+
+
+@dataclass(frozen=True, slots=True)
+class FallbackModelNames:
+    litellm: tuple[str, ...]
+    anthropic: tuple[str, ...] = ()
+
+
+def key_fallback_model_names(
+    request_body: Mapping[str, object], *, route: str, request: Request | None, llm_router: Router | None
+) -> FallbackModelNames:
+    """The targets validated by the flat base's fallback checks."""
+    return FallbackModelNames(litellm=request_fallback_model_names(request_body))
 
 
 def _reject_url_valued_fallback_target(value: str) -> None:
@@ -2096,6 +2111,13 @@ def request_dispatched_to_pass_through_endpoint(request: Request | None) -> bool
     # True, and this keeps a spec'd Mock request (whose attribute access yields truthy
     # child mocks) from being misread as a pass-through dispatch.
     return getattr(endpoint, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, False) is True
+
+
+def request_dispatched_to_adapter_pass_through(request: Request | None) -> bool:
+    """Whether the user-defined pass-through handler serving this request runs an adapter through the chat setup"""
+    scope: Final = getattr(request, "scope", None) if request is not None else None
+    endpoint: Final = scope.get("endpoint") if isinstance(scope, dict) else None
+    return getattr(endpoint, LITELLM_ADAPTER_PASS_THROUGH_ENDPOINT_MARKER, False) is True
 
 
 def request_dispatched_to_provider_pass_through(request: Request) -> bool:

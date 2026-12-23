@@ -365,7 +365,7 @@ def test_invalidate_model_group_info_cache():
         ]
     )
     # Populate the cache
-    router._cached_get_model_group_info("gpt-4")
+    router.cached_model_group_info("gpt-4")
     assert router._cached_get_model_group_info.cache_info().currsize > 0
 
     # Invalidate and verify cache is cleared

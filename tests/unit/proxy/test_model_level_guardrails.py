@@ -662,3 +662,160 @@ async def test_pre_call_merges_model_level_guardrails_before_pre_call_hook():
     # guardrail already merged in. Before the fix, this assertion fails
     # because pre_call_hook saw the original data without merge.
     assert "my-pre-call-guardrail" in captured_pre_call_guardrails
+
+
+@pytest.mark.asyncio
+async def test_pre_call_runs_wildcard_guardrail_for_each_signed_in_provider(monkeypatch):
+    from fastapi import Request
+
+    import litellm
+    from litellm import Router
+    from litellm.caching.caching import DualCache
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.auth.request_routing import prepare_request_routing, with_routing
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.proxy.utils import ProxyLogging
+    from litellm.router_utils.pattern_match_deployments import current_provider_hint
+    from litellm.types.guardrails import GuardrailEventHooks
+    from litellm.types.proxy.request_routing import AccountSelection, RequestRoutingHooks
+
+    class MarkingGuardrail(CustomGuardrail):
+        async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+            data["messages"][0]["content"] = self.guardrail_name
+            return data
+
+    router = Router(
+        model_list=[
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_key": "test", "guardrails": ["openai-check"]},
+                "model_info": {"id": "openai-wildcard"},
+            },
+            {
+                "model_name": "anthropic/*",
+                "litellm_params": {"model": "anthropic/*", "api_key": "test", "guardrails": ["anthropic-check"]},
+                "model_info": {"id": "anthropic-wildcard"},
+            },
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            MarkingGuardrail(guardrail_name="openai-check", event_hook=GuardrailEventHooks.pre_call),
+            MarkingGuardrail(guardrail_name="anthropic-check", event_hook=GuardrailEventHooks.pre_call),
+        ],
+    )
+    proxy_logging = ProxyLogging(user_api_key_cache=DualCache())
+    proxy_config = MagicMock()
+    proxy_config._get_hierarchical_router_settings = AsyncMock(return_value=None)
+
+    def select_account(tags):
+        return AccountSelection(account=tags[0], provider_hint=tags[0]) if tags else AccountSelection(account=None)
+
+    async def process(provider):
+        data = {
+            "model": "routing-unlisted-model",
+            "messages": [{"role": "user", "content": "original"}],
+            "tags": [provider] if provider else [],
+        }
+        request = Request(
+            {"type": "http", "method": "POST", "path": "/v1/chat/completions", "query_string": b"", "headers": []}
+        )
+        identity = UserAPIKeyAuth(api_key="test-key")
+        prepared = await prepare_request_routing(
+            request=request,
+            request_data=data,
+            route="/v1/chat/completions",
+            user_api_key_dict=identity,
+            hooks=RequestRoutingHooks(account_policy=select_account),
+        )
+        auth = with_routing(identity, prepared)
+        assert auth.routing_context.provider_hint == provider
+        assert current_provider_hint() is None
+        result, _ = await ProxyBaseLLMRequestProcessing(data=data).common_processing_pre_call_logic(
+            request=request,
+            general_settings={},
+            user_api_key_dict=auth,
+            proxy_logging_obj=proxy_logging,
+            proxy_config=proxy_config,
+            route_type="acompletion",
+            llm_router=router,
+        )
+        assert current_provider_hint() is None
+        return result["messages"][0]["content"]
+
+    assert await process("openai") == "openai-check"
+    assert await process("anthropic") == "anthropic-check"
+    assert await process(None) == "original"
+    assert await process("openai") == "openai-check"
+
+
+@pytest.mark.asyncio
+async def test_post_call_uses_prepared_provider_hint_without_model_info_or_merged_guardrails(monkeypatch):
+    import litellm
+    from litellm import Router
+    from litellm.caching.caching import DualCache
+    from litellm.constants import ROUTING_PROVIDER_HINT_METADATA_KEY
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.utils import ProxyLogging
+    from litellm.router_utils.pattern_match_deployments import current_provider_hint, provider_hint_scope
+    from litellm.types.guardrails import GuardrailEventHooks
+    from litellm.types.utils import Choices, Message, ModelResponse
+
+    class MarkingGuardrail(CustomGuardrail):
+        async def async_post_call_success_hook(self, data, user_api_key_dict, response):
+            response.choices[0].message.content = self.guardrail_name
+            return response
+
+    router = Router(
+        model_list=[
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_key": "test", "guardrails": ["openai-check"]},
+                "model_info": {"id": "openai-wildcard"},
+            },
+            {
+                "model_name": "anthropic/*",
+                "litellm_params": {"model": "anthropic/*", "api_key": "test", "guardrails": ["anthropic-check"]},
+                "model_info": {"id": "anthropic-wildcard"},
+            },
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            MarkingGuardrail(guardrail_name="openai-check", event_hook=GuardrailEventHooks.post_call),
+            MarkingGuardrail(guardrail_name="anthropic-check", event_hook=GuardrailEventHooks.post_call),
+        ],
+    )
+    proxy_logging = ProxyLogging(user_api_key_cache=DualCache())
+
+    async def process(hint):
+        data = {
+            "model": "routing-unlisted-model",
+            "metadata": {ROUTING_PROVIDER_HINT_METADATA_KEY: hint} if hint else {},
+        }
+        response = ModelResponse(
+            model="routing-unlisted-model",
+            choices=[Choices(message=Message(content="original", role="assistant"), index=0, finish_reason="stop")],
+        )
+        result = await proxy_logging.post_call_success_hook(
+            data=data, response=response, user_api_key_dict=UserAPIKeyAuth(api_key="test-key")
+        )
+        return result.choices[0].message.content
+
+    assert await process("openai") == "openai-check"
+    assert await process("anthropic") == "anthropic-check"
+    assert await process(None) == "original"
+    with provider_hint_scope("openai"):
+        assert await process(None) == "openai-check"
+        assert current_provider_hint() == "openai"
+    assert current_provider_hint() is None

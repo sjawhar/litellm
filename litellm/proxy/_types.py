@@ -67,6 +67,7 @@ from litellm.types.proxy.carried_budget_state import (
     UserBudgetSnapshot,
 )
 from litellm.types.proxy.control_plane_endpoints import WorkerRegistryEntry
+from litellm.types.proxy.request_routing import RequestRoutingContext
 from litellm.types.proxy.spend_capture_rate import SpendCaptureRateCheckSettings
 from litellm.types.router import AllowedModelRegion, RouterErrors, UpdateRouterConfig
 from litellm.types.router_weights import validate_router_settings_dict
@@ -3554,6 +3555,8 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
     org_budget_snapshot: OrgBudgetSnapshot | None = Field(default=None, exclude=True)
     matched_model_access_groups: list[str] | None = Field(default=None, exclude=True)
     budget_throttle_pct: float | None = Field(default=None, exclude=True)
+    routing_context: RequestRoutingContext | None = Field(default=None, exclude=True)
+    routing_caller_tags: tuple[str, ...] = Field(default=(), exclude=True)
     user: Any | None = None  # Expanded user object when expand=user is used
     created_by_user: Any | None = None  # Expanded created_by user when expand=user is used
     end_user_object_permission: LiteLLM_ObjectPermissionTable | None = None
@@ -3590,6 +3593,8 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
         values.pop("invoked_agent_policy", None)
         values.pop("agent_invocation_cost", None)
         values.pop("billing_agent_policy", None)
+        values.pop("routing_context", None)
+        values.pop("routing_caller_tags", None)
         if values.get("api_key") is not None:
             values.update({"token": cls._safe_hash_litellm_api_key(values.get("api_key"))})
             if isinstance(values.get("api_key"), str):
@@ -4522,6 +4527,11 @@ class ProxyErrorTypes(str, enum.Enum):
     agent_model_access_denied = "agent_model_access_denied"
     """
     The agent behind the key does not have access to the model
+    """
+
+    routing_preflight_denied = "routing_preflight_denied"
+    """
+    The deployment's registered preflight refused a target the request names
     """
 
     model_cost_map_missing = "model_cost_map_missing"

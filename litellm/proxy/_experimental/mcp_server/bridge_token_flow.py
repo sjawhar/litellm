@@ -453,6 +453,7 @@ async def can_store_oauth_credential(request: Request, auth: "UserAPIKeyAuth", s
     from litellm.proxy._experimental.mcp_server.ui_session_utils import (
         can_access_mcp_server,  # noqa: PLC0415  # proxy import cycle
     )
+    from litellm.proxy.auth.request_routing import with_sign_in_routing  # noqa: PLC0415  # proxy import cycle
     from litellm.proxy.auth.route_checks import RouteChecks  # noqa: PLC0415  # proxy import cycle
     from litellm.proxy.auth.user_api_key_auth import (  # noqa: PLC0415  # proxy import cycle
         run_centralized_common_checks,  # pyright: ignore[reportPrivateUsage]  # reuse admission policy for the credential-write action
@@ -461,8 +462,9 @@ async def can_store_oauth_credential(request: Request, auth: "UserAPIKeyAuth", s
     write_route: Final = f"/v1/mcp/server/{server_id}/oauth-user-credential"
     try:
         RouteChecks.is_virtual_key_allowed_to_call_route(route=write_route, valid_token=auth, request=request)
+        routed: Final = await with_sign_in_routing(auth, request, {}, write_route)
         await run_centralized_common_checks(
-            user_api_key_auth_obj=auth,
+            user_api_key_auth_obj=routed,
             request=request,
             request_data={},
             route=write_route,

@@ -2,15 +2,20 @@
 
 import json
 import time
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi import status as http_status
+from pydantic import ValidationError
 
 from litellm._logging import verbose_proxy_logger
+from litellm.litellm_core_utils.core_helpers import string_tags
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import can_key_call_resolved_model
+from litellm.proxy.auth.auth_utils import get_request_route
+from litellm.proxy.auth.request_routing import PreparedRouting, with_routing, with_sign_in_routing
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     decrypt_value_helper,
@@ -25,6 +30,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     openai_error_param,
     openai_error_type,
 )
+from litellm.types.proxy.request_routing import RequestRoutingContext
 from litellm.types.realtime import (
     RealtimeClientSecretRequest,
     RealtimeClientSecretResponse,
@@ -177,12 +183,15 @@ def _encode_realtime_token_payload(
     team_id: str | None,
     expires_at: int | None,
     session_type: str = "realtime",
+    routing_context: RequestRoutingContext | None = None,
+    caller_tags: tuple[str, ...] = (),
 ) -> str:
     """
     Encode metadata with the upstream ephemeral key so /realtime/calls can
-    route without requiring model as a query param.
+    route without requiring model as a query param, and serve the account
+    whose deployment minted the key.
     """
-    payload: Final[dict[str, str | int | None]] = {
+    payload: Final[dict[str, object]] = {
         "v": _REALTIME_TOKEN_VERSION,
         "ephemeral_key": ephemeral_key,
         "model_id": model_id,
@@ -190,8 +199,20 @@ def _encode_realtime_token_payload(
         "team_id": team_id or "",
         "expires_at": expires_at,
         "session_type": session_type,
+        "routing": routing_context.model_dump(mode="json") if routing_context is not None else None,
+        "caller_tags": caller_tags,
     }
     return json.dumps(payload, separators=(",", ":"))
+
+
+def _issued_routing(decoded_payload: Mapping[str, object] | None) -> PreparedRouting | None:
+    if decoded_payload is None or (issued := decoded_payload.get("routing")) is None:
+        return None
+    try:
+        context: Final = RequestRoutingContext.model_validate(issued)
+    except ValidationError:
+        return None
+    return PreparedRouting(context=context, caller_tags=string_tags(decoded_payload.get("caller_tags")))
 
 
 def _decode_realtime_token_payload(
@@ -348,6 +369,8 @@ async def create_realtime_client_secret(
         team_id=getattr(user_api_key_dict, "team_id", None),
         expires_at=expires_at if isinstance(expires_at, int) else None,
         session_type=session_type,
+        routing_context=user_api_key_dict.routing_context,
+        caller_tags=user_api_key_dict.routing_caller_tags,
     )
     encrypted_token: Final[str] = encrypt_value_helper(token_payload)
     upstream_json["value"] = encrypted_token
@@ -443,8 +466,11 @@ async def proxy_realtime_calls(
         user_id=user_id,
         team_id=team_id,
     )
+    issued_routing: Final = _issued_routing(decoded_payload)
+    identity: Final = with_routing(minimal_auth, issued_routing) if issued_routing is not None else minimal_auth
 
     data: dict = {}
+    caller: UserAPIKeyAuth = identity  # rebind-ok: becomes the routed copy once sign-in prepares it
     try:
         session_config: Final = {
             "type": session_type,
@@ -465,17 +491,20 @@ async def proxy_realtime_calls(
             "session": session_config,
         }
 
+        caller = await with_sign_in_routing(  # rebind-ok: the failure hook reports whichever identity sign-in reached
+            identity, request, data, get_request_route(request)
+        )
         data = await add_litellm_data_to_request(
             data=data,
             request=request,
             general_settings=general_settings,
-            user_api_key_dict=minimal_auth,
+            user_api_key_dict=caller,
             version=version,
             proxy_config=proxy_config,
         )
 
         data = await proxy_logging_obj.pre_call_hook(
-            user_api_key_dict=minimal_auth,
+            user_api_key_dict=caller,
             data=data,
             call_type="arealtime_calls",
         )
@@ -492,7 +521,7 @@ async def proxy_realtime_calls(
 
     except Exception as e:
         await proxy_logging_obj.post_call_failure_hook(
-            user_api_key_dict=minimal_auth,
+            user_api_key_dict=caller,
             original_exception=e,
             request_data=data,
         )
@@ -654,6 +683,8 @@ async def create_realtime_transcription_session(
             team_id=getattr(user_api_key_dict, "team_id", None),
             expires_at=expires_at if isinstance(expires_at, int) else None,
             session_type="transcription",
+            routing_context=user_api_key_dict.routing_context,
+            caller_tags=user_api_key_dict.routing_caller_tags,
         )
         client_secret["value"] = encrypt_value_helper(token_payload)
         upstream_json["client_secret"] = client_secret

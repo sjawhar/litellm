@@ -54,6 +54,7 @@ from litellm.proxy.spend_tracking.input_tokens import (
 from litellm.proxy.utils import ProxyLogging
 from litellm.router import Router
 from litellm.types.proxy.model_access_group_budget import ModelAccessGroupBudget
+from tests.unit.proxy.auth.signed_in import signed_in
 
 
 @pytest.fixture()
@@ -403,11 +404,13 @@ async def test_should_shrink_second_tag_reservation_to_remaining_budget(
 ):
     counter_cache, key_cache = spend_counter_state
     proxy_logging_obj = ProxyLogging(user_api_key_cache=key_cache)
-    valid_token = UserAPIKeyAuth(token="key-budget-tag")
     request_body = _request_body()
     request_body["metadata"] = {
         "tags": ["tag-budget-race", "tag-without-budget", "tag-budget-race"]
     }
+    valid_token = await signed_in(
+        UserAPIKeyAuth(token="key-budget-tag"), None, request_body, route="/chat/completions"
+    )
     await key_cache.async_set_cache(
         key="tag:tag-budget-race",
         value=LiteLLM_TagTable(
@@ -3585,7 +3588,13 @@ async def test_model_access_group_counter_blocks_a_request_over_the_group_budget
     """End to end through the reservation path, which is what runs when reservations are enabled."""
     counter_cache, key_cache = spend_counter_state
     prisma_client = _ModelAccessGroupBudgetPrisma(premium=1.0)
-    valid_token = UserAPIKeyAuth(api_key="hashed", token="tok", matched_model_access_groups=["premium"])
+    request_body = _request_body()
+    valid_token = await signed_in(
+        UserAPIKeyAuth(api_key="hashed", token="tok", matched_model_access_groups=["premium"]),
+        None,
+        request_body,
+        route="/chat/completions",
+    )
 
     with patch(  # test-quality-ok: reserve_budget_for_request takes no estimator, so pinning the estimate needs this attribute
         "litellm.proxy.spend_tracking.budget_reservation.estimate_request_max_cost",
@@ -3593,7 +3602,7 @@ async def test_model_access_group_counter_blocks_a_request_over_the_group_budget
     ):
         with pytest.raises(litellm.BudgetExceededError) as exc_info:
             await reserve_budget_for_request(
-                request_body=_request_body(),
+                request_body=request_body,
                 route="/chat/completions",
                 llm_router=None,
                 valid_token=valid_token,
@@ -3622,12 +3631,16 @@ async def _reserve_for_model_access_groups(key_cache, groups, estimate):
         "litellm.proxy.spend_tracking.budget_reservation.estimate_request_max_cost",
         return_value=estimate,
     ):
+        request_body = _request_body()
         return await reserve_budget_for_request(
-            request_body=_request_body(),
+            request_body=request_body,
             route="/chat/completions",
             llm_router=None,
-            valid_token=UserAPIKeyAuth(
-                api_key="hashed", token="tok-mag-counter", matched_model_access_groups=list(groups)
+            valid_token=await signed_in(
+                UserAPIKeyAuth(api_key="hashed", token="tok-mag-counter", matched_model_access_groups=list(groups)),
+                None,
+                request_body,
+                route="/chat/completions",
             ),
             team_object=None,
             user_object=None,

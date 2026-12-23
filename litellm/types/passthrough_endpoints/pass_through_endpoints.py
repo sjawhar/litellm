@@ -21,6 +21,9 @@ LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_INFO_STATE_KEY: Final = "litellm_pass_thro
 # custom path that collides with a built-in route never suppresses model-access checks:
 # on a collision FastAPI dispatches the built-in handler, which does not carry this flag.
 LITELLM_PASS_THROUGH_ENDPOINT_MARKER: Final = "__litellm_pass_through_endpoint__"
+# Also set on a user-defined pass-through route whose target is an adapter: it runs the request through LiteLLM's
+# chat setup instead of forwarding the body as it is, so sign-in reads its caller tags as on a chat route.
+LITELLM_ADAPTER_PASS_THROUGH_ENDPOINT_MARKER: Final = "__litellm_adapter_pass_through_endpoint__"
 
 
 class EndpointType(str, Enum):

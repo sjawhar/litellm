@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse
 from openai.types.responses import ResponseItemList
 from openai.types.responses.response_create_params import ResponseInputParam
 from pydantic import ConfigDict, TypeAdapter, ValidationError
+from starlette.types import Message
 from starlette.websockets import WebSocket, WebSocketDisconnect
 from typing_extensions import ReadOnly, TypedDict
 
@@ -1416,6 +1417,19 @@ def _extract_model_from_first_ws_event(first_event: object) -> str | None:
     return (nested.get("model") if isinstance(nested, dict) else None) or first_event.get("model")
 
 
+def _responses_ws_frame_model(message: str) -> str | None:
+    try:
+        event: Final = json.loads(message)
+    except (TypeError, json.JSONDecodeError):
+        return None
+    if not isinstance(event, dict) or event.get("type") != "response.create":
+        return None
+    nested: Final = event.get("response")
+    source: Final = nested if isinstance(nested, dict) and nested else event
+    model: Final = source.get("model")
+    return model if isinstance(model, str) and model else None
+
+
 class _ResponseCreateRoutingHints(LiteLLMBaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True)
 
@@ -1453,8 +1467,14 @@ async def _enforce_responses_ws_first_frame_model_auth(
     model: str,
     user_api_key_dict: UserAPIKeyAuth,
     llm_router: "Router | None",
+    *,
+    reserve_budget: bool = True,
 ) -> None:
+    from litellm.proxy.auth.auth_utils import get_request_route
+    from litellm.proxy.auth.request_routing import preflight_request, require_routing_context
     from litellm.proxy.auth.user_api_key_auth import (
+        _normalize_claude_model,  # pyright: ignore[reportPrivateUsage]  # shared sign-in alias normaliser, reused for the first-frame model check
+        _resolve_router_settings_model_group_alias,  # pyright: ignore[reportPrivateUsage]  # shared sign-in alias resolver, reused for the first-frame model check
         enforce_key_and_fallback_model_access,
         run_centralized_common_checks,
     )
@@ -1464,30 +1484,56 @@ async def _enforce_responses_ws_first_frame_model_auth(
         master_key,
         user_custom_auth,
     )
+    from litellm.router_utils.pattern_match_deployments import provider_hint_scope
 
-    request_data: Final = {"model": model}
-    route: Final = request.scope.get("path") or "/v1/responses"
-    if master_key is None and not (
-        general_settings.get("enable_jwt_auth", False)
-        or general_settings.get("enable_oauth2_auth", False)
-        or general_settings.get("enable_oauth2_proxy_auth", False)
-    ):
-        return
-    if user_custom_auth is not None and not general_settings.get("custom_auth_run_common_checks", False):
-        return
-    await enforce_key_and_fallback_model_access(
-        valid_token=user_api_key_dict,
-        request_data=request_data,
-        route=route,
-        request=request,
-        llm_model_list=llm_model_list,
-        llm_router=llm_router,
-    )
-    await run_centralized_common_checks(
-        user_api_key_auth_obj=user_api_key_dict,
-        request=request,
-        request_data=request_data,
-        route=route,
+    request_data: Final[dict[str, object]] = {"model": model}
+    route: Final = get_request_route(request=request) if request.scope.get("path") else "/v1/responses"
+    safe_set_request_parsed_body(request=request, parsed_body=request_data)
+    with provider_hint_scope(require_routing_context(user_api_key_dict).provider_hint):
+        await _normalize_claude_model(request_data, user_api_key_dict, request, route)
+        await _resolve_router_settings_model_group_alias(request_data, user_api_key_dict, request, route)
+        preflight_request(
+            request=request,
+            request_data=request_data,
+            route=route,
+            user_api_key_dict=user_api_key_dict,
+            llm_router=llm_router,
+        )
+        if master_key is None and not (
+            general_settings.get("enable_jwt_auth", False)
+            or general_settings.get("enable_oauth2_auth", False)
+            or general_settings.get("enable_oauth2_proxy_auth", False)
+        ):
+            return
+        if user_custom_auth is not None and not general_settings.get("custom_auth_run_common_checks", False):
+            return
+        await enforce_key_and_fallback_model_access(
+            valid_token=user_api_key_dict,
+            request_data=request_data,
+            route=route,
+            request=request,
+            llm_model_list=llm_model_list,
+            llm_router=llm_router,
+        )
+        await run_centralized_common_checks(
+            user_api_key_auth_obj=user_api_key_dict,
+            request=request,
+            request_data=request_data,
+            route=route,
+            reserve_budget=reserve_budget,
+        )
+
+
+def _responses_ws_model_check_request(websocket: WebSocket, model: str) -> Request:
+    """An HTTP request on the connection's own URL and headers whose body names ``model``, for the model checks"""
+    body: Final = json.dumps({"model": model}).encode()
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    return Request(
+        scope={**websocket.scope, "type": "http", "method": "POST", "state": websocket.scope.setdefault("state", {})},
+        receive=receive,
     )
 
 
@@ -1544,10 +1590,19 @@ async def _responses_websocket_session(
     try:
         if not model:
             await _enforce_responses_ws_first_frame_model_auth(
-                request=request,
+                request=_responses_ws_model_check_request(websocket, resolved_model),
                 model=resolved_model,
                 user_api_key_dict=user_api_key_dict,
                 llm_router=llm_router,
+            )
+        frame_model: Final = _responses_ws_frame_model(first_message)
+        if model and frame_model and frame_model != resolved_model:
+            await _enforce_responses_ws_first_frame_model_auth(
+                request=_responses_ws_model_check_request(websocket, frame_model),
+                model=frame_model,
+                user_api_key_dict=user_api_key_dict,
+                llm_router=llm_router,
+                reserve_budget=False,
             )
         (
             data,
@@ -1586,6 +1641,31 @@ async def _responses_websocket_session(
         await websocket.close(code=1008, reason="Pre-call error")
         return
 
+    original_receive_text: Final = websocket.receive_text
+
+    async def receive_authorized_text() -> str:
+        while True:
+            message = await original_receive_text()
+            frame_model = _responses_ws_frame_model(message)
+            if frame_model is None or frame_model == resolved_model:
+                return message
+            try:
+                await _enforce_responses_ws_first_frame_model_auth(
+                    request=_responses_ws_model_check_request(websocket, frame_model),
+                    model=frame_model,
+                    user_api_key_dict=user_api_key_dict,
+                    llm_router=llm_router,
+                    reserve_budget=False,
+                )
+            except (ProxyException, HTTPException) as e:
+                await websocket.send_text(
+                    json.dumps({"type": "error", "error": {"type": "invalid_request_error", "message": str(e)}})
+                )
+                continue
+            return message
+
+    websocket.receive_text = receive_authorized_text
+
     routed_data: Final = dict(
         data, user_api_key_dict=user_api_key_dict, **_routing_hints_from_first_ws_frame(first_message)
     )
@@ -1614,6 +1694,8 @@ async def _responses_websocket_session(
             request_data=routed_data,
         )
         await websocket.close(code=1011, reason="Internal server error")
+    finally:
+        websocket.receive_text = original_receive_text
 
 
 @router.websocket("/v1/responses")

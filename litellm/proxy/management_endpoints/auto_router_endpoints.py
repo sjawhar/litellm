@@ -33,6 +33,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     can_key_call_resolved_model,
     virtual_key_max_budget_check,
 )
+from litellm.proxy.auth.request_routing import require_routing_context, sign_in_routing, with_routing
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.db.autorouter_session_rollup import (
     AUTOROUTER_BENCHMARKS_SQL,
@@ -274,14 +275,36 @@ async def _authorize_member_dry_run_config(
     default_model: str | None,
     user_api_key_dict: UserAPIKeyAuth,
     team: LiteLLM_TeamTable,
+    http_request: "Request | None" = None,
 ) -> UserAPIKeyAuth:
+    """The member's actor scoped to ``team`` and routed by that team's tags, after its dependencies are checked under
+    the account those tags select"""
     from litellm.proxy.proxy_server import llm_router, prisma_client
 
     if prisma_client is None or llm_router is None:
         raise HTTPException(status_code=503, detail="Cannot verify auto-router model access")
     validated: Final = validate_member_auto_router_config(config)
-    scoped_actor: Final = user_api_key_dict.model_copy(
-        update=MappingProxyType({"team_id": team.team_id, "team_models": team.models, "org_id": team.organization_id})
+    unrouted: Final = user_api_key_dict.model_copy(
+        update=MappingProxyType(
+            {
+                "team_id": team.team_id,
+                "team_models": team.models,
+                "org_id": team.organization_id,
+                "team_metadata": team.metadata,
+                "routing_context": None,
+                "routing_caller_tags": (),
+            }
+        )
+    )
+    scoped_actor: Final = with_routing(
+        unrouted,
+        await sign_in_routing(
+            request=http_request,
+            request_data={},
+            route="/auto_router/test_routing",
+            user_api_key_dict=unrouted,
+            llm_router=llm_router,
+        ),
     )
     await authorize_member_auto_router_dependencies(
         config=validated,
@@ -541,16 +564,19 @@ async def preview_auto_router_routing(
             detail={"error": CommonProxyErrors.no_llm_router.value},
         )
     resolved: Final = await _resolve_saved_routing_test(data, user_api_key_dict, llm_router)
-    actor: Final = (
+    scoped_actor: Final = (
         await _authorize_member_dry_run_config(
             config=resolved.complexity_router_config.model_dump(exclude_none=True),
             default_model=resolved.default_model,
             user_api_key_dict=user_api_key_dict,
             team=member_team,
+            http_request=http_request,
         )
         if member_team is not None
-        else user_api_key_dict
+        else None
     )
+    # The scoped actor routes by the destination team's tags, not by those of the team it signed in with
+    actor: Final = scoped_actor if scoped_actor is not None else user_api_key_dict
     request_data: Final[dict[str, object]] = {  # mutable-ok: auth and routing enrich this request in place
         **resolved.wire_body(),
         "metadata": {},
@@ -568,6 +594,9 @@ async def preview_auto_router_routing(
             request_data=request_data,
             route="/auto_router/test_routing",
         )
+        routing_tags: Final = require_routing_context(actor).routing_tags
+        if routing_tags:
+            request_data["metadata"] = {"tags": list(routing_tags)}
 
     await _authorize_models_this_test_can_call(
         config=resolved.complexity_router_config,

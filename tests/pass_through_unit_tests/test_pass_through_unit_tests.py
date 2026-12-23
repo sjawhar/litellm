@@ -31,6 +31,7 @@ from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     PassthroughStandardLoggingPayload,
 )
+from tests.unit.proxy.auth.signed_in import signed_in
 
 
 @pytest.fixture
@@ -63,6 +64,7 @@ def mock_request():
             # Add url attribute that the actual code expects
             self.url = httpx.URL("http://localhost:8000/test")
             self.scope = {"type": "http", "method": method, "path": "/test"}
+            self.path_params = {"endpoint": "test"}
             # Add state attribute that FastAPI requests have
             self.state = type("State", (), {})()
 
@@ -82,7 +84,7 @@ def mock_user_api_key_dict():
     )
 
 
-def test_init_kwargs_for_pass_through_endpoint_basic(
+async def test_init_kwargs_for_pass_through_endpoint_basic(
     mock_request, mock_user_api_key_dict
 ):
     """
@@ -98,7 +100,7 @@ def test_init_kwargs_for_pass_through_endpoint_basic(
 
     result = HttpPassThroughEndpointHelpers._init_kwargs_for_pass_through_endpoint(
         request=request,
-        user_api_key_dict=mock_user_api_key_dict,
+        user_api_key_dict=await signed_in(mock_user_api_key_dict, request, {}),
         passthrough_logging_payload=passthrough_payload,
         litellm_call_id="test-call-id",
         logging_obj=LiteLLMLoggingObj(
@@ -133,7 +135,7 @@ def test_init_kwargs_for_pass_through_endpoint_basic(
     assert result["litellm_params"]["metadata"]["user_api_key_request_route"] is None
 
 
-def test_init_kwargs_with_litellm_metadata(mock_request, mock_user_api_key_dict):
+async def test_init_kwargs_with_litellm_metadata(mock_request, mock_user_api_key_dict):
     """
     Expected behavior: litellm_metadata should be merged with default metadata
 
@@ -150,7 +152,7 @@ def test_init_kwargs_with_litellm_metadata(mock_request, mock_user_api_key_dict)
 
     result = HttpPassThroughEndpointHelpers._init_kwargs_for_pass_through_endpoint(
         request=request,
-        user_api_key_dict=mock_user_api_key_dict,
+        user_api_key_dict=await signed_in(mock_user_api_key_dict, request, parsed_body),
         passthrough_logging_payload=passthrough_payload,
         _parsed_body=parsed_body,
         litellm_call_id="test-call-id",
@@ -173,7 +175,7 @@ def test_init_kwargs_with_litellm_metadata(mock_request, mock_user_api_key_dict)
     assert metadata["user_api_key"] == "test-key"
 
 
-def test_init_kwargs_with_tags_in_header(mock_request, mock_user_api_key_dict):
+async def test_init_kwargs_with_tags_in_header(mock_request, mock_user_api_key_dict):
     """
     Tags should be added to metadata if they exist in headers
     """
@@ -185,7 +187,7 @@ def test_init_kwargs_with_tags_in_header(mock_request, mock_user_api_key_dict):
 
     result = HttpPassThroughEndpointHelpers._init_kwargs_for_pass_through_endpoint(
         request=request,
-        user_api_key_dict=mock_user_api_key_dict,
+        user_api_key_dict=await signed_in(mock_user_api_key_dict, request, {}),
         passthrough_logging_payload=passthrough_payload,
         litellm_call_id="test-call-id",
         logging_obj=LiteLLMLoggingObj(
@@ -260,7 +262,7 @@ async def test_pass_through_request_logging_failure(
             request=request,
             target="https://exampleopenaiendpoint-production.up.railway.app/v1/messages",
             custom_headers={},
-            user_api_key_dict=mock_user_api_key_dict,
+            user_api_key_dict=await signed_in(mock_user_api_key_dict, request, athropic_request_body),
         )
 
         # Assert response was returned successfully despite logging failure
@@ -327,7 +329,7 @@ async def test_pass_through_request_logging_failure_with_stream(
             request=request,
             target="https://exampleopenaiendpoint-production.up.railway.app/v1/messages",
             custom_headers={},
-            user_api_key_dict=mock_user_api_key_dict,
+            user_api_key_dict=await signed_in(mock_user_api_key_dict, request, athropic_request_body),
         )
 
         # Assert response was returned successfully despite logging failure
@@ -346,7 +348,7 @@ async def test_pass_through_request_logging_failure_with_stream(
             assert response.body == b'{"mock": "response"}'
 
 
-def test_init_kwargs_filters_pricing_params(mock_request, mock_user_api_key_dict):
+async def test_init_kwargs_filters_pricing_params(mock_request, mock_user_api_key_dict):
     """
     Test that pricing parameters are properly filtered out from the request body
     and don't get sent to the provider API.
@@ -399,7 +401,7 @@ def test_init_kwargs_filters_pricing_params(mock_request, mock_user_api_key_dict
 
     result = HttpPassThroughEndpointHelpers._init_kwargs_for_pass_through_endpoint(
         request=request,
-        user_api_key_dict=mock_user_api_key_dict,
+        user_api_key_dict=await signed_in(mock_user_api_key_dict, request, parsed_body),
         passthrough_logging_payload=passthrough_payload,
         _parsed_body=parsed_body,
         litellm_call_id="test-call-id",
@@ -445,7 +447,7 @@ def test_init_kwargs_filters_pricing_params(mock_request, mock_user_api_key_dict
     # Note: Other pricing params are also stored but we test the key ones that caused the regression
 
 
-def test_init_kwargs_client_metadata_cannot_spoof_authenticated_identity(
+async def test_init_kwargs_client_metadata_cannot_spoof_authenticated_identity(
     mock_request, mock_user_api_key_dict
 ):
     request = mock_request()
@@ -463,10 +465,21 @@ def test_init_kwargs_client_metadata_cannot_spoof_authenticated_identity(
         user_email="real@example.com",
         org_id="real-org",
     )
+    client_body = {
+        "litellm_metadata": {
+            "user_api_key_org_id": "victim-org",
+            "user_api_key_end_user_id": "victim-end-user",
+            "user_api_key_user_id": "victim-user",
+            "user_api_key_team_id": "victim-team",
+            "user_api_key_team_alias": "Victim Team",
+            "user_api_key_alias": "victim-key",
+            "user_api_key_user_email": "victim@example.com",
+        }
+    }
 
     result = HttpPassThroughEndpointHelpers._init_kwargs_for_pass_through_endpoint(
         request=request,
-        user_api_key_dict=authenticated_key,
+        user_api_key_dict=await signed_in(authenticated_key, request, client_body),
         passthrough_logging_payload=passthrough_payload,
         litellm_call_id="test-call-id",
         logging_obj=LiteLLMLoggingObj(
@@ -478,17 +491,7 @@ def test_init_kwargs_client_metadata_cannot_spoof_authenticated_identity(
             litellm_call_id="test-call-id",
             function_id="test-function-id",
         ),
-        _parsed_body={
-            "litellm_metadata": {
-                "user_api_key_org_id": "victim-org",
-                "user_api_key_end_user_id": "victim-end-user",
-                "user_api_key_user_id": "victim-user",
-                "user_api_key_team_id": "victim-team",
-                "user_api_key_team_alias": "Victim Team",
-                "user_api_key_alias": "victim-key",
-                "user_api_key_user_email": "victim@example.com",
-            }
-        },
+        _parsed_body=client_body,
     )
 
     metadata = result["litellm_params"]["metadata"]
@@ -501,7 +504,7 @@ def test_init_kwargs_client_metadata_cannot_spoof_authenticated_identity(
     assert metadata["user_api_key_end_user_id"] == "test-user"
 
 
-def test_init_kwargs_no_authenticated_identity_field_is_client_settable(
+async def test_init_kwargs_no_authenticated_identity_field_is_client_settable(
     mock_request, mock_user_api_key_dict
 ):
     authenticated_key = UserAPIKeyAuth(
@@ -533,9 +536,11 @@ def test_init_kwargs_no_authenticated_identity_field_is_client_settable(
 
     spoofed = {key: f"SPOOFED-{key}" for key in expected}
 
+    request = mock_request()
+    client_body = {"litellm_metadata": dict(spoofed), "metadata": dict(spoofed)}
     result = HttpPassThroughEndpointHelpers._init_kwargs_for_pass_through_endpoint(
-        request=mock_request(),
-        user_api_key_dict=authenticated_key,
+        request=request,
+        user_api_key_dict=await signed_in(authenticated_key, request, client_body),
         passthrough_logging_payload=PassthroughStandardLoggingPayload(
             url="https://test.com", request_body={}
         ),
@@ -549,7 +554,7 @@ def test_init_kwargs_no_authenticated_identity_field_is_client_settable(
             litellm_call_id="test-call-id",
             function_id="test-function-id",
         ),
-        _parsed_body={"litellm_metadata": dict(spoofed), "metadata": dict(spoofed)},
+        _parsed_body=client_body,
     )
 
     metadata = result["litellm_params"]["metadata"]

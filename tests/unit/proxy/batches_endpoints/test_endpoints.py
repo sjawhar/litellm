@@ -59,6 +59,8 @@ from litellm.types.utils import CredentialItem, LiteLLMBatch, SpecialEnums
 
 from fastapi import Request, Response
 
+from tests.unit.proxy.auth.signed_in import signed_in
+
 # --------------------------------------------------------------------------- #
 # Fixtures: distinguishable credentials per model so a wrong/hardcoded model_id
 # produces wrong creds (or KeyError) and is impossible to hide.
@@ -1055,13 +1057,14 @@ async def test_create__non_object_metadata_is_400(field):
         "completion_window": "24h",
         field: "abc",
     }
+    request = _raw_batches_request(body)
 
     with pytest.raises(ProxyException) as exc_info:
         await endpoints.create_batch(
-            request=_raw_batches_request(body),
+            request=request,
             fastapi_response=Response(),
             provider=None,
-            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
+            user_api_key_dict=await signed_in(UserAPIKeyAuth(api_key="sk-test"), request, body),
         )
 
     assert exc_info.value.code == "400"

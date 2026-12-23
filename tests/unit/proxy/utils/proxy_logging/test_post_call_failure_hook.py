@@ -1485,6 +1485,7 @@ async def _preprocessed_request_with_its_logging_object(
     """The request data a route holds when its pre-call hooks run: the body after add_litellm_data_to_request,
     and the logging object the proxy builds from it."""
     from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+    from tests.unit.proxy.auth.signed_in import signed_in
 
     request: Final = MagicMock(spec=Request)
     request.url = MagicMock()
@@ -1498,7 +1499,7 @@ async def _preprocessed_request_with_its_logging_object(
     data: Final = await add_litellm_data_to_request(
         data=dict(body),
         request=request,
-        user_api_key_dict=user_api_key_dict,
+        user_api_key_dict=await signed_in(user_api_key_dict, request, body),
         proxy_config=MagicMock(),
         general_settings={},
         version="test-version",

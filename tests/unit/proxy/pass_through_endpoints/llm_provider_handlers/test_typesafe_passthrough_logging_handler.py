@@ -11,6 +11,7 @@ from litellm.proxy.pass_through_endpoints.llm_provider_handlers.typesafe_passthr
     TypeSafePassthroughLoggingHandler,
 )
 from litellm.proxy.pass_through_endpoints.success_handler import PassThroughEndpointLogging
+from tests.unit.proxy.auth.signed_in import signed_in
 
 
 @pytest.fixture(autouse=True)
@@ -179,7 +180,7 @@ async def test_oss_gateway_accounts_for_checkpoint_usage_and_registered_cost(
     )
     request_body: Final = {"model": requested, metadata_slot: {"model_group": "unbounded-client-choice"}}
     logging_kwargs: Final = HttpPassThroughEndpointHelpers._init_kwargs_for_pass_through_endpoint(
-        request=request, user_api_key_dict=auth, logging_obj=logging_obj,
+        request=request, user_api_key_dict=await signed_in(auth, request, request_body), logging_obj=logging_obj,
         passthrough_logging_payload={"url": f"https://{provider}.test/v1/systemone"}, _parsed_body=request_body,
     )
     logging_kwargs["litellm_params"]["metadata"]["standard_logging_guardrail_information"] = [

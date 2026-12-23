@@ -99,6 +99,7 @@ from litellm.proxy.common_utils.user_api_key_cache import (
 from litellm.utils import get_utc_datetime
 from litellm.vector_stores.vector_store_registry import VectorStoreRegistry
 from tests._master_key import MASTER_KEY
+from tests.unit.proxy.auth.signed_in import signed_in
 
 
 def _rendered_log_message(call):
@@ -1875,7 +1876,7 @@ async def _common_checks_for_rag_query(
             route="/v1/rag/query",
             llm_router=None,
             proxy_logging_obj=MagicMock(),
-            valid_token=valid_token,
+            valid_token=await signed_in(valid_token, None, body, route="/v1/rag/query"),
             request=MagicMock(spec=Request),
         )
 
@@ -3703,14 +3704,19 @@ async def test_tag_max_budget_check_still_enforces_registered_tag_over_budget():
             return 1.5
         return fallback_spend
 
+    valid_token: Final = await signed_in(
+        UserAPIKeyAuth(token="test-token"),
+        None,
+        {"metadata": {"tags": ["paid-tag", "unregistered-tag"]}},
+        route="/chat/completions",
+    )
     with patch("litellm.proxy.proxy_server.get_current_spend", mock_get_current_spend):
         with pytest.raises(litellm.BudgetExceededError) as exc_info:
             await _tag_max_budget_check(
-                request_body={"metadata": {"tags": ["paid-tag", "unregistered-tag"]}},
                 prisma_client=mock_prisma,
                 user_api_key_cache=UserApiKeyCache(),
                 proxy_logging_obj=ProxyLogging(user_api_key_cache=None),
-                valid_token=UserAPIKeyAuth(token="test-token"),
+                valid_token=valid_token,
             )
         assert exc_info.value.current_cost == 1.5
         assert exc_info.value.entity_id == "paid-tag"
@@ -4070,8 +4076,9 @@ async def test_reject_clientside_metadata_tags_non_llm_route():
 
 @pytest.mark.asyncio
 async def test_reject_clientside_metadata_tags_allows_key_tags_without_client_tags():
-    """Key metadata.tags are injected after the reject check; requests without
-    client metadata.tags must not be blocked when reject_clientside_metadata_tags is on.
+    """Key metadata.tags reach the tag budget check through the routing context sign-in prepared, never through the
+    request body, so requests without client metadata.tags must not be blocked when reject_clientside_metadata_tags
+    is on.
     """
     from fastapi import Request
 
@@ -4090,10 +4097,15 @@ async def test_reject_clientside_metadata_tags_allows_key_tags_without_client_ta
         metadata={"tags": ["engineering"]},
     )
 
-    with patch(
-        "litellm.proxy.auth.auth_checks.get_tag_objects_batch",
-        new_callable=AsyncMock,
-        return_value={},
+    with (
+        patch(  # test-quality-ok: common_checks imports prisma_client from proxy_server
+            "litellm.proxy.proxy_server.prisma_client", MagicMock()
+        ),
+        patch(
+            "litellm.proxy.auth.auth_checks.get_tag_objects_batch",
+            new_callable=AsyncMock,
+            return_value={},
+        ) as read_tags,
     ):
         result = await common_checks(
             request_body=request_body,
@@ -4105,12 +4117,13 @@ async def test_reject_clientside_metadata_tags_allows_key_tags_without_client_ta
             route="/chat/completions",
             llm_router=None,
             proxy_logging_obj=MagicMock(),
-            valid_token=valid_token,
+            valid_token=await signed_in(valid_token, None, request_body, route="/chat/completions"),
             request=mock_request,
         )
 
     assert result is True
-    assert request_body["metadata"]["tags"] == ["engineering"]
+    assert read_tags.await_args.kwargs["tag_names"] == ("engineering",)
+    assert "metadata" not in request_body
 
 
 @pytest.mark.asyncio
@@ -4125,11 +4138,10 @@ async def test_common_checks_metadata_route_keeps_key_tags_out_of_provider_metad
     route,
 ):
     """GH#30629: on routes that track tags in litellm_metadata (bedrock, /v1/messages,
-    responses, ...) key-level tags must land in litellm_metadata, never in the
-    provider-facing metadata field (Bedrock rejects non-user_id metadata with HTTP 400).
-    The auth-time pre-seed keys off LITELLM_METADATA_ROUTES, so hardcoding a single route
-    or dropping the pre-seed makes apply_key_tags_pre_auth fall back to metadata; this
-    guards that regression.
+    responses, ...) key-level tags must never land in the provider-facing metadata field
+    (Bedrock rejects non-user_id metadata with HTTP 400). Sign-in carries them in the
+    routing context, so the tag budget check reads them there and common_checks leaves
+    the request body untouched.
     """
     from fastapi import Request
 
@@ -4143,10 +4155,15 @@ async def test_common_checks_metadata_route_keeps_key_tags_out_of_provider_metad
         metadata={"tags": ["engineering"]},
     )
 
-    with patch(
-        "litellm.proxy.auth.auth_checks.get_tag_objects_batch",
-        new_callable=AsyncMock,
-        return_value={},
+    with (
+        patch(  # test-quality-ok: common_checks imports prisma_client from proxy_server
+            "litellm.proxy.proxy_server.prisma_client", MagicMock()
+        ),
+        patch(
+            "litellm.proxy.auth.auth_checks.get_tag_objects_batch",
+            new_callable=AsyncMock,
+            return_value={},
+        ) as read_tags,
     ):
         result = await common_checks(
             request_body=request_body,
@@ -4158,13 +4175,13 @@ async def test_common_checks_metadata_route_keeps_key_tags_out_of_provider_metad
             route=route,
             llm_router=None,
             proxy_logging_obj=MagicMock(),
-            valid_token=valid_token,
+            valid_token=await signed_in(valid_token, None, request_body, route=route),
             request=mock_request,
         )
 
     assert result is True
-    assert request_body["litellm_metadata"]["tags"] == ["engineering"]
-    assert "metadata" not in request_body
+    assert read_tags.await_args.kwargs["tag_names"] == ("engineering",)
+    assert request_body == {"messages": [{"role": "user", "content": "test"}]}
 
 
 def _pass_through_request() -> Request:
@@ -5269,6 +5286,9 @@ async def test_tag_budget_check_reads_from_spend_counter():
             return 1.5
         return fallback_spend
 
+    valid_token: Final = await signed_in(
+        UserAPIKeyAuth(token="test-token"), None, {"metadata": {"tags": ["paid-tag"]}}, route="/chat/completions"
+    )
     with (
         patch("litellm.proxy.proxy_server.get_current_spend", mock_get_current_spend),
         patch(
@@ -5279,11 +5299,10 @@ async def test_tag_budget_check_reads_from_spend_counter():
     ):
         with pytest.raises(litellm.BudgetExceededError) as exc_info:
             await _tag_max_budget_check(
-                request_body={"metadata": {"tags": ["paid-tag"]}},
                 prisma_client=MagicMock(),
                 user_api_key_cache=MagicMock(),
                 proxy_logging_obj=ProxyLogging(user_api_key_cache=None),
-                valid_token=UserAPIKeyAuth(token="test-token"),
+                valid_token=valid_token,
             )
         assert exc_info.value.current_cost == 1.5
         assert exc_info.value.max_budget == 1.0
@@ -7354,9 +7373,11 @@ async def test_budget_checks_only_run_on_llm_api_routes(scope, route, expect_blo
     proxy_logging_obj = MagicMock()
     proxy_logging_obj.budget_alerts = AsyncMock()
 
+    request_body: Final = {"messages": [{"role": "user", "content": "hi"}]}
+
     async def _run():
         return await common_checks(
-            request_body={"messages": [{"role": "user", "content": "hi"}]},
+            request_body=request_body,
             team_object=team,
             user_object=user,
             end_user_object=None,
@@ -7365,7 +7386,7 @@ async def test_budget_checks_only_run_on_llm_api_routes(scope, route, expect_blo
             route=route,
             llm_router=None,
             proxy_logging_obj=proxy_logging_obj,
-            valid_token=token,
+            valid_token=await signed_in(token, None, request_body, route=route),
             request=MagicMock(spec=Request),
         )
 
@@ -8575,8 +8596,9 @@ async def test_common_checks_calls_get_team_membership_once_per_request():
             "litellm.proxy.proxy_server.get_current_spend", new_callable=AsyncMock, return_value=0.0
         ),
     ):
+        request_body: Final = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}]}
         result = await common_checks(
-            request_body={"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}]},
+            request_body=request_body,
             team_object=team,
             user_object=LiteLLM_UserTable(user_id="u-once"),
             end_user_object=None,
@@ -8585,7 +8607,7 @@ async def test_common_checks_calls_get_team_membership_once_per_request():
             route="/chat/completions",
             llm_router=None,
             proxy_logging_obj=MagicMock(),
-            valid_token=token,
+            valid_token=await signed_in(token, None, request_body, route="/chat/completions"),
             request=MagicMock(spec=Request),
         )
 

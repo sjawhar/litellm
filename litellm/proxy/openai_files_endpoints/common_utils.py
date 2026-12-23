@@ -463,13 +463,16 @@ async def get_authorized_credentials_for_model(
     user_api_key_dict: "UserAPIKeyAuth",
     operation_context: str = "file operation",
 ) -> dict:  # mutable-ok: same contract as get_credentials_for_model, callers merge it into request data
-    """``get_credentials_for_model`` gated by ``authorize_model_for_key``."""
+    """``get_credentials_for_model`` gated by ``authorize_model_for_key``, resolved to the deployment of the account
+    the request signed in for when the name is a provider wildcard several accounts share."""
     await authorize_model_for_key(model_id=model_id, llm_router=llm_router, user_api_key_dict=user_api_key_dict)
-    return get_credentials_for_model(
-        llm_router=llm_router,
-        model_id=model_id,
-        operation_context=operation_context,
-    )
+    routing_context: Final = user_api_key_dict.routing_context
+    if llm_router is not None and routing_context is not None and routing_context.selected_account is not None:
+        deployment: Final = await llm_router.get_account_credential_deployment(
+            model_id, routing_context, user_api_key_dict
+        )
+        return llm_router.credentials_for_deployment(deployment)
+    return get_credentials_for_model(llm_router=llm_router, model_id=model_id, operation_context=operation_context)
 
 
 def get_team_provider_credentials(

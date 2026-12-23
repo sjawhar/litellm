@@ -27,6 +27,8 @@ from litellm.proxy.litellm_pre_call_utils import (
 )
 from pydantic import ValidationError
 
+from tests.unit.proxy.auth.signed_in import signed_in
+
 pytestmark = pytest.mark.xdist_group("proxy_heavy")
 
 
@@ -35,6 +37,7 @@ def mock_request(monkeypatch):
     mock_request = Mock(spec=Request)
     mock_request.query_params = {}  # Set mock query_params to an empty dictionary
     mock_request.headers = {"traceparent": "test_traceparent"}
+    mock_request.path_params = {}
     mock_request.state = (
         State()
     )  # Real State so _safe_get_request_headers caching works
@@ -55,7 +58,7 @@ async def test_add_litellm_data_to_request_thread_endpoint(endpoint, mock_reques
 
     data = {}
     await add_litellm_data_to_request(
-        data, mock_request, user_api_key_dict, proxy_config
+        data, mock_request, await signed_in(user_api_key_dict, mock_request, data), proxy_config
     )
 
     print("DATA: ", data)
@@ -77,7 +80,7 @@ async def test_add_litellm_data_to_request_non_thread_endpoint(endpoint, mock_re
 
     data = {}
     await add_litellm_data_to_request(
-        data, mock_request, user_api_key_dict, proxy_config
+        data, mock_request, await signed_in(user_api_key_dict, mock_request, data), proxy_config
     )
 
     print("DATA: ", data)
@@ -112,7 +115,7 @@ async def test_traceparent_not_added_by_default(endpoint, mock_request):
 
     data = {}
     await add_litellm_data_to_request(
-        data, mock_request, user_api_key_dict, proxy_config
+        data, mock_request, await signed_in(user_api_key_dict, mock_request, data), proxy_config
     )
 
     print("DATA: ", data)
@@ -191,7 +194,7 @@ async def test_add_key_or_team_level_spend_logs_metadata_to_request(
 
     print(data)
     new_data = await add_litellm_data_to_request(
-        data, mock_request, user_api_key_dict, proxy_config
+        data, mock_request, await signed_in(user_api_key_dict, mock_request, data), proxy_config
     )
 
     print("New Data: {}".format(new_data))
@@ -854,15 +857,18 @@ def test_get_openapi_url(env_vars, expected_url):
         ),  # duplicate tags in inputs
     ],
 )
-def test_merge_tags(request_tags, tags_to_add, expected_tags):
-    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+@pytest.mark.asyncio
+async def test_routing_tags_merge_request_and_key_tags_once(request_tags, tags_to_add, expected_tags):
+    request: Final = Request({"type": "http", "method": "POST", "path": "/chat/completions", "headers": []})
 
-    result = LiteLLMProxyRequestSetup._merge_tags(
-        request_tags=request_tags, tags_to_add=tags_to_add
+    auth: Final = await signed_in(
+        UserAPIKeyAuth(api_key="test_api_key", metadata={"tags": tags_to_add}),
+        request,
+        {"metadata": {"tags": request_tags}},
     )
 
-    assert isinstance(result, list)
-    assert sorted(result) == sorted(expected_tags)
+    assert auth.routing_context is not None
+    assert auth.routing_context.routing_tags == tuple(expected_tags)
 
 
 @pytest.mark.asyncio
@@ -904,6 +910,7 @@ async def test_add_litellm_data_to_request_duplicate_tags(
     mock_request.url.path = "/chat/completions"
     mock_request.query_params = {}
     mock_request.headers = {}
+    mock_request.path_params = {}
     mock_request.state = State()
 
     # Setup key with tags in metadata.
@@ -922,7 +929,7 @@ async def test_add_litellm_data_to_request_duplicate_tags(
     result = await add_litellm_data_to_request(
         data=data,
         request=mock_request,
-        user_api_key_dict=user_api_key_dict,
+        user_api_key_dict=await signed_in(user_api_key_dict, mock_request, data),
         proxy_config=proxy_config,
     )
 

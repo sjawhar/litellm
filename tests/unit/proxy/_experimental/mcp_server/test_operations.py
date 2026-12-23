@@ -28,6 +28,7 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
 from litellm.proxy.utils import InternalUsageCache, ProxyLogging, hash_token
 from litellm.types.mcp import MCPAuth, MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
+from tests.unit.proxy.auth.signed_in import signed_in
 
 
 class _CatalogHookCapture(CustomLogger):
@@ -131,7 +132,7 @@ async def test_mapped_caller_bearer_reaches_agent_evaluation(
     }[mode]
     try:
         gateway.set_auth_context(
-            auth, mcp_servers=[managed.server_id], oauth2_headers=oauth,
+            await signed_in(auth, request, {}), mcp_servers=[managed.server_id], oauth2_headers=oauth,
             raw_headers={"authorization": "Bearer previous.caller.assertion"} if verdict == "missing" else raw,
         )
         async with gateway._legacy_operation_context(_mcp_request_ctx(request=request), trace=False) as context:

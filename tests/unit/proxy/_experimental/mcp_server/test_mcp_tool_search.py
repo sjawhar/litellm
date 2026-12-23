@@ -41,6 +41,7 @@ from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.common_utils.semantic_text_index import EmbeddingFailed, SemanticTextIndex, Vector
 from litellm.types.mcp import MCPToolSearchSettings, MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
+from tests.unit.proxy.auth.signed_in import signed_in
 
 
 def _make_tools(specs: list[tuple[str, str]]) -> tuple[Tool, ...]:
@@ -722,7 +723,7 @@ class TestCallToolRestApiVirtualTools:
         ):
             result = await self._get_call_fn()(
                 request=request,
-                user_api_key_dict=user_api_key_dict,
+                user_api_key_dict=await signed_in(user_api_key_dict, request, await request.json()),
             )
 
         mock_execute.assert_awaited_once()
@@ -768,7 +769,9 @@ class TestCallToolRestApiVirtualTools:
                 return_value=fake_result,
             ),
         ):
-            await self._get_call_fn()(request=request, user_api_key_dict=user_api_key_dict)
+            await self._get_call_fn()(
+                request=request, user_api_key_dict=await signed_in(user_api_key_dict, request, await request.json())
+            )
 
         mock_allowed.assert_awaited_once()
         assert mock_allowed.await_args.kwargs["client_ip"] == "203.0.113.7"
@@ -1088,7 +1091,7 @@ class TestDispatchVirtualMcpTool:
             result = await mcp_operations._dispatch_virtual_mcp_tool(
                 name=MCP_TOOL_CALL_TOOL_NAME,
                 arguments={"tool_name": "math-add", "arguments": {"a": 1, "b": 2}},
-                user_api_key_auth=uak,
+                user_api_key_auth=await signed_in(uak, None, {}, route="/mcp"),
                 client_ip="203.0.113.9",
                 mcp_auth_header="bearer-xyz",
                 mcp_server_auth_headers={"github": {"Authorization": "Bearer gh"}},

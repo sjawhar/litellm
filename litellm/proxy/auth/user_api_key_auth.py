@@ -79,6 +79,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     resolve_and_validate_end_user_id,
     resolve_default_end_user_budget,
     team_member_max_budget_alert_check,
+    token_provider_hint,
     virtual_key_max_budget_alert_check,
     virtual_key_max_budget_check,
     virtual_key_soft_budget_check,
@@ -92,14 +93,15 @@ from litellm.proxy.auth.auth_object_prefetch import (
     prefetch_identity_keys,
 )
 from litellm.proxy.auth.auth_utils import (
+    FallbackModelNames,
     abbreviate_api_key,
-    fallback_target_model_name,
     get_end_user_id_from_request_body,
     get_model_from_request,
     get_request_route,
     get_request_route_template,
     is_invalid_virtual_key_error,
-    iter_request_fallback_targets,
+    is_request_body_safe,
+    key_fallback_model_names,
     log_model_access_denial,
     normalize_request_route,
     pre_db_read_auth_checks,
@@ -111,6 +113,16 @@ from litellm.proxy.auth.handle_jwt import JWTAuthManager, JWTHandler
 from litellm.proxy.auth.network import TrustedProxyConfig, resolve_network_context
 from litellm.proxy.auth.oauth2_check import Oauth2Handler
 from litellm.proxy.auth.oauth2_proxy_hook import handle_oauth2_proxy_request
+from litellm.proxy.auth.request_routing import (
+    REQUEST_ROUTING_REGISTRY,
+    PreparedRouting,
+    preflight_at_sign_in,
+    prepare_request_routing,
+    require_routing_context,
+    run_preflight,
+    saved_fallback_targets,
+    with_routing,
+)
 from litellm.proxy.auth.resolvers import CredentialRef, Principal
 from litellm.proxy.auth.resolvers.grants import (
     GrantResolver,
@@ -154,7 +166,6 @@ from litellm.proxy.common_utils.user_api_key_cache import (
 from litellm.proxy.db.db_lookup_gate import bounded_db_lookup
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
-from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.spend_tracking.carried_budget_state import carry_team_and_user_budget_state
 from litellm.proxy.spend_tracking.spend_counter_batch import (
     bind_admission_counter_keys,
@@ -169,6 +180,7 @@ from litellm.proxy.utils import (
 from litellm.repositories.table_repositories import JWTKeyMappingRepository, TeamMembershipRepository
 from litellm.repositories.verification_token_repository import VerificationTokenRepository
 from litellm.router_utils.common_utils import resolve_model_group_alias
+from litellm.router_utils.pattern_match_deployments import bind_provider_hint, provider_hint_scope
 from litellm.secret_managers.main import get_secret_bool
 from litellm.types.services import ServiceTypes
 
@@ -319,6 +331,115 @@ async def _resolve_router_settings_model_group_alias(
     )
     request.scope.setdefault(CLIENT_REQUESTED_MODEL_SCOPE_KEY, requested)
     rewrite_request_model(request_data, request, target)
+
+
+async def _routed_sign_in(
+    request_data: dict[str, object],  # mutable-ok: the alias rewrites change the body in place, as at the key check
+    valid_token: UserAPIKeyAuth,
+    request: Request | None,
+    route: str,
+) -> PreparedRouting:
+    """Select the account before resolving and preflighting the model later checked by key and team authorization."""
+    from litellm.proxy.proxy_server import llm_router
+
+    hooks: Final = REQUEST_ROUTING_REGISTRY.get()
+    prepared: Final = await prepare_request_routing(
+        request=request,
+        request_data=request_data,
+        route=route,
+        user_api_key_dict=valid_token,
+        hooks=hooks,
+    )
+    with provider_hint_scope(prepared.context.provider_hint):
+        await _normalize_claude_model(request_data, valid_token, request, route)
+        await _resolve_router_settings_model_group_alias(request_data, valid_token, request, route)
+        preflight_at_sign_in(
+            request=request,
+            request_data=request_data,
+            route=route,
+            user_api_key_dict=valid_token,
+            llm_router=llm_router,
+            context=prepared.context,
+            hooks=hooks,
+        )
+    return prepared
+
+
+def _requires_resolved_routing_owners() -> bool:
+    hooks: Final = REQUEST_ROUTING_REGISTRY.get()
+    return hooks.account_policy is not None or hooks.preflight is not None
+
+
+async def _read_routing_project(valid_token: UserAPIKeyAuth) -> None:
+    """The token's live project metadata and alias, which the routing step reads. A project nobody can resolve is
+    refused with 404 when a registered routing hook needs it"""
+    from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
+
+    if valid_token.project_id is None:
+        return
+    project_obj: Final = await get_project_object(
+        project_id=valid_token.project_id,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        proxy_logging_obj=proxy_logging_obj,
+    )
+    if project_obj is None:
+        if _requires_resolved_routing_owners():
+            raise HTTPException(status_code=404, detail=f"Project {valid_token.project_id} could not be resolved")
+        return
+    valid_token.project_metadata = project_obj.metadata
+    valid_token.project_alias = project_obj.project_alias
+
+
+async def _jwt_sign_in_and_enforce(
+    *,
+    valid_token: UserAPIKeyAuth,
+    request_data: dict[str, object],
+    request: Request | None,
+    route: str,
+    llm_router: litellm.Router | None,
+    model_max_budget_limiter: "_UserModelBudgetLimiter",
+) -> UserAPIKeyAuth:
+    """The JWT path returns here rather than falling through to the virtual-key checks, so it prepares its routing
+    and enforces the user's per-model budget itself, with the request's account in force for the zero-cost check"""
+    await _read_routing_project(valid_token)
+
+    jwt_routing: Final = await _routed_sign_in(request_data, valid_token, request, route)
+    bind_provider_hint(jwt_routing.context.provider_hint)
+
+    model: Final = _get_model_from_request_context(
+        request_data=request_data, route=route, request=request, llm_router=llm_router, team_id=valid_token.team_id
+    )
+    skip_budget_checks: Final = (
+        model is not None and llm_router is not None and is_model_cost_zero(model=model, llm_router=llm_router)
+    )
+    if skip_budget_checks:
+        verbose_proxy_logger.info("Skipping all budget checks for zero-cost model: %s", model)
+    else:
+        await _check_user_model_budget(
+            valid_token=valid_token,
+            model_max_budget_limiter=model_max_budget_limiter,
+            models=_get_model_names_for_budget_checks(model=model),
+        )
+    return with_routing(valid_token, jwt_routing)
+
+
+async def _refresh_custom_auth_team_and_project(valid_token: UserAPIKeyAuth, parent_otel_span: "Span | None") -> None:
+    """A custom auth's token can carry a stale team copy, or none, so route from the live team and project reads"""
+    from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
+
+    if valid_token.routing_context is not None:
+        return
+    if valid_token.team_id is not None and valid_token.team_id != UI_TEAM_ID and _requires_resolved_routing_owners():
+        team_obj: Final = await get_team_object(
+            team_id=valid_token.team_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            parent_otel_span=parent_otel_span,
+            proxy_logging_obj=proxy_logging_obj,
+        )
+        valid_token.team_metadata = team_obj.metadata
+    await _read_routing_project(valid_token)
 
 
 def _get_model_names_for_budget_checks(
@@ -1445,10 +1566,11 @@ async def _read_request_body_deferring_parse_failure(
         safe_set_request_parsed_body(request=request, parsed_body={})
         return {}, None
     try:
-        parsed_body: Final = await read_request_body(request=request)
+        parsed_body: Final[object] = await read_request_body(request=request)
     except ProxyException as parse_exception:
         return {}, parse_exception
-    return populate_request_with_path_params(request_data=parsed_body, request=request), None
+    auth_body: Final = parsed_body if isinstance(parsed_body, dict) else {}
+    return populate_request_with_path_params(request_data=auth_body, request=request), None
 
 
 async def _record_unparsable_body_failure(
@@ -1879,61 +2001,14 @@ async def user_api_key_auth_builder(
                         and master_key is not None
                     )
                     if not falls_through_to_key_checks:
-                        # Check if model has zero cost - if so, skip all budget checks
-                        model = _get_model_from_request_context(
+                        return await _jwt_sign_in_and_enforce(
+                            valid_token=cast(UserAPIKeyAuth, valid_token),
                             request_data=request_data,
-                            route=route,
                             request=request,
+                            route=route,
                             llm_router=llm_router,
-                            team_id=valid_token.team_id,
+                            model_max_budget_limiter=model_max_budget_limiter,
                         )
-                        skip_budget_checks = False
-                        if model is not None and llm_router is not None:
-                            from litellm.proxy.auth.auth_checks import is_model_cost_zero
-
-                            skip_budget_checks = (  # rebind-ok: pre-existing rebinding on a rename-only line
-                                is_model_cost_zero(model=model, llm_router=llm_router)
-                            )
-                            if skip_budget_checks:
-                                verbose_proxy_logger.info("Skipping all budget checks for zero-cost model: %s", model)
-
-                        # Fetch project object for JWT path if project_id is set
-                        _jwt_project_obj = None
-                        if valid_token.project_id is not None:
-                            _jwt_project_obj = await get_project_object(
-                                project_id=valid_token.project_id,
-                                prisma_client=prisma_client,
-                                user_api_key_cache=user_api_key_cache,
-                                proxy_logging_obj=proxy_logging_obj,
-                            )
-                            if _jwt_project_obj is not None:
-                                valid_token.project_metadata = _jwt_project_obj.metadata
-                                valid_token.project_alias = _jwt_project_obj.project_alias
-
-                        # JWT auth returns here rather than falling through to the
-                        # virtual-key checks below, so the user's per-model budget
-                        # has to be enforced on this path too. Without it the
-                        # post-call increment still charges the counter and nothing
-                        # ever reads it, which is worse than not tracking at all.
-                        # Guarded by the same flag the virtual-key path uses, or a
-                        # zero-cost model would be refused here and allowed there,
-                        # while the log above claims all budget checks were skipped.
-                        if not skip_budget_checks:
-                            await _check_user_model_budget(
-                                valid_token=cast(UserAPIKeyAuth, valid_token),
-                                model_max_budget_limiter=model_max_budget_limiter,
-                                models=_get_model_names_for_budget_checks(
-                                    model=_get_model_from_request_context(
-                                        request_data=request_data,
-                                        route=route,
-                                        request=request,
-                                        llm_router=llm_router,
-                                        team_id=valid_token.team_id,
-                                    )
-                                ),
-                            )
-
-                        return cast(UserAPIKeyAuth, valid_token)
 
         #### ELSE ####
         ## CHECK PASS-THROUGH ENDPOINTS ##
@@ -2335,6 +2410,62 @@ async def validate_resolved_virtual_key(  # noqa: C901  # Preserve ordering of e
         ## base case ## key is disabled
         if valid_token.blocked is True:
             raise Exception("Key is blocked. Update via `/key/unblock` if you're an admin.")
+        await _prefetch_referenced_auth_objects(
+            valid_token, end_user_id=end_user_id, user_api_key_cache=user_api_key_cache, prisma_client=prisma_client
+        )
+        if valid_token.team_id is not None:
+            try:
+                if valid_token.team_id == UI_TEAM_ID:
+                    raise TeamNotFoundError(team_id=UI_TEAM_ID)
+                with tracer.trace("litellm.proxy.auth.get_team_object"):
+                    _team_obj = await get_team_object(
+                        team_id=valid_token.team_id,
+                        prisma_client=prisma_client,
+                        user_api_key_cache=user_api_key_cache,
+                        parent_otel_span=parent_otel_span,
+                        proxy_logging_obj=proxy_logging_obj,
+                    )
+            except HTTPException:
+                if valid_token.team_id != UI_TEAM_ID and _requires_resolved_routing_owners():
+                    raise
+                token_team_models: Final = _token_team_models(valid_token)
+                _team_obj = LiteLLM_TeamTableCachedObj(
+                    team_id=valid_token.team_id,
+                    max_budget=valid_token.team_max_budget,
+                    soft_budget=valid_token.team_soft_budget,
+                    model_max_budget=valid_token.team_model_max_budget,
+                    spend=valid_token.team_spend,
+                    tpm_limit=valid_token.team_tpm_limit,
+                    rpm_limit=valid_token.team_rpm_limit,
+                    tpd_limit=valid_token.team_tpd_limit,
+                    blocked=valid_token.team_blocked,
+                    models=token_team_models,
+                    metadata=valid_token.team_metadata,
+                    object_permission_id=valid_token.team_object_permission_id,
+                    object_permission=await _resolve_object_permission_for_unresolvable_team(
+                        object_permission_id=valid_token.team_object_permission_id,
+                        prisma_client=prisma_client,
+                        user_api_key_cache=user_api_key_cache,
+                        parent_otel_span=parent_otel_span,
+                        proxy_logging_obj=proxy_logging_obj,
+                    ),
+                )
+        else:
+            _team_obj = None
+
+        if _team_obj is not None:
+            valid_token.team_object_permission = _team_obj.object_permission
+            # Keep team_metadata in sync with the freshly fetched team so that
+            # guardrails (or any other metadata) added after the key was cached
+            # are picked up on subsequent requests without a cache eviction.
+            valid_token.team_metadata = _team_obj.metadata
+        else:
+            valid_token.team_object_permission = None
+
+        await _read_routing_project(valid_token)
+
+        prepared: Final = await _routed_sign_in(request_data, valid_token, request, route)
+        bind_provider_hint(prepared.context.provider_hint)
         await enforce_key_and_fallback_model_access(
             valid_token=valid_token,
             request_data=request_data,
@@ -2342,9 +2473,6 @@ async def validate_resolved_virtual_key(  # noqa: C901  # Preserve ordering of e
             request=request,
             llm_model_list=llm_model_list,
             llm_router=llm_router,
-        )
-        await _prefetch_referenced_auth_objects(
-            valid_token, end_user_id=end_user_id, user_api_key_cache=user_api_key_cache, prisma_client=prisma_client
         )
 
         # Check 2. If user_id for this token is in budget - done in common_checks()
@@ -2582,67 +2710,6 @@ async def validate_resolved_virtual_key(  # noqa: C901  # Preserve ordering of e
                             model=model_name,
                         )
 
-        # Check 6: Additional Common Checks across jwt + key auth
-        if valid_token.team_id is not None:
-            try:
-                if valid_token.team_id == UI_TEAM_ID:
-                    raise TeamNotFoundError(team_id=UI_TEAM_ID)
-                with tracer.trace("litellm.proxy.auth.get_team_object"):
-                    _team_obj = await get_team_object(
-                        team_id=valid_token.team_id,
-                        prisma_client=prisma_client,
-                        user_api_key_cache=user_api_key_cache,
-                        parent_otel_span=parent_otel_span,
-                        proxy_logging_obj=proxy_logging_obj,
-                    )
-            except HTTPException:
-                token_team_models: Final = _token_team_models(valid_token)
-                _team_obj = LiteLLM_TeamTableCachedObj(
-                    team_id=valid_token.team_id,
-                    max_budget=valid_token.team_max_budget,
-                    soft_budget=valid_token.team_soft_budget,
-                    model_max_budget=valid_token.team_model_max_budget,
-                    spend=valid_token.team_spend,
-                    tpm_limit=valid_token.team_tpm_limit,
-                    rpm_limit=valid_token.team_rpm_limit,
-                    tpd_limit=valid_token.team_tpd_limit,
-                    blocked=valid_token.team_blocked,
-                    models=token_team_models,
-                    metadata=valid_token.team_metadata,
-                    object_permission_id=valid_token.team_object_permission_id,
-                    object_permission=await _resolve_object_permission_for_unresolvable_team(
-                        object_permission_id=valid_token.team_object_permission_id,
-                        prisma_client=prisma_client,
-                        user_api_key_cache=user_api_key_cache,
-                        parent_otel_span=parent_otel_span,
-                        proxy_logging_obj=proxy_logging_obj,
-                    ),
-                )
-        else:
-            _team_obj = None
-
-        if _team_obj is not None:
-            valid_token.team_object_permission = _team_obj.object_permission
-            # Keep team_metadata in sync with the freshly fetched team so that
-            # guardrails (or any other metadata) added after the key was cached
-            # are picked up on subsequent requests without a cache eviction.
-            valid_token.team_metadata = _team_obj.metadata
-        else:
-            valid_token.team_object_permission = None
-
-        # Fetch project object if key belongs to a project
-        _project_obj = None
-        if valid_token.project_id is not None:
-            _project_obj = await get_project_object(
-                project_id=valid_token.project_id,
-                prisma_client=prisma_client,
-                user_api_key_cache=user_api_key_cache,
-                proxy_logging_obj=proxy_logging_obj,
-            )
-            if _project_obj is not None:
-                valid_token.project_metadata = _project_obj.metadata
-                valid_token.project_alias = _project_obj.project_alias
-
         global_proxy_spend = None
         if litellm.max_budget > 0 and prisma_client is not None:  # user set proxy max budget
             cache_key: Final = GLOBAL_PROXY_SPEND_CACHE_KEY
@@ -2687,14 +2754,6 @@ async def validate_resolved_virtual_key(  # noqa: C901  # Preserve ordering of e
             valid_token_dict.update(end_user_params)
             valid_token_dict["end_user_object_permission"] = _end_user_object.object_permission
 
-    # check if token is from litellm-ui, litellm ui makes keys to allow users to login with sso. These keys can only be used for LiteLLM UI functions
-    # sso/login, ui/login, /key functions and /user functions
-    # this will never be allowed to call /chat/completions
-
-    if valid_token is None:
-        # No token was found when looking up in the DB
-        raise Exception("Invalid proxy server token passed")
-    if valid_token_dict is not None:
         virtual_key_auth_obj: Final = await _return_user_api_key_auth_obj(
             user_obj=user_obj,
             api_key=api_key,
@@ -2704,7 +2763,10 @@ async def validate_resolved_virtual_key(  # noqa: C901  # Preserve ordering of e
             start_time=start_time,
         )
         virtual_key_auth_obj.via_virtual_key = True
-        return virtual_key_auth_obj
+        return with_routing(virtual_key_auth_obj, prepared)
+
+    # No token was found when looking up in the DB
+    raise Exception("Invalid proxy server token passed")
 
 
 async def _safe_fetch(label: str, awaitable):
@@ -2844,6 +2906,7 @@ async def run_centralized_common_checks(
     route: str,
     *,
     force_virtual_key_checks: bool = False,
+    reserve_budget: bool = True,
 ) -> None:
     """Run ``common_checks`` once at the ``user_api_key_auth`` wrapper
     boundary, regardless of which ``_user_api_key_auth_builder`` path
@@ -2860,7 +2923,29 @@ async def run_centralized_common_checks(
       vector-store / tool-allowlist enforcement applies to admin keys
       too. Admin status is honored where the underlying check exempts it
       (``_is_api_route_allowed``, ``organization_role_based_access_check``).
+    - The provider hint of the request the token signed in for is in force, also for a caller that runs these checks
+      after sign-in returned.
     """
+    with provider_hint_scope(token_provider_hint(user_api_key_auth_obj)):
+        await _run_centralized_common_checks_in_scope(
+            user_api_key_auth_obj,
+            request,
+            request_data,
+            route,
+            force_virtual_key_checks=force_virtual_key_checks,
+            reserve_budget=reserve_budget,
+        )
+
+
+async def _run_centralized_common_checks_in_scope(
+    user_api_key_auth_obj: UserAPIKeyAuth,
+    request: Request,
+    request_data: dict[str, object],
+    route: str,
+    *,
+    force_virtual_key_checks: bool,
+    reserve_budget: bool,
+) -> None:
     from litellm.proxy.proxy_server import (
         general_settings,
         litellm_proxy_admin_name,
@@ -3125,27 +3210,6 @@ async def run_centralized_common_checks(
         team_id=user_api_key_auth_obj.team_id,
     )
 
-    # Pin the metadata variable name (litellm_metadata vs metadata) before
-    # any tag merge runs. Without this, header tags from
-    # apply_client_tag_policy_pre_auth would land in `metadata` while the
-    # later seed in common_checks pushes key tags and the
-    # _tag_max_budget_check read into `litellm_metadata`, hiding header
-    # tags from per-tag budget enforcement on LITELLM_METADATA_ROUTES.
-    LiteLLMProxyRequestSetup.pre_seed_litellm_metadata_for_route(
-        request_data=request_data,
-        route=route,
-    )
-
-    # Merge x-litellm-tags into request_data BEFORE common_checks runs.
-    # _tag_max_budget_check inside common_checks only inspects request_data;
-    # without this pre-merge, header-supplied tags bypass tag-budget
-    # enforcement.
-    LiteLLMProxyRequestSetup.apply_client_tag_policy_pre_auth(
-        request=request,
-        request_data=request_data,
-        user_api_key_dict=user_api_key_auth_obj,
-    )
-
     bind_admission_counter_keys(user_api_key_auth_obj, end_user_id=end_user_id)
     try:
         _ = await common_checks(
@@ -3178,22 +3242,23 @@ async def run_centralized_common_checks(
                 ),
             )
 
-        await _reserve_budget_after_common_checks(
-            user_api_key_auth_obj=user_api_key_auth_obj,
-            request=request,
-            request_data=request_data,
-            route=route,
-            llm_router=llm_router,
-            team_object=team_object,
-            user_object=user_object,
-            end_user_id=end_user_id,
-            end_user_object=end_user_object,
-            prisma_client=prisma_client,
-            user_api_key_cache=user_api_key_cache,
-            proxy_logging_obj=proxy_logging_obj,
-            skip_budget_checks=skip_budget_checks,
-            general_settings=general_settings,
-        )
+        if reserve_budget:
+            await _reserve_budget_after_common_checks(
+                user_api_key_auth_obj=user_api_key_auth_obj,
+                request=request,
+                request_data=request_data,
+                route=route,
+                llm_router=llm_router,
+                team_object=team_object,
+                user_object=user_object,
+                end_user_id=end_user_id,
+                end_user_object=end_user_object,
+                prisma_client=prisma_client,
+                user_api_key_cache=user_api_key_cache,
+                proxy_logging_obj=proxy_logging_obj,
+                skip_budget_checks=skip_budget_checks,
+                general_settings=general_settings,
+            )
     finally:
         release_spend_counter_batch()
 
@@ -3350,100 +3415,102 @@ async def _authorize_authenticated_request(
     resolution. Returns the auth object the exception handler recovered when a check
     failed but the request may proceed anyway, else ``None``.
     """
-    ## ENSURE DISABLE ROUTE WORKS ACROSS ALL USER AUTH FLOWS ##
-    RouteChecks.should_call_route(route=route, valid_token=user_api_key_auth_obj, request=request)
-    await _normalize_claude_model(request_data, user_api_key_auth_obj, request, route)
-    await _resolve_router_settings_model_group_alias(request_data, user_api_key_auth_obj, request, route)
+    with provider_hint_scope(token_provider_hint(user_api_key_auth_obj)):
+        ## ENSURE DISABLE ROUTE WORKS ACROSS ALL USER AUTH FLOWS ##
+        RouteChecks.should_call_route(route=route, valid_token=user_api_key_auth_obj, request=request)
+        await _normalize_claude_model(request_data, user_api_key_auth_obj, request, route)
+        await _resolve_router_settings_model_group_alias(request_data, user_api_key_auth_obj, request, route)
 
-    # Single authorization point. Builder paths MUST NOT call common_checks.
-    # Route through the same exception handler the builder uses so
-    # authorization failures (ProxyException, or plain Exception from
-    # admin-only-route / model-access / budget checks) surface as
-    # ProxyException consistently with pre-refactor behavior.
-    try:
-        from litellm.proxy.agent_endpoints.auth.managed_authorization import (
-            admit_managed_actor,
-            invocation_target,
-            managed_agent_route_allowed,
-            managed_inference_request,
-            prepare_agent_invocation,
-        )
-        from litellm.proxy.agent_endpoints.identity_store import AgentIdentityStore
-        from litellm.proxy.proxy_server import general_settings, prisma_client, user_model
-
-        store: Final = AgentIdentityStore.from_client(prisma_client) if prisma_client is not None else None
-        if user_api_key_auth_obj.agent_id is not None:
-            await admit_managed_actor(user_api_key_auth_obj, store)
-        if user_api_key_auth_obj.managed_agent_policy is not None and not managed_agent_route_allowed(
-            route, request.method
-        ):
-            raise HTTPException(403, "Agent identities can only access inference and agent discovery routes")
-        authorized_data: Final = (
-            managed_inference_request(
-                route,
-                request_data,
-                general_settings,
-                user_model,
-                request.path_params.get("model") or request.path_params.get("model_name"),
-                request.query_params.get("model"),
+        # Single authorization point. Builder paths MUST NOT call common_checks.
+        # Route through the same exception handler the builder uses so
+        # authorization failures (ProxyException, or plain Exception from
+        # admin-only-route / model-access / budget checks) surface as
+        # ProxyException consistently with pre-refactor behavior.
+        try:
+            from litellm.proxy.agent_endpoints.auth.managed_authorization import (
+                admit_managed_actor,
+                invocation_target,
+                managed_agent_route_allowed,
+                managed_inference_request,
+                prepare_agent_invocation,
             )
-            if user_api_key_auth_obj.managed_agent_policy is not None
-            else request_data
-        )
-        target_name: Final = invocation_target(route, authorized_data)
-        if target_name is not None:
-            await prepare_agent_invocation(
-                user_api_key_auth_obj,
-                target_name,
-                store,
-                billable=request_data.get("method")
-                in (None, "message/send", "message/stream", "SendMessage", "SendStreamingMessage"),
+            from litellm.proxy.agent_endpoints.identity_store import AgentIdentityStore
+            from litellm.proxy.proxy_server import general_settings, prisma_client, user_model
+
+            store: Final = AgentIdentityStore.from_client(prisma_client) if prisma_client is not None else None
+            if user_api_key_auth_obj.agent_id is not None:
+                await admit_managed_actor(user_api_key_auth_obj, store)
+            if user_api_key_auth_obj.managed_agent_policy is not None and not managed_agent_route_allowed(
+                route, request.method
+            ):
+                raise HTTPException(403, "Agent identities can only access inference and agent discovery routes")
+            authorized_data: Final = (
+                managed_inference_request(
+                    route,
+                    request_data,
+                    general_settings,
+                    user_model,
+                    request.path_params.get("model") or request.path_params.get("model_name"),
+                    request.query_params.get("model"),
+                )
+                if user_api_key_auth_obj.managed_agent_policy is not None
+                else request_data
             )
-        await run_centralized_common_checks(
-            user_api_key_auth_obj=user_api_key_auth_obj,
-            request=request,
-            request_data=authorized_data,
-            route=route,
-            force_virtual_key_checks=force_virtual_key_checks,
-        )
-    except Exception as e:
-        return await UserAPIKeyAuthExceptionHandler.handle_authentication_error(
-            e=e,
-            request=request,
-            request_data=request_data,
-            route=route,
-            parent_otel_span=user_api_key_auth_obj.parent_otel_span,
-            api_key=api_key,
-            resolved_identity=user_api_key_auth_obj,
-        )
-
-    # Defense-in-depth: ``_user_api_key_auth_builder`` has multiple early-return
-    # paths (no master key, /user/auth route, JWT short-circuits) that bypass
-    # the end-user resolution block. If those paths produced an auth obj
-    # without an ``end_user_id`` set, fall back to extracting from the request
-    # body so spend logs are still attributed correctly. Validation honours
-    # ``litellm.validate_end_user_id_in_db``.
-    if user_api_key_auth_obj.end_user_id is None:
-        from litellm.proxy.proxy_server import (
-            prisma_client,
-            proxy_logging_obj,
-            user_api_key_cache,
-        )
-
-        raw_end_user_id: Final = get_end_user_id_from_request_body(request_data, safe_get_request_headers(request))
-        if raw_end_user_id is not None:
-            resolved_end_user_id: Final = await resolve_and_validate_end_user_id(
-                raw_end_user_id=raw_end_user_id,
-                prisma_client=prisma_client,
-                user_api_key_cache=user_api_key_cache,
-                parent_otel_span=user_api_key_auth_obj.parent_otel_span,
-                proxy_logging_obj=proxy_logging_obj,
+            target_name: Final = invocation_target(route, authorized_data)
+            if target_name is not None:
+                await prepare_agent_invocation(
+                    user_api_key_auth_obj,
+                    target_name,
+                    store,
+                    billable=request_data.get("method")
+                    in (None, "message/send", "message/stream", "SendMessage", "SendStreamingMessage"),
+                )
+            await run_centralized_common_checks(
+                user_api_key_auth_obj=user_api_key_auth_obj,
+                request=request,
+                request_data=authorized_data,
                 route=route,
-                key_end_user_budget_id=get_key_end_user_budget_id(user_api_key_auth_obj.metadata),
+                force_virtual_key_checks=force_virtual_key_checks,
             )
-            if resolved_end_user_id is not None:
-                user_api_key_auth_obj.end_user_id = resolved_end_user_id
-    return None
+        except Exception as e:
+            recovered: Final = await UserAPIKeyAuthExceptionHandler.handle_authentication_error(
+                e=e,
+                request=request,
+                request_data=request_data,
+                route=route,
+                parent_otel_span=user_api_key_auth_obj.parent_otel_span,
+                api_key=api_key,
+                resolved_identity=user_api_key_auth_obj,
+            )
+            return await _with_request_routing(recovered, request, request_data, route, api_key)
+
+        # Defense-in-depth: ``_user_api_key_auth_builder`` has multiple early-return
+        # paths (no master key, /user/auth route, JWT short-circuits) that bypass
+        # the end-user resolution block. If those paths produced an auth obj
+        # without an ``end_user_id`` set, fall back to extracting from the request
+        # body so spend logs are still attributed correctly. Validation honours
+        # ``litellm.validate_end_user_id_in_db``.
+        if user_api_key_auth_obj.end_user_id is None:
+            from litellm.proxy.proxy_server import (
+                prisma_client,
+                proxy_logging_obj,
+                user_api_key_cache,
+            )
+
+            raw_end_user_id: Final = get_end_user_id_from_request_body(request_data, safe_get_request_headers(request))
+            if raw_end_user_id is not None:
+                resolved_end_user_id: Final = await resolve_and_validate_end_user_id(
+                    raw_end_user_id=raw_end_user_id,
+                    prisma_client=prisma_client,
+                    user_api_key_cache=user_api_key_cache,
+                    parent_otel_span=user_api_key_auth_obj.parent_otel_span,
+                    proxy_logging_obj=proxy_logging_obj,
+                    route=route,
+                    key_end_user_budget_id=get_key_end_user_budget_id(user_api_key_auth_obj.metadata),
+                )
+                if resolved_end_user_id is not None:
+                    user_api_key_auth_obj.end_user_id = resolved_end_user_id
+        return None
 
 
 def _spend_counter_redis_cache() -> RedisCache | None:
@@ -3474,7 +3541,9 @@ async def _prefetch_referenced_auth_objects(
     prisma_client: PrismaClient | None,
 ) -> None:
     """Warm every object and spend counter the checks below will read, in one MGET each (one DB query when cold).
-    Runs after the key's model access check so a denied request costs no more than it did before."""
+    Runs before the key's model access check, with the team and project reads after it, because the routing step
+    reads their tags before that check does: a denied request reads the team and project too (no DB query on a cache
+    hit, one on a miss)."""
     bind_admission_counter_keys(valid_token, end_user_id=end_user_id or None)
     await prefetch_auth_objects(
         refs=AuthObjectRefs.from_token(valid_token),
@@ -3520,6 +3589,33 @@ def _seed_request_destinations(user_api_key_dict: UserAPIKeyAuth, request: Reque
         verbose_proxy_logger.debug("OTel V2: tenant destination resolution failed: %s", exc)
 
 
+async def _with_request_routing(
+    signed_in: UserAPIKeyAuth, request: Request, request_data: dict, route: str, api_key: str
+) -> UserAPIKeyAuth:
+    """The signed-in auth object with its routing context: the one the virtual-key or custom-auth path already
+    prepared before its key check, else the one prepared here for the master-key, JWT and every other sign-in path.
+    A custom auth's token that skipped the post-custom-auth checks still routes from its live team and project"""
+
+    if signed_in.routing_context is not None:
+        return signed_in
+    try:
+        if signed_in.authenticated_by_custom_auth and _requires_resolved_routing_owners():
+            await _refresh_custom_auth_team_and_project(signed_in, signed_in.parent_otel_span)
+        prepared: Final = await _routed_sign_in(request_data, signed_in, request, route)
+    except Exception as e:
+        await UserAPIKeyAuthExceptionHandler.handle_authentication_error(
+            e=e,
+            request=request,
+            request_data=request_data,
+            route=route,
+            parent_otel_span=signed_in.parent_otel_span,
+            api_key=api_key,
+            resolved_identity=signed_in,
+        )
+        raise
+    return with_routing(signed_in, prepared)
+
+
 @tracer.wrap()
 async def user_api_key_auth(
     request: Request,
@@ -3553,9 +3649,10 @@ async def user_api_key_auth(
         phase_span(f"auth {route}"),
         service_target(AUTH_OBJECTS_TARGET),
         spend_counter_batch_scope(_spend_counter_redis_cache()),
+        provider_hint_scope(None),
     ):
         try:
-            user_api_key_auth_obj: Final = await user_api_key_auth_builder(
+            signed_in: Final = await user_api_key_auth_builder(
                 request=request,
                 api_key=api_key,
                 azure_api_key_header=azure_api_key_header,
@@ -3572,6 +3669,11 @@ async def user_api_key_auth(
             if body_parse_exception is not None:
                 raise body_parse_exception
             raise
+        user_api_key_auth_obj: Final = (
+            signed_in
+            if body_parse_exception is not None
+            else await _with_request_routing(signed_in, request, request_data, route, api_key)
+        )
         user_api_key_auth_obj.budget_reservation = None
         user_api_key_auth_obj.agent_caller = agent_caller_from_headers(
             safe_get_request_headers(request), user_api_key_auth_obj
@@ -3833,24 +3935,77 @@ async def enforce_key_and_fallback_model_access(
                 llm_router=llm_router,
             )
 
-        fallback_names: Final = tuple(
-            name
-            for target in iter_request_fallback_targets(request_data)
-            if (name := fallback_target_model_name(target)) is not None
+        await enforce_fallback_target_access(
+            valid_token=valid_token,
+            names=key_fallback_model_names(request_data, route=route, request=request, llm_router=llm_router),
+            llm_model_list=llm_model_list,
+            llm_router=llm_router,
         )
 
-        for _name in dict.fromkeys(fallback_names):  # dedupe, preserve order
-            await can_key_call_model(
-                model=_name,
-                llm_model_list=llm_model_list,
-                valid_token=valid_token,
-                llm_router=llm_router,
-            )
-            await is_valid_fallback_model(
-                model=_name,
-                llm_router=llm_router,
-                user_model=None,
-            )
+
+async def enforce_fallback_target_access(
+    *,
+    valid_token: UserAPIKeyAuth,
+    names: FallbackModelNames,
+    llm_model_list: list | None,
+    llm_router: litellm.Router | None,
+) -> None:
+    for name in names.litellm:
+        await can_key_call_model(
+            model=name,
+            llm_model_list=llm_model_list,
+            valid_token=valid_token,
+            llm_router=llm_router,
+        )
+        await is_valid_fallback_model(model=name, llm_router=llm_router, user_model=None)
+
+
+async def enforce_router_settings_fallback_access(
+    *,
+    request_data: Mapping[str, object],
+    valid_token: UserAPIKeyAuth,
+    general_settings: Mapping[str, object],
+    llm_router: litellm.Router | None,
+    request: Request,
+) -> None:
+    route: Final = get_request_route(request)
+    model: Final = request_data.get("model")
+    settings_request: Final = {
+        key: request_data[key]
+        for key in (
+            "model",
+            "router_settings_override",
+            "fallbacks",
+            "context_window_fallbacks",
+            "content_policy_fallbacks",
+        )
+        if key in request_data
+    }
+    try:
+        is_request_body_safe(
+            settings_request, dict(general_settings), llm_router, model if isinstance(model, str) else "", route=route
+        )
+        names: Final = key_fallback_model_names(settings_request, route=route, request=request, llm_router=llm_router)
+    except ValueError as e:
+        raise ProxyException(
+            message=f"Key or team router_settings: {e}",
+            type=ProxyErrorTypes.bad_request_error,
+            param="router_settings",
+            code=status.HTTP_400_BAD_REQUEST,
+        ) from e
+    if not (names.litellm or names.anthropic):
+        return
+    routing: Final = require_routing_context(valid_token)
+    with provider_hint_scope(routing.provider_hint):
+        await enforce_fallback_target_access(
+            valid_token=valid_token, names=names, llm_model_list=None, llm_router=llm_router
+        )
+    run_preflight(
+        routing,
+        saved_fallback_targets((*names.litellm, *names.anthropic), llm_router),
+        route,
+        REQUEST_ROUTING_REGISTRY.get(),
+    )
 
 
 _enforce_key_and_fallback_model_access: Final = enforce_key_and_fallback_model_access
@@ -3908,6 +4063,17 @@ async def _run_post_custom_auth_checks(
                 param=(abbreviate_api_key(api_key=valid_token.token) if valid_token.token else ""),
             )
 
+    # The token's team and project, read before the key check because the routing step reads their tags
+    await _refresh_custom_auth_team_and_project(valid_token, parent_otel_span)
+
+    prepared: Final = (
+        None
+        if valid_token.routing_context is not None
+        else await _routed_sign_in(request_data, valid_token, request, route)
+    )
+    bind_provider_hint(
+        prepared.context.provider_hint if prepared is not None else require_routing_context(valid_token).provider_hint
+    )
     if general_settings.get("custom_auth_run_common_checks", False):
         await enforce_key_and_fallback_model_access(
             valid_token=valid_token,
@@ -4007,22 +4173,7 @@ async def _run_post_custom_auth_checks(
                 model=model_name,
             )
 
-    # team / user / end_user / project context objects are fetched by
-    # the centralized common_checks gate in user_api_key_auth after
-    # this helper returns. Keep only the project fetch here because it
-    # mutates the token (project_metadata / project_alias).
-    if valid_token.project_id is not None:
-        _project_obj: Final = await get_project_object(
-            project_id=valid_token.project_id,
-            prisma_client=prisma_client,
-            user_api_key_cache=user_api_key_cache,
-            proxy_logging_obj=proxy_logging_obj,
-        )
-        if _project_obj is not None:
-            valid_token.project_metadata = _project_obj.metadata
-            valid_token.project_alias = _project_obj.project_alias
-
-    return valid_token
+    return valid_token if prepared is None else with_routing(valid_token, prepared)
 
 
 async def authorize_internal_virtual_key(
@@ -4038,27 +4189,28 @@ async def authorize_internal_virtual_key(
     )
     route: Final = get_request_route(request=request)
     await pre_db_read_auth_checks(request_data=request_data, request=request, route=route)
-    auth: Final = await validate_resolved_virtual_key(
-        request=request,
-        request_data=request_data,
-        valid_token=identity,
-        api_key=key_hash,
-        route=route,
-        start_time=datetime.now(timezone.utc),
-        parent_otel_span=None,
-        end_user_id=None,
-        end_user_params={},
-        _end_user_object=None,
-    )
-    auth.budget_reservation = None
-    recovered: Final = await _authorize_authenticated_request(
-        user_api_key_auth_obj=auth,
-        request=request,
-        request_data=request_data,
-        route=route,
-        api_key=key_hash,
-        force_virtual_key_checks=True,
-    )
+    with provider_hint_scope(None):
+        auth: Final = await validate_resolved_virtual_key(
+            request=request,
+            request_data=request_data,
+            valid_token=identity,
+            api_key=key_hash,
+            route=route,
+            start_time=datetime.now(timezone.utc),
+            parent_otel_span=None,
+            end_user_id=None,
+            end_user_params={},
+            _end_user_object=None,
+        )
+        auth.budget_reservation = None
+        recovered: Final = await _authorize_authenticated_request(
+            user_api_key_auth_obj=auth,
+            request=request,
+            request_data=request_data,
+            route=route,
+            api_key=key_hash,
+            force_virtual_key_checks=True,
+        )
     if recovered is not None:
         return recovered
     _seed_request_destinations(auth, request)
