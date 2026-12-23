@@ -116,6 +116,7 @@ from litellm.proxy.auth.oauth2_proxy_hook import handle_oauth2_proxy_request
 from litellm.proxy.auth.request_routing import (
     REQUEST_ROUTING_REGISTRY,
     PreparedRouting,
+    is_body_model_count_route,
     preflight_at_sign_in,
     prepare_request_routing,
     require_routing_context,
@@ -272,7 +273,7 @@ async def _normalize_claude_model(
 ) -> None:
     from litellm.proxy.proxy_server import llm_router, prisma_client, proxy_config, proxy_logging_obj
 
-    if route not in _CLAUDE_MODEL_ROUTES or llm_router is None:
+    if llm_router is None or (route not in _CLAUDE_MODEL_ROUTES and not is_body_model_count_route(route)):
         return
     if request is not None and request.scope.get(_CLAUDE_MODEL_NORMALIZED) is True:
         return

@@ -2847,7 +2847,7 @@ class TestResponsesInputTokens:
                 )
             )
         )
-        app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(api_key="sk-test", request_route=path)
+        app.dependency_overrides[user_api_key_auth] = signed_in_override(UserAPIKeyAuth(api_key="sk-test", request_route=path))
         app.dependency_overrides[_proxy_token_counter] = lambda: token_counter_mock
         try:
             client = TestClient(app)

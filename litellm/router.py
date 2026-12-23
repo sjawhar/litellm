@@ -154,6 +154,7 @@ from litellm.router_strategy.simple_shuffle import simple_shuffle
 from litellm.router_strategy.tag_based_routing import (
     TAG_ROUTING_INPUT_KEYS,
     carried_tag_routing_inputs,
+    current_tag_routing_observation,
     get_deployments_for_tag,
     get_tag_metadata_variable_name_from_kwargs,
     get_tags_from_request_kwargs,
@@ -13711,6 +13712,17 @@ class Router:
                     llm_provider="",
                 )
             return healthy_deployments
+
+        tag_observation: Final = None if health_check_probe else current_tag_routing_observation()
+        if tag_observation is not None:
+            tag_candidates: Final = self._filter_blocked_deployments(healthy_deployments)
+            tag_observation.observe(
+                self,
+                model,
+                tag_candidates,  # pyright: ignore[reportArgumentType,reportUnknownArgumentType]  # router candidates implement the tag-filter protocol
+                request_kwargs,  # pyright: ignore[reportArgumentType,reportUnknownArgumentType]  # router kwargs implement the tag-filter protocol
+                get_tag_metadata_variable_name_from_kwargs(request_kwargs),  # pyright: ignore[reportUnknownArgumentType]  # router kwargs use a bare dict
+            )
 
         # Health-check-based filtering (before cooldown)
         healthy_deployments = await self._async_filter_health_check_unhealthy_deployments(

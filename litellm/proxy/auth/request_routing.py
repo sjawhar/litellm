@@ -311,8 +311,12 @@ def _lists_or_describes_models(route: str) -> bool:
     )
 
 
+def is_body_model_count_route(route: str) -> bool:
+    return route in _COUNT_ROUTES
+
+
 def _is_native_token_count_route(route: str) -> bool:
-    return route in _COUNT_ROUTES or _GOOGLE_COUNT_ROUTE.fullmatch(route) is not None
+    return is_body_model_count_route(route) or _GOOGLE_COUNT_ROUTE.fullmatch(route) is not None
 
 
 def _uses_completion_default(route: str, request: Request | None, model: str | list[str] | None) -> bool:

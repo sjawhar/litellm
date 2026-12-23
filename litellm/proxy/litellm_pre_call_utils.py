@@ -7,7 +7,7 @@ from collections import OrderedDict
 from collections.abc import Mapping, MutableMapping, Sequence
 from datetime import datetime
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, cast
 
 from fastapi import HTTPException, Request
 from pydantic import TypeAdapter
@@ -63,7 +63,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.auth_utils import get_request_route
-from litellm.proxy.auth.request_routing import require_routing_context
+from litellm.proxy.auth.request_routing import preflight_request, require_routing_context
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.callback_utils import (
     decrypt_callback_vars,
@@ -221,8 +221,10 @@ def sanitize_for_log(value: object) -> str:
 from litellm.router import Router
 from litellm.secret_managers.main import get_secret_bool
 from litellm.types.llms.anthropic import ANTHROPIC_API_HEADERS
+from litellm.types.router_weights import RouterWeights, validate_router_weights
 from litellm.types.services import ServiceTypes
 from litellm.types.utils import (
+    CallTypes,
     CustomPricingLiteLLMParams,
     LlmProviders,
     ProviderSpecificHeader,
@@ -913,6 +915,54 @@ def _get_anthropic_session_id_from_metadata(metadata: object) -> str | None:
     if not session_id or not _ANTHROPIC_SESSION_ID_VALUE_RE.fullmatch(session_id):
         return None
     return session_id
+
+
+def _normalized_metadata_or_none(field: str, value: object) -> Mapping[str, object] | None:
+    if value is None:
+        return None
+    try:
+        return normalized_metadata_object(field, value)
+    except ProxyException:
+        return None
+
+
+def _model_call_session_id(
+    request: Request, body: Mapping[str, object], headers: Mapping[str, str], general_settings: Mapping[str, object]
+) -> str | None:
+    """The session id the router's affinity step reads from a model call with this request, by that call's own steps"""
+    metadata_variable_name: Final = get_metadata_variable_name(request)
+    buckets: Final = {
+        field: dict(bucket)
+        for field in ("metadata", "litellm_metadata")
+        if (bucket := _normalized_metadata_or_none(field, body.get(field))) is not None
+    }
+    active: Final = buckets.get(metadata_variable_name, {})
+    requester: Final = buckets.get("metadata")
+    other: Final = buckets.get("litellm_metadata")
+    data: Final[dict[str, object]] = {  # mutable-ok: the model call's own steps stamp this copy of the request in place
+        **({"litellm_session_id": body["litellm_session_id"]} if "litellm_session_id" in body else {}),
+        **buckets,
+        metadata_variable_name: active,
+    }
+    LiteLLMProxyRequestSetup.add_litellm_metadata_from_request_headers(  # pyright: ignore[reportUnknownMemberType]  # its headers and data parameters are bare dicts
+        headers=dict(headers), data=data, _metadata_variable_name=metadata_variable_name
+    )
+    apply_missing_session_id_policy(
+        data=data, _metadata_variable_name=metadata_variable_name, general_settings=general_settings, request=request
+    )
+    if metadata_variable_name == "litellm_metadata" and requester is not None:
+        active.update(_promoted_trace_control_fields(requester_metadata=requester, litellm_metadata=active))
+    if metadata_variable_name == "metadata" and other is not None:
+        active.update({key: value for key, value in other.items() if key not in active})
+    read_by_router: Final = (active,) if metadata_variable_name == "metadata" else (active, requester or {})
+    return next(
+        (
+            str(bucket["session_id"])
+            for bucket in read_by_router
+            if bucket.get("session_id") is not None and not bucket.get(SESSION_ID_GENERATED_METADATA_KEY)
+        ),
+        None,
+    )
 
 
 def _is_llm_inference_route(request: Request) -> bool:
@@ -1846,7 +1896,14 @@ class LiteLLMProxyRequestSetup:
                 user_api_key_dict.matched_model_access_groups
             )
         # UserAPIKeyAuth object for MCP server access control
-        data[_metadata_variable_name]["user_api_key_auth"] = user_api_key_dict.model_copy(
+        data[_metadata_variable_name]["user_api_key_auth"] = LiteLLMProxyRequestSetup.auth_for_request_metadata(
+            user_api_key_dict
+        )
+        return data
+
+    @staticmethod
+    def auth_for_request_metadata(user_api_key_dict: UserAPIKeyAuth) -> UserAPIKeyAuth:
+        return user_api_key_dict.model_copy(
             update={
                 "metadata": strip_callback_config(user_api_key_dict.metadata),
                 "team_metadata": strip_callback_config(user_api_key_dict.team_metadata),
@@ -1854,7 +1911,6 @@ class LiteLLMProxyRequestSetup:
                 "organization_metadata": strip_callback_config(user_api_key_dict.organization_metadata),
             }
         )
-        return data
 
     @staticmethod
     def add_management_endpoint_metadata_to_request_metadata(
@@ -1988,6 +2044,208 @@ class LiteLLMProxyRequestSetup:
             failure_callback=team_config.get("failure_callback", None),
             callback_vars=callback_vars_dict,
         )
+
+
+_ROUTER_SETTINGS: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(Mapping[str, object] | None)
+
+
+def _saved_router_weights(router_settings: Mapping[str, object]) -> RouterWeights | None:
+    try:
+        return validate_router_weights(router_settings.get("weights"))
+    except PydanticValidationError:
+        return None
+
+
+def _router_settings_kwargs(body: Mapping[str, object], router_settings: Mapping[str, object]) -> Mapping[str, object]:
+    explicit: Final = {"routing_strategy": body["routing_strategy"]} if "routing_strategy" in body else {}
+    promoted: Final = {
+        setting: value
+        for setting in ("routing_strategy", "enable_tag_filtering")
+        if setting not in explicit and (value := router_settings.get(setting)) is not None
+    }
+    weights: Final = _saved_router_weights(router_settings)
+    return {
+        **explicit,
+        **promoted,
+        **({"_router_weights": weights} if weights is not None else {}),
+    }
+
+
+def _caller_routing_metadata(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, object]:
+    key_hash: Final = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict)
+    return {
+        "user_api_key_auth": LiteLLMProxyRequestSetup.auth_for_request_metadata(user_api_key_dict),
+        **({"user_api_key_team_id": user_api_key_dict.team_id} if user_api_key_dict.team_id else {}),
+        **({"user_api_key_hash": key_hash} if key_hash else {}),
+        **({"user_api_key_user_id": user_api_key_dict.user_id} if user_api_key_dict.user_id else {}),
+    }
+
+
+class TokenCountHookMarker(NamedTuple):
+    """What marks a token count to a deployment hook. A request body is JSON, so it can carry this key but never an
+    instance of this class: a hook that tests isinstance reads any other value as a model call's"""
+
+    call_endpoint: bool
+
+
+TOKEN_COUNT_HOOK_MARKER_KEY: Final = "token_count_hook_marker"
+
+
+_DEPLOYMENT_MODE_CALL_TYPES: Final = MappingProxyType(
+    {
+        "embedding": CallTypes.aembedding,
+        "rerank": CallTypes.arerank,
+        "image_generation": CallTypes.aimage_generation,
+        "audio_transcription": CallTypes.atranscription,
+        "moderations": CallTypes.amoderation,
+    }
+)
+
+
+def count_call_type(call_type: CallTypes, deployment: Mapping[str, object]) -> CallTypes:
+    """The call type a deployment hook sees for a count on `deployment`. A count route that stands in for one API keeps
+    that API's call type; /utils/token_counter counts for whatever its deployment serves, so there the deployment's
+    mode names the model call the count stands in for, and a hook that admits only that mode's calls admits the count"""
+    if call_type is not CallTypes.acompletion:
+        return call_type
+    model_info: Final = deployment.get("model_info")
+    mode: Final = model_info.get("mode") if isinstance(model_info, Mapping) else None
+    return _DEPLOYMENT_MODE_CALL_TYPES.get(mode, call_type) if isinstance(mode, str) else call_type
+
+
+class TokenCountRouting(NamedTuple):
+    model: str | None
+    request_kwargs: Mapping[str, object] | None
+    call_type: CallTypes
+    caller_metadata: Mapping[str, object]
+    routed_by_request: bool
+    specific_deployment: bool | None = None
+
+
+async def token_count_routing(
+    request: Request,
+    body: Mapping[str, object],
+    user_api_key_dict: UserAPIKeyAuth,
+    model: str | None = None,
+    call_type: CallTypes = CallTypes.acompletion,
+) -> TokenCountRouting:
+    """Build the count's pick inputs from the model and routing context sign-in established.
+
+    Google counts name the model in the URL. Body-model counts use inference defaults and aliases.
+    A count does not retry on another deployment. An unavailable pick may use a local estimate
+    only if the request did not select a route. Caller permissions still apply to either pick.
+    """
+    from litellm.proxy.auth.auth_checks import can_key_call_resolved_model
+    from litellm.proxy.common_request_processing import (
+        _resolve_per_request_model_group_alias,  # pyright: ignore[reportPrivateUsage]  # the model call's own resolver, shared rather than copied
+    )
+    from litellm.proxy.proxy_server import (
+        general_settings_view,
+        llm_router,
+        prisma_client,
+        proxy_config,
+        proxy_logging_obj,
+        user_model,
+    )
+
+    context: Final = require_routing_context(user_api_key_dict)
+    user_agent: Final = request.headers.get("user-agent", "")
+    router_settings: Final = (
+        _ROUTER_SETTINGS.validate_python(
+            await proxy_config.get_hierarchical_router_settings(user_api_key_dict, prisma_client, proxy_logging_obj)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # ProxyConfig returns router settings as a bare dict
+        )
+        if llm_router is not None
+        else None
+    )
+    settings: Final = general_settings_view()
+    google_path: Final = call_type is CallTypes.agenerate_content
+    model_settings: Final[Mapping[str, object]] = {} if google_path else settings
+    cli_model: Final = user_model if not google_path and isinstance(user_model, str) else None
+    model_data: Final[dict[str, object]] = {"model": model}  # mutable-ok: request setup applies aliases in place
+    apply_request_setup_model_aliases(model_data, user_api_key_dict)
+    aliased: Final = resolve_request_dispatch_model(
+        model_data["model"], model_settings, cli_model, None, user_api_key_dict
+    )
+    group_alias: Final = (
+        await _resolve_per_request_model_group_alias(aliased, router_settings, user_api_key_dict, llm_router)
+        if llm_router is not None and router_settings is not None
+        else None
+    )
+    routed_model: Final = group_alias or (aliased if isinstance(aliased, str) else model)
+    default_model: Final = model_settings.get("completion_model") or cli_model
+    if routed_model is not None:
+        if group_alias is None and (google_path or (default_model and routed_model != model_data["model"])):
+            await can_key_call_resolved_model(
+                model=routed_model, llm_model_list=None, valid_token=user_api_key_dict, llm_router=llm_router
+            )
+        preflight_request(
+            request=request,
+            request_data=body,
+            route=get_request_route(request),
+            user_api_key_dict=user_api_key_dict,
+            llm_router=llm_router,
+            resolved_model=routed_model,
+        )
+
+    specific_deployment: Final = body.get("specific_deployment")
+    explicit_route: Final = (
+        bool(context.routing_tags)
+        or context.selected_account is not None
+        or context.provider_hint is not None
+        or specific_deployment is True
+    )
+    pick_settings: Final = _router_settings_kwargs(body, router_settings or {})
+    pick_has_context: Final = (
+        explicit_route
+        or bool(user_agent)
+        or bool(
+            user_api_key_dict.team_id
+            or user_api_key_dict.models
+            or user_api_key_dict.team_models
+            or user_api_key_dict.access_group_ids
+        )
+        or user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN
+    )
+    key_header_name: Final = settings.get("litellm_key_header_name")
+    session_id: Final = (
+        _model_call_session_id(
+            request,
+            body,
+            clean_headers(  # pyright: ignore[reportUnknownArgumentType]  # clean_headers returns a bare dict
+                request.headers, litellm_key_header_name=key_header_name if isinstance(key_header_name, str) else None
+            ),
+            settings,
+        )
+        if pick_has_context
+        else None
+    )
+    previous_response_id: Final = body.get("previous_response_id")
+    response_continuity: Final = (
+        {"previous_response_id": previous_response_id} if isinstance(previous_response_id, str) else {}
+    )
+    caller_metadata: Final = {
+        **_caller_routing_metadata(user_api_key_dict),
+        **({"tags": list(context.routing_tags)} if context.routing_tags else {}),
+        ROUTING_REQUEST_TAGS_METADATA_KEY: context.routing_tags,
+        "inherited_tags": context.inherited_tags,
+        **({ROUTING_PROVIDER_HINT_METADATA_KEY: context.provider_hint} if context.provider_hint is not None else {}),
+        "user_agent": user_agent,
+        **({"session_id": session_id} if session_id else {}),
+    }
+    request_kwargs: Final = {
+        **({"model": routed_model} if pick_has_context and routed_model is not None else {}),
+        **(response_continuity if pick_has_context else {}),
+        **pick_settings,
+        **({"metadata": caller_metadata} if pick_has_context else {}),
+    }
+    return TokenCountRouting(
+        model=routed_model,
+        request_kwargs=request_kwargs or None,
+        call_type=call_type,
+        caller_metadata=MappingProxyType(caller_metadata),
+        routed_by_request=explicit_route,
+        specific_deployment=specific_deployment if isinstance(specific_deployment, bool) else None,
+    )
 
 
 def refresh_proxy_server_request_body_snapshot(

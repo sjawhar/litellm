@@ -615,6 +615,9 @@ async def test_the_master_key_carries_the_account_its_request_selects(gateway: U
 
 
 @pytest.mark.parametrize(
+    "route", [MESSAGES, "/v1/messages/count_tokens", "/v1/responses/input_tokens", "/utils/token_counter"]
+)
+@pytest.mark.parametrize(
     ("tags", "expected_account"),
     [([ASTRA], "astra-preview"), ([], None)],
     ids=["tagged", "untagged"],
@@ -622,6 +625,7 @@ async def test_the_master_key_carries_the_account_its_request_selects(gateway: U
 async def test_master_sign_in_normalizes_claude_model_in_the_selected_provider(
     gateway: UserApiKeyCache,
     monkeypatch: pytest.MonkeyPatch,
+    route: str,
     tags: list[str],
     expected_account: str | None,
 ) -> None:
@@ -643,7 +647,7 @@ async def test_master_sign_in_normalizes_claude_model_in_the_selected_provider(
     REQUEST_ROUTING_REGISTRY.set(RequestRoutingHooks(account_policy=select_account))
     encoded: Final = "claude-router-726f7574696e672d73636f70652d70726f6265"
     expected_model: Final = "routing-scope-probe" if expected_account is not None else encoded
-    request: Final = _request(MESSAGES, _body(encoded, tags))
+    request: Final = _request(route, _body(encoded, tags))
 
     auth: Final = await user_api_key_auth(request=request, api_key=f"Bearer {MASTER_KEY}")
 

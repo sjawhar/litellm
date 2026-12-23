@@ -8,7 +8,10 @@ Use this to route requests between Teams
 """
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, overload
 
@@ -142,7 +145,7 @@ def is_valid_deployment_tag(
 def _match_deployment(
     deployment: _DeploymentLike,
     request_tags: list[str] | None,
-    header_strings: list[str],
+    header_strings: Sequence[str],
     match_any: bool,
 ) -> dict[str, str] | None:
     """
@@ -414,6 +417,68 @@ def _chain_tag_filtering_override(
     return None
 
 
+def tag_filtering_enabled(
+    llm_router_instance: LitellmRouter,
+    model: str,
+    healthy_deployments: _DeploymentPool,
+    request_override: object,
+) -> bool:
+    """Apply request opt-in, then a model-level override, then the router's default."""
+    if request_override is True:
+        return True
+    chain_override: Final = _chain_tag_filtering_override(llm_router_instance, model, healthy_deployments)
+    return (chain_override if chain_override is not None else llm_router_instance.enable_tag_filtering) is True
+
+
+def _user_agent_headers(user_agent: str) -> tuple[str, ...]:
+    return (f"User-Agent: {user_agent}",) if user_agent else ()
+
+
+@dataclass(slots=True)
+class TagRoutingObservation:
+    """What the User-Agent matched in the authorized candidate pool, before availability filtering."""
+
+    user_agent_matched: bool = False
+
+    def observe(
+        self,
+        llm_router_instance: LitellmRouter,
+        model: str,
+        candidates: _DeploymentPool,
+        request_kwargs: _RequestKwargsLike,
+        metadata_variable_name: Literal["metadata", "litellm_metadata"],
+    ) -> None:
+        if not candidates or metadata_variable_name not in request_kwargs:
+            return
+        headers: Final = _user_agent_headers(request_kwargs[metadata_variable_name].get("user_agent", ""))
+        if not headers or not tag_filtering_enabled(
+            llm_router_instance, model, candidates, request_kwargs.get("enable_tag_filtering")
+        ):
+            return
+        self.user_agent_matched = any(
+            _match_deployment(deployment, None, headers, llm_router_instance.tag_filtering_match_any) is not None
+            for deployment in candidates
+        )
+
+
+_TAG_ROUTING_OBSERVATION: Final[ContextVar[TagRoutingObservation | None]] = ContextVar(
+    "litellm_tag_routing_observation", default=None
+)
+
+
+def current_tag_routing_observation() -> TagRoutingObservation | None:
+    return _TAG_ROUTING_OBSERVATION.get()
+
+
+@contextmanager
+def tag_routing_observation_scope(observation: TagRoutingObservation | None) -> Generator[None]:
+    token: Final = _TAG_ROUTING_OBSERVATION.set(observation)
+    try:
+        yield
+    finally:
+        _TAG_ROUTING_OBSERVATION.reset(token)
+
+
 def _inherited_constraint_sets(
     inherited_tags: object, routing_prefix: str
 ) -> tuple[frozenset[str] | None, frozenset[str] | None]:
@@ -502,14 +567,9 @@ async def get_deployments_for_tag(
         )
         return healthy_deployments
 
-    request_enable_tag_filtering: Final = request_kwargs.get("enable_tag_filtering")
-    chain_enable_tag_filtering: Final = _chain_tag_filtering_override(llm_router_instance, model, healthy_deployments)
-    chain_default: Final = (
-        chain_enable_tag_filtering
-        if chain_enable_tag_filtering is not None
-        else llm_router_instance.enable_tag_filtering
-    )
-    if request_enable_tag_filtering is not True and chain_default is not True:
+    if not tag_filtering_enabled(
+        llm_router_instance, model, healthy_deployments, request_kwargs.get("enable_tag_filtering")
+    ):
         return healthy_deployments
 
     verbose_logger.debug("request metadata: %s", request_kwargs.get(metadata_variable_name))
@@ -522,7 +582,7 @@ async def get_deployments_for_tag(
         # Build header strings for regex matching from what the proxy already stores.
         # Currently we match against User-Agent; format matches "^User-Agent: claude-code/..."
         user_agent: Final = metadata.get("user_agent", "")
-        header_strings: Final[list[str]] = [f"User-Agent: {user_agent}"] if user_agent else []
+        header_strings: Final = _user_agent_headers(user_agent)
 
         # A tag_routing_prefix-marked tag is stripped before matching -- everything
         # downstream (_split_tags, deployment matching) works off the unprefixed

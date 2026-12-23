@@ -38,6 +38,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     safe_set_request_parsed_body,
 )
 from litellm.proxy.common_utils.token_count_settings import count_source_fields
+from litellm.proxy.litellm_pre_call_utils import TokenCountRouting, token_count_routing
 from litellm.proxy.route_llm_request import raise_if_required_body_param_missing
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import (
@@ -47,9 +48,10 @@ from litellm.types.llms.openai import (
 )
 from litellm.types.responses.main import DeleteResponseResult
 from litellm.types.token_count import TokenCountSourceFields
-from litellm.types.utils import TokenCountResponse
+from litellm.types.utils import CallTypes, TokenCountResponse
 
 if TYPE_CHECKING:
+    from litellm.proxy.hooks.responses_id_security import ResponsesIDSecurity
     from litellm.router import Router
 
 router: Final = APIRouter()
@@ -1082,7 +1084,9 @@ class _TokenCountPayload(TypedDict):
 
 
 class _TokenCounter(Protocol):
-    def __call__(self, request: TokenCountRequest, call_endpoint: bool) -> Awaitable[TokenCountResponse]: ...
+    def __call__(
+        self, request: TokenCountRequest, call_endpoint: bool, routing: TokenCountRouting | None
+    ) -> Awaitable[TokenCountResponse]: ...
 
 
 def _proxy_token_counter() -> _TokenCounter:
@@ -1092,6 +1096,22 @@ def _proxy_token_counter() -> _TokenCounter:
 
 
 _token_counter_dep: Final = Depends(_proxy_token_counter)
+_COUNT_REQUEST_FIELDS: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+
+
+def _with_authorized_previous_response(
+    data: Mapping[str, object], security: "ResponsesIDSecurity | None", user_api_key_dict: UserAPIKeyAuth
+) -> Mapping[str, object]:
+    """`data` with the response id it addresses authorized as the model call's responses id hook authorizes it.
+
+    BerriAI/litellm main's helper of this name (a4f88439, response_api_endpoints/endpoints.py:1718-1730)"""
+    if security is None:
+        return data
+    try:
+        addressed: Final = security.authorize_addressed_response_id(data, "previous_response_id", user_api_key_dict)
+    except HTTPException as e:
+        raise ProxyException(message=str(e.detail), type="permission_error", param=None, code=e.status_code) from e
+    return data if addressed is None else {**data, "previous_response_id": addressed[1]}
 
 
 def _responses_invalid_request_response(message: str, param: str | None, code: str | None) -> JSONResponse:
@@ -1150,6 +1170,7 @@ def _responses_input_as_token_count_messages(
 async def responses_input_tokens(
     request: Request,
     token_counter: _TokenCounter = _token_counter_dep,
+    user_api_key_dict: UserAPIKeyAuth = _user_api_key_auth_dep,
 ):
     """
     Count the input tokens of a Responses API request without calling the model.
@@ -1168,6 +1189,9 @@ async def responses_input_tokens(
 
     Returns: `{"object": "response.input_tokens", "input_tokens": <count>}`
     """
+    from litellm.proxy.hooks.responses_id_security import ResponsesIDSecurity
+    from litellm.proxy.proxy_server import proxy_logging_obj
+
     data: Final = await read_request_body(request=request)
     model_name: Final = data.get("model")
     input_value: Final = data.get("input")
@@ -1197,7 +1221,19 @@ async def responses_input_tokens(
             message=f"Invalid request for token counting: {e}", param=None, code=None
         )
 
-    token_response: Final = await token_counter(request=token_request, call_endpoint=True)
+    security: Final = proxy_logging_obj.get_proxy_hook("responses_id_security")
+    count_fields: Final = _with_authorized_previous_response(
+        _COUNT_REQUEST_FIELDS.validate_python(data),
+        security if isinstance(security, ResponsesIDSecurity) else None,
+        user_api_key_dict,
+    )
+    token_response: Final = await token_counter(
+        request=token_request,
+        call_endpoint=True,
+        routing=await token_count_routing(
+            request, count_fields, user_api_key_dict, model=model_name, call_type=CallTypes.aresponses
+        ),
+    )
     result: Final[_ResponsesInputTokensResult] = {
         "object": "response.input_tokens",
         "input_tokens": token_response.total_tokens,

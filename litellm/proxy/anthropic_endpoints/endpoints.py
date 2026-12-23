@@ -7,7 +7,7 @@ from typing import Final
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import JsonValue
+from pydantic import JsonValue, TypeAdapter
 
 import litellm
 from litellm.anthropic_interface.exceptions import (
@@ -45,8 +45,11 @@ from litellm.proxy.common_utils.openai_error_payload import (
     with_litellm_call_id,
 )
 from litellm.proxy.common_utils.token_count_settings import count_source_fields
+from litellm.proxy.litellm_pre_call_utils import token_count_routing
+from litellm.types.utils import CallTypes
 
 router: Final = APIRouter()
+_COUNT_REQUEST_FIELDS: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
 
 
 def _with_provider_specific_fields(exc: ProxyException, detail: AnthropicErrorDetail) -> AnthropicErrorDetail:
@@ -356,11 +359,19 @@ async def count_tokens(
             system=data.get("system"),
         )
 
+        routing: Final = await token_count_routing(
+            request,
+            _COUNT_REQUEST_FIELDS.validate_python(data),
+            user_api_key_dict,
+            model=model_name if isinstance(model_name, str) else None,
+            call_type=CallTypes.anthropic_messages,
+        )
         token_response: Final = await count_request_tokens(
             request=token_request,
             call_endpoint=True,
             messages_format="anthropic",
             output_format=_requested_output_format(data),
+            routing=routing,
         )
     except HTTPException as e:
         return _anthropic_error_json_response(proxy_exception_from_http_exception(e, {}), request)

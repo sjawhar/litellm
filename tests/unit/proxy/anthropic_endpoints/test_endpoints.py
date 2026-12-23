@@ -429,6 +429,7 @@ class TestErrorLogCarriesCallId:
         import litellm.proxy.anthropic_endpoints.endpoints as ep
         import litellm.proxy.proxy_server as proxy_server
         from litellm.proxy._types import UserAPIKeyAuth
+        from tests.unit.proxy.auth.signed_in import signed_in
 
         call_id = "count-tokens-call-7836"
         request = MagicMock()
@@ -445,7 +446,10 @@ class TestErrorLogCarriesCallId:
             ),  # test-quality-ok: module global imported at call time; the test targets the endpoint's except block
             caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"),
         ):
-            response = await ep.count_tokens(request=request, user_api_key_dict=UserAPIKeyAuth())
+            response = await ep.count_tokens(
+                request=request,
+                user_api_key_dict=await signed_in(UserAPIKeyAuth(), route="/v1/messages/count_tokens"),
+            )
 
         assert response.status_code == 500
         record = self._error_record(caplog)
