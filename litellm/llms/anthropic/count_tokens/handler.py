@@ -13,6 +13,7 @@ from pydantic import JsonValue, TypeAdapter
 import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.asyncify import asyncify
+from litellm.litellm_core_utils.llm_response_utils.get_headers import count_retry_headers
 from litellm.llms.anthropic.common_utils import AnthropicError
 from litellm.llms.anthropic.count_tokens.transformation import (
     AnthropicCountTokensConfig,
@@ -20,6 +21,14 @@ from litellm.llms.anthropic.count_tokens.transformation import (
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 
 _COUNT_RESPONSE: Final = TypeAdapter(dict[str, JsonValue])
+
+
+def _upstream_error(response: httpx.Response) -> AnthropicError:
+    return AnthropicError(
+        status_code=response.status_code,
+        message=response.text,
+        headers=count_retry_headers(response),
+    )
 
 
 class AnthropicCountTokensHandler(AnthropicCountTokensConfig):
@@ -106,10 +115,7 @@ class AnthropicCountTokensHandler(AnthropicCountTokensConfig):
             if response.status_code != 200:
                 error_text: Final = response.text
                 verbose_logger.error("Anthropic API error: %s", error_text)
-                raise AnthropicError(
-                    status_code=response.status_code,
-                    message=error_text,
-                )
+                raise _upstream_error(response)
 
             anthropic_response: Final = _COUNT_RESPONSE.validate_json(response.content)
 
@@ -124,10 +130,7 @@ class AnthropicCountTokensHandler(AnthropicCountTokensConfig):
         except httpx.HTTPStatusError as e:
             # HTTP errors - preserve the actual status code
             verbose_logger.error("HTTP error in CountTokens handler: %s", e)
-            raise AnthropicError(
-                status_code=e.response.status_code,
-                message=e.response.text,
-            )
+            raise _upstream_error(e.response) from e
         except litellm.Timeout as e:
             raise AnthropicError(status_code=e.status_code, message=str(e)) from e
         except Exception as e:

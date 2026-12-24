@@ -13,6 +13,7 @@ from typing_extensions import assert_never
 import litellm
 from litellm._logging import CALLER_ERROR_LOG_EXTRA, verbose_logger
 from litellm.litellm_core_utils.asyncify import asyncify
+from litellm.litellm_core_utils.llm_response_utils.get_headers import count_retry_after
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.anthropic.common_utils import (
     without_unrendered_blocks,
@@ -78,6 +79,7 @@ class CountTokensFailure:
     tokenizer_type: str
     rejected_before_provider_call: bool = False
     invalid_request: bool = False
+    retry_after: str | None = None
 
 
 CountTokensOutcome = CountedTokens | CountTokensFailure
@@ -260,7 +262,12 @@ class BedrockTokenCounter(BaseTokenCounter):
             verbose_logger.debug(
                 "%s CountTokens API error: status=%s, message=%s", tokenizer_type, e.status_code, e.message
             )
-            return CountTokensFailure(status_code=e.status_code, message=e.message, tokenizer_type=tokenizer_type)
+            return CountTokensFailure(
+                status_code=e.status_code,
+                message=e.message,
+                tokenizer_type=tokenizer_type,
+                retry_after=count_retry_after(e, e.status_code),
+            )
         except Exception as e:
             verbose_logger.debug("Error calling %s CountTokens API: %s", tokenizer_type, e)
             return CountTokensFailure(status_code=500, message=str(e), tokenizer_type=tokenizer_type)
@@ -415,6 +422,7 @@ class BedrockTokenCounter(BaseTokenCounter):
                     error_message=outcome.message,
                     status_code=outcome.status_code,
                     rejected_before_provider_call=outcome.rejected_before_provider_call,
+                    retry_after=outcome.retry_after,
                 )
             case _:
                 assert_never(outcome)

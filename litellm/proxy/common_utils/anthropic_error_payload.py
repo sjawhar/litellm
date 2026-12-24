@@ -16,15 +16,18 @@ from litellm.anthropic_interface.exceptions import (
     AnthropicErrorType,
     AnthropicExceptionMapping,
 )
-from litellm.litellm_core_utils.core_helpers import http_response_status
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, http_response_status
+from litellm.litellm_core_utils.llm_response_utils.get_headers import bounded_retry_after
 from litellm.proxy._types import ModelAccessDeniedProxyException, ProxyException
 from litellm.proxy.auth.auth_utils import get_request_route
 from litellm.proxy.common_utils.error_body_call_id import error_body_call_id
 from litellm.proxy.common_utils.openai_error_payload import (
     LITELLM_CALL_ID_HEADER,
+    attribute_of,
     openai_error_type_for_status,
     sendable_headers,
 )
+from litellm.proxy.common_utils.token_count_settings import ProviderCountError
 
 ANTHROPIC_MESSAGES_ROUTES: Final[frozenset[str]] = frozenset(
     {
@@ -152,10 +155,45 @@ def anthropic_error_content(
     return _content_with_litellm_error_type(exc, status_code, content)
 
 
+_RETRY_AFTER: Final = "retry-after"
+
+
+def _retry_after_value(headers: object) -> object:
+    values: Final = as_str_mapping(headers)
+    if values is None:
+        return None
+    matched: Final = tuple(value for name, value in values.items() if name.lower() == _RETRY_AFTER)
+    if len(matched) > 1:
+        return ""
+    return next(iter(matched), None)
+
+
+def _bounded_retry_after(failure: Exception) -> str | None:
+    response: Final = attribute_of(failure, "response")
+    sources: Final = (
+        attribute_of(failure, "litellm_response_headers"),
+        attribute_of(response, "headers"),
+        attribute_of(failure, "headers"),
+    )
+    value: Final = next((found for source in sources if (found := _retry_after_value(source)) is not None), None)
+    return bounded_retry_after(value)
+
+
+def _anthropic_response_headers(exc: ProxyException, status_code: int, failure: Exception | None) -> Mapping[str, str]:
+    headers: Final = sendable_headers(exc.headers)
+    if status_code != status.HTTP_429_TOO_MANY_REQUESTS or failure is None:
+        return headers
+    if any(name.lower() == _RETRY_AFTER for name in headers):
+        return headers
+    delay: Final = failure.retry_after if isinstance(failure, ProviderCountError) else _bounded_retry_after(failure)
+    return headers if delay is None else {**headers, _RETRY_AFTER: delay}
+
+
 def _anthropic_json_response(
     exc: ProxyException,
     request: Request,
     build_content: Callable[[ProxyException, int, str | None, Mapping[str, object]], AnthropicErrorResponse],
+    failure: Exception | None = None,
 ) -> JSONResponse:
     from litellm.proxy.proxy_server import (
         _close_dangling_otel_server_span,  # pyright: ignore[reportPrivateUsage]  # proxy_server keeps the span-close helper private; a JSONResponse returned instead of a raised error must stamp the OTel server span like the global ProxyException handler does
@@ -165,15 +203,20 @@ def _anthropic_json_response(
     status_code: Final = anthropic_error_status_code(exc)
     _close_dangling_otel_server_span(request, status_code, exc=exc)
     content: Final = build_content(exc, status_code, request.headers.get("x-request-id"), general_settings_view())
-    return JSONResponse(status_code=status_code, content=content, headers=sendable_headers(exc.headers))
+    return JSONResponse(
+        status_code=status_code, content=content, headers=_anthropic_response_headers(exc, status_code, failure)
+    )
 
 
 def anthropic_error_json_response(exc: ProxyException, request: Request) -> JSONResponse:
     return _anthropic_json_response(exc, request, anthropic_error_content)
 
 
-def anthropic_handler_error_json_response(exc: ProxyException, request: Request) -> JSONResponse:
-    return _anthropic_json_response(exc, request, anthropic_handler_error_content)
+def anthropic_handler_error_json_response(
+    exc: ProxyException, request: Request, *, failure: Exception | None = None
+) -> JSONResponse:
+    raised: Final = exc if isinstance(exc, ProviderCountError) else failure
+    return _anthropic_json_response(exc, request, anthropic_handler_error_content, raised)
 
 
 def anthropic_internal_server_error_response(request: Request) -> JSONResponse:

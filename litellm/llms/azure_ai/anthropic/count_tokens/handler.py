@@ -15,6 +15,7 @@ from litellm._logging import verbose_logger
 from litellm.anthropic_beta_headers_manager import aload_beta_headers_config
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
+from litellm.litellm_core_utils.llm_response_utils.get_headers import count_retry_headers
 from litellm.llms.anthropic.common_utils import AnthropicError, AnthropicModelInfo
 from litellm.llms.azure.common_utils import EntraRejectionError
 from litellm.llms.azure_ai.anthropic.count_tokens.transformation import (
@@ -130,6 +131,7 @@ class AzureAIAnthropicCountTokensHandler(AzureAIAnthropicCountTokensConfig):
                 raise AnthropicError(
                     status_code=response.status_code,
                     message=error_text,
+                    headers=count_retry_headers(response),
                 )
 
             azure_response: Final = _DECODED_JSON.validate_python(response.json())
@@ -150,6 +152,7 @@ class AzureAIAnthropicCountTokensHandler(AzureAIAnthropicCountTokensConfig):
             raise AnthropicError(
                 status_code=e.response.status_code,
                 message=e.response.text,
+                headers=count_retry_headers(e.response),
             )
         except litellm.Timeout as e:
             raise AnthropicError(status_code=e.status_code, message=str(e)) from e

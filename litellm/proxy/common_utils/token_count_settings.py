@@ -74,11 +74,18 @@ class TokenCountSettings:
         return (narrower if narrower is not None else self.framing) or 0
 
 
+class ProviderCountError(ProxyException):
+    def __init__(self, status_code: int, message: str, retry_after: str) -> None:
+        super().__init__(message=message, type="token_counting_error", param="model", code=status_code)
+        self.retry_after: Final = retry_after
+
+
 @dataclass(frozen=True, slots=True)
 class ProviderCountFailure:
     status_code: int
     message: str
     rejected_before_provider_call: bool = False
+    retry_after: str | None = None
 
     @property
     def cannot_count_model(self) -> bool:
@@ -94,6 +101,8 @@ class ProviderCountFailure:
         return replace(self, message=_with_hint(self.message, hint))
 
     def to_proxy_exception(self) -> ProxyException:
+        if self.retry_after is not None:
+            return ProviderCountError(self.status_code, self.message, self.retry_after)
         return ProxyException(
             message=self.message,
             type="token_counting_error",

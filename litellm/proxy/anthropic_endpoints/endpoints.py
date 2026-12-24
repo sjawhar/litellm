@@ -69,8 +69,10 @@ router: Final = APIRouter()
 _NO_HEADERS: Final[Mapping[str, str]] = MappingProxyType({})
 
 
-def _anthropic_error_json_response(exc: ProxyException, request: Request) -> JSONResponse:
-    return anthropic_handler_error_json_response(exc, request)
+def _anthropic_error_json_response(
+    exc: ProxyException, request: Request, *, failure: Exception | None = None
+) -> JSONResponse:
+    return anthropic_handler_error_json_response(exc, request, failure=failure)
 
 
 _TOKEN_COUNT_FIELDS: Final = ("model", "messages", "tools", "tool_choice", "system")
@@ -296,6 +298,7 @@ async def anthropic_response(
                 provider_specific_fields=relayed_provider_specific_fields(answered),
             ),
             request,
+            failure=answered,
         )
 
 
@@ -455,7 +458,9 @@ async def _count_tokens(
         answered: Final = with_answered_status(e)
         log_llm_api_exception(answered, litellm_call_id)
         return _anthropic_error_json_response(
-            with_litellm_call_id(proxy_exception_from_route_error(answered), litellm_call_id), request
+            with_litellm_call_id(proxy_exception_from_route_error(answered), litellm_call_id),
+            request,
+            failure=answered,
         )
     else:
         return {

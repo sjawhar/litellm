@@ -1,16 +1,26 @@
 import asyncio
 import importlib
+from typing import Final
+
+import httpx
 
 import pytest
 
 import litellm
 from litellm.litellm_core_utils.llm_response_utils.get_headers import (
     _get_llm_provider_headers,
+    count_retry_headers,
     get_response_headers,
     get_provider_request_id,
     provider_request_id_headers,
 )
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
+
+
+def test_non_ascii_retry_after_is_not_forwarded() -> None:
+    response: Final = httpx.Response(429, headers=[(b"retry-after", b"\xff")])
+
+    assert count_retry_headers(response) is None
 
 
 def test_get_response_headers_empty():

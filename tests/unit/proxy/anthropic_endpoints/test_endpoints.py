@@ -1538,6 +1538,70 @@ def _claude_count_reply(status_code: int) -> Callable[[httpx.Request], httpx.Res
     return lambda request: httpx.Response(status_code, json=reply, request=request)
 
 
+@pytest.mark.parametrize("path", ["/v1/messages", "/v1/messages/count_tokens"])
+@pytest.mark.parametrize(
+    ("status_code", "retry_after", "expected"),
+    [
+        (429, " 0027 ", "27"),
+        (429, "0", "0"),
+        (429, "3600", "3600"),
+        (429, "3601", None),
+        (429, "2, 3", None),
+        (429, None, None),
+        (400, "27", None),
+    ],
+)
+def test_messages_propagates_only_a_bounded_retry_delay_from_a_rate_limit(
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    status_code: int,
+    retry_after: str | None,
+    expected: str | None,
+) -> None:
+    from tests.integration._support.wire import Reply, wire_server
+
+    error_type: Final = "rate_limit_error" if status_code == 429 else "invalid_request_error"
+    reply: Final = Reply(
+        status=status_code,
+        headers={"Retry-After": retry_after} if retry_after is not None else {},
+        body=json.dumps({"type": "error", "error": {"type": error_type, "message": "Try again later"}}).encode(),
+    )
+    app: Final = FastAPI()
+    app.include_router(messages_router)
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth()
+    with wire_server(lambda _: reply) as provider, TestClient(app) as client:
+        monkeypatch.setattr(
+            proxy_server,
+            "llm_router",
+            Router(
+                model_list=[
+                    {
+                        "model_name": "test-messages",
+                        "litellm_params": {
+                            "model": "anthropic/claude-sonnet-4-5",
+                            "api_key": "<API_KEY>",
+                            "api_base": provider.url,
+                        },
+                    }
+                ],
+                num_retries=0,
+            ),
+        )
+        response: Final = client.post(
+            path,
+            json={
+                "model": "test-messages",
+                "messages": [{"role": "user", "content": "Hello"}],
+                "max_tokens": 8,
+            },
+        )
+        received: Final = provider.drain()
+
+    assert [(request.method, request.target) for request in received] == [("POST", path)]
+    assert (response.status_code, response.headers.get("retry-after")) == (status_code, expected), response.text
+    assert response.json()["error"]["type"] == error_type
+
+
 @pytest.mark.parametrize("client_call_id", [None, "count-echo-claude"])
 @pytest.mark.parametrize("provider_status", [200, 400])
 def test_count_tokens_answers_the_call_id_its_count_line_names(

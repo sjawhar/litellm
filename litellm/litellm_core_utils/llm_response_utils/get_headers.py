@@ -8,6 +8,33 @@ from litellm.constants import PROVIDER_REQUEST_ID_HEADERS
 
 _HEADERS: Final = TypeAdapter(Mapping[str, str])
 _REQUEST_ID_HEADERS: Final = ("request-id", "x-request-id", "llm_provider-request-id", "llm_provider-x-request-id")
+_MAX_RETRY_AFTER_SECONDS: Final = 3600
+
+
+def bounded_retry_after(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text: Final = value.strip(" \t")
+    if not text.isascii() or not text.isdecimal():
+        return None
+    digits: Final = text.lstrip("0") or "0"
+    if len(digits) > len(str(_MAX_RETRY_AFTER_SECONDS)) or int(digits) > _MAX_RETRY_AFTER_SECONDS:
+        return None
+    return digits
+
+
+def count_retry_after(error: Exception, status_code: int) -> str | None:
+    if status_code != 429:
+        return None
+    headers: Final[object] = getattr(error, "headers", None)
+    if isinstance(headers, httpx.Headers):
+        return bounded_retry_after(headers.get("retry-after"))
+    return None
+
+
+def count_retry_headers(response: httpx.Response) -> httpx.Headers | None:
+    delay: Final = bounded_retry_after(response.headers.get("retry-after")) if response.status_code == 429 else None
+    return httpx.Headers({"retry-after": delay}) if delay is not None else None
 
 
 def get_provider_request_id(headers: object) -> str | None:

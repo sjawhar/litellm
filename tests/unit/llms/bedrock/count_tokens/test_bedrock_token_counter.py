@@ -45,15 +45,21 @@ _JSON_BODY: Final = TypeAdapter(dict[str, JsonValue])
 
 
 class _Bedrock:
-    def __init__(self, runtime: tuple[int, Mapping[str, object]], mantle: tuple[int, Mapping[str, object]]) -> None:
+    def __init__(
+        self,
+        runtime: tuple[int, Mapping[str, object]],
+        mantle: tuple[int, Mapping[str, object]],
+        headers: Mapping[str, str] | None = None,
+    ) -> None:
         self.runtime: Final = runtime
         self.mantle: Final = mantle
+        self.headers: Final = headers
         self.requests: tuple[httpx.Request, ...] = ()
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests = (*self.requests, request)
         status_code, body = self.mantle if request.url.path.endswith("/messages/count_tokens") else self.runtime
-        return httpx.Response(status_code, json=dict(body), request=request)
+        return httpx.Response(status_code, json=dict(body), headers=self.headers, request=request)
 
     def posted_hosts(self) -> tuple[str, ...]:
         return tuple(request.url.host for request in self.requests)
@@ -67,6 +73,23 @@ def _counter(bedrock: _Bedrock) -> BedrockTokenCounter:
 def _sigv4_only(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
     monkeypatch.delenv("BEDROCK_MANTLE_API_BASE", raising=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "host"),
+    [("global.anthropic.claude-opus-4-8", RUNTIME_HOST), ("mantle/anthropic.claude-opus-4-8", MANTLE_HOST)],
+)
+async def test_rate_limited_count_retains_the_provider_delay(model: str, host: str) -> None:
+    throttle: Final = (429, {"message": "Try again later"})
+    bedrock: Final = _Bedrock(runtime=throttle, mantle=throttle, headers={"Retry-After": "0027"})
+    result: Final = await _counter(bedrock).count_tokens(
+        model_to_use=model, messages=MESSAGES, contents=None, deployment=DEPLOYMENT
+    )
+
+    assert result is not None
+    assert bedrock.posted_hosts() == (host,)
+    assert (result.status_code, result.retry_after) == (429, "27")
 
 
 @pytest.mark.asyncio

@@ -16539,6 +16539,7 @@ def _provider_count_outcome(
                 else f"The provider's count API answered {result.status_code} with no error message"
             ),
             rejected_before_provider_call=result.rejected_before_provider_call,
+            retry_after=result.retry_after,
         )
     return result
 

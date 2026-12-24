@@ -11,10 +11,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable
+from contextlib import AbstractContextManager
+from typing import Final
 
 import httpx
 import pytest
 import respx
+from fastapi.testclient import TestClient
 
 import litellm
 from litellm.litellm_core_utils.model_cost_table import publish
@@ -88,14 +92,43 @@ def test_token_counter_counts_off_the_event_loop(client, auth_as, patched_token_
     assert counted_off_loop == [True]
 
 
-def test_token_counter_missing_input_returns_400(
-    client, auth_as, patched_token_counter
-):
+def test_token_counter_missing_input_returns_400(client, auth_as, patched_token_counter):
     """Pins ``POST /utils/token_counter`` (error: missing input)."""
     with auth_as():
         response = client.post("/utils/token_counter", json={"model": "gpt-4"})
     assert response.status_code == 400
     assert "prompt or messages or contents" in response.text
+
+
+def test_utility_counter_does_not_relay_the_messages_retry_header(
+    client: TestClient, auth_as: Callable[[], AbstractContextManager[object]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.integration._support.wire import Reply, wire_server
+
+    reply: Final = Reply(status=429, headers={"Retry-After": "27"}, body=b'{"error":{"message":"Try again later"}}')
+    with wire_server(lambda _: reply) as provider, auth_as():
+        monkeypatch.setattr(
+            proxy_server,
+            "llm_router",
+            litellm.Router(
+                model_list=[
+                    {
+                        "model_name": "test-count",
+                        "litellm_params": {
+                            "model": "anthropic/claude-sonnet-4-5",
+                            "api_key": "<API_KEY>",
+                            "api_base": provider.url,
+                        },
+                    }
+                ],
+            ),
+        )
+        response: Final = client.post(
+            "/utils/token_counter?call_endpoint=true",
+            json={"model": "test-count", "messages": [{"role": "user", "content": "Hello"}]},
+        )
+        assert tuple(request.target for request in provider.drain()) == ("/v1/messages/count_tokens",)
+    assert (response.status_code, response.headers.get("retry-after")) == (429, None)
 
 
 # ---------------------------------------------------------------------------
@@ -122,9 +155,7 @@ def patched_supported_params(monkeypatch):
 def test_supported_openai_params_happy_path(client, auth_as, patched_supported_params):
     """Pins ``GET /utils/supported_openai_params``."""
     with auth_as():
-        response = client.get(
-            "/utils/supported_openai_params", params={"model": "gpt-4"}
-        )
+        response = client.get("/utils/supported_openai_params", params={"model": "gpt-4"})
     assert response.status_code == 200
     assert normalize(response.json()) == {
         "supported_openai_params": ["max_tokens", "temperature", "top_p"],
@@ -369,7 +400,10 @@ def test_token_counter_fallback_counts_tools_system_and_anthropic_blocks(client,
             "content": [
                 {"type": "text", "text": "What is in this file?"},
                 {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}},
-                {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0xLjQK"}},
+                {
+                    "type": "document",
+                    "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0xLjQK"},
+                },
             ],
         }
     ]

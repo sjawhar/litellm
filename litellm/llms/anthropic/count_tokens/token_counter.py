@@ -14,6 +14,7 @@ from litellm._logging import verbose_logger
 from litellm.exceptions import AuthenticationError
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
+from litellm.litellm_core_utils.llm_response_utils.get_headers import count_retry_after
 from litellm.llms.anthropic.count_tokens.handler import AnthropicCountTokensHandler
 from litellm.llms.anthropic.count_tokens.transformation import (
     AnthropicCountFields,
@@ -229,6 +230,7 @@ class AnthropicTokenCounter(BaseTokenCounter):
                 error=True,
                 error_message=e.message,
                 status_code=e.status_code,
+                retry_after=count_retry_after(e, e.status_code),
             )
         except Exception as e:
             verbose_logger.warning("Error calling Anthropic CountTokens API: %s", e)

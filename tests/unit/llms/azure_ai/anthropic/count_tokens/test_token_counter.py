@@ -33,6 +33,19 @@ async def _count(monkeypatch: pytest.MonkeyPatch, response: httpx.Response) -> T
 
 
 @pytest.mark.asyncio
+async def test_rate_limited_count_retains_the_provider_delay_without_serializing_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result: Final = await _count(
+        monkeypatch, httpx.Response(429, headers={"Retry-After": "0027"}, json={"message": "Try again later"})
+    )
+
+    assert result is not None
+    assert (result.status_code, result.retry_after) == (429, "27")
+    assert "retry_after" not in result.model_dump()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("payload", "expected_total"),
     [
@@ -336,7 +349,10 @@ async def test_count_sends_the_tool_change_beta_when_the_history_adds_a_tool(mon
             model_to_use="claude-sonnet-5-5",
             messages=[
                 {"role": "user", "content": "Use the ping tool once."},
-                {"role": "system", "content": [{"type": "tool_addition", "tool": {"type": "tool_reference", "name": "ping"}}]},
+                {
+                    "role": "system",
+                    "content": [{"type": "tool_addition", "tool": {"type": "tool_reference", "name": "ping"}}],
+                },
             ],
             contents=None,
             deployment={"litellm_params": {"api_key": "azure-key", "api_base": API_BASE}},
@@ -344,7 +360,10 @@ async def test_count_sends_the_tool_change_beta_when_the_history_adds_a_tool(mon
         )
     assert result is not None
     assert result.total_tokens == 541
-    assert route.calls.last.request.headers["anthropic-beta"] == "mid-conversation-tool-changes-2026-07-01,token-counting-2024-11-01"
+    assert (
+        route.calls.last.request.headers["anthropic-beta"]
+        == "mid-conversation-tool-changes-2026-07-01,token-counting-2024-11-01"
+    )
 
 
 async def _betas_azure_inference_sends(context_management: Mapping[str, object]) -> frozenset[str]:
