@@ -16,16 +16,19 @@ from urllib.parse import urlsplit
 import httpx
 import openai
 from openai import AsyncAzureOpenAI, AsyncOpenAI, AzureOpenAI, OpenAI
+from openai._types import HttpxSendArgs
 from openai.types.chat import ChatCompletion, ChatCompletionChunk, ChatCompletionMessage
 from openai.types.chat.chat_completion import Choice
 from openai.types.chat.chat_completion_chunk import Choice as ChunkChoice
 from openai.types.chat.chat_completion_chunk import ChoiceDelta
 from openai.types.completion_usage import CompletionUsage
+from typing_extensions import Unpack, override
 
 if TYPE_CHECKING:
     from aiohttp import ClientSession
 
 import litellm
+from litellm._internal_context import in_single_attempt
 from litellm.litellm_core_utils.token_counter import token_counter
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.custom_httpx.http_handler import (
@@ -53,6 +56,50 @@ _OPENAI_API_HOST: Final[str] = "api.openai.com"
 def is_openai_backed_api_base(api_base: str) -> bool:
     hostname: Final = urlsplit(api_base).hostname
     return hostname is not None and (hostname == _OPENAI_API_HOST or hostname.endswith(f".{_OPENAI_API_HOST}"))
+
+
+def _single_attempt_send(retried: bool, send_args: HttpxSendArgs) -> tuple[bool, HttpxSendArgs]:
+    """The SDK resends after a workload-identity 401 whatever max_retries says, and its http client follows redirects,
+    which may be a caller's session: a single-attempt send counts as already retried and stops at a redirect"""
+    if not in_single_attempt():
+        return retried, send_args
+    return True, {**send_args, "follow_redirects": False}
+
+
+class SingleAttemptOpenAI(OpenAI):
+    @override
+    def _send_with_auth_retry(
+        self, request: httpx.Request, *, stream: bool, retried: bool = False, **kwargs: Unpack[HttpxSendArgs]
+    ) -> httpx.Response:
+        auth_retried, send_args = _single_attempt_send(retried, kwargs)
+        return super()._send_with_auth_retry(request, stream=stream, retried=auth_retried, **send_args)
+
+
+class SingleAttemptAsyncOpenAI(AsyncOpenAI):
+    @override
+    async def _send_with_auth_retry(
+        self, request: httpx.Request, *, stream: bool, retried: bool = False, **kwargs: Unpack[HttpxSendArgs]
+    ) -> httpx.Response:
+        auth_retried, send_args = _single_attempt_send(retried, kwargs)
+        return await super()._send_with_auth_retry(request, stream=stream, retried=auth_retried, **send_args)
+
+
+class SingleAttemptAzureOpenAI(AzureOpenAI):
+    @override
+    def _send_with_auth_retry(
+        self, request: httpx.Request, *, stream: bool, retried: bool = False, **kwargs: Unpack[HttpxSendArgs]
+    ) -> httpx.Response:
+        auth_retried, send_args = _single_attempt_send(retried, kwargs)
+        return super()._send_with_auth_retry(request, stream=stream, retried=auth_retried, **send_args)
+
+
+class SingleAttemptAsyncAzureOpenAI(AsyncAzureOpenAI):
+    @override
+    async def _send_with_auth_retry(
+        self, request: httpx.Request, *, stream: bool, retried: bool = False, **kwargs: Unpack[HttpxSendArgs]
+    ) -> httpx.Response:
+        auth_retried, send_args = _single_attempt_send(retried, kwargs)
+        return await super()._send_with_auth_retry(request, stream=stream, retried=auth_retried, **send_args)
 
 
 class OpenAIError(BaseLLMException):

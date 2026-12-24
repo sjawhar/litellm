@@ -86,9 +86,9 @@ async def test_openai_client_reuse(function_name, is_async, args):
 
     # Determine which client class to mock based on whether the test is async
     client_path = (
-        "litellm.llms.openai.openai.AsyncOpenAI"
+        "litellm.llms.openai.openai.SingleAttemptAsyncOpenAI"
         if is_async
-        else "litellm.llms.openai.openai.OpenAI"
+        else "litellm.llms.openai.openai.SingleAttemptOpenAI"
     )
 
     # Create the appropriate patches
@@ -98,7 +98,7 @@ async def test_openai_client_reuse(function_name, is_async, args):
         patch.object(BaseOpenAILLM, "get_cached_openai_client") as mock_get_cache,
     ):
         # Setup the mock to return None first time (cache miss) then a client for subsequent calls
-        mock_client = MagicMock()
+        mock_client = MagicMock(spec=openai.AsyncOpenAI if is_async else openai.OpenAI)
         mock_get_cache.side_effect = [None] + [
             mock_client
         ] * 9  # First call returns None, rest return the mock client

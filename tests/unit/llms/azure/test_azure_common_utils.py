@@ -875,13 +875,15 @@ async def test_azure_client_reuse(function_name, is_async, args):
 
     # Determine which client class to mock based on whether the test is async
     client_path = (
-        "litellm.llms.azure.common_utils.AsyncAzureOpenAI"
+        "litellm.llms.azure.common_utils.SingleAttemptAsyncAzureOpenAI"
         if is_async
-        else "litellm.llms.azure.common_utils.AzureOpenAI"
+        else "litellm.llms.azure.common_utils.SingleAttemptAzureOpenAI"
     )
 
     # Create a proper mock class that can pass isinstance checks
-    mock_client = MagicMock()
+    from openai import AsyncAzureOpenAI, AzureOpenAI
+
+    mock_client = MagicMock(spec=AsyncAzureOpenAI if is_async else AzureOpenAI)
 
     # Create the appropriate patches
     with (
@@ -957,9 +959,9 @@ async def test_azure_client_cache_separates_sync_and_async():
 
     # Patch the Azure client classes
     with (
-        patch("litellm.llms.azure.common_utils.AzureOpenAI") as mock_sync_client_class,
+        patch("litellm.llms.azure.common_utils.SingleAttemptAzureOpenAI") as mock_sync_client_class,
         patch(
-            "litellm.llms.azure.common_utils.AsyncAzureOpenAI"
+            "litellm.llms.azure.common_utils.SingleAttemptAsyncAzureOpenAI"
         ) as mock_async_client_class,
         patch.object(BaseAzureLLM, "initialize_azure_sdk_client") as mock_init_azure,
     ):
@@ -2223,3 +2225,39 @@ async def test_a_single_attempt_request_turns_off_the_sdk_retries_of_a_cached_az
         await http_client.aclose()
 
     assert len(sends) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled, expected_sends", [(False, 2), (True, 1)], ids=["default", "single_attempt"])
+async def test_a_caller_session_under_an_azure_client_follows_a_redirect_only_outside_single_attempt(
+    monkeypatch, enabled, expected_sends
+):
+    import httpx
+    import openai
+
+    from litellm._internal_context import single_attempt
+
+    sends = []  # mutable-ok: the mock upstream records every send
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append(request)
+        if len(sends) == 1:
+            return httpx.Response(307, headers={"location": f"https://{request.url.host}/moved"})
+        return httpx.Response(503, json={"error": {"message": "overloaded"}})
+
+    session = httpx.AsyncClient(transport=httpx.MockTransport(respond), follow_redirects=True)
+    monkeypatch.setattr(litellm, "aclient_session", session)
+    client = BaseAzureLLM().get_azure_openai_client(
+        api_key="k",
+        api_base=f"https://session-redirect-{enabled}.openai.azure.com",
+        api_version="2024-10-21",
+        litellm_params={"max_retries": 0},
+        _is_async=True,
+    )
+    try:
+        with single_attempt(enabled), pytest.raises(openai.APIStatusError):
+            await client.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "hi"}])
+    finally:
+        await session.aclose()
+
+    assert len(sends) == expected_sends

@@ -55,6 +55,8 @@ from .chat.o_series_transformation import OpenAIOSeriesConfig
 from .common_utils import (
     BaseOpenAILLM,
     OpenAIError,
+    SingleAttemptAsyncOpenAI,
+    SingleAttemptOpenAI,
     build_output_token_limit_response,
     drop_params_from_unprocessable_entity_error,
     is_openai_backed_api_base,
@@ -414,7 +416,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 async_http_client: Final = OpenAIChatCompletion._get_async_http_client(shared_session=shared_session)
                 http_client: httpx.Client | httpx.AsyncClient | None = async_http_client
                 _new_client: OpenAI | AsyncOpenAI = (
-                    AsyncOpenAI(
+                    SingleAttemptAsyncOpenAI(
                         workload_identity=workload_identity_config.to_sdk_workload_identity(),
                         base_url=api_base,
                         http_client=async_http_client,
@@ -423,7 +425,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                         organization=organization,
                     )
                     if workload_identity_config is not None
-                    else AsyncOpenAI(
+                    else SingleAttemptAsyncOpenAI(
                         api_key=api_key,
                         base_url=api_base,
                         http_client=async_http_client,
@@ -436,7 +438,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 sync_http_client: Final = OpenAIChatCompletion._get_sync_http_client()
                 http_client = sync_http_client
                 _new_client = (
-                    OpenAI(
+                    SingleAttemptOpenAI(
                         workload_identity=workload_identity_config.to_sdk_workload_identity(),
                         base_url=api_base,
                         http_client=sync_http_client,
@@ -445,7 +447,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                         organization=organization,
                     )
                     if workload_identity_config is not None
-                    else OpenAI(
+                    else SingleAttemptOpenAI(
                         api_key=api_key,
                         base_url=api_base,
                         http_client=sync_http_client,
