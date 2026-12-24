@@ -1,4 +1,5 @@
 import asyncio, importlib, json, time
+import contextlib
 import gc
 import io
 import os
@@ -1566,6 +1567,64 @@ async def test_a_503_is_sent_once_and_surfaced(enabled: bool) -> None:
 
     assert rejected.value.status_code == 503
     assert len(sends) == 1
+
+
+def _redirecting_first_send(status: int, sends: list[httpx.Request]) -> httpx.MockTransport:
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append(request)
+        if len(sends) == 1:
+            return httpx.Response(status, request=request, headers={"location": "https://upstream.example/v1/moved"})
+        return httpx.Response(200, request=request)
+
+    return httpx.MockTransport(respond)
+
+
+_REDIRECTS: Final = pytest.mark.parametrize("status", [307, 308])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["post", "put", "patch", "delete"])
+@_REDIRECTS
+async def test_a_redirect_is_followed_with_the_body_sent_again(method: str, status: int) -> None:
+    sends: Final[list[httpx.Request]] = []  # mutable-ok: the mock upstream records every send
+    handler: Final = AsyncHTTPHandler(transport=_redirecting_first_send(status, sends))
+    try:
+        response: Final = await getattr(handler, method)("https://upstream.example/v1/chat", content=b"{}")
+    finally:
+        await handler.close()
+
+    assert response.status_code == 200
+    assert [request.content for request in sends] == [b"{}", b"{}"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["post", "put", "patch", "delete"])
+@_REDIRECTS
+async def test_single_attempt_surfaces_the_redirect_without_following_it(method: str, status: int) -> None:
+    sends: Final[list[httpx.Request]] = []  # mutable-ok: the mock upstream records every send
+    handler: Final = AsyncHTTPHandler(transport=_redirecting_first_send(status, sends))
+    try:
+        with single_attempt(True), pytest.raises(MaskedHTTPStatusError) as redirected:
+            await getattr(handler, method)("https://upstream.example/v1/chat", content=b"{}")
+    finally:
+        await handler.close()
+
+    assert redirected.value.status_code == status
+    assert len(sends) == 1
+
+
+@pytest.mark.parametrize("method", ["post", "put", "patch", "delete"])
+@_REDIRECTS
+@pytest.mark.parametrize("enabled, expected_sends", [(False, 2), (True, 1)], ids=["default", "single_attempt"])
+def test_the_sync_handler_follows_a_redirect_only_outside_single_attempt(
+    method: str, status: int, enabled: bool, expected_sends: int
+) -> None:
+    sends: Final[list[httpx.Request]] = []  # mutable-ok: the mock upstream records every send
+    with httpx.Client(transport=_redirecting_first_send(status, sends), follow_redirects=True) as client:
+        with single_attempt(enabled), contextlib.suppress(MaskedHTTPStatusError):
+            getattr(HTTPHandler(client=client), method)("https://upstream.example/v1/chat", content=b"{}")
+
+    assert len(sends) == expected_sends
 
 
 @pytest.fixture

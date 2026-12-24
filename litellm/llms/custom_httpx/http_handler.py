@@ -18,6 +18,7 @@ import certifi
 import httpx
 from aiohttp import ClientSession, DummyCookieJar, TCPConnector
 from httpx import USE_CLIENT_DEFAULT, AsyncHTTPTransport, HTTPTransport
+from httpx._client import UseClientDefault
 from httpx._types import CertTypes, RequestFiles
 from httpx._utils import get_environment_proxies
 
@@ -74,6 +75,11 @@ _RequestContent: TypeAlias = str | bytes | Iterable[bytes] | AsyncIterable[bytes
 _IPV4_LOCAL_ADDRESS: Final = "0.0.0.0"
 
 _HttpxTransportT = TypeVar("_HttpxTransportT", HTTPTransport, AsyncHTTPTransport)
+
+
+def _redirects_to_follow(follow_redirects: bool | UseClientDefault = USE_CLIENT_DEFAULT) -> bool | UseClientDefault:
+    """A single-attempt request answers with the provider's redirect rather than sending its body again"""
+    return False if in_single_attempt() else follow_redirects
 
 
 def http2_enabled() -> bool:
@@ -844,7 +850,7 @@ class AsyncHTTPHandler:
                 files=files,
                 content=request_content,
             )
-            response: Final = await self.client.send(req, stream=stream)
+            response: Final = await self.client.send(req, stream=stream, follow_redirects=_redirects_to_follow())
             if stream:
                 _anchor_handler_to(response, self)
             response.raise_for_status()
@@ -917,7 +923,7 @@ class AsyncHTTPHandler:
                 timeout=timeout,
                 content=request_content,
             )
-            response: Final = await self.client.send(req, follow_redirects=_follow_redirects)
+            response: Final = await self.client.send(req, follow_redirects=_redirects_to_follow(_follow_redirects))
             response.raise_for_status()
             return response
         except (httpx.RemoteProtocolError, httpx.ConnectError):
@@ -991,7 +997,7 @@ class AsyncHTTPHandler:
                 timeout=timeout,
                 content=request_content,
             )
-            response: Final = await self.client.send(req)
+            response: Final = await self.client.send(req, follow_redirects=_redirects_to_follow())
             response.raise_for_status()
             return response
         except (httpx.RemoteProtocolError, httpx.ConnectError):
@@ -1058,7 +1064,7 @@ class AsyncHTTPHandler:
                 timeout=timeout,
                 content=request_content,
             )
-            response: Final = await self.client.send(req, stream=stream)
+            response: Final = await self.client.send(req, stream=stream, follow_redirects=_redirects_to_follow())
             if stream:
                 _anchor_handler_to(response, self)
             response.raise_for_status()
@@ -1542,7 +1548,7 @@ class HTTPHandler:
                     files=files,
                     content=request_content,
                 )
-            response: Final = self.client.send(req, stream=stream)
+            response: Final = self.client.send(req, stream=stream, follow_redirects=_redirects_to_follow())
             if stream:
                 _anchor_handler_to(response, self)
             response.raise_for_status()
@@ -1594,7 +1600,7 @@ class HTTPHandler:
                     headers=headers,
                     content=request_content,
                 )
-            response: Final = self.client.send(req, stream=stream)
+            response: Final = self.client.send(req, stream=stream, follow_redirects=_redirects_to_follow())
             if stream:
                 _anchor_handler_to(response, self)
             response.raise_for_status()
@@ -1646,7 +1652,7 @@ class HTTPHandler:
                     headers=headers,
                     content=request_content,
                 )
-            response: Final = self.client.send(req, stream=stream)
+            response: Final = self.client.send(req, stream=stream, follow_redirects=_redirects_to_follow())
             if stream:
                 _anchor_handler_to(response, self)
             return response
@@ -1697,7 +1703,7 @@ class HTTPHandler:
                     headers=headers,
                     content=request_content,
                 )
-            response: Final = self.client.send(req, stream=stream)
+            response: Final = self.client.send(req, stream=stream, follow_redirects=_redirects_to_follow())
             if stream:
                 _anchor_handler_to(response, self)
             response.raise_for_status()

@@ -10487,6 +10487,15 @@ def _overloaded(request: httpx.Request) -> httpx.Response:
     return httpx.Response(503, request=request, text="upstream overloaded")
 
 
+def _redirects_then_overloaded(status: int) -> Callable[[httpx.Request], httpx.Response]:
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/moved":
+            return _overloaded(request)
+        return httpx.Response(status, request=request, headers={"location": "https://kimi.example/moved"})
+
+    return respond
+
+
 # How each upstream failure answers every send, and how many sends today's code makes for it
 _UPSTREAM_FAILURES: Final = MappingProxyType(
     {
@@ -10494,6 +10503,8 @@ _UPSTREAM_FAILURES: Final = MappingProxyType(
         "protocol_error_after_send": (_drops_the_connection(httpx.RemoteProtocolError), 2),
         "azure_extra_inputs_422": (_rejects_extra_inputs, 2),
         "service_unavailable_503": (_overloaded, 1),
+        "redirect_307": (_redirects_then_overloaded(307), 2),
+        "redirect_308": (_redirects_then_overloaded(308), 2),
     }
 )
 
@@ -10514,11 +10525,25 @@ _REQUEST_SETTINGS: Final = MappingProxyType(
 )
 
 
+def _kimi_deployment(model_name: str) -> dict[str, object]:
+    return {
+        "model_name": model_name,
+        "litellm_params": {
+            "model": "azure_ai/Kimi-K2.5",
+            "api_base": "https://kimi.example/models",
+            "api_key": "k",
+            "drop_params": True,
+        },
+    }
+
+
 async def _proxy_chat_sends(
     monkeypatch: pytest.MonkeyPatch,
     setting: str,
     respond: Callable[[httpx.Request], object],
     skip_pre_call_logic: bool = False,
+    with_fallbacks: bool = False,
+    setup_overrides: MappingProxyType[str, object] = MappingProxyType({}),
 ) -> int:
     headers, body, setup_writes = _REQUEST_SETTINGS[setting]
     sends: Final[list[httpx.Request]] = []  # mutable-ok: the mock upstream records every send
@@ -10529,17 +10554,8 @@ async def _proxy_chat_sends(
 
     client: Final = AsyncHTTPHandler(transport=httpx.MockTransport(counting))
     router: Final = Router(
-        model_list=[
-            {
-                "model_name": "kimi",
-                "litellm_params": {
-                    "model": "azure_ai/Kimi-K2.5",
-                    "api_base": "https://kimi.example/models",
-                    "api_key": "k",
-                    "drop_params": True,
-                },
-            }
-        ],
+        model_list=[_kimi_deployment(name) for name in (("kimi", "kimi-backup") if with_fallbacks else ("kimi",))],
+        fallbacks=[{"kimi": ["kimi-backup"]}] if with_fallbacks else None,
         num_retries=0,
     )
     caller_body: Final = {
@@ -10548,7 +10564,7 @@ async def _proxy_chat_sends(
         "frequency_penalty": 0.5,
         **body,
     }
-    setup_data: Final = {**caller_body, **setup_writes, "client": client}
+    setup_data: Final = {**caller_body, **setup_writes, **setup_overrides, "client": client}
     logging_obj: Final = LiteLLMLoggingObj(
         model="kimi",
         messages=[{"role": "user", "content": "hi"}],
@@ -10621,6 +10637,41 @@ async def test_a_body_the_setup_already_wrote_over_never_opts_in(monkeypatch: py
     respond, todays_sends = _UPSTREAM_FAILURES["connect_error_before_send"]
 
     sends: Final = await _proxy_chat_sends(monkeypatch, "key_disables_fallbacks", respond, skip_pre_call_logic=True)
+
+    assert sends == todays_sends
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "setup_overrides",
+    [MappingProxyType({"disable_fallbacks": False}), MappingProxyType({"num_retries": 2})],
+    ids=["key_reenables_fallbacks", "hook_raises_retries"],
+)
+async def test_an_opted_in_request_sends_once_whatever_the_setup_writes_over_it(
+    monkeypatch: pytest.MonkeyPatch, setup_overrides: MappingProxyType[str, object]
+) -> None:
+    respond, _ = _UPSTREAM_FAILURES["service_unavailable_503"]
+
+    sends: Final = await _proxy_chat_sends(
+        monkeypatch, "both_explicit", respond, with_fallbacks=True, setup_overrides=setup_overrides
+    )
+
+    assert sends == 1
+
+
+@pytest.mark.asyncio
+async def test_a_key_that_disables_fallbacks_without_the_header_keeps_todays_resends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    respond, todays_sends = _UPSTREAM_FAILURES["connect_error_before_send"]
+
+    sends: Final = await _proxy_chat_sends(
+        monkeypatch,
+        "no_flags",
+        respond,
+        with_fallbacks=True,
+        setup_overrides=MappingProxyType({"disable_fallbacks": True}),
+    )
 
     assert sends == todays_sends
 

@@ -9417,3 +9417,78 @@ def test_runtime_model_cost_registrations_resolve_bedrock_routing(monkeypatch: p
     )
     assert registrations[key] == rates
     assert model_utils.runtime_model_cost_registrations("bedrock/converse/openai.other-converse", "bedrock") == ()
+
+
+_CONTEXT_WINDOW_EXCEEDED: Final = json.dumps(
+    {"error": {"message": "This model's maximum context length is 8192 tokens. Your messages resulted in 9000."}}
+)
+
+# What the provider answers every send with, and the extra call arguments that make the SDK wrapper send again
+_WRAPPER_RESENDS: Final = {
+    "context_window_fallback": (
+        400,
+        _CONTEXT_WINDOW_EXCEEDED,
+        {"context_window_fallback_dict": {"azure_ai/Kimi-K2.5": "azure_ai/Kimi-K2.5-backup"}},
+        ["Kimi-K2.5", "Kimi-K2.5-backup"],
+    ),
+    "num_retries": (503, '{"error": {"message": "overloaded"}}', {"num_retries": 1}, ["Kimi-K2.5", "Kimi-K2.5"]),
+}
+
+
+def _recording_models(status: int, text: str, models: list[str]) -> httpx.MockTransport:
+    def respond(request: httpx.Request) -> httpx.Response:
+        models.append(json.loads(request.content)["model"])
+        return httpx.Response(status, request=request, text=text)
+
+    return httpx.MockTransport(respond)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resend", tuple(_WRAPPER_RESENDS))
+@pytest.mark.parametrize("enabled, sends", [(False, 2), (True, 1)], ids=["default", "single_attempt"])
+async def test_the_async_wrapper_resends_honour_single_attempt(resend: str, enabled: bool, sends: int) -> None:
+    import openai
+
+    from litellm._internal_context import single_attempt
+
+    status, text, extra, todays_models = _WRAPPER_RESENDS[resend]
+    models: Final[list[str]] = []  # mutable-ok: the mock upstream records every send
+    client: Final = AsyncHTTPHandler(transport=_recording_models(status, text, models))
+    try:
+        with single_attempt(enabled), pytest.raises(openai.APIStatusError):
+            await litellm.acompletion(
+                model="azure_ai/Kimi-K2.5",
+                api_base="https://kimi.example/models",
+                api_key="k",
+                messages=[{"role": "user", "content": "hi"}],
+                client=client,
+                **extra,
+            )
+    finally:
+        await client.close()
+
+    assert models == todays_models[:sends]
+
+
+@pytest.mark.parametrize("resend", tuple(_WRAPPER_RESENDS))
+@pytest.mark.parametrize("enabled, sends", [(False, 2), (True, 1)], ids=["default", "single_attempt"])
+def test_the_sync_wrapper_resends_honour_single_attempt(resend: str, enabled: bool, sends: int) -> None:
+    import openai
+
+    from litellm._internal_context import single_attempt
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
+
+    status, text, extra, todays_models = _WRAPPER_RESENDS[resend]
+    models: Final[list[str]] = []  # mutable-ok: the mock upstream records every send
+    with httpx.Client(transport=_recording_models(status, text, models)) as http_client:
+        with single_attempt(enabled), pytest.raises(openai.APIStatusError):
+            litellm.completion(
+                model="azure_ai/Kimi-K2.5",
+                api_base="https://kimi.example/models",
+                api_key="k",
+                messages=[{"role": "user", "content": "hi"}],
+                client=HTTPHandler(client=http_client),
+                **extra,
+            )
+
+    assert models == todays_models[:sends]

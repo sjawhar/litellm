@@ -2682,6 +2682,10 @@ class ProxyBaseLLMRequestProcessing:
         if contents:
             self.data["contents"] = contents
 
+        # The setup and its hooks may have written a key's fallbacks or a retry count over the caller's opt-in
+        if single_attempt_requested:
+            self.data.update(disable_fallbacks=True, num_retries=0)
+
         ### ROUTE THE REQUEST ###
         # Do not change this - it should be a constant time fetch - ALWAYS
         llm_call: Final = await route_request(
