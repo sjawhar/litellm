@@ -2190,3 +2190,36 @@ def test_an_azure_client_litellm_built_its_own_http_client_for_is_still_closed(m
     closer.reap()
 
     assert wrapper.is_closed() is True
+
+
+@pytest.mark.asyncio
+async def test_a_single_attempt_request_turns_off_the_sdk_retries_of_a_cached_azure_client(monkeypatch):
+    import httpx
+    import openai
+
+    from litellm._internal_context import single_attempt
+
+    sends = []  # mutable-ok: the mock upstream records every send
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append(request)
+        return httpx.Response(503, json={"error": {"message": "overloaded"}})
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(litellm, "aclient_session", http_client)
+    target = {
+        "api_key": "k",
+        "api_base": "https://single-attempt-cache.openai.azure.com",
+        "api_version": "2024-10-21",
+        "_is_async": True,
+    }
+    BaseAzureLLM().get_azure_openai_client(litellm_params={"max_retries": 2}, **target)
+    try:
+        with single_attempt(True):
+            client = BaseAzureLLM().get_azure_openai_client(litellm_params={"max_retries": 0}, **target)
+            with pytest.raises(openai.APIStatusError):
+                await client.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "hi"}])
+    finally:
+        await http_client.aclose()
+
+    assert len(sends) == 1

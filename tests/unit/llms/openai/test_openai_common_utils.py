@@ -1,3 +1,5 @@
+import contextlib
+from typing import Final
 from unittest.mock import MagicMock, call, patch
 
 import httpx
@@ -413,3 +415,73 @@ def test_is_openai_backed_api_base_decides_by_hostname_only(api_base, expected):
     assert is_openai_backed_api_base(api_base) is expected
 
 
+_CHAT_COMPLETION: Final = {
+    "id": "chatcmpl-1",
+    "object": "chat.completion",
+    "created": 0,
+    "model": "gpt-4o",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+}
+
+
+def _redirecting_first_send(status: int, paths: list[str]) -> httpx.MockTransport:
+    def respond(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        if len(paths) == 1:
+            return httpx.Response(status, headers={"location": "https://upstream.example/v1/moved"})
+        return httpx.Response(200, json=_CHAT_COMPLETION)
+
+    return httpx.MockTransport(respond)
+
+
+_REDIRECT_STATUSES: Final = pytest.mark.parametrize("status", [307, 308])
+_PATHS_SENT: Final = pytest.mark.parametrize(
+    "enabled, expected_paths",
+    [(False, ["/v1/chat/completions", "/v1/moved"]), (True, ["/v1/chat/completions"])],
+    ids=["default", "single_attempt"],
+)
+
+
+@pytest.mark.asyncio
+@_REDIRECT_STATUSES
+@_PATHS_SENT
+async def test_the_sdk_async_client_follows_a_redirect_only_outside_single_attempt(
+    status: int, enabled: bool, expected_paths: list[str]
+) -> None:
+    from litellm._internal_context import single_attempt
+
+    paths: Final[list[str]] = []  # mutable-ok: the mock upstream records every send
+    http_client: Final = BaseOpenAILLM.get_async_http_client()
+    http_client._transport = _redirecting_first_send(status, paths)
+    sdk: Final = openai.AsyncOpenAI(
+        api_key="k", base_url="https://upstream.example/v1", http_client=http_client, max_retries=0
+    )
+    try:
+        with single_attempt(enabled), contextlib.suppress(openai.APIStatusError):
+            await sdk.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "hi"}])
+    finally:
+        await http_client.aclose()
+
+    assert paths == expected_paths
+
+
+@_REDIRECT_STATUSES
+@_PATHS_SENT
+def test_the_sdk_sync_client_follows_a_redirect_only_outside_single_attempt(
+    status: int, enabled: bool, expected_paths: list[str]
+) -> None:
+    from litellm._internal_context import single_attempt
+
+    paths: Final[list[str]] = []  # mutable-ok: the mock upstream records every send
+    http_client: Final = BaseOpenAILLM._get_sync_http_client()
+    http_client._transport = _redirecting_first_send(status, paths)
+    sdk: Final = openai.OpenAI(
+        api_key="k", base_url="https://upstream.example/v1", http_client=http_client, max_retries=0
+    )
+    try:
+        with single_attempt(enabled), contextlib.suppress(openai.APIStatusError):
+            sdk.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "hi"}])
+    finally:
+        http_client.close()
+
+    assert paths == expected_paths

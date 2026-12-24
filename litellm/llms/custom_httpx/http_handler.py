@@ -19,7 +19,7 @@ import httpx
 from aiohttp import ClientSession, DummyCookieJar, TCPConnector
 from httpx import USE_CLIENT_DEFAULT, AsyncHTTPTransport, HTTPTransport
 from httpx._client import UseClientDefault
-from httpx._types import CertTypes, RequestFiles
+from httpx._types import AuthTypes, CertTypes, RequestFiles
 from httpx._utils import get_environment_proxies
 
 import litellm
@@ -80,6 +80,36 @@ _HttpxTransportT = TypeVar("_HttpxTransportT", HTTPTransport, AsyncHTTPTransport
 def _redirects_to_follow(follow_redirects: bool | UseClientDefault = USE_CLIENT_DEFAULT) -> bool | UseClientDefault:
     """A single-attempt request answers with the provider's redirect rather than sending its body again"""
     return False if in_single_attempt() else follow_redirects
+
+
+class SingleAttemptAsyncClient(httpx.AsyncClient):
+    """httpx client for provider SDKs, which set redirects client-wide: a single-attempt send stops at a redirect"""
+
+    async def send(
+        self,
+        request: httpx.Request,
+        *,
+        stream: bool = False,
+        auth: AuthTypes | UseClientDefault | None = USE_CLIENT_DEFAULT,
+        follow_redirects: bool | UseClientDefault = USE_CLIENT_DEFAULT,
+    ) -> httpx.Response:
+        return await super().send(
+            request, stream=stream, auth=auth, follow_redirects=_redirects_to_follow(follow_redirects)
+        )
+
+
+class SingleAttemptClient(httpx.Client):
+    """The sync counterpart of SingleAttemptAsyncClient"""
+
+    def send(
+        self,
+        request: httpx.Request,
+        *,
+        stream: bool = False,
+        auth: AuthTypes | UseClientDefault | None = USE_CLIENT_DEFAULT,
+        follow_redirects: bool | UseClientDefault = USE_CLIENT_DEFAULT,
+    ) -> httpx.Response:
+        return super().send(request, stream=stream, auth=auth, follow_redirects=_redirects_to_follow(follow_redirects))
 
 
 def http2_enabled() -> bool:

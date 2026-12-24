@@ -9492,3 +9492,66 @@ def test_the_sync_wrapper_resends_honour_single_attempt(resend: str, enabled: bo
             )
 
     assert models == todays_models[:sends]
+
+
+def _overloaded_paths(paths: list[str]) -> httpx.MockTransport:
+    def respond(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        return httpx.Response(503, request=request, json={"error": {"message": "overloaded"}})
+
+    return httpx.MockTransport(respond)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled, sends", [(False, 2), (True, 1)], ids=["default", "single_attempt"])
+async def test_a_messages_request_bridged_to_responses_honours_single_attempt_over_a_retry_policy(
+    enabled: bool, sends: int
+) -> None:
+    import openai
+
+    from litellm._internal_context import single_attempt
+    from litellm.anthropic_interface import messages
+    from litellm.types.router import RetryPolicy
+
+    paths: Final[list[str]] = []  # mutable-ok: the mock upstream records every send
+    client: Final = AsyncHTTPHandler(transport=_overloaded_paths(paths))
+    try:
+        with single_attempt(enabled), pytest.raises(openai.APIStatusError):
+            await messages.acreate(
+                model="openai/gpt-4o",
+                messages=[{"role": "user", "content": "hi"}],
+                max_tokens=16,
+                api_key="k",
+                api_base="https://upstream.example/v1",
+                client=client,
+                num_retries=0,
+                retry_policy=RetryPolicy(ServiceUnavailableErrorRetries=1),
+            )
+    finally:
+        await client.close()
+
+    assert paths == ["/v1/responses"] * sends
+
+
+@pytest.mark.parametrize("enabled, sends", [(False, 2), (True, 1)], ids=["default", "single_attempt"])
+def test_the_sync_responses_retry_policy_honours_single_attempt(enabled: bool, sends: int) -> None:
+    import openai
+
+    from litellm._internal_context import single_attempt
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
+    from litellm.types.router import RetryPolicy
+
+    paths: Final[list[str]] = []  # mutable-ok: the mock upstream records every send
+    with httpx.Client(transport=_overloaded_paths(paths)) as http_client:
+        with single_attempt(enabled), pytest.raises(openai.APIStatusError):
+            litellm.responses(
+                model="openai/gpt-4o",
+                input="hi",
+                api_key="k",
+                api_base="https://upstream.example/v1",
+                client=HTTPHandler(client=http_client),
+                num_retries=0,
+                retry_policy=RetryPolicy(ServiceUnavailableErrorRetries=1),
+            )
+
+    assert paths == ["/v1/responses"] * sends

@@ -12,6 +12,7 @@ from openai import AsyncAzureOpenAI, AsyncOpenAI, AzureOpenAI, OpenAI
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
+from litellm._internal_context import in_single_attempt
 from litellm._logging import verbose_logger
 from litellm.caching.caching import DualCache
 from litellm.constants import DEFAULT_MAX_RETRIES
@@ -25,6 +26,14 @@ from litellm.types.router import GenericLiteLLMParams
 from litellm.utils import add_path_to_api_base
 
 azure_ad_cache: Final = DualCache()
+
+
+def _sdk_client_for_this_request(
+    client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI,
+) -> AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI:
+    """The client cache ignores max_retries, so a single-attempt request turns off the SDK retries of whichever
+    call built the cached client"""
+    return client.with_options(max_retries=0) if in_single_attempt() else client
 
 
 class _AzureAdTokenJson(TypedDict, total=False):
@@ -530,7 +539,7 @@ class BaseAzureLLM(BaseOpenAILLM):
                 client_type="azure",
                 litellm_owned_client=False,
             )
-            return client
+            return _sdk_client_for_this_request(client)
 
         cached_client: Final = self.get_cached_openai_client(
             client_initialization_params=client_initialization_params,
@@ -538,7 +547,7 @@ class BaseAzureLLM(BaseOpenAILLM):
         )
         if cached_client:
             if isinstance(cached_client, (AzureOpenAI, AsyncAzureOpenAI, OpenAI, AsyncOpenAI)):
-                return cached_client
+                return _sdk_client_for_this_request(cached_client)
 
         azure_client_params: Final = self.initialize_azure_sdk_client(
             litellm_params=litellm_params or {},
@@ -606,7 +615,7 @@ class BaseAzureLLM(BaseOpenAILLM):
             client_type="azure",
             litellm_owned_client=self.owns_wrapped_http_client(azure_client_params.get("http_client")),
         )
-        return openai_client
+        return _sdk_client_for_this_request(openai_client)
 
     def initialize_azure_sdk_client(
         self,

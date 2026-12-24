@@ -31,6 +31,8 @@ from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.custom_httpx.http_handler import (
     _DEFAULT_TTL_FOR_HTTPX_CLIENTS,
     AsyncHTTPHandler,
+    SingleAttemptAsyncClient,
+    SingleAttemptClient,
     get_ssl_configuration,
     http2_enabled,
 )
@@ -321,7 +323,7 @@ class BaseOpenAILLM:
             shared_session=shared_session,
         )
 
-        return httpx.AsyncClient(
+        return SingleAttemptAsyncClient(
             verify=ssl_config,
             transport=transport,
             mounts=AsyncHTTPHandler.create_httpx_proxy_mounts(transport, verify=ssl_config, cert=None),
@@ -349,7 +351,7 @@ class BaseOpenAILLM:
         # Get unified SSL configuration
         ssl_config: Final = get_ssl_configuration()
 
-        return httpx.Client(
+        return SingleAttemptClient(
             verify=ssl_config,
             follow_redirects=True,
             http2=http2_enabled(),
