@@ -10642,6 +10642,21 @@ async def test_a_body_the_setup_already_wrote_over_never_opts_in(monkeypatch: py
 
 
 @pytest.mark.asyncio
+async def test_a_request_whose_setup_already_ran_inherits_the_opt_in_its_caller_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm._internal_context import single_attempt
+
+    respond, _ = _UPSTREAM_FAILURES["connect_error_before_send"]
+
+    with single_attempt(True):
+        sends: Final = await _proxy_chat_sends(monkeypatch, "both_explicit", respond, skip_pre_call_logic=True)
+
+    assert sends == 1
+
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "setup_overrides",
     [MappingProxyType({"disable_fallbacks": False}), MappingProxyType({"num_retries": 2})],

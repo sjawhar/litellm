@@ -1,7 +1,7 @@
 import asyncio, importlib, os
 import contextlib
 import json
-from collections.abc import Mapping
+from collections.abc import Generator, Mapping
 from typing import Final
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -514,6 +514,73 @@ def test_a_caller_sync_session_follows_a_redirect_only_outside_single_attempt(
         session.close()
 
     assert paths == expected_paths
+
+
+_CHALLENGE_ANSWER_HEADER: Final = "x-challenge-answer"
+
+
+class _AnswersChallenges(httpx.Auth):
+    """A two-step auth flow, like digest auth: it answers a 401 challenge by sending the request again"""
+
+    def auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response, None]:
+        response: Final = yield request
+        if response.status_code == 401:
+            request.headers[_CHALLENGE_ANSWER_HEADER] = "answered"
+            yield request
+
+
+def _always_challenging(answers: list[bool]) -> httpx.MockTransport:
+    def respond(request: httpx.Request) -> httpx.Response:
+        answers.append(_CHALLENGE_ANSWER_HEADER in request.headers)
+        return httpx.Response(401, json={"error": {"message": "challenge"}})
+
+    return httpx.MockTransport(respond)
+
+
+_CHALLENGE_ANSWERS: Final = pytest.mark.parametrize(
+    "enabled, expected_answers", [(False, [False, True]), (True, [False])], ids=["default", "single_attempt"]
+)
+
+
+@pytest.mark.asyncio
+@_CHALLENGE_ANSWERS
+async def test_a_caller_async_session_answers_an_auth_challenge_only_outside_single_attempt(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool, expected_answers: list[bool]
+) -> None:
+    answers: Final[list[bool]] = []  # mutable-ok: the mock upstream records every send
+    session: Final = httpx.AsyncClient(transport=_always_challenging(answers), auth=_AnswersChallenges())
+    monkeypatch.setattr(litellm, "aclient_session", session)
+    sdk: Final = OpenAIChatCompletion()._get_openai_client(
+        is_async=True, api_key="k", api_base=f"https://async-challenge-{enabled}.example/v1", max_retries=0
+    )
+    assert isinstance(sdk, AsyncOpenAI)
+    try:
+        with single_attempt(enabled), pytest.raises(openai.AuthenticationError):
+            await sdk.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "hi"}])
+    finally:
+        await session.aclose()
+
+    assert answers == expected_answers
+
+
+@_CHALLENGE_ANSWERS
+def test_a_caller_sync_session_answers_an_auth_challenge_only_outside_single_attempt(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool, expected_answers: list[bool]
+) -> None:
+    answers: Final[list[bool]] = []  # mutable-ok: the mock upstream records every send
+    session: Final = httpx.Client(transport=_always_challenging(answers), auth=_AnswersChallenges())
+    monkeypatch.setattr(litellm, "client_session", session)
+    sdk: Final = OpenAIChatCompletion()._get_openai_client(
+        is_async=False, api_key="k", api_base=f"https://sync-challenge-{enabled}.example/v1", max_retries=0
+    )
+    assert isinstance(sdk, OpenAI)
+    try:
+        with single_attempt(enabled), pytest.raises(openai.AuthenticationError):
+            sdk.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "hi"}])
+    finally:
+        session.close()
+
+    assert answers == expected_answers
 
 
 _PROVIDER_HEADERS: Final = {"x-request-id": "req_openai", "x-ratelimit-remaining-requests": "41"}

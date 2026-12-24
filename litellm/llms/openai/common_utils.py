@@ -9,7 +9,7 @@ import os
 import ssl
 import time
 import uuid
-from collections.abc import AsyncIterator, Iterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Generator, Iterator, Mapping
 from typing import TYPE_CHECKING, Final, Literal, NamedTuple, Optional
 from urllib.parse import urlsplit
 
@@ -58,12 +58,40 @@ def is_openai_backed_api_base(api_base: str) -> bool:
     return hostname is not None and (hostname == _OPENAI_API_HOST or hostname.endswith(f".{_OPENAI_API_HOST}"))
 
 
-def _single_attempt_send(retried: bool, send_args: HttpxSendArgs) -> tuple[bool, HttpxSendArgs]:
-    """The SDK resends after a workload-identity 401 whatever max_retries says, and its http client follows redirects,
-    which may be a caller's session: a single-attempt send counts as already retried and stops at a redirect"""
+class _FirstRequestOnly(httpx.Auth):
+    """Signs the first request with the session's own auth and ends its flow there, so a challenge can't send again"""
+
+    def __init__(self, inner: httpx.Auth) -> None:
+        self._inner = inner
+
+    @override
+    def sync_auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response, None]:
+        flow: Final = self._inner.sync_auth_flow(request)
+        try:
+            yield next(flow)
+        finally:
+            flow.close()
+
+    @override
+    async def async_auth_flow(self, request: httpx.Request) -> AsyncGenerator[httpx.Request, httpx.Response]:
+        flow: Final = self._inner.async_auth_flow(request)
+        try:
+            yield await anext(flow)
+        finally:
+            await flow.aclose()
+
+
+def _single_attempt_send(
+    retried: bool, send_args: HttpxSendArgs, session_auth: httpx.Auth | None
+) -> tuple[bool, HttpxSendArgs]:
+    """The SDK resends after a workload-identity 401 whatever max_retries says, and its http client, which may be a
+    caller's session, follows redirects and auth challenges: a single-attempt send counts as already retried, stops at
+    a redirect and lets the auth flow sign only the first request"""
     if not in_single_attempt():
         return retried, send_args
-    return True, {**send_args, "follow_redirects": False}
+    auth: Final = send_args.get("auth", session_auth)
+    one_send: Final[HttpxSendArgs] = {**send_args, "follow_redirects": False}
+    return True, one_send if auth is None else {**one_send, "auth": _FirstRequestOnly(auth)}
 
 
 class SingleAttemptOpenAI(OpenAI):
@@ -71,7 +99,7 @@ class SingleAttemptOpenAI(OpenAI):
     def _send_with_auth_retry(
         self, request: httpx.Request, *, stream: bool, retried: bool = False, **kwargs: Unpack[HttpxSendArgs]
     ) -> httpx.Response:
-        auth_retried, send_args = _single_attempt_send(retried, kwargs)
+        auth_retried, send_args = _single_attempt_send(retried, kwargs, self._client.auth)
         return super()._send_with_auth_retry(request, stream=stream, retried=auth_retried, **send_args)
 
 
@@ -80,7 +108,7 @@ class SingleAttemptAsyncOpenAI(AsyncOpenAI):
     async def _send_with_auth_retry(
         self, request: httpx.Request, *, stream: bool, retried: bool = False, **kwargs: Unpack[HttpxSendArgs]
     ) -> httpx.Response:
-        auth_retried, send_args = _single_attempt_send(retried, kwargs)
+        auth_retried, send_args = _single_attempt_send(retried, kwargs, self._client.auth)
         return await super()._send_with_auth_retry(request, stream=stream, retried=auth_retried, **send_args)
 
 
@@ -89,7 +117,7 @@ class SingleAttemptAzureOpenAI(AzureOpenAI):
     def _send_with_auth_retry(
         self, request: httpx.Request, *, stream: bool, retried: bool = False, **kwargs: Unpack[HttpxSendArgs]
     ) -> httpx.Response:
-        auth_retried, send_args = _single_attempt_send(retried, kwargs)
+        auth_retried, send_args = _single_attempt_send(retried, kwargs, self._client.auth)
         return super()._send_with_auth_retry(request, stream=stream, retried=auth_retried, **send_args)
 
 
@@ -98,7 +126,7 @@ class SingleAttemptAsyncAzureOpenAI(AsyncAzureOpenAI):
     async def _send_with_auth_retry(
         self, request: httpx.Request, *, stream: bool, retried: bool = False, **kwargs: Unpack[HttpxSendArgs]
     ) -> httpx.Response:
-        auth_retried, send_args = _single_attempt_send(retried, kwargs)
+        auth_retried, send_args = _single_attempt_send(retried, kwargs, self._client.auth)
         return await super()._send_with_auth_retry(request, stream=stream, retried=auth_retried, **send_args)
 
 

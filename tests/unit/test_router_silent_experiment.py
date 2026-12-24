@@ -679,3 +679,11 @@ def test_silent_experiment_does_not_launch_from_a_shadow_request(run_silent_expe
         )
 
     acompletion.assert_not_awaited()
+
+
+@pytest.mark.parametrize("silent_model", ["shadow-a", ["shadow-a", "shadow-b"]])
+def test_single_attempt_sends_no_shadow_traffic(silent_model):
+    from litellm._internal_context import single_attempt
+
+    with single_attempt(True):
+        assert _silent_experiment_targets(silent_model) == ()

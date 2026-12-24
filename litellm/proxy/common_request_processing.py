@@ -31,7 +31,7 @@ from starlette.types import Receive, Scope, Send
 from typing_extensions import Never
 
 import litellm
-from litellm._internal_context import single_attempt
+from litellm._internal_context import in_single_attempt, single_attempt
 from litellm._logging import redact_internal_details_from_client_message, verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.anthropic_interface.exceptions import AnthropicErrorSseFrame, anthropic_error_sse_frame
@@ -2612,10 +2612,10 @@ class ProxyBaseLLMRequestProcessing:
         """
         client_model: Final = get_client_requested_model(request) or self.data.get("model")
         requested_model_from_client: Final[str | None] = client_model if isinstance(client_model, str) else None
-        # Read the caller's own body before the pre-call setup writes the key's disable_fallbacks over it, which a
-        # skipped setup has already done
-        single_attempt_requested: Final = not skip_pre_call_logic and requests_single_attempt(
-            request.headers, self.data
+        # Read the caller's own body before the pre-call setup writes the key's disable_fallbacks over it. A skipped
+        # setup has already done so, and its caller (background responses) read the opt-in and started this task in it
+        single_attempt_requested: Final = (
+            in_single_attempt() if skip_pre_call_logic else requests_single_attempt(request.headers, self.data)
         )
         self._debug_log_request_payload()
 
