@@ -1650,60 +1650,143 @@ _PREFACE: Final = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 _HEADERS_FRAME: Final = 0x1
 
 
+_CONNECT: Final = b"CONNECT "
+_TUNNEL_OPENED: Final = b"HTTP/1.1 200 Connection established\r\n\r\n"
+_PROXY_URL: Final = "http://egress.example:3128"
+
+
 def _requests_sent(writes: list[bytes]) -> int:
     return sum(
-        frame_type == _HEADERS_FRAME for chunk in writes for frame_type in _frame_types(chunk.removeprefix(_PREFACE))
+        frame_type == _HEADERS_FRAME
+        for chunk in writes
+        if not chunk.startswith(_CONNECT)
+        for frame_type in _frame_types(chunk.removeprefix(_PREFACE))
     )
 
 
 class _RecordingAsyncStream(httpcore.AsyncMockStream):
-    def __init__(self, buffer: list[bytes], writes: list[bytes]) -> None:
-        super().__init__(buffer, http2=True)
+    """A connection that records what the client writes and speaks TLS only after the client starts it, so a plain
+    connection to a proxy negotiates no HTTP/2"""
+
+    def __init__(self, buffer: list[bytes], writes: list[bytes], http2: bool, tls: bool = False) -> None:
+        super().__init__(buffer, http2=http2)
+        self._replies = buffer
         self._writes = writes
+        self._tls = tls
 
     async def write(self, buffer: bytes, timeout: float | None = None) -> None:
         self._writes.append(buffer)
 
+    async def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+        return _RecordingAsyncStream(self._replies, self._writes, self._http2, tls=True)
+
+    def get_extra_info(self, info: str) -> object:
+        return super().get_extra_info(info) if self._tls else None
+
 
 class _RecordingAsyncBackend(httpcore.AsyncMockBackend):
-    def __init__(self, writes: list[bytes]) -> None:
-        super().__init__(_goaway_after_one_stream(), http2=True)
+    """Every connection replays `replies`, after a proxy's answer to CONNECT when `through_proxy`"""
+
+    def __init__(self, writes: list[bytes], replies: Callable[[], list[bytes]], through_proxy: bool, http2: bool):
+        super().__init__([], http2=http2)
         self._writes = writes
+        self._replies = replies
+        self._through_proxy = through_proxy
 
     async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
-        return _RecordingAsyncStream(_goaway_after_one_stream(), self._writes)
+        tunnel: Final = [_TUNNEL_OPENED] if self._through_proxy else []
+        return _RecordingAsyncStream([*tunnel, *self._replies()], self._writes, self._http2)
 
 
 class _RecordingStream(httpcore.MockStream):
-    def __init__(self, buffer: list[bytes], writes: list[bytes]) -> None:
-        super().__init__(buffer, http2=True)
+    """A connection that records what the client writes and speaks TLS only after the client starts it, so a plain
+    connection to a proxy negotiates no HTTP/2"""
+
+    def __init__(self, buffer: list[bytes], writes: list[bytes], http2: bool, tls: bool = False) -> None:
+        super().__init__(buffer, http2=http2)
+        self._replies = buffer
         self._writes = writes
+        self._tls = tls
 
     def write(self, buffer: bytes, timeout: float | None = None) -> None:
         self._writes.append(buffer)
 
+    def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+        return _RecordingStream(self._replies, self._writes, self._http2, tls=True)
+
+    def get_extra_info(self, info: str) -> object:
+        return super().get_extra_info(info) if self._tls else None
+
 
 class _RecordingBackend(httpcore.MockBackend):
-    def __init__(self, writes: list[bytes]) -> None:
-        super().__init__(_goaway_after_one_stream(), http2=True)
+    """Every connection replays `replies`, after a proxy's answer to CONNECT when `through_proxy`"""
+
+    def __init__(self, writes: list[bytes], replies: Callable[[], list[bytes]], through_proxy: bool, http2: bool):
+        super().__init__([], http2=http2)
         self._writes = writes
+        self._replies = replies
+        self._through_proxy = through_proxy
 
     def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
-        return _RecordingStream(_goaway_after_one_stream(), self._writes)
+        tunnel: Final = [_TUNNEL_OPENED] if self._through_proxy else []
+        return _RecordingStream([*tunnel, *self._replies()], self._writes, self._http2)
+
+
+def _async_transport(
+    writes: list[bytes], replies: Callable[[], list[bytes]], through_proxy: bool, http2: bool
+) -> httpx.AsyncHTTPTransport:
+    backend: Final = _RecordingAsyncBackend(writes, replies, through_proxy, http2)
+    transport: Final = httpx.AsyncHTTPTransport(http2=http2)
+    transport._pool = (
+        httpcore.AsyncHTTPProxy(proxy_url=_PROXY_URL, http2=http2, network_backend=backend)
+        if through_proxy
+        else httpcore.AsyncConnectionPool(http2=http2, network_backend=backend)
+    )
+    return transport
+
+
+def _sync_transport(
+    writes: list[bytes], replies: Callable[[], list[bytes]], through_proxy: bool, http2: bool
+) -> httpx.HTTPTransport:
+    backend: Final = _RecordingBackend(writes, replies, through_proxy, http2)
+    transport: Final = httpx.HTTPTransport(http2=http2)
+    transport._pool = (
+        httpcore.HTTPProxy(proxy_url=_PROXY_URL, http2=http2, network_backend=backend)
+        if through_proxy
+        else httpcore.ConnectionPool(http2=http2, network_backend=backend)
+    )
+    return transport
+
+
+class _RebuildsTheRequest(httpx.Auth):
+    """Signs by building a new request, as some auth flows do, so httpx sends a request it was never given"""
+
+    def auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response, None]:
+        yield httpx.Request(
+            request.method, request.url, headers={**request.headers, "x-signed": "yes"}, content=request.content
+        )
 
 
 _GOAWAY_RESENDS: Final = pytest.mark.parametrize(
     "enabled, expected_sends", [(False, 2), (True, 1)], ids=["default", "single_attempt"]
 )
+_GOAWAY_ROUTES: Final = pytest.mark.parametrize(
+    "through_proxy, auth",
+    [(False, None), (True, None), (False, _RebuildsTheRequest())],
+    ids=["direct", "connect_proxy", "rebuilding_auth"],
+)
 
 
 @pytest.mark.asyncio
 @_GOAWAY_RESENDS
-async def test_an_http2_goaway_resend_honours_single_attempt(enabled: bool, expected_sends: int) -> None:
+@_GOAWAY_ROUTES
+async def test_an_http2_goaway_resend_honours_single_attempt(
+    enabled: bool, expected_sends: int, through_proxy: bool, auth: httpx.Auth | None
+) -> None:
     writes: Final[list[bytes]] = []  # mutable-ok: every byte string the client writes to the server
-    transport: Final = httpx.AsyncHTTPTransport(http2=True)
-    transport._pool = httpcore.AsyncConnectionPool(http2=True, network_backend=_RecordingAsyncBackend(writes))
+    transport: Final = _async_transport(writes, _goaway_after_one_stream, through_proxy, http2=True)
     handler: Final = AsyncHTTPHandler(transport=transport)
+    handler.client.auth = auth
     try:
         await handler.post("https://kimi.example/models/chat/completions", content=b"{}")
         first_request_writes: Final = len(writes)
@@ -1716,11 +1799,13 @@ async def test_an_http2_goaway_resend_honours_single_attempt(enabled: bool, expe
 
 
 @_GOAWAY_RESENDS
-def test_a_sync_http2_goaway_resend_honours_single_attempt(enabled: bool, expected_sends: int) -> None:
+@_GOAWAY_ROUTES
+def test_a_sync_http2_goaway_resend_honours_single_attempt(
+    enabled: bool, expected_sends: int, through_proxy: bool, auth: httpx.Auth | None
+) -> None:
     writes: Final[list[bytes]] = []  # mutable-ok: every byte string the client writes to the server
-    transport: Final = httpx.HTTPTransport(http2=True)
-    transport._pool = httpcore.ConnectionPool(http2=True, network_backend=_RecordingBackend(writes))
-    with httpx.Client(transport=transport) as client:
+    transport: Final = _sync_transport(writes, _goaway_after_one_stream, through_proxy, http2=True)
+    with httpx.Client(transport=transport, auth=auth) as client:
         handler: Final = HTTPHandler(client=client)
         handler.post("https://kimi.example/models/chat/completions", content=b"{}")
         first_request_writes: Final = len(writes)
@@ -1728,6 +1813,43 @@ def test_a_sync_http2_goaway_resend_honours_single_attempt(enabled: bool, expect
             handler.post("https://kimi.example/models/chat/completions", content=b"{}")
 
     assert _requests_sent(writes[first_request_writes:]) == expected_sends
+
+
+def _replies_ok() -> list[bytes]:
+    return [b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"]
+
+
+def _request_lines(writes: list[bytes]) -> list[bytes]:
+    return [chunk.split(b" ", 1)[0] for chunk in writes if chunk.startswith((_CONNECT, b"POST "))]
+
+
+_BOTH_MODES: Final = pytest.mark.parametrize("enabled", [False, True], ids=["default", "single_attempt"])
+
+
+@pytest.mark.asyncio
+@_BOTH_MODES
+async def test_a_request_through_a_connect_proxy_tunnel_is_sent_once_in_either_mode(enabled: bool) -> None:
+    writes: Final[list[bytes]] = []  # mutable-ok: every byte string the client writes to the proxy
+    handler: Final = AsyncHTTPHandler(transport=_async_transport(writes, _replies_ok, through_proxy=True, http2=False))
+    try:
+        with single_attempt(enabled):
+            response: Final = await handler.post("https://kimi.example/models/chat/completions", content=b"{}")
+    finally:
+        await handler.close()
+
+    assert response.status_code == 200
+    assert _request_lines(writes) == [b"CONNECT", b"POST"]
+
+
+@_BOTH_MODES
+def test_a_sync_request_through_a_connect_proxy_tunnel_is_sent_once_in_either_mode(enabled: bool) -> None:
+    writes: Final[list[bytes]] = []  # mutable-ok: every byte string the client writes to the proxy
+    transport: Final = _sync_transport(writes, _replies_ok, through_proxy=True, http2=False)
+    with httpx.Client(transport=transport) as client, single_attempt(enabled):
+        response: Final = HTTPHandler(client=client).post("https://kimi.example/models/chat/completions", content=b"{}")
+
+    assert response.status_code == 200
+    assert _request_lines(writes) == [b"CONNECT", b"POST"]
 
 
 _CHALLENGE_ANSWER_HEADER: Final = "x-challenge-answer"

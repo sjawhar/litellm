@@ -78,40 +78,23 @@ _IPV4_LOCAL_ADDRESS: Final = "0.0.0.0"
 _HttpxTransportT = TypeVar("_HttpxTransportT", HTTPTransport, AsyncHTTPTransport)
 
 
-class FirstRequestOnlyAuth(httpx.Auth):
-    """Signs the first request with the client's own auth and ends its flow there, so a challenge can't send again"""
-
-    def __init__(self, inner: httpx.Auth) -> None:
-        self._inner = inner
-
-    def sync_auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response, None]:
-        flow: Final = self._inner.sync_auth_flow(request)
-        try:
-            yield next(flow)
-        finally:
-            flow.close()
-
-    async def async_auth_flow(self, request: httpx.Request) -> AsyncGenerator[httpx.Request, httpx.Response]:
-        flow: Final = self._inner.async_auth_flow(request)
-        try:
-            yield await anext(flow)
-        finally:
-            await flow.aclose()
-
-
 _HEADERS_STARTED: Final = ".send_request_headers.started"
+_TUNNEL_METHOD: Final = b"CONNECT"
 
 
 class _OneTransmission:
     """httpcore traces every start of sending a request's headers. A second start means its pool is sending again a
-    request a connection already took, as it does after an HTTP/2 GOAWAY, so a single-attempt request fails there"""
+    request a connection already took, as it does after an HTTP/2 GOAWAY, so a single-attempt request fails there.
+    A proxy's CONNECT carries the same trace but only opens the tunnel the request then goes through"""
 
     def __init__(self, previous: Callable[[str, Mapping[str, object]], object] | None) -> None:
         self._previous = previous
         self._started = False
 
     def _trace(self, event_name: str, info: Mapping[str, object]) -> object:
-        if event_name.endswith(_HEADERS_STARTED):
+        traced: Final = info.get("request")
+        tunnel_setup: Final = isinstance(traced, httpcore.Request) and traced.method == _TUNNEL_METHOD
+        if event_name.endswith(_HEADERS_STARTED) and not tunnel_setup:
             if self._started:
                 raise httpcore.RemoteProtocolError("A single-attempt request would have been sent a second time")
             self._started = True
@@ -130,29 +113,51 @@ class _AsyncOneTransmission(_OneTransmission):
             await previous_result
 
 
+def _with_transmission_guard(request: httpx.Request, guard: type[_OneTransmission]) -> httpx.Request:
+    trace: Final[object] = request.extensions.get("trace")
+    if isinstance(trace, _OneTransmission):
+        return request
+    request.extensions = {  # rebind-ok: the request httpx is about to send carries the hook httpcore reads
+        **request.extensions,
+        "trace": guard(trace if callable(trace) else None),
+    }
+    return request
+
+
+class FirstRequestOnlyAuth(httpx.Auth):
+    """Signs the first request with the client's own auth and ends its flow there, so a challenge can't send again.
+    The request the flow yields, which may be a new one, gets the guard that keeps httpcore to one transmission"""
+
+    def __init__(self, inner: httpx.Auth) -> None:
+        self._inner = inner
+
+    def sync_auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response, None]:
+        flow: Final = self._inner.sync_auth_flow(request)
+        try:
+            yield _with_transmission_guard(next(flow), _SyncOneTransmission)
+        finally:
+            flow.close()
+
+    async def async_auth_flow(self, request: httpx.Request) -> AsyncGenerator[httpx.Request, httpx.Response]:
+        flow: Final = self._inner.async_auth_flow(request)
+        try:
+            yield _with_transmission_guard(await anext(flow), _AsyncOneTransmission)
+        finally:
+            await flow.aclose()
+
+
 def single_attempt_send(
     client: httpx.Client | httpx.AsyncClient,
     request: httpx.Request,
     follow_redirects: bool | UseClientDefault = USE_CLIENT_DEFAULT,
     auth: AuthTypes | UseClientDefault | None = USE_CLIENT_DEFAULT,
 ) -> tuple[bool | UseClientDefault, AuthTypes | UseClientDefault | None]:
-    """The send arguments that hold a single-attempt request to one transmission: no redirect, an auth flow that signs
-    only the first request, and a trace hook that stops the connection pool from sending it again"""
+    """The send arguments that hold a single-attempt request to one transmission: no redirect, and an auth flow that
+    signs only the first request and guards the request it signs against the connection pool sending it again"""
     if not in_single_attempt():
         return follow_redirects, auth
-    trace: Final[object] = request.extensions.get("trace")
-    if not isinstance(trace, _OneTransmission):
-        previous: Final = trace if callable(trace) else None
-        request.extensions = {  # rebind-ok: this send's own request carries the hook httpcore reads
-            **request.extensions,
-            "trace": _AsyncOneTransmission(previous)
-            if isinstance(client, httpx.AsyncClient)
-            else _SyncOneTransmission(previous),
-        }
-    signing: Final = client.auth if isinstance(auth, UseClientDefault) else auth
-    if isinstance(signing, httpx.Auth) and not isinstance(signing, FirstRequestOnlyAuth):
-        return False, FirstRequestOnlyAuth(signing)
-    return False, auth
+    send_auth: Final = client._build_request_auth(request, auth)  # pyright: ignore[reportPrivateUsage]  # the auth httpx itself would use for this send, URL credentials included
+    return False, send_auth if isinstance(send_auth, FirstRequestOnlyAuth) else FirstRequestOnlyAuth(send_auth)
 
 
 class SingleAttemptAsyncClient(httpx.AsyncClient):

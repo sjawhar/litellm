@@ -3,6 +3,7 @@ Common helpers / utils across al OpenAI endpoints
 """
 
 import copy
+import functools
 import hashlib
 import inspect
 import json
@@ -138,17 +139,61 @@ _SINGLE_ATTEMPT_SDK_CLASSES: Final[Mapping[type, type]] = MappingProxyType(
         AsyncAzureOpenAI: SingleAttemptAsyncAzureOpenAI,
     }
 )
+_SDK_SEND_METHODS: Final = frozenset(("request", "_send_request", "_send_with_auth_retry"))
+
+
+def _unenforceable(client_class: type, reason: str) -> "OpenAIError":
+    return OpenAIError(
+        status_code=400,
+        message=(
+            "A single-attempt request (x-litellm-num-retries: 0 with disable_fallbacks: true) can't be sent through "
+            f"the supplied {client_class.__name__} client: {reason}, so its sends can't be held to one"
+        ),
+    )
+
+
+@functools.cache
+def _single_attempt_class(client_class: type) -> type:
+    """The single-attempt send rules ahead of the client's own class, so a subclass keeps its behaviour. A subclass
+    that sends on its own could send again past them, so a single-attempt request refuses it"""
+    sdk_class: Final = next((base for base in client_class.__mro__ if base in _SINGLE_ATTEMPT_SDK_CLASSES), None)
+    if sdk_class is None:
+        raise _unenforceable(client_class, "it isn't an OpenAI SDK client")
+    single_attempt_class: Final = _SINGLE_ATTEMPT_SDK_CLASSES[sdk_class]
+    if issubclass(client_class, single_attempt_class):
+        return client_class
+    if client_class is sdk_class:
+        return single_attempt_class
+    subclass_bases: Final = client_class.__mro__[: client_class.__mro__.index(sdk_class)]
+    own_send_methods: Final = sorted(
+        name for name in _SDK_SEND_METHODS if any(name in vars(base) for base in subclass_bases)
+    )
+    if own_send_methods:
+        raise _unenforceable(client_class, f"it overrides {', '.join(own_send_methods)}")
+    return type(f"SingleAttempt{client_class.__name__}", (single_attempt_class, client_class), {})
+
+
+@functools.cache
+def _client_built_resources(client_class: type) -> frozenset[str]:
+    """Attributes a client builds for itself on first use, such as `chat`, which then send through that client"""
+    return frozenset(
+        name
+        for name in dir(client_class)
+        if isinstance(inspect.getattr_static(client_class, name), functools.cached_property)
+    )
 
 
 def single_attempt_sdk_client(client: OpenAI | AsyncOpenAI) -> OpenAI | AsyncOpenAI:
-    """A caller-supplied SDK client keeps its own send rules, so a single-attempt request gets a copy of it, sharing
-    its http client and options, whose sends keep to one transmission"""
-    single_attempt_class: Final = _SINGLE_ATTEMPT_SDK_CLASSES.get(type(client))
-    if single_attempt_class is None or not in_single_attempt():
+    """A single-attempt request sends through its own copy of the SDK client, which keeps every option and the http
+    client, makes no SDK retries and keeps each send to one transmission; the client itself is left as it was"""
+    if not in_single_attempt():
         return client
-    template: Final = copy.copy(client)
-    template.__class__ = single_attempt_class  # the SDK's copy() rebuilds the client as self.__class__
-    return template.copy()
+    request_client: Final = copy.copy(client)
+    request_client.__class__ = _single_attempt_class(type(client))
+    for resource in _client_built_resources(type(client)) & vars(request_client).keys():
+        delattr(request_client, resource)
+    request_client.max_retries = 0
+    return request_client
 
 
 class OpenAIError(BaseLLMException):

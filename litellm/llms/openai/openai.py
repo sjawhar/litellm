@@ -468,12 +468,13 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
             return _new_client
 
         else:
+            request_client: Final = single_attempt_sdk_client(client)
             self._set_dynamic_params_on_client(
-                client=client,
+                client=request_client,
                 organization=organization,
-                max_retries=max_retries,
+                max_retries=None if in_single_attempt() else max_retries,
             )
-            return single_attempt_sdk_client(client)
+            return request_client
 
     def get_openai_client(
         self,

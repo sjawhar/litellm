@@ -5,6 +5,7 @@ from typing import Callable, Optional
 from unittest.mock import MagicMock, patch
 
 import pytest
+from openai import AsyncAzureOpenAI
 
 import litellm
 from litellm.llms.azure.common_utils import (
@@ -2263,9 +2264,16 @@ async def test_a_caller_session_under_an_azure_client_follows_a_redirect_only_ou
     assert len(sends) == expected_sends
 
 
+class _PlainAsyncAzureSubclass(AsyncAzureOpenAI):
+    pass
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("enabled, expected_sends", [(False, 2), (True, 1)], ids=["default", "single_attempt"])
-async def test_a_supplied_azure_client_follows_a_redirect_only_outside_single_attempt(enabled, expected_sends):
+@pytest.mark.parametrize("client_class", [AsyncAzureOpenAI, _PlainAsyncAzureSubclass])
+async def test_a_supplied_azure_client_follows_a_redirect_only_outside_single_attempt(
+    enabled, expected_sends, client_class
+):
     import httpx
     import openai
 
@@ -2280,7 +2288,7 @@ async def test_a_supplied_azure_client_follows_a_redirect_only_outside_single_at
         return httpx.Response(503, json={"error": {"message": "overloaded"}})
 
     http_client = httpx.AsyncClient(transport=httpx.MockTransport(respond), follow_redirects=True)
-    supplied = openai.AsyncAzureOpenAI(
+    supplied = client_class(
         api_key="k",
         azure_endpoint="https://supplied-redirect.openai.azure.com",
         api_version="2024-10-21",
@@ -2303,4 +2311,73 @@ async def test_a_supplied_azure_client_follows_a_redirect_only_outside_single_at
         await http_client.aclose()
 
     assert len(sends) == expected_sends
-    assert type(supplied) is openai.AsyncAzureOpenAI
+    assert type(supplied) is client_class
+
+
+_AZURE_OPTIONS = (
+    "_api_version",
+    "_azure_ad_token",
+    "_azure_ad_token_provider",
+    "_azure_deployment",
+    "_azure_endpoint",
+    "base_url",
+    "_custom_query",
+)
+
+
+_ENTRA_VALUE_FOR_TESTS = "entra-value-for-tests"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [False, True], ids=["default", "single_attempt"])
+async def test_a_supplied_azure_client_keeps_its_azure_options_in_either_mode(enabled):
+    import httpx
+
+    from litellm._internal_context import single_attempt
+
+    sends = []  # mutable-ok: the mock upstream records every send
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "gpt-4o",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            },
+        )
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    supplied = AsyncAzureOpenAI(
+        azure_endpoint="https://caller.openai.azure.com",
+        azure_deployment="caller-deployment",
+        api_version="2024-10-21",
+        azure_ad_token_provider=lambda: _ENTRA_VALUE_FOR_TESTS,
+        http_client=http_client,
+        max_retries=0,
+    )
+    try:
+        with single_attempt(enabled):
+            client = BaseAzureLLM().get_azure_openai_client(
+                api_key=None,
+                api_base="https://caller.openai.azure.com",
+                api_version="2024-10-21",
+                client=supplied,
+                litellm_params={"max_retries": 0},
+                _is_async=True,
+            )
+            await client.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "hi"}])
+    finally:
+        await http_client.aclose()
+
+    assert [getattr(client, option) for option in _AZURE_OPTIONS] == [
+        getattr(supplied, option) for option in _AZURE_OPTIONS
+    ]
+    assert [sends[0].url.path, sends[0].url.params["api-version"], sends[0].headers["authorization"]] == [
+        "/openai/deployments/caller-deployment/chat/completions",
+        "2024-10-21",
+        f"Bearer {_ENTRA_VALUE_FOR_TESTS}",
+    ]
