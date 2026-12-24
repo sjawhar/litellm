@@ -4399,6 +4399,7 @@ class TokenCountResponse(LiteLLMPydanticObjectBase):
     """
     status_code: int | None = None
     rejected_before_provider_call: bool = Field(default=False, exclude=True)
+    retry_after: str | None = Field(default=None, exclude=True)
 
 
 class CustomHuggingfaceTokenizer(TypedDict):

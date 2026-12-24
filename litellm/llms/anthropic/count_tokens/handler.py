@@ -13,6 +13,7 @@ from pydantic import JsonValue, TypeAdapter
 import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.asyncify import asyncify
+from litellm.litellm_core_utils.llm_response_utils.get_headers import count_retry_headers
 from litellm.llms.anthropic.common_utils import AnthropicError
 from litellm.llms.anthropic.count_tokens.transformation import (
     AnthropicCountTokensConfig,
@@ -102,6 +103,7 @@ class AnthropicCountTokensHandler(AnthropicCountTokensConfig):
                 raise AnthropicError(
                     status_code=response.status_code,
                     message=error_text,
+                    headers=count_retry_headers(response),
                 )
 
             anthropic_response: Final = _COUNT_RESPONSE.validate_json(response.content)
@@ -120,6 +122,7 @@ class AnthropicCountTokensHandler(AnthropicCountTokensConfig):
             raise AnthropicError(
                 status_code=e.response.status_code,
                 message=e.response.text,
+                headers=count_retry_headers(e.response),
             )
         except Exception as e:
             verbose_logger.error("Error in CountTokens handler: %s", e)

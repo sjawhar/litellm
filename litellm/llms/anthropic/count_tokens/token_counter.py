@@ -9,6 +9,7 @@ from pydantic import JsonValue
 import litellm
 from litellm._logging import verbose_logger
 from litellm.exceptions import AuthenticationError
+from litellm.litellm_core_utils.llm_response_utils.get_headers import count_retry_after
 from litellm.llms.anthropic.count_tokens.handler import AnthropicCountTokensHandler
 from litellm.llms.base_llm.base_utils import BaseTokenCounter
 from litellm.types.utils import LlmProviders, TokenCountMessagesFormat, TokenCountResponse
@@ -108,6 +109,7 @@ class AnthropicTokenCounter(BaseTokenCounter):
                 error=True,
                 error_message=e.message,
                 status_code=e.status_code,
+                retry_after=count_retry_after(e, e.status_code),
             )
         except Exception as e:
             verbose_logger.warning("Error calling Anthropic CountTokens API: %s", e)

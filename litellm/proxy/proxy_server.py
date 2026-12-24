@@ -14263,6 +14263,7 @@ async def _try_provider_token_count(
             status_code=result.status_code or 500,
             message=result.error_message or "Token counting failed",
             rejected_before_provider_call=result.rejected_before_provider_call,
+            retry_after=result.retry_after,
         )
     return result
 

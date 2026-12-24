@@ -16,6 +16,8 @@ from litellm.anthropic_interface.exceptions import (
     AnthropicExceptionMapping,
 )
 from litellm.integrations.custom_guardrail import ModifyResponseException
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.llm_response_utils.get_headers import RETRY_AFTER_HEADER, bounded_retry_after
 from litellm.llms.anthropic.pass_through.context_management import (
     AnthropicContextManagementError,
 )
@@ -23,6 +25,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     blocked_response_usage as _blocked_response_usage,
 )
 from litellm.proxy._types import *
+from litellm.proxy._types import proxy_exception_status_code
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import (
     ProxyBaseLLMRequestProcessing,
@@ -39,12 +42,14 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
 )
 from litellm.proxy.common_utils.openai_error_payload import (
     LITELLM_CALL_ID_HEADER,
+    attribute_of,
     error_status_code,
     openai_error_param,
     openai_error_type,
     with_litellm_call_id,
 )
-from litellm.proxy.common_utils.token_count_settings import count_source_fields
+from litellm.proxy.common_utils.token_count_settings import ProviderCountError, count_source_fields
+from litellm.types.utils import CallTypes, LlmProviders
 
 router: Final = APIRouter()
 
@@ -68,6 +73,35 @@ def _anthropic_error_detail(
     return with_call_id
 
 
+def _retry_after_value(headers: object) -> object:
+    values: Final = as_str_mapping(headers)
+    if values is None:
+        return None
+    matched: Final = tuple(value for name, value in values.items() if name.lower() == RETRY_AFTER_HEADER)
+    if len(matched) > 1:
+        return ""
+    return next(iter(matched), None)
+
+
+def _retry_after_from_error(failure: Exception) -> str | None:
+    if isinstance(failure, ProviderCountError):
+        return failure.retry_after
+    response: Final = attribute_of(failure, "response")
+    sources: Final = (
+        attribute_of(failure, "litellm_response_headers"),
+        attribute_of(response, "headers"),
+        attribute_of(failure, "headers"),
+    )
+    value: Final = next((found for source in sources if (found := _retry_after_value(source)) is not None), None)
+    return bounded_retry_after(value)
+
+
+def _retry_after_for(headers: Mapping[str, str], status_code: int, failure: Exception) -> str | None:
+    if status_code != 429 or any(name.lower() == RETRY_AFTER_HEADER for name in headers):
+        return None
+    return _retry_after_from_error(failure)
+
+
 def _anthropic_error_json_response(exc: ProxyException, request: Request) -> JSONResponse:
     from litellm.proxy.proxy_server import (
         _close_dangling_otel_server_span,  # pyright: ignore[reportPrivateUsage]  # proxy_server keeps the span-close helper private; error JSONResponses returned by the route must stamp the OTel server span like the global ProxyException handler does
@@ -86,7 +120,9 @@ def _anthropic_error_json_response(exc: ProxyException, request: Request) -> JSO
         **envelope,
         "error": _anthropic_error_detail(exc, envelope["error"], body_call_id),
     }
-    return JSONResponse(status_code=status_code, content=content, headers=exc.headers)
+    delay: Final = _retry_after_for(exc.headers, status_code, exc) if isinstance(exc, ProviderCountError) else None
+    headers: Final = exc.headers if delay is None else {**exc.headers, RETRY_AFTER_HEADER: delay}
+    return JSONResponse(status_code=status_code, content=content, headers=headers)
 
 
 def _strip_total_tokens_from_anthropic_response(response: Any) -> None:
@@ -279,14 +315,21 @@ async def anthropic_response(
         if isinstance(e, HTTPException):
             return _anthropic_error_json_response(proxy_exception_from_http_exception(e, headers), request)
 
-        error_msg: Final = f"{e}"
+        message: Final = str(attribute_of(e, "message", e))
+        status_code: Final = error_status_code(e, 500)
+        delay: Final = (
+            _retry_after_for(headers, status_code, e)
+            if attribute_of(e, "llm_provider") == LlmProviders.ANTHROPIC.value
+            and proxy_exception_status_code(message, str(status_code)) == "429"
+            else None
+        )
         return _anthropic_error_json_response(
             ProxyException(
-                message=getattr(e, "message", error_msg),
-                type=openai_error_type(e, error_status_code(e, 500)),
+                message=message,
+                type=openai_error_type(e, status_code),
                 param=openai_error_param(e),
-                code=error_status_code(e, 500),
-                headers=headers,
+                code=status_code,
+                headers=headers if delay is None else {**headers, RETRY_AFTER_HEADER: delay},
             ),
             request,
         )

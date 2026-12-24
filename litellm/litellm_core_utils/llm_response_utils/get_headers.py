@@ -1,10 +1,41 @@
 from collections.abc import Mapping
 from typing import Final
 
+import httpx
 from pydantic import TypeAdapter, ValidationError
 
 _HEADERS: Final = TypeAdapter(Mapping[str, str])
 _REQUEST_ID_HEADERS: Final = ("request-id", "x-request-id", "llm_provider-request-id", "llm_provider-x-request-id")
+RETRY_AFTER_HEADER: Final = "retry-after"
+_MAX_RETRY_AFTER_SECONDS: Final = 3600
+
+
+def bounded_retry_after(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text: Final = value.strip(" \t")
+    if not text.isascii() or not text.isdecimal():
+        return None
+    digits: Final = text.lstrip("0") or "0"
+    if len(digits) > 4 or int(digits) > _MAX_RETRY_AFTER_SECONDS:
+        return None
+    return digits
+
+
+def count_retry_headers(response: httpx.Response) -> httpx.Headers | None:
+    if response.status_code != 429:
+        return None
+    value: Final[object] = response.headers.get(RETRY_AFTER_HEADER)
+    delay: Final = bounded_retry_after(value)
+    return httpx.Headers({RETRY_AFTER_HEADER: delay}) if delay is not None else None
+
+
+def count_retry_after(error: Exception, status_code: int) -> str | None:
+    headers: Final[object] = getattr(error, "headers", None)
+    if status_code != 429 or not isinstance(headers, httpx.Headers):
+        return None
+    value: Final[object] = headers.get(RETRY_AFTER_HEADER)
+    return bounded_retry_after(value)
 
 
 def get_provider_request_id(headers: object) -> str | None:
