@@ -1,7 +1,7 @@
-import asyncio, importlib, os
+import asyncio, functools, importlib, os, threading
 import contextlib
 import json
-from collections.abc import Generator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from typing import Final
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -12,6 +12,7 @@ from openai import AsyncOpenAI, OpenAI
 from openai.auth import WorkloadIdentityAuth
 
 import litellm
+from litellm.integrations.custom_logger import CustomLogger
 from litellm._internal_context import single_attempt
 from litellm.llms.openai.common_utils import OpenAIError, SingleAttemptAsyncOpenAI
 from litellm.llms.openai.openai import (
@@ -346,11 +347,13 @@ async def test_the_async_openai_422_param_drop_resend_honours_single_attempt(
     sends: Final[list[httpx.Request]] = []  # mutable-ok: the mock upstream records every send
     transport: Final = _rejecting_first_send(422, _EXTRA_INPUTS_422, sends, stream)
     async with httpx.AsyncClient(transport=transport) as http_client:
+        monkeypatch.setattr(litellm, "aclient_session", http_client)
         with single_attempt(enabled), contextlib.suppress(litellm.BadRequestError):
             await litellm.acompletion(
                 model="openai/gpt-4o",
                 api_key="transport-only",
-                client=AsyncOpenAI(api_key="transport-only", http_client=http_client, max_retries=0),
+                api_base=f"https://drop-params-{stream}-{enabled}.example/v1",
+                max_retries=0,
                 messages=[{"role": "user", "content": "hi"}],
                 frequency_penalty=0.5,
                 stream=stream,
@@ -371,11 +374,13 @@ def test_the_sync_openai_reformat_resends_honour_single_attempt(
     monkeypatch.setattr(litellm, "drop_params", True)
     sends: Final[list[httpx.Request]] = []  # mutable-ok: the mock upstream records every send
     with httpx.Client(transport=_rejecting_first_send(status, error, sends)) as http_client:
+        monkeypatch.setattr(litellm, "client_session", http_client)
         with single_attempt(enabled), contextlib.suppress(litellm.BadRequestError):
             litellm.completion(
                 model="openai/gpt-4o",
                 api_key="transport-only",
-                client=OpenAI(api_key="transport-only", http_client=http_client, max_retries=0),
+                api_base=f"https://reformat-{status}-{enabled}.example/v1",
+                max_retries=0,
                 messages=[{"role": "user", "content": "hi"}, {"role": "user", "content": "again"}],
                 frequency_penalty=0.5,
             )
@@ -399,11 +404,8 @@ def _always_unauthorized(sends: list[httpx.Request]) -> httpx.MockTransport:
     return httpx.MockTransport(respond)
 
 
-def _workload_identity_client(
-    monkeypatch: pytest.MonkeyPatch, is_async: bool, service_account: str, transport: httpx.MockTransport
-) -> OpenAI | AsyncOpenAI:
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    sdk: Final = OpenAIChatCompletion()._get_openai_client(
+def _resolve_workload_identity_client(is_async: bool, service_account: str) -> OpenAI | AsyncOpenAI | None:
+    return OpenAIChatCompletion()._get_openai_client(
         is_async=is_async,
         api_base="https://api.openai.com/v1",
         max_retries=0,
@@ -413,6 +415,13 @@ def _workload_identity_client(
             "openai_identity_token_file": "/dev/null",
         },
     )
+
+
+def _workload_identity_client(
+    monkeypatch: pytest.MonkeyPatch, is_async: bool, service_account: str, transport: httpx.MockTransport
+) -> OpenAI | AsyncOpenAI:
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    sdk: Final = _resolve_workload_identity_client(is_async, service_account)
     assert isinstance(sdk, (OpenAI, AsyncOpenAI))
     sdk._client._transport = transport
     sdk._workload_identity_auth = _SyntheticTokenExchange(workload_identity=sdk.workload_identity)
@@ -584,46 +593,12 @@ def test_a_caller_sync_session_answers_an_auth_challenge_only_outside_single_att
     assert answers == expected_answers
 
 
-@pytest.mark.asyncio
-@_REDIRECT_STATUSES
-@_PATHS_SENT
-async def test_a_supplied_async_sdk_client_follows_a_redirect_only_outside_single_attempt(
-    status: int, enabled: bool, expected_paths: list[str]
-) -> None:
-    paths: Final[list[str]] = []  # mutable-ok: the mock upstream records every send
-    http_client: Final = httpx.AsyncClient(transport=_redirecting_then_replying(status, paths), follow_redirects=True)
-    supplied: Final = AsyncOpenAI(
-        api_key="k", base_url="https://upstream.example/v1", http_client=http_client, max_retries=0
-    )
-    try:
-        with single_attempt(enabled), contextlib.suppress(openai.APIStatusError):
-            sdk = OpenAIChatCompletion()._get_openai_client(is_async=True, client=supplied, max_retries=0)
-            assert isinstance(sdk, AsyncOpenAI)
-            await sdk.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "hi"}])
-    finally:
-        await http_client.aclose()
+def _replying_with(body: Mapping[str, object], sent: list[httpx.Request]) -> httpx.MockTransport:
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json=body)
 
-    assert paths == expected_paths
-    assert type(supplied) is AsyncOpenAI
-
-
-@_REDIRECT_STATUSES
-@_PATHS_SENT
-def test_a_supplied_sync_sdk_client_follows_a_redirect_only_outside_single_attempt(
-    status: int, enabled: bool, expected_paths: list[str]
-) -> None:
-    paths: Final[list[str]] = []  # mutable-ok: the mock upstream records every send
-    with httpx.Client(transport=_redirecting_then_replying(status, paths), follow_redirects=True) as http_client:
-        supplied: Final = OpenAI(
-            api_key="k", base_url="https://upstream.example/v1", http_client=http_client, max_retries=0
-        )
-        with single_attempt(enabled), contextlib.suppress(openai.APIStatusError):
-            sdk = OpenAIChatCompletion()._get_openai_client(is_async=False, client=supplied, max_retries=0)
-            assert isinstance(sdk, OpenAI)
-            sdk.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "hi"}])
-
-    assert paths == expected_paths
-    assert type(supplied) is OpenAI
+    return httpx.MockTransport(respond)
 
 
 class _EmptyAsyncSubclass(AsyncOpenAI):
@@ -649,8 +624,33 @@ class _SubclassOfSingleAttempt(SingleAttemptAsyncOpenAI):
     pass
 
 
-class _EmptySyncSubclass(OpenAI):
-    pass
+def _supplied(client_class: type[AsyncOpenAI]) -> Callable[[httpx.AsyncClient], AsyncOpenAI]:
+    def build(http_client: httpx.AsyncClient) -> AsyncOpenAI:
+        return client_class(api_key="k", base_url="https://upstream.example/v1", http_client=http_client, max_retries=0)
+
+    return build
+
+
+def _with_a_resending_post(supplied: AsyncOpenAI) -> AsyncOpenAI:
+    """An instance-level override, which no check of the client's class can see"""
+    original_post: Final = supplied.post
+
+    async def post(*args, **kwargs):
+        await original_post(*args, **kwargs)
+        return await original_post(*args, **kwargs)
+
+    supplied.post = post
+    return supplied
+
+
+def _plain_class_posting_twice(http_client: httpx.AsyncClient) -> AsyncOpenAI:
+    return _with_a_resending_post(_supplied(AsyncOpenAI)(http_client))
+
+
+def _subclass_posing_as_the_plain_class(http_client: httpx.AsyncClient) -> AsyncOpenAI:
+    supplied: Final = _with_a_resending_post(_supplied(_EmptyAsyncSubclass)(http_client))
+    supplied.__class__ = AsyncOpenAI
+    return supplied
 
 
 async def _resolve_and_send(supplied: AsyncOpenAI) -> None:
@@ -659,29 +659,38 @@ async def _resolve_and_send(supplied: AsyncOpenAI) -> None:
     await sdk.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "hi"}])
 
 
-def _resolve_and_send_sync(supplied: OpenAI) -> None:
-    sdk: Final = OpenAIChatCompletion()._get_openai_client(is_async=False, client=supplied, max_retries=0)
-    assert isinstance(sdk, OpenAI)
-    sdk.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "hi"}])
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "client_class",
+    "build, ordinary_sends",
     [
-        _EmptyAsyncSubclass,
-        _OverridesPost,
-        _OverridesPrepareRequest,
-        _OverridesSendWithAuthRetry,
-        _SubclassOfSingleAttempt,
+        (_supplied(AsyncOpenAI), 1),
+        (_plain_class_posting_twice, 2),
+        (_subclass_posing_as_the_plain_class, 2),
+        (_supplied(_EmptyAsyncSubclass), 1),
+        (_supplied(_OverridesPost), 1),
+        (_supplied(_OverridesPrepareRequest), 1),
+        (_supplied(_OverridesSendWithAuthRetry), 1),
+        (_supplied(_SubclassOfSingleAttempt), 1),
+        (_supplied(SingleAttemptAsyncOpenAI), 1),
+    ],
+    ids=[
+        "plain_class",
+        "instance_post_override",
+        "reassigned_class",
+        "empty_subclass",
+        "overrides_post",
+        "overrides_prepare_request",
+        "overrides_send_with_auth_retry",
+        "subclass_of_single_attempt",
+        "single_attempt_class",
     ],
 )
-async def test_a_single_attempt_request_refuses_a_supplied_sdk_subclass_before_any_send(
-    client_class: type[AsyncOpenAI],
+async def test_a_single_attempt_request_refuses_a_supplied_client_before_any_send(
+    build: Callable[[httpx.AsyncClient], AsyncOpenAI], ordinary_sends: int
 ) -> None:
     sent: Final[list[httpx.Request]] = []  # mutable-ok: the mock upstream records every send
     http_client: Final = httpx.AsyncClient(transport=_replying_with(_chat_reply(stream=False).json(), sent))
-    supplied: Final = client_class(api_key="k", base_url="https://upstream.example/v1", http_client=http_client)
+    supplied: Final = build(http_client)
     try:
         await _resolve_and_send(supplied)
         sent_by_an_ordinary_call: Final = len(sent)
@@ -691,109 +700,25 @@ async def test_a_single_attempt_request_refuses_a_supplied_sdk_subclass_before_a
         await http_client.aclose()
 
     assert refused.value.status_code == 400
-    assert client_class.__name__ in refused.value.message
-    assert "plain SDK client classes" in refused.value.message
-    assert [sent_by_an_ordinary_call, len(sent)] == [1, 1]
+    assert f"clients litellm builds, so it can't use the supplied {type(supplied).__name__} client" in (
+        refused.value.message
+    )
+    assert [sent_by_an_ordinary_call, len(sent)] == [ordinary_sends, ordinary_sends]
 
 
-def test_a_single_attempt_request_refuses_a_supplied_sync_sdk_subclass_before_any_send() -> None:
+def test_a_single_attempt_request_refuses_a_supplied_sync_client_before_any_send() -> None:
     sent: Final[list[httpx.Request]] = []  # mutable-ok: the mock upstream records every send
     with httpx.Client(transport=_replying_with(_chat_reply(stream=False).json(), sent)) as http_client:
-        supplied: Final = _EmptySyncSubclass(
-            api_key="k", base_url="https://upstream.example/v1", http_client=http_client
-        )
-        _resolve_and_send_sync(supplied)
-        sent_by_an_ordinary_call: Final = len(sent)
+        supplied: Final = OpenAI(api_key="k", base_url="https://upstream.example/v1", http_client=http_client)
+        resolve: Final = OpenAIChatCompletion()._get_openai_client
+        ordinary: Final = resolve(is_async=False, client=supplied, max_retries=0)
+        assert isinstance(ordinary, OpenAI)
+        ordinary.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "hi"}])
         with single_attempt(True), pytest.raises(OpenAIError) as refused:
-            _resolve_and_send_sync(supplied)
+            resolve(is_async=False, client=supplied, max_retries=0)
 
-    assert "_EmptySyncSubclass" in refused.value.message
-    assert [sent_by_an_ordinary_call, len(sent)] == [1, 1]
-
-
-def _redirecting_chat_completions(paths: list[str]) -> httpx.MockTransport:
-    def respond(request: httpx.Request) -> httpx.Response:
-        paths.append(request.url.path)
-        if request.url.path.endswith("/chat/completions"):
-            return httpx.Response(307, headers={"location": f"{request.url.scheme}://{request.url.host}/v1/moved"})
-        return _chat_reply(stream=False)
-
-    return httpx.MockTransport(respond)
-
-
-@pytest.mark.asyncio
-async def test_a_copy_sends_through_its_own_resources_and_the_caller_keeps_its_own() -> None:
-    paths: Final[list[str]] = []  # mutable-ok: the mock upstream records every send
-    http_client: Final = httpx.AsyncClient(transport=_redirecting_chat_completions(paths), follow_redirects=True)
-    supplied: Final = AsyncOpenAI(
-        api_key="k", base_url="https://upstream.example/v1", http_client=http_client, max_retries=0
-    )
-    callers_chat: Final = supplied.chat
-    try:
-        with single_attempt(True), contextlib.suppress(openai.APIStatusError):
-            await _resolve_and_send(supplied)
-        sent_by_the_copy: Final = list(paths)
-        await supplied.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "hi"}])
-    finally:
-        await http_client.aclose()
-
-    assert sent_by_the_copy == ["/v1/chat/completions"]
-    assert paths[1:] == ["/v1/chat/completions", "/v1/moved"]
-    assert supplied.chat is callers_chat
-
-
-_REQUEST_TAG_HEADER: Final = "x-request-tag"
-
-
-async def _tagged_opted_in_call(supplied: AsyncOpenAI, tag: str, both_tagged: asyncio.Barrier) -> None:
-    with single_attempt(True):
-        sdk: Final = OpenAIChatCompletion()._get_openai_client(
-            is_async=True, client=supplied, max_retries=0, organization=f"org-{tag}"
-        )
-        assert isinstance(sdk, AsyncOpenAI)
-        sdk._custom_headers[_REQUEST_TAG_HEADER] = tag
-        sdk._custom_query["tag"] = tag
-        await both_tagged.wait()
-        await sdk.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "hi"}])
-
-
-@pytest.mark.asyncio
-async def test_concurrent_opted_in_requests_on_one_supplied_client_each_keep_their_own_options() -> None:
-    sent: Final[list[httpx.Request]] = []  # mutable-ok: the mock upstream records every send
-    http_client: Final = httpx.AsyncClient(transport=_replying_with(_chat_reply(stream=False).json(), sent))
-    supplied: Final = AsyncOpenAI(
-        api_key="k",
-        base_url="https://upstream.example/v1",
-        http_client=http_client,
-        max_retries=0,
-        organization="org-caller",
-        default_headers={"x-caller-header": "kept"},
-        default_query={"caller-query": "kept"},
-    )
-    both_tagged: Final = asyncio.Barrier(2)
-    try:
-        await asyncio.gather(
-            _tagged_opted_in_call(supplied, "first", both_tagged),
-            _tagged_opted_in_call(supplied, "second", both_tagged),
-        )
-    finally:
-        await http_client.aclose()
-
-    assert sorted(
-        (
-            request.headers[_REQUEST_TAG_HEADER],
-            request.url.params["tag"],
-            request.headers["openai-organization"],
-            request.headers["x-caller-header"],
-            request.url.params["caller-query"],
-        )
-        for request in sent
-    ) == [("first", "first", "org-first", "kept", "kept"), ("second", "second", "org-second", "kept", "kept")]
-    assert [supplied._custom_headers, supplied._custom_query, supplied.organization] == [
-        {"x-caller-header": "kept"},
-        {"caller-query": "kept"},
-        "org-caller",
-    ]
+    assert "supplied OpenAI client" in refused.value.message
+    assert len(sent) == 1
 
 
 def _always_overloaded(sent: list[httpx.Request]) -> httpx.MockTransport:
@@ -805,111 +730,167 @@ def _always_overloaded(sent: list[httpx.Request]) -> httpx.MockTransport:
 
 
 @pytest.mark.asyncio
-async def test_an_opted_in_call_leaves_a_supplied_client_its_retries_and_organization() -> None:
+async def test_a_copy_sends_through_its_own_resources_and_the_built_client_keeps_its_own(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     sent: Final[list[httpx.Request]] = []  # mutable-ok: the mock upstream records every send
-    http_client: Final = httpx.AsyncClient(transport=_always_overloaded(sent))
-    supplied: Final = AsyncOpenAI(
+    session: Final = httpx.AsyncClient(transport=_always_overloaded(sent))
+    monkeypatch.setattr(litellm, "aclient_session", session)
+    resolve: Final = functools.partial(
+        OpenAIChatCompletion()._get_openai_client,
+        is_async=True,
         api_key="k",
-        base_url="https://upstream.example/v1",
-        http_client=http_client,
-        max_retries=1,
-        organization="org-caller",
+        api_base="https://built-resources.example/v1",
+        max_retries=2,
     )
+    built: Final = resolve()
+    assert isinstance(built, AsyncOpenAI)
+    builts_chat: Final = built.chat
     try:
         with single_attempt(True):
-            sdk = OpenAIChatCompletion()._get_openai_client(
-                is_async=True, client=supplied, max_retries=0, organization="org-request"
-            )
+            request_client = resolve()
+            assert isinstance(request_client, AsyncOpenAI)
             with pytest.raises(openai.InternalServerError):
-                await sdk.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "hi"}])
+                await request_client.chat.completions.create(
+                    model="gpt-4o", messages=[{"role": "user", "content": "hi"}]
+                )
+        sent_by_the_copy: Final = len(sent)
         with pytest.raises(openai.InternalServerError):
-            await supplied.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "hi"}])
+            await built.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "hi"}])
     finally:
-        await http_client.aclose()
+        await session.aclose()
 
-    assert [request.headers["openai-organization"] for request in sent] == ["org-request", "org-caller", "org-caller"]
+    assert [sent_by_the_copy, len(sent) - sent_by_the_copy] == [1, 3]
+    assert built.chat is builts_chat
 
 
-def _replying_with(body: Mapping[str, object], sent: list[httpx.Request]) -> httpx.MockTransport:
+_REQUEST_TAG_HEADER: Final = "x-request-tag"
+
+
+async def _tagged_opted_in_call(
+    resolve: Callable[[], OpenAI | AsyncOpenAI | None], tag: str, both_tagged: asyncio.Barrier
+) -> None:
+    with single_attempt(True):
+        sdk: Final = resolve()
+        assert isinstance(sdk, AsyncOpenAI)
+        sdk._custom_headers[_REQUEST_TAG_HEADER] = tag
+        sdk._custom_query["tag"] = tag
+        await both_tagged.wait()
+        await sdk.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "hi"}])
+
+
+@pytest.mark.asyncio
+async def test_concurrent_opted_in_requests_on_one_built_client_each_keep_their_own_headers_and_query(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent: Final[list[httpx.Request]] = []  # mutable-ok: the mock upstream records every send
+    session: Final = httpx.AsyncClient(transport=_replying_with(_chat_reply(stream=False).json(), sent))
+    monkeypatch.setattr(litellm, "aclient_session", session)
+    resolve: Final = functools.partial(
+        OpenAIChatCompletion()._get_openai_client,
+        is_async=True,
+        api_key="k",
+        api_base="https://built-concurrent.example/v1",
+        max_retries=0,
+    )
+    built: Final = resolve()
+    assert isinstance(built, AsyncOpenAI)
+    both_tagged: Final = asyncio.Barrier(2)
+    try:
+        await asyncio.gather(
+            _tagged_opted_in_call(resolve, "first", both_tagged),
+            _tagged_opted_in_call(resolve, "second", both_tagged),
+        )
+    finally:
+        await session.aclose()
+
+    assert sorted((request.headers[_REQUEST_TAG_HEADER], request.url.params["tag"]) for request in sent) == [
+        ("first", "first"),
+        ("second", "second"),
+    ]
+    assert [built._custom_headers, built._custom_query] == [{}, {}]
+
+
+_SUBJECT_TOKEN: Final = "subject-value-for-tests"
+
+
+class _LockedSubjectToken:
+    """A subject-token provider that guards its read with a lock, as a real one may; a lock can't be copied"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+
+    def __call__(self) -> str:
+        with self._lock:
+            return _SUBJECT_TOKEN
+
+
+@pytest.mark.asyncio
+async def test_an_opted_in_copy_shares_a_workload_identity_provider_that_holds_a_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent: Final[list[httpx.Request]] = []  # mutable-ok: the mock upstream records every send
+    built: Final = _workload_identity_client(
+        monkeypatch, True, "locked-provider", _replying_with(_chat_reply(stream=False).json(), sent)
+    )
+    provider: Final = _LockedSubjectToken()
+    built.workload_identity = {**built.workload_identity, "provider": {"token_type": "jwt", "get_token": provider}}
+    with single_attempt(True):
+        request_client = _resolve_workload_identity_client(True, "locked-provider")
+        assert isinstance(request_client, AsyncOpenAI)
+        await request_client.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "hi"}])
+
+    assert len(sent) == 1
+    assert request_client.workload_identity["provider"]["get_token"] is provider
+    assert [
+        getattr(request_client, shared) is getattr(built, shared)
+        for shared in ("workload_identity", "_workload_identity_auth", "_client", "_api_key_provider")
+    ] == [True, True, True, True]
+
+
+class _RetriesOnce(CustomLogger):
+    """A deployment hook that runs after the proxy has written num_retries=0 and turns one retry back on"""
+
+    async def async_pre_call_deployment_hook(self, kwargs, call_type):
+        return {**kwargs, "num_retries": 1}
+
+
+def _overloaded_then_replying(sent: list[httpx.Request]) -> httpx.MockTransport:
     def respond(request: httpx.Request) -> httpx.Response:
         sent.append(request)
-        return httpx.Response(200, json=body)
+        if len(sent) == 1:
+            return httpx.Response(503, headers={"retry-after-ms": "1"}, json={"error": {"message": "overloaded"}})
+        return _chat_reply(stream=False)
 
     return httpx.MockTransport(respond)
 
 
-_EITHER_MODE: Final = pytest.mark.parametrize("enabled", [False, True], ids=["default", "single_attempt"])
+async def _status_of_a_completion(api_base: str) -> int:
+    try:
+        await litellm.acompletion(
+            model="openai/gpt-4o", api_base=api_base, api_key="k", messages=[{"role": "user", "content": "hi"}]
+        )
+    except openai.APIStatusError as error:
+        return error.status_code
+    return 200
 
 
 @pytest.mark.asyncio
-@_EITHER_MODE
-async def test_a_supplied_client_keeps_strict_response_validation_in_either_mode(enabled: bool) -> None:
+@pytest.mark.parametrize("enabled, expected", [(False, [200, 2]), (True, [503, 1])], ids=["default", "single_attempt"])
+async def test_a_deployment_hook_cant_turn_sdk_retries_back_on_under_single_attempt(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool, expected: list[int]
+) -> None:
     sent: Final[list[httpx.Request]] = []  # mutable-ok: the mock upstream records every send
-    http_client: Final = httpx.AsyncClient(transport=_replying_with({"id": 1}, sent))
-    supplied: Final = AsyncOpenAI(
-        api_key="k",
-        base_url="https://upstream.example/v1",
-        http_client=http_client,
-        max_retries=0,
-        _strict_response_validation=True,
-    )
+    session: Final = httpx.AsyncClient(transport=_overloaded_then_replying(sent))
+    monkeypatch.setattr(litellm, "aclient_session", session)
+    monkeypatch.setattr(litellm, "callbacks", [_RetriesOnce()])
     try:
         with single_attempt(enabled):
-            sdk = OpenAIChatCompletion()._get_openai_client(is_async=True, client=supplied, max_retries=0)
-            with pytest.raises(openai.APIResponseValidationError):
-                await sdk.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "hi"}])
+            status: Final = await _status_of_a_completion(f"https://deployment-hook-{enabled}.example/v1")
     finally:
-        await http_client.aclose()
+        await session.aclose()
 
-    assert len(sent) == 1
-
-
-_SDK_OPTIONS: Final = (
-    "_strict_response_validation",
-    "_custom_headers",
-    "_custom_query",
-    "timeout",
-    "base_url",
-    "websocket_base_url",
-    "organization",
-    "project",
-    "webhook_secret",
-)
-
-
-@pytest.mark.asyncio
-@_EITHER_MODE
-async def test_a_supplied_client_keeps_its_options_in_either_mode(enabled: bool) -> None:
-    sent: Final[list[httpx.Request]] = []  # mutable-ok: the mock upstream records every send
-    http_client: Final = httpx.AsyncClient(transport=_replying_with(_chat_reply(stream=False).json(), sent))
-    supplied: Final = AsyncOpenAI(
-        api_key="k",
-        base_url="https://upstream.example/v1",
-        websocket_base_url="wss://upstream.example/v1",
-        http_client=http_client,
-        max_retries=0,
-        timeout=httpx.Timeout(7.0),
-        default_headers={"x-caller-header": "kept"},
-        default_query={"caller-query": "kept"},
-        organization="org-caller",
-        project="project-caller",
-        webhook_secret="webhook-value-for-tests",
-        _strict_response_validation=True,
-    )
-    try:
-        with single_attempt(enabled):
-            sdk = OpenAIChatCompletion()._get_openai_client(is_async=True, client=supplied, max_retries=0)
-            await sdk.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "hi"}])
-    finally:
-        await http_client.aclose()
-
-    assert [getattr(sdk, option) for option in _SDK_OPTIONS] == [getattr(supplied, option) for option in _SDK_OPTIONS]
-    assert [
-        sent[0].headers["x-caller-header"],
-        sent[0].url.params["caller-query"],
-        sent[0].headers["openai-project"],
-        sent[0].extensions["timeout"],
-    ] == ["kept", "kept", "project-caller", httpx.Timeout(7.0).as_dict()]
+    assert [status, len(sent)] == expected
 
 
 _PROVIDER_HEADERS: Final = {"x-request-id": "req_openai", "x-ratelimit-remaining-requests": "41"}

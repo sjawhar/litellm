@@ -61,6 +61,7 @@ from .common_utils import (
     drop_params_from_unprocessable_entity_error,
     is_openai_backed_api_base,
     is_output_token_limit_error,
+    refuse_supplied_client_under_single_attempt,
     single_attempt_sdk_client,
 )
 from .workload_identity import resolve_openai_workload_identity_config
@@ -412,7 +413,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
 
             if cached_client:
                 if isinstance(cached_client, OpenAI) or isinstance(cached_client, AsyncOpenAI):
-                    return cached_client
+                    return single_attempt_sdk_client(cached_client)
             if is_async:
                 async_http_client: Final = OpenAIChatCompletion._get_async_http_client(shared_session=shared_session)
                 http_client: httpx.Client | httpx.AsyncClient | None = async_http_client
@@ -465,16 +466,16 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 client_type="openai",
                 litellm_owned_client=self.owns_wrapped_http_client(http_client),
             )
-            return _new_client
+            return single_attempt_sdk_client(_new_client)
 
         else:
-            request_client: Final = single_attempt_sdk_client(client)
+            refuse_supplied_client_under_single_attempt(client)
             self._set_dynamic_params_on_client(
-                client=request_client,
+                client=client,
                 organization=organization,
-                max_retries=None if in_single_attempt() else max_retries,
+                max_retries=max_retries,
             )
-            return request_client
+            return client
 
     def get_openai_client(
         self,

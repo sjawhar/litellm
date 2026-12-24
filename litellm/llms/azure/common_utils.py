@@ -22,6 +22,7 @@ from litellm.llms.openai.common_utils import (
     SingleAttemptAsyncOpenAI,
     SingleAttemptAzureOpenAI,
     SingleAttemptOpenAI,
+    refuse_supplied_client_under_single_attempt,
     single_attempt_sdk_client,
 )
 from litellm.secret_managers.get_azure_ad_token_provider import (
@@ -522,6 +523,7 @@ class BaseAzureLLM(BaseOpenAILLM):
             f"|azure_scope={_lp.get('azure_scope')}"
         )
         if client is not None:
+            refuse_supplied_client_under_single_attempt(client)
             if (
                 api_version is not None
                 and isinstance(client, (AzureOpenAI, AsyncAzureOpenAI))
@@ -537,7 +539,7 @@ class BaseAzureLLM(BaseOpenAILLM):
                 client_type="azure",
                 litellm_owned_client=False,
             )
-            return single_attempt_sdk_client(client)
+            return client
 
         cached_client: Final = self.get_cached_openai_client(
             client_initialization_params=client_initialization_params,
@@ -732,38 +734,40 @@ class BaseAzureLLM(BaseOpenAILLM):
             "azure_scope",
             os.getenv("AZURE_SCOPE", "https://cognitiveservices.azure.com/.default"),
         )
-        if client is None:
-            if not api_base.endswith("/"):
-                api_base += "/"
-            api_base += f"{model}"
+        if client is not None:
+            refuse_supplied_client_under_single_attempt(client)
+            return client
+        if not api_base.endswith("/"):
+            api_base += "/"
+        api_base += f"{model}"
 
-            azure_client_params: Final[_AzureGatewayClientParams] = {
-                "api_version": api_version,
-                "base_url": f"{api_base}",
-                "http_client": litellm.client_session,
-                "max_retries": max_retries,
-                "timeout": timeout,
-            }
-            if api_key is not None:
-                azure_client_params["api_key"] = api_key
-            elif azure_ad_token is not None:
-                if azure_ad_token.startswith("oidc/"):
-                    azure_ad_token = get_azure_ad_token_from_oidc(
-                        azure_ad_token=azure_ad_token,
-                        azure_client_id=client_id,
-                        azure_tenant_id=tenant_id,
-                        scope=scope,
-                    )
+        azure_client_params: Final[_AzureGatewayClientParams] = {
+            "api_version": api_version,
+            "base_url": f"{api_base}",
+            "http_client": litellm.client_session,
+            "max_retries": max_retries,
+            "timeout": timeout,
+        }
+        if api_key is not None:
+            azure_client_params["api_key"] = api_key
+        elif azure_ad_token is not None:
+            if azure_ad_token.startswith("oidc/"):
+                azure_ad_token = get_azure_ad_token_from_oidc(
+                    azure_ad_token=azure_ad_token,
+                    azure_client_id=client_id,
+                    azure_tenant_id=tenant_id,
+                    scope=scope,
+                )
 
-                azure_client_params["azure_ad_token"] = azure_ad_token
-            if azure_ad_token_provider is not None:
-                azure_client_params["azure_ad_token_provider"] = azure_ad_token_provider
+            azure_client_params["azure_ad_token"] = azure_ad_token
+        if azure_ad_token_provider is not None:
+            azure_client_params["azure_ad_token_provider"] = azure_ad_token_provider
 
-            if acompletion is True:
-                client = SingleAttemptAsyncAzureOpenAI(**azure_client_params)
-            else:
-                client = SingleAttemptAzureOpenAI(**azure_client_params)
-        return client
+        return single_attempt_sdk_client(
+            SingleAttemptAsyncAzureOpenAI(**azure_client_params)
+            if acompletion is True
+            else SingleAttemptAzureOpenAI(**azure_client_params)
+        )
 
     @staticmethod
     def _base_validate_azure_environment(headers: dict, litellm_params: GenericLiteLLMParams | None) -> dict:

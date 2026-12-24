@@ -13,7 +13,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Iterator, Mapping
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, NamedTuple, Optional
+from typing import TYPE_CHECKING, Final, Literal, NamedTuple, Optional, TypeVar
 from urllib.parse import urlsplit
 
 import httpx
@@ -131,20 +131,6 @@ class SingleAttemptAsyncAzureOpenAI(AsyncAzureOpenAI):
         return await super()._send_with_auth_retry(request, stream=stream, retried=auth_retried, **send_args)
 
 
-_SINGLE_ATTEMPT_SDK_CLASSES: Final[Mapping[type, type]] = MappingProxyType(
-    {
-        OpenAI: SingleAttemptOpenAI,
-        AsyncOpenAI: SingleAttemptAsyncOpenAI,
-        AzureOpenAI: SingleAttemptAzureOpenAI,
-        AsyncAzureOpenAI: SingleAttemptAsyncAzureOpenAI,
-    }
-)
-# litellm builds its own clients from the single-attempt classes, and those keep their class
-_REQUEST_CLIENT_CLASSES: Final[Mapping[type, type]] = MappingProxyType(
-    {**_SINGLE_ATTEMPT_SDK_CLASSES, **{single: single for single in _SINGLE_ATTEMPT_SDK_CLASSES.values()}}
-)
-
-
 def _sdk_resources(sdk_class: type) -> frozenset[str]:
     """The SDK's own resources, such as `chat`, which a client builds on first use and which send through it"""
     return frozenset(
@@ -155,35 +141,51 @@ def _sdk_resources(sdk_class: type) -> frozenset[str]:
 
 
 _RESOURCES_BOUND_TO_THE_CLIENT: Final[Mapping[type, frozenset[str]]] = MappingProxyType(
-    {single: _sdk_resources(sdk_class) for sdk_class, single in _SINGLE_ATTEMPT_SDK_CLASSES.items()}
+    {
+        SingleAttemptOpenAI: _sdk_resources(OpenAI),
+        SingleAttemptAsyncOpenAI: _sdk_resources(AsyncOpenAI),
+        SingleAttemptAzureOpenAI: _sdk_resources(AzureOpenAI),
+        SingleAttemptAsyncAzureOpenAI: _sdk_resources(AsyncAzureOpenAI),
+    }
 )
+_PER_REQUEST_CONFIGURATION: Final = ("_custom_headers", "_custom_query")
+_SdkClientT: Final = TypeVar("_SdkClientT", bound=OpenAI | AsyncOpenAI)
 
 
-def single_attempt_sdk_client(client: OpenAI | AsyncOpenAI) -> OpenAI | AsyncOpenAI:
-    """A single-attempt request sends through its own copy of the SDK client. The copy keeps every option and
-    shares the http client and any auth or token provider, but has its own headers, query and other mutable
-    configuration and its own resources, makes no SDK retries and keeps each send to one transmission; the client
-    itself is left as it was. Only the plain SDK client classes are accepted: a subclass can send in ways the copy
-    can't hold to one send, so a single-attempt request refuses it before any send"""
+def _supplied_client_refused(client: object) -> "OpenAIError":
+    return OpenAIError(
+        status_code=400,
+        message=(
+            "A single-attempt request (x-litellm-num-retries: 0 with disable_fallbacks: true) sends only through "
+            f"clients litellm builds, so it can't use the supplied {type(client).__name__} client"
+        ),
+    )
+
+
+def refuse_supplied_client_under_single_attempt(client: object) -> None:
+    """A client the caller supplies runs the caller's own code, which can send again whatever litellm does, so a
+    single-attempt request refuses it before any send; any other request uses it as it is"""
+    if in_single_attempt():
+        raise _supplied_client_refused(client)
+
+
+def single_attempt_sdk_client(client: _SdkClientT) -> _SdkClientT:
+    """A single-attempt request sends through its own copy of a client litellm built. The copy shares every
+    attribute of the client, its http client and auth or token providers included, except its own default headers
+    and query and its own resources, makes no SDK retries and keeps each send to one transmission; the client
+    itself is left as it was. A client litellm didn't build, such as one a caller supplied that an earlier request
+    cached, is refused before any send"""
     if not in_single_attempt():
         return client
-    request_class: Final = _REQUEST_CLIENT_CLASSES.get(type(client))
-    if request_class is None:
-        raise OpenAIError(
-            status_code=400,
-            message=(
-                "A single-attempt request (x-litellm-num-retries: 0 with disable_fallbacks: true) accepts only the "
-                f"plain SDK client classes {', '.join(sdk.__name__ for sdk in _SINGLE_ATTEMPT_SDK_CLASSES)}, so it "
-                f"can't be sent through the supplied {type(client).__name__} client"
-            ),
-        )
+    resources: Final = _RESOURCES_BOUND_TO_THE_CLIENT.get(type(client))
+    if resources is None:
+        raise _supplied_client_refused(client)
     request_client: Final = copy.copy(client)
-    request_client.__class__ = request_class
     configuration: Final = vars(request_client)
-    for resource in _RESOURCES_BOUND_TO_THE_CLIENT[request_class] & configuration.keys():
+    for resource in resources & configuration.keys():
         del configuration[resource]
-    for name in [name for name in configuration if isinstance(configuration[name], (dict, list, set))]:
-        configuration[name] = copy.deepcopy(configuration[name])  # pyright: ignore[reportAny]  # instance attributes are untyped
+    for name in _PER_REQUEST_CONFIGURATION:
+        configuration[name] = dict(configuration[name])  # pyright: ignore[reportAny]  # instance attributes are untyped
     request_client.max_retries = 0
     return request_client
 
