@@ -143,6 +143,19 @@ def test_a_team_key_serves_once_and_then_answers_the_team_budget_envelope(
         assert f"Team={team}" in message, message
 
 
+def test_an_exhausted_key_does_not_block_another_key_on_its_team(gateway: Gateway, provider: SharedProvider) -> None:
+    with gateway.scenario() as scenario:
+        model: Final = _priced_model(scenario)
+        team: Final = scenario.team(models=[model])
+        limited: Final = scenario.key(team_id=team, models=[model], max_budget=_TINY_BUDGET)
+        peer: Final = scenario.key(team_id=team, models=[model])
+
+        _served(gateway, provider, model, limited)
+        _spend_reaches("key", _hashed(limited), _CALL_COST)
+        _budget_refusal(gateway, provider, model, limited, spent=_CALL_COST, limit=_TINY_BUDGET)
+        _served(gateway, provider, model, peer)
+
+
 def _limits(record: dict[str, JsonValue]) -> Sequence[JsonValue]:
     return [record[field] for field in _LIMIT_FIELDS]
 
