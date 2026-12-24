@@ -8,13 +8,14 @@ import sys
 import threading
 import time
 import weakref
-from collections.abc import AsyncIterable, Callable, Iterable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterable, Callable, Generator, Iterable, Mapping
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from io import BytesIO
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Final, NoReturn, Optional, TypeAlias, TypedDict, TypeVar
 
 import certifi
+import httpcore
 import httpx
 from aiohttp import ClientSession, DummyCookieJar, TCPConnector
 from httpx import USE_CLIENT_DEFAULT, AsyncHTTPTransport, HTTPTransport
@@ -77,13 +78,85 @@ _IPV4_LOCAL_ADDRESS: Final = "0.0.0.0"
 _HttpxTransportT = TypeVar("_HttpxTransportT", HTTPTransport, AsyncHTTPTransport)
 
 
-def _redirects_to_follow(follow_redirects: bool | UseClientDefault = USE_CLIENT_DEFAULT) -> bool | UseClientDefault:
-    """A single-attempt request answers with the provider's redirect rather than sending its body again"""
-    return False if in_single_attempt() else follow_redirects
+class FirstRequestOnlyAuth(httpx.Auth):
+    """Signs the first request with the client's own auth and ends its flow there, so a challenge can't send again"""
+
+    def __init__(self, inner: httpx.Auth) -> None:
+        self._inner = inner
+
+    def sync_auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response, None]:
+        flow: Final = self._inner.sync_auth_flow(request)
+        try:
+            yield next(flow)
+        finally:
+            flow.close()
+
+    async def async_auth_flow(self, request: httpx.Request) -> AsyncGenerator[httpx.Request, httpx.Response]:
+        flow: Final = self._inner.async_auth_flow(request)
+        try:
+            yield await anext(flow)
+        finally:
+            await flow.aclose()
+
+
+_HEADERS_STARTED: Final = ".send_request_headers.started"
+
+
+class _OneTransmission:
+    """httpcore traces every start of sending a request's headers. A second start means its pool is sending again a
+    request a connection already took, as it does after an HTTP/2 GOAWAY, so a single-attempt request fails there"""
+
+    def __init__(self, previous: Callable[[str, Mapping[str, object]], object] | None) -> None:
+        self._previous = previous
+        self._started = False
+
+    def _trace(self, event_name: str, info: Mapping[str, object]) -> object:
+        if event_name.endswith(_HEADERS_STARTED):
+            if self._started:
+                raise httpcore.RemoteProtocolError("A single-attempt request would have been sent a second time")
+            self._started = True
+        return None if self._previous is None else self._previous(event_name, info)
+
+
+class _SyncOneTransmission(_OneTransmission):
+    def __call__(self, event_name: str, info: Mapping[str, object]) -> None:
+        self._trace(event_name, info)
+
+
+class _AsyncOneTransmission(_OneTransmission):
+    async def __call__(self, event_name: str, info: Mapping[str, object]) -> None:
+        previous_result: Final = self._trace(event_name, info)
+        if inspect.isawaitable(previous_result):
+            await previous_result
+
+
+def single_attempt_send(
+    client: httpx.Client | httpx.AsyncClient,
+    request: httpx.Request,
+    follow_redirects: bool | UseClientDefault = USE_CLIENT_DEFAULT,
+    auth: AuthTypes | UseClientDefault | None = USE_CLIENT_DEFAULT,
+) -> tuple[bool | UseClientDefault, AuthTypes | UseClientDefault | None]:
+    """The send arguments that hold a single-attempt request to one transmission: no redirect, an auth flow that signs
+    only the first request, and a trace hook that stops the connection pool from sending it again"""
+    if not in_single_attempt():
+        return follow_redirects, auth
+    trace: Final[object] = request.extensions.get("trace")
+    if not isinstance(trace, _OneTransmission):
+        previous: Final = trace if callable(trace) else None
+        request.extensions = {  # rebind-ok: this send's own request carries the hook httpcore reads
+            **request.extensions,
+            "trace": _AsyncOneTransmission(previous)
+            if isinstance(client, httpx.AsyncClient)
+            else _SyncOneTransmission(previous),
+        }
+    signing: Final = client.auth if isinstance(auth, UseClientDefault) else auth
+    if isinstance(signing, httpx.Auth) and not isinstance(signing, FirstRequestOnlyAuth):
+        return False, FirstRequestOnlyAuth(signing)
+    return False, auth
 
 
 class SingleAttemptAsyncClient(httpx.AsyncClient):
-    """httpx client for provider SDKs, which set redirects client-wide: a single-attempt send stops at a redirect"""
+    """httpx client for provider SDKs, which set redirects client-wide: single-attempt sends follow the one-send rules"""
 
     async def send(
         self,
@@ -93,9 +166,8 @@ class SingleAttemptAsyncClient(httpx.AsyncClient):
         auth: AuthTypes | UseClientDefault | None = USE_CLIENT_DEFAULT,
         follow_redirects: bool | UseClientDefault = USE_CLIENT_DEFAULT,
     ) -> httpx.Response:
-        return await super().send(
-            request, stream=stream, auth=auth, follow_redirects=_redirects_to_follow(follow_redirects)
-        )
+        send_redirects, send_auth = single_attempt_send(self, request, follow_redirects, auth)
+        return await super().send(request, stream=stream, auth=send_auth, follow_redirects=send_redirects)
 
 
 class SingleAttemptClient(httpx.Client):
@@ -109,7 +181,8 @@ class SingleAttemptClient(httpx.Client):
         auth: AuthTypes | UseClientDefault | None = USE_CLIENT_DEFAULT,
         follow_redirects: bool | UseClientDefault = USE_CLIENT_DEFAULT,
     ) -> httpx.Response:
-        return super().send(request, stream=stream, auth=auth, follow_redirects=_redirects_to_follow(follow_redirects))
+        send_redirects, send_auth = single_attempt_send(self, request, follow_redirects, auth)
+        return super().send(request, stream=stream, auth=send_auth, follow_redirects=send_redirects)
 
 
 def http2_enabled() -> bool:
@@ -880,7 +953,10 @@ class AsyncHTTPHandler:
                 files=files,
                 content=request_content,
             )
-            response: Final = await self.client.send(req, stream=stream, follow_redirects=_redirects_to_follow())
+            send_redirects, send_auth = single_attempt_send(self.client, req)
+            response: Final = await self.client.send(
+                req, stream=stream, follow_redirects=send_redirects, auth=send_auth
+            )
             if stream:
                 _anchor_handler_to(response, self)
             response.raise_for_status()
@@ -953,7 +1029,8 @@ class AsyncHTTPHandler:
                 timeout=timeout,
                 content=request_content,
             )
-            response: Final = await self.client.send(req, follow_redirects=_redirects_to_follow(_follow_redirects))
+            send_redirects, send_auth = single_attempt_send(self.client, req, _follow_redirects)
+            response: Final = await self.client.send(req, follow_redirects=send_redirects, auth=send_auth)
             response.raise_for_status()
             return response
         except (httpx.RemoteProtocolError, httpx.ConnectError):
@@ -1027,7 +1104,8 @@ class AsyncHTTPHandler:
                 timeout=timeout,
                 content=request_content,
             )
-            response: Final = await self.client.send(req, follow_redirects=_redirects_to_follow())
+            send_redirects, send_auth = single_attempt_send(self.client, req)
+            response: Final = await self.client.send(req, follow_redirects=send_redirects, auth=send_auth)
             response.raise_for_status()
             return response
         except (httpx.RemoteProtocolError, httpx.ConnectError):
@@ -1094,7 +1172,10 @@ class AsyncHTTPHandler:
                 timeout=timeout,
                 content=request_content,
             )
-            response: Final = await self.client.send(req, stream=stream, follow_redirects=_redirects_to_follow())
+            send_redirects, send_auth = single_attempt_send(self.client, req)
+            response: Final = await self.client.send(
+                req, stream=stream, follow_redirects=send_redirects, auth=send_auth
+            )
             if stream:
                 _anchor_handler_to(response, self)
             response.raise_for_status()
@@ -1578,7 +1659,8 @@ class HTTPHandler:
                     files=files,
                     content=request_content,
                 )
-            response: Final = self.client.send(req, stream=stream, follow_redirects=_redirects_to_follow())
+            send_redirects, send_auth = single_attempt_send(self.client, req)
+            response: Final = self.client.send(req, stream=stream, follow_redirects=send_redirects, auth=send_auth)
             if stream:
                 _anchor_handler_to(response, self)
             response.raise_for_status()
@@ -1630,7 +1712,8 @@ class HTTPHandler:
                     headers=headers,
                     content=request_content,
                 )
-            response: Final = self.client.send(req, stream=stream, follow_redirects=_redirects_to_follow())
+            send_redirects, send_auth = single_attempt_send(self.client, req)
+            response: Final = self.client.send(req, stream=stream, follow_redirects=send_redirects, auth=send_auth)
             if stream:
                 _anchor_handler_to(response, self)
             response.raise_for_status()
@@ -1682,7 +1765,8 @@ class HTTPHandler:
                     headers=headers,
                     content=request_content,
                 )
-            response: Final = self.client.send(req, stream=stream, follow_redirects=_redirects_to_follow())
+            send_redirects, send_auth = single_attempt_send(self.client, req)
+            response: Final = self.client.send(req, stream=stream, follow_redirects=send_redirects, auth=send_auth)
             if stream:
                 _anchor_handler_to(response, self)
             return response
@@ -1733,7 +1817,8 @@ class HTTPHandler:
                     headers=headers,
                     content=request_content,
                 )
-            response: Final = self.client.send(req, stream=stream, follow_redirects=_redirects_to_follow())
+            send_redirects, send_auth = single_attempt_send(self.client, req)
+            response: Final = self.client.send(req, stream=stream, follow_redirects=send_redirects, auth=send_auth)
             if stream:
                 _anchor_handler_to(response, self)
             response.raise_for_status()

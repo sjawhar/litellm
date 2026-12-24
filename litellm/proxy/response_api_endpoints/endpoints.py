@@ -301,7 +301,7 @@ async def responses_api(
         # polling ID. This ensures rate-limited requests get a synchronous 429
         # instead of a polling ID that immediately fails in the background task.
         # The background task gets a body the setup has already written over, so the caller's opt-in is read here
-        single_attempt_requested: Final = requests_single_attempt(request.headers, data)
+        single_attempt_requested: Final = requests_single_attempt(request.headers, data)  # pyright: ignore[reportUnknownArgumentType]  # untyped request body
         processor = ProxyBaseLLMRequestProcessing(data=data)
         try:
             data, _logging_obj = await processor.common_processing_pre_call_logic(

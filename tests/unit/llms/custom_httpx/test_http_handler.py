@@ -7,12 +7,13 @@ import pathlib
 import ssl
 import threading
 import weakref
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from typing import Final
 from unittest.mock import MagicMock, patch
 
 import certifi
+import httpcore
 import httpx
 import pytest
 from aiohttp import ClientSession, TCPConnector
@@ -1625,6 +1626,166 @@ def test_the_sync_handler_follows_a_redirect_only_outside_single_attempt(
             getattr(HTTPHandler(client=client), method)("https://upstream.example/v1/chat", content=b"{}")
 
     assert len(sends) == expected_sends
+
+
+def _goaway_after_one_stream() -> list[bytes]:
+    """What an HTTP/2 server sends on each connection: its settings, a reply on stream 1, then a GOAWAY that leaves
+    any later stream unprocessed, which httpcore answers by sending that stream again on a new connection"""
+    from hpack import Encoder
+    from hyperframe.frame import DataFrame, GoAwayFrame, HeadersFrame, SettingsFrame
+
+    headers: Final = HeadersFrame(1, data=Encoder().encode([(":status", "200")]), flags=["END_HEADERS"])
+    body: Final = DataFrame(1, data=b"{}", flags=["END_STREAM"])
+    return [SettingsFrame(0).serialize(), headers.serialize() + body.serialize(), GoAwayFrame(0, 1).serialize()]
+
+
+def _frame_types(data: bytes) -> Iterator[int]:
+    if len(data) < 9:
+        return
+    yield data[3]
+    yield from _frame_types(data[9 + int.from_bytes(data[:3], "big") :])
+
+
+_PREFACE: Final = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+_HEADERS_FRAME: Final = 0x1
+
+
+def _requests_sent(writes: list[bytes]) -> int:
+    return sum(
+        frame_type == _HEADERS_FRAME for chunk in writes for frame_type in _frame_types(chunk.removeprefix(_PREFACE))
+    )
+
+
+class _RecordingAsyncStream(httpcore.AsyncMockStream):
+    def __init__(self, buffer: list[bytes], writes: list[bytes]) -> None:
+        super().__init__(buffer, http2=True)
+        self._writes = writes
+
+    async def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        self._writes.append(buffer)
+
+
+class _RecordingAsyncBackend(httpcore.AsyncMockBackend):
+    def __init__(self, writes: list[bytes]) -> None:
+        super().__init__(_goaway_after_one_stream(), http2=True)
+        self._writes = writes
+
+    async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        return _RecordingAsyncStream(_goaway_after_one_stream(), self._writes)
+
+
+class _RecordingStream(httpcore.MockStream):
+    def __init__(self, buffer: list[bytes], writes: list[bytes]) -> None:
+        super().__init__(buffer, http2=True)
+        self._writes = writes
+
+    def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        self._writes.append(buffer)
+
+
+class _RecordingBackend(httpcore.MockBackend):
+    def __init__(self, writes: list[bytes]) -> None:
+        super().__init__(_goaway_after_one_stream(), http2=True)
+        self._writes = writes
+
+    def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        return _RecordingStream(_goaway_after_one_stream(), self._writes)
+
+
+_GOAWAY_RESENDS: Final = pytest.mark.parametrize(
+    "enabled, expected_sends", [(False, 2), (True, 1)], ids=["default", "single_attempt"]
+)
+
+
+@pytest.mark.asyncio
+@_GOAWAY_RESENDS
+async def test_an_http2_goaway_resend_honours_single_attempt(enabled: bool, expected_sends: int) -> None:
+    writes: Final[list[bytes]] = []  # mutable-ok: every byte string the client writes to the server
+    transport: Final = httpx.AsyncHTTPTransport(http2=True)
+    transport._pool = httpcore.AsyncConnectionPool(http2=True, network_backend=_RecordingAsyncBackend(writes))
+    handler: Final = AsyncHTTPHandler(transport=transport)
+    try:
+        await handler.post("https://kimi.example/models/chat/completions", content=b"{}")
+        first_request_writes: Final = len(writes)
+        with single_attempt(enabled), contextlib.suppress(httpx.RemoteProtocolError):
+            await handler.post("https://kimi.example/models/chat/completions", content=b"{}")
+    finally:
+        await handler.close()
+
+    assert _requests_sent(writes[first_request_writes:]) == expected_sends
+
+
+@_GOAWAY_RESENDS
+def test_a_sync_http2_goaway_resend_honours_single_attempt(enabled: bool, expected_sends: int) -> None:
+    writes: Final[list[bytes]] = []  # mutable-ok: every byte string the client writes to the server
+    transport: Final = httpx.HTTPTransport(http2=True)
+    transport._pool = httpcore.ConnectionPool(http2=True, network_backend=_RecordingBackend(writes))
+    with httpx.Client(transport=transport) as client:
+        handler: Final = HTTPHandler(client=client)
+        handler.post("https://kimi.example/models/chat/completions", content=b"{}")
+        first_request_writes: Final = len(writes)
+        with single_attempt(enabled), contextlib.suppress(httpx.RemoteProtocolError):
+            handler.post("https://kimi.example/models/chat/completions", content=b"{}")
+
+    assert _requests_sent(writes[first_request_writes:]) == expected_sends
+
+
+_CHALLENGE_ANSWER_HEADER: Final = "x-challenge-answer"
+
+
+class _AnswersChallenges(httpx.Auth):
+    """A two-step auth flow, like digest auth: it answers a 401 challenge by sending the request again"""
+
+    def auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response, None]:
+        response: Final = yield request
+        if response.status_code == 401:
+            request.headers[_CHALLENGE_ANSWER_HEADER] = "answered"
+            yield request
+
+
+def _always_challenging(answers: list[bool]) -> httpx.MockTransport:
+    def respond(request: httpx.Request) -> httpx.Response:
+        answers.append(_CHALLENGE_ANSWER_HEADER in request.headers)
+        return httpx.Response(401, request=request)
+
+    return httpx.MockTransport(respond)
+
+
+_CHALLENGE_ANSWERS: Final = pytest.mark.parametrize(
+    "enabled, expected_answers", [(False, [False, True]), (True, [False])], ids=["default", "single_attempt"]
+)
+
+
+@pytest.mark.asyncio
+@_CHALLENGE_ANSWERS
+async def test_a_supplied_handler_client_answers_an_auth_challenge_only_outside_single_attempt(
+    enabled: bool, expected_answers: list[bool]
+) -> None:
+    answers: Final[list[bool]] = []  # mutable-ok: the mock upstream records every send
+    handler: Final = AsyncHTTPHandler()
+    await handler.client.aclose()
+    handler.client = httpx.AsyncClient(transport=_always_challenging(answers), auth=_AnswersChallenges())
+    try:
+        with single_attempt(enabled), pytest.raises(MaskedHTTPStatusError) as rejected:
+            await handler.post("https://upstream.example/v1/chat", content=b"{}")
+    finally:
+        await handler.client.aclose()
+
+    assert rejected.value.status_code == 401
+    assert answers == expected_answers
+
+
+@_CHALLENGE_ANSWERS
+def test_a_supplied_sync_handler_client_answers_an_auth_challenge_only_outside_single_attempt(
+    enabled: bool, expected_answers: list[bool]
+) -> None:
+    answers: Final[list[bool]] = []  # mutable-ok: the mock upstream records every send
+    with httpx.Client(transport=_always_challenging(answers), auth=_AnswersChallenges()) as client:
+        with single_attempt(enabled), pytest.raises(MaskedHTTPStatusError) as rejected:
+            HTTPHandler(client=client).post("https://upstream.example/v1/chat", content=b"{}")
+
+    assert rejected.value.status_code == 401
+    assert answers == expected_answers
 
 
 @pytest.fixture

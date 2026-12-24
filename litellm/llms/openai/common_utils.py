@@ -2,6 +2,7 @@
 Common helpers / utils across al OpenAI endpoints
 """
 
+import copy
 import hashlib
 import inspect
 import json
@@ -9,12 +10,14 @@ import os
 import ssl
 import time
 import uuid
-from collections.abc import AsyncGenerator, AsyncIterator, Generator, Iterator, Mapping
+from collections.abc import AsyncIterator, Iterator, Mapping
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, NamedTuple, Optional
 from urllib.parse import urlsplit
 
 import httpx
 import openai
+from httpx import USE_CLIENT_DEFAULT
 from openai import AsyncAzureOpenAI, AsyncOpenAI, AzureOpenAI, OpenAI
 from openai._types import HttpxSendArgs
 from openai.types.chat import ChatCompletion, ChatCompletionChunk, ChatCompletionMessage
@@ -38,6 +41,7 @@ from litellm.llms.custom_httpx.http_handler import (
     SingleAttemptClient,
     get_ssl_configuration,
     http2_enabled,
+    single_attempt_send,
 )
 
 
@@ -58,76 +62,93 @@ def is_openai_backed_api_base(api_base: str) -> bool:
     return hostname is not None and (hostname == _OPENAI_API_HOST or hostname.endswith(f".{_OPENAI_API_HOST}"))
 
 
-class _FirstRequestOnly(httpx.Auth):
-    """Signs the first request with the session's own auth and ends its flow there, so a challenge can't send again"""
-
-    def __init__(self, inner: httpx.Auth) -> None:
-        self._inner = inner
-
-    @override
-    def sync_auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response, None]:
-        flow: Final = self._inner.sync_auth_flow(request)
-        try:
-            yield next(flow)
-        finally:
-            flow.close()
-
-    @override
-    async def async_auth_flow(self, request: httpx.Request) -> AsyncGenerator[httpx.Request, httpx.Response]:
-        flow: Final = self._inner.async_auth_flow(request)
-        try:
-            yield await anext(flow)
-        finally:
-            await flow.aclose()
-
-
 def _single_attempt_send(
-    retried: bool, send_args: HttpxSendArgs, session_auth: httpx.Auth | None
+    retried: bool, send_args: HttpxSendArgs, http_client: httpx.Client | httpx.AsyncClient, request: httpx.Request
 ) -> tuple[bool, HttpxSendArgs]:
-    """The SDK resends after a workload-identity 401 whatever max_retries says, and its http client, which may be a
-    caller's session, follows redirects and auth challenges: a single-attempt send counts as already retried, stops at
-    a redirect and lets the auth flow sign only the first request"""
+    """The SDK resends after a workload-identity 401 whatever max_retries says, and sends through an http client that
+    may be a caller's session: a single-attempt send counts as already retried and keeps httpx to one transmission"""
     if not in_single_attempt():
         return retried, send_args
-    auth: Final = send_args.get("auth", session_auth)
+    _, send_auth = single_attempt_send(http_client, request, auth=send_args.get("auth", USE_CLIENT_DEFAULT))
     one_send: Final[HttpxSendArgs] = {**send_args, "follow_redirects": False}
-    return True, one_send if auth is None else {**one_send, "auth": _FirstRequestOnly(auth)}
+    return True, {**one_send, "auth": send_auth} if isinstance(send_auth, httpx.Auth) else one_send
 
 
 class SingleAttemptOpenAI(OpenAI):
     @override
     def _send_with_auth_retry(
-        self, request: httpx.Request, *, stream: bool, retried: bool = False, **kwargs: Unpack[HttpxSendArgs]
+        self,
+        request: httpx.Request,
+        *,
+        stream: bool,
+        retried: bool = False,
+        **kwargs: Unpack[HttpxSendArgs],  # kwargs-ok: the SDK hook this overrides takes httpx send args as kwargs
     ) -> httpx.Response:
-        auth_retried, send_args = _single_attempt_send(retried, kwargs, self._client.auth)
+        auth_retried, send_args = _single_attempt_send(retried, kwargs, self._client, request)
         return super()._send_with_auth_retry(request, stream=stream, retried=auth_retried, **send_args)
 
 
 class SingleAttemptAsyncOpenAI(AsyncOpenAI):
     @override
     async def _send_with_auth_retry(
-        self, request: httpx.Request, *, stream: bool, retried: bool = False, **kwargs: Unpack[HttpxSendArgs]
+        self,
+        request: httpx.Request,
+        *,
+        stream: bool,
+        retried: bool = False,
+        **kwargs: Unpack[HttpxSendArgs],  # kwargs-ok: the SDK hook this overrides takes httpx send args as kwargs
     ) -> httpx.Response:
-        auth_retried, send_args = _single_attempt_send(retried, kwargs, self._client.auth)
+        auth_retried, send_args = _single_attempt_send(retried, kwargs, self._client, request)
         return await super()._send_with_auth_retry(request, stream=stream, retried=auth_retried, **send_args)
 
 
 class SingleAttemptAzureOpenAI(AzureOpenAI):
     @override
     def _send_with_auth_retry(
-        self, request: httpx.Request, *, stream: bool, retried: bool = False, **kwargs: Unpack[HttpxSendArgs]
+        self,
+        request: httpx.Request,
+        *,
+        stream: bool,
+        retried: bool = False,
+        **kwargs: Unpack[HttpxSendArgs],  # kwargs-ok: the SDK hook this overrides takes httpx send args as kwargs
     ) -> httpx.Response:
-        auth_retried, send_args = _single_attempt_send(retried, kwargs, self._client.auth)
+        auth_retried, send_args = _single_attempt_send(retried, kwargs, self._client, request)
         return super()._send_with_auth_retry(request, stream=stream, retried=auth_retried, **send_args)
 
 
 class SingleAttemptAsyncAzureOpenAI(AsyncAzureOpenAI):
     @override
     async def _send_with_auth_retry(
-        self, request: httpx.Request, *, stream: bool, retried: bool = False, **kwargs: Unpack[HttpxSendArgs]
+        self,
+        request: httpx.Request,
+        *,
+        stream: bool,
+        retried: bool = False,
+        **kwargs: Unpack[HttpxSendArgs],  # kwargs-ok: the SDK hook this overrides takes httpx send args as kwargs
     ) -> httpx.Response:
-        auth_retried, send_args = _single_attempt_send(retried, kwargs, self._client.auth)
+        auth_retried, send_args = _single_attempt_send(retried, kwargs, self._client, request)
         return await super()._send_with_auth_retry(request, stream=stream, retried=auth_retried, **send_args)
+
+
+_SINGLE_ATTEMPT_SDK_CLASSES: Final[Mapping[type, type]] = MappingProxyType(
+    {
+        OpenAI: SingleAttemptOpenAI,
+        AsyncOpenAI: SingleAttemptAsyncOpenAI,
+        AzureOpenAI: SingleAttemptAzureOpenAI,
+        AsyncAzureOpenAI: SingleAttemptAsyncAzureOpenAI,
+    }
+)
+
+
+def single_attempt_sdk_client(client: OpenAI | AsyncOpenAI) -> OpenAI | AsyncOpenAI:
+    """A caller-supplied SDK client keeps its own send rules, so a single-attempt request gets a copy of it, sharing
+    its http client and options, whose sends keep to one transmission"""
+    single_attempt_class: Final = _SINGLE_ATTEMPT_SDK_CLASSES.get(type(client))
+    if single_attempt_class is None or not in_single_attempt():
+        return client
+    template: Final = copy.copy(client)
+    template.__class__ = single_attempt_class  # the SDK's copy() rebuilds the client as self.__class__
+    return template.copy()
 
 
 class OpenAIError(BaseLLMException):

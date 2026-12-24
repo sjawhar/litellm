@@ -583,6 +583,48 @@ def test_a_caller_sync_session_answers_an_auth_challenge_only_outside_single_att
     assert answers == expected_answers
 
 
+@pytest.mark.asyncio
+@_REDIRECT_STATUSES
+@_PATHS_SENT
+async def test_a_supplied_async_sdk_client_follows_a_redirect_only_outside_single_attempt(
+    status: int, enabled: bool, expected_paths: list[str]
+) -> None:
+    paths: Final[list[str]] = []  # mutable-ok: the mock upstream records every send
+    http_client: Final = httpx.AsyncClient(transport=_redirecting_then_replying(status, paths), follow_redirects=True)
+    supplied: Final = AsyncOpenAI(
+        api_key="k", base_url="https://upstream.example/v1", http_client=http_client, max_retries=0
+    )
+    try:
+        with single_attempt(enabled), contextlib.suppress(openai.APIStatusError):
+            sdk = OpenAIChatCompletion()._get_openai_client(is_async=True, client=supplied, max_retries=0)
+            assert isinstance(sdk, AsyncOpenAI)
+            await sdk.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "hi"}])
+    finally:
+        await http_client.aclose()
+
+    assert paths == expected_paths
+    assert type(supplied) is AsyncOpenAI
+
+
+@_REDIRECT_STATUSES
+@_PATHS_SENT
+def test_a_supplied_sync_sdk_client_follows_a_redirect_only_outside_single_attempt(
+    status: int, enabled: bool, expected_paths: list[str]
+) -> None:
+    paths: Final[list[str]] = []  # mutable-ok: the mock upstream records every send
+    with httpx.Client(transport=_redirecting_then_replying(status, paths), follow_redirects=True) as http_client:
+        supplied: Final = OpenAI(
+            api_key="k", base_url="https://upstream.example/v1", http_client=http_client, max_retries=0
+        )
+        with single_attempt(enabled), contextlib.suppress(openai.APIStatusError):
+            sdk = OpenAIChatCompletion()._get_openai_client(is_async=False, client=supplied, max_retries=0)
+            assert isinstance(sdk, OpenAI)
+            sdk.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "hi"}])
+
+    assert paths == expected_paths
+    assert type(supplied) is OpenAI
+
+
 _PROVIDER_HEADERS: Final = {"x-request-id": "req_openai", "x-ratelimit-remaining-requests": "41"}
 
 

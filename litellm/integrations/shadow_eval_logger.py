@@ -26,7 +26,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError, field_
 
 from litellm._logging import verbose_logger
 from litellm.caching.in_memory_cache import InMemoryCache
-from litellm.constants import INTERNAL_CALL_ORIGIN_METADATA_KEY
+from litellm.constants import INTERNAL_CALL_ORIGIN_METADATA_KEY, SINGLE_ATTEMPT_METADATA_KEY
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.websearch_interception.tools import is_web_search_tool_responses
 from litellm.litellm_core_utils.core_helpers import get_litellm_metadata_from_kwargs, independent_snapshot
@@ -953,6 +953,8 @@ class ShadowEvalLogger(CustomLogger):
             request_metadata: Final = raw_meta if isinstance(raw_meta, Mapping) else _EMPTY_METADATA
             if request_metadata.get(INTERNAL_CALL_ORIGIN_METADATA_KEY):
                 return  # internal sub-call (our own shadow/judge, a classifier), not user traffic
+            if request_metadata.get(SINGLE_ATTEMPT_METADATA_KEY) is True:  # pyright: ignore[reportUnknownMemberType]  # untyped callback metadata
+                return  # an opted-in request makes no second provider send of its prompt
             # redaction rewrites logged content before callbacks run, so this hook
             # only ever sees placeholders for a redacted request
             if should_redact_message_logging(dict(kwargs)):

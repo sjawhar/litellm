@@ -10544,6 +10544,9 @@ async def _proxy_chat_sends(
     skip_pre_call_logic: bool = False,
     with_fallbacks: bool = False,
     setup_overrides: MappingProxyType[str, object] = MappingProxyType({}),
+    model: str = "kimi",
+    raises: type[BaseException] = openai.APIError,
+    processors: list[ProxyBaseLLMRequestProcessing] | None = None,
 ) -> int:
     headers, body, setup_writes = _REQUEST_SETTINGS[setting]
     sends: Final[list[httpx.Request]] = []  # mutable-ok: the mock upstream records every send
@@ -10559,7 +10562,7 @@ async def _proxy_chat_sends(
         num_retries=0,
     )
     caller_body: Final = {
-        "model": "kimi",
+        "model": model,
         "messages": [{"role": "user", "content": "hi"}],
         "frequency_penalty": 0.5,
         **body,
@@ -10580,6 +10583,8 @@ async def _proxy_chat_sends(
     monkeypatch.setattr(
         processor, "common_processing_pre_call_logic", AsyncMock(return_value=(setup_data, logging_obj))
     )
+    if processors is not None:
+        processors.append(processor)
     proxy_logging: Final = MagicMock(spec=ProxyLogging)
     proxy_logging.during_call_hook = AsyncMock(return_value=None)
     proxy_logging._callback_capabilities_cache = {}
@@ -10593,7 +10598,7 @@ async def _proxy_chat_sends(
         }
     )
     try:
-        with pytest.raises(openai.APIError):
+        with pytest.raises(raises):
             await processor.base_process_llm_request(
                 request=request,
                 fastapi_response=Response(),
@@ -10642,6 +10647,34 @@ async def test_a_body_the_setup_already_wrote_over_never_opts_in(monkeypatch: py
 
 
 @pytest.mark.asyncio
+async def test_an_opted_in_request_naming_several_models_is_refused_before_any_send(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    respond, _ = _UPSTREAM_FAILURES["service_unavailable_503"]
+
+    sends: Final = await _proxy_chat_sends(
+        monkeypatch, "both_explicit", respond, with_fallbacks=True, model="kimi,kimi-backup", raises=ProxyException
+    )
+
+    assert sends == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("setting, marked", [("both_explicit", True), ("header_only", False)])
+async def test_only_an_opted_in_request_carries_the_single_attempt_mark_to_callbacks(
+    monkeypatch: pytest.MonkeyPatch, setting: str, marked: bool
+) -> None:
+    from litellm.constants import SINGLE_ATTEMPT_METADATA_KEY
+
+    respond, _ = _UPSTREAM_FAILURES["service_unavailable_503"]
+    processors: Final[list[ProxyBaseLLMRequestProcessing]] = []  # mutable-ok: the helper hands back its processor
+
+    await _proxy_chat_sends(monkeypatch, setting, respond, processors=processors)
+
+    assert processors[0].data.get("metadata", {}).get(SINGLE_ATTEMPT_METADATA_KEY) is (True if marked else None)
+
+
+@pytest.mark.asyncio
 async def test_a_request_whose_setup_already_ran_inherits_the_opt_in_its_caller_read(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -10653,7 +10686,6 @@ async def test_a_request_whose_setup_already_ran_inherits_the_opt_in_its_caller_
         sends: Final = await _proxy_chat_sends(monkeypatch, "both_explicit", respond, skip_pre_call_logic=True)
 
     assert sends == 1
-
 
 
 @pytest.mark.asyncio

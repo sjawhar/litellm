@@ -23,6 +23,7 @@ from litellm.llms.openai.common_utils import (
     SingleAttemptAsyncOpenAI,
     SingleAttemptAzureOpenAI,
     SingleAttemptOpenAI,
+    single_attempt_sdk_client,
 )
 from litellm.secret_managers.get_azure_ad_token_provider import (
     get_azure_ad_token_provider,
@@ -38,8 +39,8 @@ def _sdk_client_for_this_request(
     client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI,
 ) -> AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI:
     """The client cache ignores max_retries, so a single-attempt request turns off the SDK retries of whichever
-    call built the cached client"""
-    return client.with_options(max_retries=0) if in_single_attempt() else client
+    call built the cached client, and a caller-supplied client gets a copy whose sends keep to one transmission"""
+    return single_attempt_sdk_client(client).with_options(max_retries=0) if in_single_attempt() else client
 
 
 class _AzureAdTokenJson(TypedDict, total=False):

@@ -30,6 +30,7 @@ from litellm.constants import (
     SESSION_DEPLOYMENT_AFFINITY_TTL_METADATA_KEY,
     SESSION_ID_GENERATED_METADATA_KEY,
     SESSION_ID_OMITTED_METADATA_KEY,
+    SINGLE_ATTEMPT_METADATA_KEY,
     TYPESAFE_DANGER_ZONE_HEADER_PREFIX,
     VECTOR_STORE_CALLER_METADATA_KWARG,
     X_LITELLM_DISABLE_CALLBACKS,
@@ -352,6 +353,7 @@ _UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
 
 _UNTRUSTED_METADATA_CONTROL_FIELDS: Final = (
     "disable_global_guardrails",
+    SINGLE_ATTEMPT_METADATA_KEY,
     "disable_global_guardrail",
     "opted_out_global_guardrails",
     "pillar_response_headers",

@@ -61,6 +61,7 @@ from .common_utils import (
     drop_params_from_unprocessable_entity_error,
     is_openai_backed_api_base,
     is_output_token_limit_error,
+    single_attempt_sdk_client,
 )
 from .workload_identity import resolve_openai_workload_identity_config
 
@@ -472,7 +473,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 organization=organization,
                 max_retries=max_retries,
             )
-            return client
+            return single_attempt_sdk_client(client)
 
     def get_openai_client(
         self,

@@ -2261,3 +2261,46 @@ async def test_a_caller_session_under_an_azure_client_follows_a_redirect_only_ou
         await session.aclose()
 
     assert len(sends) == expected_sends
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled, expected_sends", [(False, 2), (True, 1)], ids=["default", "single_attempt"])
+async def test_a_supplied_azure_client_follows_a_redirect_only_outside_single_attempt(enabled, expected_sends):
+    import httpx
+    import openai
+
+    from litellm._internal_context import single_attempt
+
+    sends = []  # mutable-ok: the mock upstream records every send
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append(request)
+        if len(sends) == 1:
+            return httpx.Response(307, headers={"location": f"https://{request.url.host}/moved"})
+        return httpx.Response(503, json={"error": {"message": "overloaded"}})
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(respond), follow_redirects=True)
+    supplied = openai.AsyncAzureOpenAI(
+        api_key="k",
+        azure_endpoint="https://supplied-redirect.openai.azure.com",
+        api_version="2024-10-21",
+        http_client=http_client,
+        max_retries=0,
+    )
+    try:
+        with single_attempt(enabled):
+            client = BaseAzureLLM().get_azure_openai_client(
+                api_key="k",
+                api_base="https://supplied-redirect.openai.azure.com",
+                api_version="2024-10-21",
+                client=supplied,
+                litellm_params={"max_retries": 0},
+                _is_async=True,
+            )
+            with pytest.raises(openai.APIStatusError):
+                await client.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "hi"}])
+    finally:
+        await http_client.aclose()
+
+    assert len(sends) == expected_sends
+    assert type(supplied) is openai.AsyncAzureOpenAI
