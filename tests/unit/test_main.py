@@ -6240,3 +6240,32 @@ async def test_converse_fallback_prices_the_current_attempt(
     else:
         client.close()
     configuration.reset_rust_configuration()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled, expected_sends", [(False, 2), (True, 1)], ids=["default", "single_attempt"])
+async def test_sdk_fallbacks_honour_single_attempt(enabled: bool, expected_sends: int) -> None:
+    from litellm._internal_context import single_attempt
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+
+    sends: Final[list[httpx.Request]] = []  # mutable-ok: the mock upstream records every send
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append(request)
+        return httpx.Response(503, json={"error": {"message": "upstream overloaded"}})
+
+    client: Final = AsyncHTTPHandler(transport=httpx.MockTransport(respond))
+    try:
+        with single_attempt(enabled), pytest.raises(Exception, match="upstream overloaded"):
+            await litellm.acompletion(
+                model="azure_ai/Kimi-K2.5",
+                api_base="https://kimi.example/models",
+                api_key="k",
+                messages=[{"role": "user", "content": "hi"}],
+                client=client,
+                fallbacks=["azure_ai/Kimi-K2.5"],
+            )
+    finally:
+        await client.close()
+
+    assert len(sends) == expected_sends

@@ -1,10 +1,12 @@
 import asyncio
 import base64
+import contextlib
 import inspect
 import json
 import logging
 import threading
 import time
+from types import MappingProxyType
 from typing import Final
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -13,6 +15,7 @@ import pytest
 from botocore.credentials import RefreshableCredentials
 
 import litellm
+from litellm._internal_context import single_attempt
 from litellm._logging import verbose_logger
 from litellm.integrations.code_interpreter_interception.handler import (
     CodeInterpreterInterceptionLogger,
@@ -1867,6 +1870,175 @@ async def test_anthropic_post_skips_the_thinking_strip_retry_when_block_binding_
     else:
         assert (await _post()).status_code == 200
     assert http_client.post.await_count == expected_posts
+
+
+_AZURE_EXTRA_INPUTS_422: Final = json.dumps(
+    {
+        "error": {
+            "message": json.dumps(
+                {
+                    "detail": [
+                        {
+                            "type": "extra_forbidden",
+                            "loc": ["body", "frequency_penalty"],
+                            "msg": "Extra inputs are not permitted",
+                        }
+                    ]
+                }
+            )
+        }
+    }
+)
+
+
+def _azure_rejecting_extra_inputs(sends: list[dict[str, object]]) -> httpx.MockTransport:
+    def respond(request: httpx.Request) -> httpx.Response:
+        body: Final = json.loads(request.content)
+        sends.append(body)
+        if "frequency_penalty" in body:
+            return httpx.Response(422, request=request, text=_AZURE_EXTRA_INPUTS_422)
+        return httpx.Response(200, request=request, json={"id": "chatcmpl-1"})
+
+    return httpx.MockTransport(respond)
+
+
+def _chat_logging_obj():
+    from datetime import datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging
+
+    return Logging(
+        model="Kimi-K2.5",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.now(),
+        litellm_call_id="single-attempt",
+        function_id="f",
+    )
+
+
+_KIMI_REQUEST: Final = MappingProxyType(
+    {"model": "Kimi-K2.5", "messages": [{"role": "user", "content": "hi"}], "frequency_penalty": 0.5}
+)
+
+
+async def _azure_ai_async_call(transport: httpx.MockTransport) -> httpx.Response:
+    from litellm.llms.azure_ai.chat.transformation import AzureAIStudioConfig
+
+    client: Final = AsyncHTTPHandler(transport=transport)
+    try:
+        return await BaseLLMHTTPHandler()._make_common_async_call(
+            async_httpx_client=client,
+            provider_config=AzureAIStudioConfig(),
+            api_base="https://kimi.example/models/chat/completions",
+            headers={},
+            data=dict(_KIMI_REQUEST),
+            timeout=5.0,
+            litellm_params={"drop_params": True},
+            logging_obj=_chat_logging_obj(),
+        )
+    finally:
+        await client.close()
+
+
+def _azure_ai_sync_call(transport: httpx.MockTransport) -> httpx.Response:
+    from litellm.llms.azure_ai.chat.transformation import AzureAIStudioConfig
+
+    client: Final = HTTPHandler(client=httpx.Client(transport=transport))
+    try:
+        return BaseLLMHTTPHandler()._make_common_sync_call(
+            sync_httpx_client=client,
+            provider_config=AzureAIStudioConfig(),
+            api_base="https://kimi.example/models/chat/completions",
+            headers={},
+            data=dict(_KIMI_REQUEST),
+            timeout=5.0,
+            litellm_params={"drop_params": True},
+            logging_obj=_chat_logging_obj(),
+        )
+    finally:
+        client.client.close()
+
+
+@pytest.mark.asyncio
+async def test_an_azure_extra_inputs_422_is_resent_without_the_rejected_param() -> None:
+    sends: Final[list[dict[str, object]]] = []  # mutable-ok: the mock upstream records every send
+
+    response: Final = await _azure_ai_async_call(_azure_rejecting_extra_inputs(sends))
+
+    assert response.status_code == 200
+    assert [("frequency_penalty" in body) for body in sends] == [True, False]
+
+
+@pytest.mark.asyncio
+async def test_single_attempt_surfaces_the_azure_422_without_a_trimmed_resend() -> None:
+    sends: Final[list[dict[str, object]]] = []  # mutable-ok: the mock upstream records every send
+
+    with single_attempt(True), pytest.raises(BaseLLMException) as rejected:
+        await _azure_ai_async_call(_azure_rejecting_extra_inputs(sends))
+
+    assert len(sends) == 1
+    assert rejected.value.status_code == 422
+    assert rejected.value.message == _AZURE_EXTRA_INPUTS_422
+
+
+@pytest.mark.parametrize("enabled, expected_sends", [(False, 2), (True, 1)], ids=["default", "single_attempt"])
+def test_the_sync_azure_422_resend_honours_single_attempt(enabled: bool, expected_sends: int) -> None:
+    sends: Final[list[dict[str, object]]] = []  # mutable-ok: the mock upstream records every send
+
+    with single_attempt(enabled), contextlib.suppress(BaseLLMException):
+        _azure_ai_sync_call(_azure_rejecting_extra_inputs(sends))
+
+    assert len(sends) == expected_sends
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled, expected_sends", [(False, 2), (True, 1)], ids=["default", "single_attempt"])
+async def test_the_anthropic_thinking_strip_resend_honours_single_attempt(enabled: bool, expected_sends: int) -> None:
+    from litellm.llms.anthropic.pass_through.messages.transformation import AnthropicMessagesConfig
+
+    sends: Final[list[httpx.Request]] = []  # mutable-ok: the mock upstream records every send
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append(request)
+        if len(sends) == 1:
+            return httpx.Response(400, request=request, text=_BOUND_THINKING_ERROR)
+        return httpx.Response(200, request=request, json={"type": "message", "content": []})
+
+    request_body: Final[dict[str, object]] = {
+        "model": "claude-opus-5-5",
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "", "signature": "sig"},
+                    {"type": "text", "text": "hello"},
+                ],
+            },
+        ],
+    }
+    client: Final = AsyncHTTPHandler(transport=httpx.MockTransport(respond))
+    try:
+        with single_attempt(enabled), contextlib.suppress(BaseLLMException):
+            await BaseLLMHTTPHandler()._async_post_anthropic_messages_with_http_error_retry(
+                async_httpx_client=client,
+                request_url="https://api.anthropic.com/v1/messages",
+                headers={},
+                signed_json_body=None,
+                request_body=request_body,
+                stream=False,
+                logging_obj=_chat_logging_obj(),
+                provider_config=AnthropicMessagesConfig(),
+                litellm_params=GenericLiteLLMParams(),
+                api_key="k",
+                model="claude-opus-5-5",
+            )
+    finally:
+        await client.close()
+
+    assert len(sends) == expected_sends
 
 
 def test_base_responses_config_sign_request_is_noop_by_default():

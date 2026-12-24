@@ -8,6 +8,7 @@ from urllib.parse import unquote_plus
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import anthropic
+import openai
 import httpx
 import pytest
 from fastapi import HTTPException, Request, Response, status
@@ -57,6 +58,7 @@ from litellm.proxy.common_request_processing import (
     create_response,
     sse_error_payload,
 )
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy.common_utils.callback_utils import add_guardrail_to_applied_guardrails_header
 from litellm.proxy.common_utils.sse_keepalive import ANTHROPIC_PING_SSE_CHUNK
 from litellm.proxy.dd_span_tagger import DDSpanTagger
@@ -10449,3 +10451,197 @@ class TestStreamingContainerOwnershipRecordedBeforeDone:
         assert tuple(chunk for chunk, _ in observed) == self.CHUNKS
         assert tuple(count for _, count in observed) == (0, 0, 0, 0)
         recorder.assert_awaited_once()
+
+
+_AZURE_EXTRA_INPUTS_422: Final = json.dumps(
+    {
+        "error": {
+            "message": json.dumps(
+                {
+                    "detail": [
+                        {
+                            "type": "extra_forbidden",
+                            "loc": ["body", "frequency_penalty"],
+                            "msg": "Extra inputs are not permitted",
+                        }
+                    ]
+                }
+            )
+        }
+    }
+)
+
+
+def _drops_the_connection(error: type[httpx.TransportError]) -> Callable[[httpx.Request], httpx.Response]:
+    def respond(request: httpx.Request) -> httpx.Response:
+        raise error("upstream dropped the connection", request=request)
+
+    return respond
+
+
+def _rejects_extra_inputs(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(422, request=request, text=_AZURE_EXTRA_INPUTS_422)
+
+
+def _overloaded(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(503, request=request, text="upstream overloaded")
+
+
+# How each upstream failure answers every send, and how many sends today's code makes for it
+_UPSTREAM_FAILURES: Final = MappingProxyType(
+    {
+        "connect_error_before_send": (_drops_the_connection(httpx.ConnectError), 2),
+        "protocol_error_after_send": (_drops_the_connection(httpx.RemoteProtocolError), 2),
+        "azure_extra_inputs_422": (_rejects_extra_inputs, 2),
+        "service_unavailable_503": (_overloaded, 1),
+    }
+)
+
+# The caller's headers, the caller's body, and what the proxy's setup writes over that body
+_REQUEST_SETTINGS: Final = MappingProxyType(
+    {
+        "no_flags": ({}, {}, {}),
+        "header_only": ({"x-litellm-num-retries": "0"}, {}, {"num_retries": 0}),
+        "body_only": ({}, {"disable_fallbacks": True}, {}),
+        "inherited_zero": ({}, {"disable_fallbacks": True}, {"num_retries": 0}),
+        "key_disables_fallbacks": (
+            {"x-litellm-num-retries": "0"},
+            {},
+            {"num_retries": 0, "disable_fallbacks": True},
+        ),
+        "both_explicit": ({"x-litellm-num-retries": "0"}, {"disable_fallbacks": True}, {"num_retries": 0}),
+    }
+)
+
+
+async def _proxy_chat_sends(
+    monkeypatch: pytest.MonkeyPatch,
+    setting: str,
+    respond: Callable[[httpx.Request], object],
+    skip_pre_call_logic: bool = False,
+) -> int:
+    headers, body, setup_writes = _REQUEST_SETTINGS[setting]
+    sends: Final[list[httpx.Request]] = []  # mutable-ok: the mock upstream records every send
+
+    def counting(request: httpx.Request) -> object:
+        sends.append(request)
+        return respond(request)
+
+    client: Final = AsyncHTTPHandler(transport=httpx.MockTransport(counting))
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "kimi",
+                "litellm_params": {
+                    "model": "azure_ai/Kimi-K2.5",
+                    "api_base": "https://kimi.example/models",
+                    "api_key": "k",
+                    "drop_params": True,
+                },
+            }
+        ],
+        num_retries=0,
+    )
+    caller_body: Final = {
+        "model": "kimi",
+        "messages": [{"role": "user", "content": "hi"}],
+        "frequency_penalty": 0.5,
+        **body,
+    }
+    setup_data: Final = {**caller_body, **setup_writes, "client": client}
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="kimi",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.datetime.now(),
+        litellm_call_id="single-attempt",
+        function_id="single-attempt",
+    )
+    processor: Final = ProxyBaseLLMRequestProcessing(
+        data={**setup_data, "litellm_logging_obj": logging_obj} if skip_pre_call_logic else dict(caller_body)
+    )
+    monkeypatch.setattr(
+        processor, "common_processing_pre_call_logic", AsyncMock(return_value=(setup_data, logging_obj))
+    )
+    proxy_logging: Final = MagicMock(spec=ProxyLogging)
+    proxy_logging.during_call_hook = AsyncMock(return_value=None)
+    proxy_logging._callback_capabilities_cache = {}
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "headers": [(name.encode(), value.encode()) for name, value in headers.items()],
+            "query_string": b"",
+        }
+    )
+    try:
+        with pytest.raises(openai.APIError):
+            await processor.base_process_llm_request(
+                request=request,
+                fastapi_response=Response(),
+                user_api_key_dict=ProxyUserAPIKeyAuth(),
+                route_type="acompletion",
+                proxy_logging_obj=proxy_logging,
+                general_settings={},
+                proxy_config=MagicMock(spec=ProxyConfig),
+                llm_router=router,
+                version=None,
+                skip_pre_call_logic=skip_pre_call_logic,
+            )
+    finally:
+        await client.close()
+    return len(sends)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", tuple(_UPSTREAM_FAILURES))
+@pytest.mark.parametrize("setting", tuple(name for name in _REQUEST_SETTINGS if name != "both_explicit"))
+async def test_a_request_without_both_explicit_opt_ins_keeps_todays_resends(
+    monkeypatch: pytest.MonkeyPatch, setting: str, failure: str
+) -> None:
+    respond, todays_sends = _UPSTREAM_FAILURES[failure]
+
+    assert await _proxy_chat_sends(monkeypatch, setting, respond) == todays_sends
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", tuple(_UPSTREAM_FAILURES))
+async def test_a_request_with_both_explicit_opt_ins_sends_to_the_provider_once(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    respond, _ = _UPSTREAM_FAILURES[failure]
+
+    assert await _proxy_chat_sends(monkeypatch, "both_explicit", respond) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_body_the_setup_already_wrote_over_never_opts_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    respond, todays_sends = _UPSTREAM_FAILURES["connect_error_before_send"]
+
+    sends: Final = await _proxy_chat_sends(monkeypatch, "key_disables_fallbacks", respond, skip_pre_call_logic=True)
+
+    assert sends == todays_sends
+
+
+@pytest.mark.asyncio
+async def test_one_requests_single_attempt_does_not_reach_a_concurrent_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    both_in_flight: Final = asyncio.Barrier(2)
+    first_sends: Final[set[str]] = set()  # mutable-ok: which upstream has seen its first send
+
+    def drops_after_both_are_in_flight(upstream: str) -> Callable[[httpx.Request], object]:
+        async def respond(request: httpx.Request) -> httpx.Response:
+            if upstream not in first_sends:
+                first_sends.add(upstream)
+                await both_in_flight.wait()
+            raise httpx.ConnectError("upstream dropped the connection", request=request)
+
+        return respond
+
+    sends: Final = await asyncio.gather(
+        _proxy_chat_sends(monkeypatch, "both_explicit", drops_after_both_are_in_flight("opted_in")),
+        _proxy_chat_sends(monkeypatch, "no_flags", drops_after_both_are_in_flight("default")),
+    )
+
+    assert sends == [1, 2]

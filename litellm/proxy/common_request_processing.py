@@ -31,6 +31,7 @@ from starlette.types import Receive, Scope, Send
 from typing_extensions import Never
 
 import litellm
+from litellm._internal_context import single_attempt
 from litellm._logging import redact_internal_details_from_client_message, verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.anthropic_interface.exceptions import AnthropicErrorSseFrame, anthropic_error_sse_frame
@@ -251,6 +252,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     add_litellm_data_to_request,
     refresh_proxy_server_request_body_snapshot,
     reject_url_valued_destination,
+    requests_single_attempt,
     sanitize_for_log,
 )
 from litellm.proxy.policy_engine.response_retrieval import attach_post_call_pipelines_to_retrieval
@@ -2610,6 +2612,11 @@ class ProxyBaseLLMRequestProcessing:
         """
         client_model: Final = get_client_requested_model(request) or self.data.get("model")
         requested_model_from_client: Final[str | None] = client_model if isinstance(client_model, str) else None
+        # Read the caller's own body before the pre-call setup writes the key's disable_fallbacks over it, which a
+        # skipped setup has already done
+        single_attempt_requested: Final = not skip_pre_call_logic and requests_single_attempt(
+            request.headers, self.data
+        )
         self._debug_log_request_payload()
 
         if skip_pre_call_logic:
@@ -2684,7 +2691,8 @@ class ProxyBaseLLMRequestProcessing:
             user_model=user_model,
             user_api_key_dict=user_api_key_dict,
         )
-        llm_call_task: Final = asyncio.create_task(with_proxy_compaction_executor(llm_call, request))
+        with single_attempt(single_attempt_requested):
+            llm_call_task: Final = asyncio.create_task(with_proxy_compaction_executor(llm_call, request))
         tasks.append(llm_call_task)
 
         llm_responses: Final = asyncio.gather(*tasks)  # run the moderation check in parallel to the actual llm api call

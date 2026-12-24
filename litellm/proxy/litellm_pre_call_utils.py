@@ -1304,6 +1304,12 @@ def redact_credential_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
     }
 
 
+def requests_single_attempt(headers: Mapping[str, str], body: Mapping[str, object]) -> bool:
+    """Both opt-ins must be the caller's own: a zero or a disable_fallbacks from a key, a router default or a hook
+    keeps the lower layers' resends"""
+    return headers.get("x-litellm-num-retries") == "0" and body.get("disable_fallbacks") is True
+
+
 class LiteLLMProxyRequestSetup:
     @staticmethod
     def _get_timeout_from_request(headers: dict) -> float | None:

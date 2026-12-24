@@ -33,6 +33,7 @@ import litellm
 import litellm.litellm_core_utils
 import litellm.types
 import litellm.types.utils
+from litellm._internal_context import in_single_attempt
 from litellm._logging import redact_string, verbose_logger
 from litellm.anthropic_beta_headers_manager import aload_beta_headers_config, update_headers_with_filtered_beta
 from litellm.constants import MAX_FILE_LIST_LIMIT, REALTIME_WEBSOCKET_MAX_MESSAGE_SIZE_BYTES
@@ -538,7 +539,7 @@ class BaseLLMHTTPHandler:
                 should_retry = provider_config.should_retry_llm_api_inside_llm_translation_on_http_error(
                     e=e, litellm_params=litellm_params
                 )
-                if should_retry and not hit_max_retry:
+                if should_retry and not hit_max_retry and not in_single_attempt():
                     data = provider_config.transform_request_on_unprocessable_entity_error(e=e, request_data=data)
                     continue
                 else:
@@ -588,7 +589,7 @@ class BaseLLMHTTPHandler:
                 should_retry = provider_config.should_retry_llm_api_inside_llm_translation_on_http_error(
                     e=e, litellm_params=litellm_params
                 )
-                if should_retry and not hit_max_retry:
+                if should_retry and not hit_max_retry and not in_single_attempt():
                     data = provider_config.transform_request_on_unprocessable_entity_error(e=e, request_data=data)
                     continue
                 else:
@@ -2118,8 +2119,11 @@ class BaseLLMHTTPHandler:
                 return response
             except httpx.HTTPStatusError as e:
                 hit_max_attempt = attempt_idx + 1 == max_attempts
-                should_retry = provider_config.should_retry_anthropic_messages_on_http_error(
-                    e=e, litellm_params=litellm_params_dict, request_body=request_body
+                should_retry = (
+                    not in_single_attempt()
+                    and provider_config.should_retry_anthropic_messages_on_http_error(
+                        e=e, litellm_params=litellm_params_dict, request_body=request_body
+                    )
                 )
                 if should_retry and not hit_max_attempt:
                     if logging_obj.baseline_cache_context is not None:

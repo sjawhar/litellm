@@ -37,6 +37,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     check_if_token_is_service_account,
     clean_headers,
     move_guardrails_to_metadata,
+    requests_single_attempt,
 )
 from litellm.litellm_core_utils.core_helpers import get_litellm_metadata_from_kwargs
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
@@ -9044,3 +9045,38 @@ def test_arize_otlp_protocol_on_a_key_logging_entry_reaches_the_destination(monk
         assert destinations[0].endpoint == "https://arize.internal.example/v1/traces"
     finally:
         is_otel_v2_enabled.cache_clear()
+
+
+def test_both_explicit_opt_ins_request_a_single_attempt_whatever_the_header_case():
+    headers = Headers({"X-LiteLLM-Num-Retries": "0"})
+
+    assert requests_single_attempt(headers, {"disable_fallbacks": True}) is True
+
+
+@pytest.mark.parametrize(
+    "headers, body",
+    [
+        ({}, {}),
+        ({"x-litellm-num-retries": "0"}, {}),
+        ({}, {"disable_fallbacks": True}),
+        ({}, {"disable_fallbacks": True, "num_retries": 0}),
+        ({"x-litellm-num-retries": "1"}, {"disable_fallbacks": True}),
+        ({"x-litellm-num-retries": "00"}, {"disable_fallbacks": True}),
+        ({"x-litellm-num-retries": "0"}, {"disable_fallbacks": "true"}),
+        ({"x-litellm-num-retries": "0"}, {"disable_fallbacks": 1}),
+        ({"x-litellm-num-retries": "0"}, {"disable_fallbacks": False}),
+    ],
+    ids=[
+        "no_flags",
+        "header_only",
+        "body_only",
+        "zero_from_the_body_not_the_header",
+        "header_one",
+        "header_not_exactly_zero",
+        "disable_fallbacks_string",
+        "disable_fallbacks_int",
+        "disable_fallbacks_false",
+    ],
+)
+def test_anything_short_of_both_explicit_opt_ins_keeps_the_resends(headers, body):
+    assert requests_single_attempt(Headers(headers), body) is False

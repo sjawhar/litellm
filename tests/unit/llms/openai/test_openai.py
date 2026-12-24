@@ -1,5 +1,7 @@
 import asyncio, importlib, os
+import contextlib
 import json
+from collections.abc import Mapping
 from typing import Final
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -8,6 +10,7 @@ import pytest
 from openai import AsyncOpenAI, OpenAI
 
 import litellm
+from litellm._internal_context import single_attempt
 from litellm.llms.openai.openai import (
     AssistantEventHandler,
     AsyncAssistantEventHandler,
@@ -271,6 +274,110 @@ async def test_acompletion_streams_tool_call_arguments_over_injected_transport()
         assert tool_call.function.name == "get_weather"
         assert json.loads(tool_call.function.arguments) == {"city": "Paris"}
         assert rebuilt.choices[0].finish_reason == "tool_calls"
+
+
+_EXTRA_INPUTS_422: Final = {
+    "error": {
+        "message": json.dumps(
+            {
+                "detail": [
+                    {
+                        "type": "extra_forbidden",
+                        "loc": ["body", "frequency_penalty"],
+                        "msg": "Extra inputs are not permitted",
+                    }
+                ]
+            }
+        )
+    }
+}
+_ROLES_MUST_ALTERNATE_400: Final = {"error": {"message": "Conversation roles must alternate user/assistant"}}
+
+
+def _chat_reply(stream: bool) -> httpx.Response:
+    message: Final = {"role": "assistant", "content": "ok"}
+    if not stream:
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "gpt-4o",
+                "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
+            },
+        )
+    chunk: Final = {
+        "id": "chatcmpl-1",
+        "object": "chat.completion.chunk",
+        "created": 0,
+        "model": "gpt-4o",
+        "choices": [{"index": 0, "delta": message, "finish_reason": "stop"}],
+    }
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        content=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode(),
+    )
+
+
+def _rejecting_first_send(
+    status: int, error: Mapping[str, object], sends: list[httpx.Request], stream: bool = False
+) -> httpx.MockTransport:
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append(request)
+        if len(sends) == 1:
+            return httpx.Response(status, json=error)
+        return _chat_reply(stream)
+
+    return httpx.MockTransport(respond)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["non_stream", "stream"])
+@pytest.mark.parametrize("enabled, expected_sends", [(False, 2), (True, 1)], ids=["default", "single_attempt"])
+async def test_the_async_openai_422_param_drop_resend_honours_single_attempt(
+    monkeypatch: pytest.MonkeyPatch, stream: bool, enabled: bool, expected_sends: int
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
+    sends: Final[list[httpx.Request]] = []  # mutable-ok: the mock upstream records every send
+    transport: Final = _rejecting_first_send(422, _EXTRA_INPUTS_422, sends, stream)
+    async with httpx.AsyncClient(transport=transport) as http_client:
+        with single_attempt(enabled), contextlib.suppress(litellm.BadRequestError):
+            await litellm.acompletion(
+                model="openai/gpt-4o",
+                api_key="transport-only",
+                client=AsyncOpenAI(api_key="transport-only", http_client=http_client, max_retries=0),
+                messages=[{"role": "user", "content": "hi"}],
+                frequency_penalty=0.5,
+                stream=stream,
+            )
+
+    assert len(sends) == expected_sends
+
+
+@pytest.mark.parametrize(
+    "status, error",
+    [(422, _EXTRA_INPUTS_422), (400, _ROLES_MUST_ALTERNATE_400)],
+    ids=["extra_inputs_422", "roles_must_alternate_400"],
+)
+@pytest.mark.parametrize("enabled, expected_sends", [(False, 2), (True, 1)], ids=["default", "single_attempt"])
+def test_the_sync_openai_reformat_resends_honour_single_attempt(
+    monkeypatch: pytest.MonkeyPatch, status: int, error: Mapping[str, object], enabled: bool, expected_sends: int
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
+    sends: Final[list[httpx.Request]] = []  # mutable-ok: the mock upstream records every send
+    with httpx.Client(transport=_rejecting_first_send(status, error, sends)) as http_client:
+        with single_attempt(enabled), contextlib.suppress(litellm.BadRequestError):
+            litellm.completion(
+                model="openai/gpt-4o",
+                api_key="transport-only",
+                client=OpenAI(api_key="transport-only", http_client=http_client, max_retries=0),
+                messages=[{"role": "user", "content": "hi"}, {"role": "user", "content": "again"}],
+                frequency_penalty=0.5,
+            )
+
+    assert len(sends) == expected_sends
 
 
 _PROVIDER_HEADERS: Final = {"x-request-id": "req_openai", "x-ratelimit-remaining-requests": "41"}

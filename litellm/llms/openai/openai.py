@@ -24,6 +24,7 @@ from typing_extensions import overload
 
 import litellm
 from litellm import LlmProviders
+from litellm._internal_context import in_single_attempt
 from litellm._logging import verbose_logger
 from litellm.constants import DEFAULT_MAX_RETRIES
 from litellm.files.types import FileContentStreamingResult
@@ -874,7 +875,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                         return final_response_obj
                 except openai.UnprocessableEntityError as e:
                     ## check if body contains unprocessable params - related issue https://github.com/BerriAI/litellm/issues/4800
-                    if litellm.drop_params is True or drop_params is True:
+                    if (litellm.drop_params is True or drop_params is True) and not in_single_attempt():
                         inference_params = drop_params_from_unprocessable_entity_error(e, inference_params)
                     else:
                         raise e
@@ -882,6 +883,8 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 except Exception as e:
                     if print_verbose is not None:
                         print_verbose(f"openai.py: Received openai error - {e}")
+                    if in_single_attempt():
+                        raise
                     if (
                         "Conversation roles must alternate user/assistant" in str(e)
                         or "user and assistant roles should be alternating" in str(e)
@@ -1028,7 +1031,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 return final_response_obj
             except openai.UnprocessableEntityError as e:
                 ## check if body contains unprocessable params - related issue https://github.com/BerriAI/litellm/issues/4800
-                if litellm.drop_params is True or drop_params is True:
+                if (litellm.drop_params is True or drop_params is True) and not in_single_attempt():
                     data = drop_params_from_unprocessable_entity_error(e, data)
                 else:
                     raise e
@@ -1182,7 +1185,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 return streamwrapper
             except openai.UnprocessableEntityError as e:
                 ## check if body contains unprocessable params - related issue https://github.com/BerriAI/litellm/issues/4800
-                if litellm.drop_params is True or drop_params is True:
+                if (litellm.drop_params is True or drop_params is True) and not in_single_attempt():
                     data = drop_params_from_unprocessable_entity_error(e, data)
                 else:
                     raise e

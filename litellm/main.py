@@ -28,6 +28,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Optional, Protocol, Union, cast, get_args
 from urllib.parse import urlsplit
 
+from litellm._internal_context import in_single_attempt
 from litellm._logging import redact_string
 from litellm._uuid import uuid
 
@@ -648,7 +649,7 @@ async def acompletion(
         )
 
     fallbacks = fallbacks or litellm.model_fallbacks
-    if fallbacks is not None:
+    if fallbacks is not None and not in_single_attempt():
         response = await async_completion_with_fallbacks(**completion_kwargs, kwargs={"fallbacks": fallbacks, **kwargs})
         if response is None:
             raise Exception(
@@ -5488,7 +5489,7 @@ def completion(
             max_retries = num_retries
         logging: Final[LiteLLMLoggingObj] = cast(LiteLLMLoggingObj, litellm_logging_obj)
         fallbacks = fallbacks or litellm.model_fallbacks
-        if fallbacks is not None:
+        if fallbacks is not None and not in_single_attempt():
             return completion_with_fallbacks(  # pyright: ignore[reportReturnType]  # fallback runner is untyped; resolves to ModelResponse|CustomStreamWrapper at runtime
                 **args
             )

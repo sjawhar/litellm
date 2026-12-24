@@ -36,6 +36,8 @@ REDIS_FAMILIES_METADATA_KEY: Final = "families"
 
 _service_caller: Final[ContextVar[str | None]] = ContextVar("service_caller", default=None)
 
+_single_attempt: Final[ContextVar[bool]] = ContextVar("single_attempt", default=False)
+
 
 @contextmanager
 def post_response_phase() -> Generator[None]:
@@ -49,6 +51,20 @@ def post_response_phase() -> Generator[None]:
 
 def in_post_response_phase() -> bool:
     return _post_response.get()
+
+
+@contextmanager
+def single_attempt(enabled: bool) -> Generator[None]:
+    """Send each provider request made inside this block, tasks it spawns included, at most once when ``enabled``."""
+    token: Final = _single_attempt.set(enabled)
+    try:
+        yield
+    finally:
+        _restore(_single_attempt, token)
+
+
+def in_single_attempt() -> bool:
+    return _single_attempt.get()
 
 
 def _restore(var: ContextVar[_T], token: Token[_T]) -> None:

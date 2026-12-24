@@ -17,6 +17,7 @@ import pytest
 from aiohttp import ClientSession, TCPConnector
 
 import litellm
+from litellm._internal_context import single_attempt
 from litellm.llms.custom_httpx.aiohttp_transport import LiteLLMAiohttpTransport
 from litellm.llms.custom_httpx.http_handler import (
     _CLIENT_REFCOUNT_WHEN_HANDLER_IS_SOLE_REFERRER,
@@ -1493,6 +1494,78 @@ async def test_connection_error_retry_forwards_content(method: str):
 
         assert captured == [body], "the retried request must carry the same content= body"
         await handler.close()
+
+
+def _dropping_first_send(error: type[httpx.TransportError], sends: list[httpx.Request]) -> httpx.MockTransport:
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append(request)
+        if len(sends) == 1:
+            raise error("upstream dropped the connection", request=request)
+        return httpx.Response(200, request=request)
+
+    return httpx.MockTransport(respond)
+
+
+_DROPPED_CONNECTIONS: Final = pytest.mark.parametrize(
+    "error",
+    [httpx.ConnectError, httpx.RemoteProtocolError],
+    ids=["connect_error_before_send", "protocol_error_after_send"],
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["post", "put", "patch", "delete"])
+@_DROPPED_CONNECTIONS
+async def test_a_dropped_connection_is_resent_once_on_a_new_client(
+    method: str, error: type[httpx.TransportError]
+) -> None:
+    sends: Final[list[httpx.Request]] = []  # mutable-ok: the mock upstream records every send
+    handler: Final = AsyncHTTPHandler(transport=_dropping_first_send(error, sends))
+    try:
+        response: Final = await getattr(handler, method)("https://upstream.example/v1/chat", content=b"{}")
+    finally:
+        await handler.close()
+
+    assert response.status_code == 200
+    assert len(sends) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["post", "put", "patch", "delete"])
+@_DROPPED_CONNECTIONS
+async def test_single_attempt_surfaces_the_dropped_connection_without_resending(
+    method: str, error: type[httpx.TransportError]
+) -> None:
+    sends: Final[list[httpx.Request]] = []  # mutable-ok: the mock upstream records every send
+    handler: Final = AsyncHTTPHandler(transport=_dropping_first_send(error, sends))
+    try:
+        with single_attempt(True), pytest.raises(error) as dropped:
+            await getattr(handler, method)("https://upstream.example/v1/chat", content=b"{}")
+    finally:
+        await handler.close()
+
+    assert len(sends) == 1
+    assert dropped.value.request is sends[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [False, True], ids=["default", "single_attempt"])
+async def test_a_503_is_sent_once_and_surfaced(enabled: bool) -> None:
+    sends: Final[list[httpx.Request]] = []  # mutable-ok: the mock upstream records every send
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append(request)
+        return httpx.Response(503, request=request, text="upstream overloaded")
+
+    handler: Final = AsyncHTTPHandler(transport=httpx.MockTransport(respond))
+    try:
+        with single_attempt(enabled), pytest.raises(MaskedHTTPStatusError) as rejected:
+            await handler.post("https://upstream.example/v1/chat", content=b"{}")
+    finally:
+        await handler.close()
+
+    assert rejected.value.status_code == 503
+    assert len(sends) == 1
 
 
 @pytest.fixture
