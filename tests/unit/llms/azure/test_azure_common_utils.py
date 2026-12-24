@@ -2264,16 +2264,9 @@ async def test_a_caller_session_under_an_azure_client_follows_a_redirect_only_ou
     assert len(sends) == expected_sends
 
 
-class _PlainAsyncAzureSubclass(AsyncAzureOpenAI):
-    pass
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("enabled, expected_sends", [(False, 2), (True, 1)], ids=["default", "single_attempt"])
-@pytest.mark.parametrize("client_class", [AsyncAzureOpenAI, _PlainAsyncAzureSubclass])
-async def test_a_supplied_azure_client_follows_a_redirect_only_outside_single_attempt(
-    enabled, expected_sends, client_class
-):
+async def test_a_supplied_azure_client_follows_a_redirect_only_outside_single_attempt(enabled, expected_sends):
     import httpx
     import openai
 
@@ -2288,7 +2281,7 @@ async def test_a_supplied_azure_client_follows_a_redirect_only_outside_single_at
         return httpx.Response(503, json={"error": {"message": "overloaded"}})
 
     http_client = httpx.AsyncClient(transport=httpx.MockTransport(respond), follow_redirects=True)
-    supplied = client_class(
+    supplied = AsyncAzureOpenAI(
         api_key="k",
         azure_endpoint="https://supplied-redirect.openai.azure.com",
         api_version="2024-10-21",
@@ -2311,7 +2304,66 @@ async def test_a_supplied_azure_client_follows_a_redirect_only_outside_single_at
         await http_client.aclose()
 
     assert len(sends) == expected_sends
-    assert type(supplied) is client_class
+    assert type(supplied) is AsyncAzureOpenAI
+
+
+class _EmptyAsyncAzureSubclass(AsyncAzureOpenAI):
+    pass
+
+
+@pytest.mark.asyncio
+async def test_a_supplied_azure_subclass_is_refused_before_any_send_only_under_single_attempt():
+    import httpx
+
+    from litellm._internal_context import single_attempt
+    from litellm.llms.openai.common_utils import OpenAIError
+
+    sends = []  # mutable-ok: the mock upstream records every send
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "gpt-4o",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            },
+        )
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    supplied = _EmptyAsyncAzureSubclass(
+        api_key="k",
+        azure_endpoint="https://supplied-subclass.openai.azure.com",
+        api_version="2024-10-21",
+        http_client=http_client,
+        max_retries=0,
+    )
+
+    async def resolve_and_send():
+        client = BaseAzureLLM().get_azure_openai_client(
+            api_key="k",
+            api_base="https://supplied-subclass.openai.azure.com",
+            api_version="2024-10-21",
+            client=supplied,
+            litellm_params={"max_retries": 0},
+            _is_async=True,
+        )
+        await client.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "hi"}])
+
+    try:
+        await resolve_and_send()
+        sent_by_an_ordinary_call = len(sends)
+        with single_attempt(True), pytest.raises(OpenAIError) as refused:
+            await resolve_and_send()
+    finally:
+        await http_client.aclose()
+
+    assert refused.value.status_code == 400
+    assert "_EmptyAsyncAzureSubclass" in refused.value.message
+    assert [sent_by_an_ordinary_call, len(sends)] == [1, 1]
 
 
 _AZURE_OPTIONS = (
