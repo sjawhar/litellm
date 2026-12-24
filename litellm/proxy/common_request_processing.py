@@ -31,7 +31,7 @@ from starlette.types import Receive, Scope, Send
 from typing_extensions import Never
 
 import litellm
-from litellm._internal_context import in_single_attempt, single_attempt
+from litellm._internal_context import in_single_attempt, single_attempt, single_attempt_stream
 from litellm._logging import redact_internal_details_from_client_message, verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.anthropic_interface.exceptions import AnthropicErrorSseFrame, anthropic_error_sse_frame
@@ -2891,7 +2891,11 @@ class ProxyBaseLLMRequestProcessing:
                         )
                 if selected_data_generator is not None:
                     return await create_response(
-                        generator=selected_data_generator,
+                        generator=(
+                            single_attempt_stream(selected_data_generator, enabled=True)
+                            if single_attempt_requested
+                            else selected_data_generator
+                        ),
                         media_type="text/event-stream",
                         headers=custom_headers,
                         request=request,

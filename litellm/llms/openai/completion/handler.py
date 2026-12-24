@@ -1,6 +1,6 @@
 import json
 from collections.abc import Callable
-from typing import Final
+from typing import Final, TypeVar
 
 from openai import AsyncOpenAI, OpenAI
 
@@ -12,8 +12,27 @@ from litellm.types.llms.openai import AllMessageValues, OpenAITextCompletionUser
 from litellm.types.utils import LlmProviders, ModelResponse, TextCompletionResponse
 from litellm.utils import ProviderConfigManager
 
-from ..common_utils import BaseOpenAILLM, OpenAIError
+from ..common_utils import (
+    BaseOpenAILLM,
+    OpenAIError,
+    SingleAttemptAsyncOpenAI,
+    SingleAttemptOpenAI,
+    litellm_built,
+    refuse_supplied_client_under_single_attempt,
+    single_attempt_sdk_client,
+)
 from .transformation import OpenAITextCompletionConfig
+
+_TextClientT: Final = TypeVar("_TextClientT", bound=OpenAI | AsyncOpenAI)
+
+
+def _request_client(supplied: _TextClientT | None, build: Callable[[], _TextClientT]) -> _TextClientT:
+    """The client a text completion sends through: the caller's, which a single-attempt request refuses unless
+    litellm built it, or one litellm builds now; a single-attempt request sends through its own copy of it"""
+    if supplied is None:
+        return single_attempt_sdk_client(build())
+    refuse_supplied_client_under_single_attempt(supplied)
+    return single_attempt_sdk_client(supplied)
 
 
 class OpenAITextCompletion(BaseLLM):
@@ -125,17 +144,19 @@ class OpenAITextCompletion(BaseLLM):
                     organization=organization,
                 )
             else:
-                if client is None:
-                    openai_client = OpenAI(
-                        api_key=api_key,
-                        base_url=api_base,
-                        http_client=litellm.client_session,
-                        timeout=timeout,
-                        max_retries=max_retries,
-                        organization=organization,
-                    )
-                else:
-                    openai_client = client
+                openai_client = _request_client(
+                    client,  # pyright: ignore[reportUnknownArgumentType]  # the client parameter is untyped
+                    lambda: litellm_built(
+                        SingleAttemptOpenAI(
+                            api_key=api_key,
+                            base_url=api_base,
+                            http_client=litellm.client_session,
+                            timeout=timeout,
+                            max_retries=max_retries,
+                            organization=organization,
+                        )
+                    ),
+                )
 
                 raw_response: Final = openai_client.completions.with_raw_response.create(**data)
                 response: Final = raw_response.parse()
@@ -177,17 +198,19 @@ class OpenAITextCompletion(BaseLLM):
         client=None,
     ):
         try:
-            if client is None:
-                openai_aclient = AsyncOpenAI(
-                    api_key=api_key,
-                    base_url=api_base,
-                    http_client=BaseOpenAILLM.get_async_http_client(),
-                    timeout=timeout,
-                    max_retries=max_retries,
-                    organization=organization,
-                )
-            else:
-                openai_aclient = client
+            openai_aclient = _request_client(
+                client,  # pyright: ignore[reportUnknownArgumentType]  # the client parameter is untyped
+                lambda: litellm_built(
+                    SingleAttemptAsyncOpenAI(
+                        api_key=api_key,
+                        base_url=api_base,
+                        http_client=BaseOpenAILLM.get_async_http_client(),
+                        timeout=timeout,
+                        max_retries=max_retries,
+                        organization=organization,
+                    )
+                ),
+            )
 
             raw_response: Final = await openai_aclient.completions.with_raw_response.create(**data)
             response: Final = raw_response.parse()
@@ -229,17 +252,19 @@ class OpenAITextCompletion(BaseLLM):
         client=None,
         organization=None,
     ):
-        if client is None:
-            openai_client = OpenAI(
-                api_key=api_key,
-                base_url=api_base,
-                http_client=litellm.client_session,
-                timeout=timeout,
-                max_retries=max_retries,
-                organization=organization,
-            )
-        else:
-            openai_client = client
+        openai_client = _request_client(
+            client,  # pyright: ignore[reportUnknownArgumentType]  # the client parameter is untyped
+            lambda: litellm_built(
+                SingleAttemptOpenAI(
+                    api_key=api_key,
+                    base_url=api_base,
+                    http_client=litellm.client_session,
+                    timeout=timeout,
+                    max_retries=max_retries,
+                    organization=organization,
+                )
+            ),
+        )
 
         try:
             raw_response: Final = openai_client.completions.with_raw_response.create(**data)
@@ -286,17 +311,19 @@ class OpenAITextCompletion(BaseLLM):
         client=None,
         organization=None,
     ):
-        if client is None:
-            openai_client = AsyncOpenAI(
-                api_key=api_key,
-                base_url=api_base,
-                http_client=litellm.aclient_session,
-                timeout=timeout,
-                max_retries=max_retries,
-                organization=organization,
-            )
-        else:
-            openai_client = client
+        openai_client = _request_client(
+            client,  # pyright: ignore[reportUnknownArgumentType]  # the client parameter is untyped
+            lambda: litellm_built(
+                SingleAttemptAsyncOpenAI(
+                    api_key=api_key,
+                    base_url=api_base,
+                    http_client=litellm.aclient_session,
+                    timeout=timeout,
+                    max_retries=max_retries,
+                    organization=organization,
+                )
+            ),
+        )
 
         raw_response: Final = await openai_client.completions.with_raw_response.create(**data)
         response: Final = raw_response.parse()

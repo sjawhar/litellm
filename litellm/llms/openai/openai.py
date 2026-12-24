@@ -58,9 +58,11 @@ from .common_utils import (
     SingleAttemptAsyncOpenAI,
     SingleAttemptOpenAI,
     build_output_token_limit_response,
+    cached_client_usable,
     drop_params_from_unprocessable_entity_error,
     is_openai_backed_api_base,
     is_output_token_limit_error,
+    litellm_built,
     refuse_supplied_client_under_single_attempt,
     single_attempt_sdk_client,
 )
@@ -411,13 +413,12 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 client_type="openai",
             )
 
-            if cached_client:
-                if isinstance(cached_client, OpenAI) or isinstance(cached_client, AsyncOpenAI):
-                    return single_attempt_sdk_client(cached_client)
+            if isinstance(cached_client, (OpenAI, AsyncOpenAI)) and cached_client_usable(cached_client):
+                return single_attempt_sdk_client(cached_client)
             if is_async:
                 async_http_client: Final = OpenAIChatCompletion._get_async_http_client(shared_session=shared_session)
                 http_client: httpx.Client | httpx.AsyncClient | None = async_http_client
-                _new_client: OpenAI | AsyncOpenAI = (
+                _new_client: OpenAI | AsyncOpenAI = litellm_built(
                     SingleAttemptAsyncOpenAI(
                         workload_identity=workload_identity_config.to_sdk_workload_identity(),
                         base_url=api_base,
@@ -439,7 +440,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
             else:
                 sync_http_client: Final = OpenAIChatCompletion._get_sync_http_client()
                 http_client = sync_http_client
-                _new_client = (
+                _new_client = litellm_built(
                     SingleAttemptOpenAI(
                         workload_identity=workload_identity_config.to_sdk_workload_identity(),
                         base_url=api_base,
@@ -459,23 +460,25 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                     )
                 )
 
-            ## SAVE CACHE KEY
-            self.set_cached_openai_client(
-                openai_client=_new_client,
-                client_initialization_params=client_initialization_params,
-                client_type="openai",
-                litellm_owned_client=self.owns_wrapped_http_client(http_client),
-            )
+            ## SAVE CACHE KEY, unless a single-attempt request found a cached client it may not use, which stays
+            if cached_client is None or not in_single_attempt():
+                self.set_cached_openai_client(
+                    openai_client=_new_client,
+                    client_initialization_params=client_initialization_params,
+                    client_type="openai",
+                    litellm_owned_client=self.owns_wrapped_http_client(http_client),
+                )
             return single_attempt_sdk_client(_new_client)
 
         else:
             refuse_supplied_client_under_single_attempt(client)
+            request_client: Final = single_attempt_sdk_client(client)
             self._set_dynamic_params_on_client(
-                client=client,
+                client=request_client,
                 organization=organization,
-                max_retries=max_retries,
+                max_retries=None if in_single_attempt() else max_retries,
             )
-            return client
+            return request_client
 
     def get_openai_client(
         self,

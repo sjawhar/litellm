@@ -2383,31 +2383,107 @@ def _cloudflare_gateway_client(client=None):
     )
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("enabled, expected_sends", [(False, 3), (True, 1)], ids=["default", "single_attempt"])
-async def test_a_cloudflare_gateway_client_makes_no_sdk_retries_under_single_attempt(
-    monkeypatch, enabled, expected_sends
+def _cloudflare_chat_completion_status() -> int:
+    import openai
+
+    try:
+        litellm.completion(
+            model="azure/gpt-4o",
+            api_base=_CLOUDFLARE_GATEWAY,
+            api_key="k",
+            api_version="2024-10-21",
+            max_retries=2,
+            messages=[{"role": "user", "content": "hi"}],
+        )
+    except openai.APIStatusError as error:
+        return error.status_code
+    return 200
+
+
+@pytest.mark.parametrize(
+    "status, enabled, expected_sends",
+    [(200, False, 1), (200, True, 1), (503, False, 3), (503, True, 1)],
+    ids=["ok-default", "ok-single_attempt", "overloaded-default", "overloaded-single_attempt"],
+)
+def test_a_cloudflare_gateway_azure_chat_completion_sends_once_under_single_attempt(
+    monkeypatch, status, enabled, expected_sends
 ):
     import httpx
-    import openai
 
     from litellm._internal_context import single_attempt
 
-    monkeypatch.setattr(litellm, "client_session", None)
     sends = []  # mutable-ok: the mock upstream records every send
 
     def respond(request: httpx.Request) -> httpx.Response:
         sends.append(request)
-        return httpx.Response(503, headers={"retry-after-ms": "1"}, json={"error": {"message": "overloaded"}})
+        if status == 200:
+            return httpx.Response(200, json=_CHAT_COMPLETION)
+        return httpx.Response(status, headers={"retry-after-ms": "1"}, json={"error": {"message": "overloaded"}})
 
-    with single_attempt(enabled):
-        client = _cloudflare_gateway_client()
-        client._client._transport = httpx.MockTransport(respond)
-        with pytest.raises(openai.InternalServerError):
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http_client:
+        monkeypatch.setattr(litellm, "client_session", http_client)
+        with single_attempt(enabled):
+            outcome = _cloudflare_chat_completion_status()
+
+    assert [outcome, len(sends)] == [status, expected_sends]
+
+
+def _with_a_resending_post(supplied):
+    """An instance-level override that sends every post twice"""
+    original_post = supplied.post
+
+    async def post(*args, **kwargs):
+        await original_post(*args, **kwargs)
+        return await original_post(*args, **kwargs)
+
+    supplied.post = post
+    return supplied
+
+
+@pytest.mark.asyncio
+async def test_a_single_attempt_request_skips_a_cached_client_litellm_did_not_build_and_leaves_it_cached(
+    monkeypatch,
+):
+    import httpx
+
+    from litellm._internal_context import single_attempt
+    from litellm.llms.openai.common_utils import SingleAttemptAsyncAzureOpenAI
+
+    sends = []  # mutable-ok: the mock upstream records every send
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append(request)
+        return httpx.Response(200, json=_CHAT_COMPLETION)
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(litellm, "aclient_session", http_client)
+    resolve = functools.partial(
+        BaseAzureLLM().get_azure_openai_client,
+        api_key="k",
+        api_base="https://cached-caller-client.openai.azure.com",
+        api_version="2024-10-21",
+        litellm_params={"max_retries": 0},
+        _is_async=True,
+    )
+    callers = _with_a_resending_post(
+        SingleAttemptAsyncAzureOpenAI(
+            api_key="k",
+            azure_endpoint="https://cached-caller-client.openai.azure.com",
+            api_version="2024-10-21",
+            http_client=http_client,
+            max_retries=0,
+        )
+    )
+    resolve(client=callers)
+    try:
+        with single_attempt(True):
+            client = resolve()
             await client.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "hi"}])
-    await client.close()
+    finally:
+        await http_client.aclose()
 
-    assert len(sends) == expected_sends
+    assert len(sends) == 1
+    assert resolve() is callers
 
 
 def test_a_supplied_client_on_the_cloudflare_gateway_is_used_as_it_is_outside_single_attempt():

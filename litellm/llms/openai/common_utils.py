@@ -11,6 +11,7 @@ import os
 import ssl
 import time
 import uuid
+import weakref
 from collections.abc import AsyncIterator, Iterator, Mapping
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, NamedTuple, Optional, TypeVar
@@ -150,6 +151,27 @@ _RESOURCES_BOUND_TO_THE_CLIENT: Final[Mapping[type, frozenset[str]]] = MappingPr
 )
 _PER_REQUEST_CONFIGURATION: Final = ("_custom_headers", "_custom_query")
 _SdkClientT: Final = TypeVar("_SdkClientT", bound=OpenAI | AsyncOpenAI)
+_LitellmClientT: Final = TypeVar(
+    "_LitellmClientT",
+    bound=SingleAttemptOpenAI | SingleAttemptAsyncOpenAI | SingleAttemptAzureOpenAI | SingleAttemptAsyncAzureOpenAI,
+)
+_LITELLM_BUILT_CLIENTS: Final = weakref.WeakSet[OpenAI | AsyncOpenAI]()
+
+
+def litellm_built(client: _LitellmClientT) -> _LitellmClientT:
+    """Records a client litellm itself constructs: a single-attempt request sends only through such clients"""
+    _LITELLM_BUILT_CLIENTS.add(client)
+    return client
+
+
+def is_litellm_built(client: object) -> bool:
+    return client in _LITELLM_BUILT_CLIENTS
+
+
+def cached_client_usable(cached_client: object) -> bool:
+    """A single-attempt request reuses only a cached client litellm built; a client a caller supplied that an earlier
+    request cached stays in the cache, unused by it"""
+    return not in_single_attempt() or is_litellm_built(cached_client)
 
 
 def _supplied_client_refused(client: object) -> "OpenAIError":
@@ -164,8 +186,9 @@ def _supplied_client_refused(client: object) -> "OpenAIError":
 
 def refuse_supplied_client_under_single_attempt(client: object) -> None:
     """A client the caller supplies runs the caller's own code, which can send again whatever litellm does, so a
-    single-attempt request refuses it before any send; any other request uses it as it is"""
-    if in_single_attempt():
+    single-attempt request refuses any client litellm didn't build before any send; any other request uses it as it
+    is"""
+    if in_single_attempt() and not is_litellm_built(client):
         raise _supplied_client_refused(client)
 
 
@@ -173,11 +196,10 @@ def single_attempt_sdk_client(client: _SdkClientT) -> _SdkClientT:
     """A single-attempt request sends through its own copy of a client litellm built. The copy shares every
     attribute of the client, its http client and auth or token providers included, except its own default headers
     and query and its own resources, makes no SDK retries and keeps each send to one transmission; the client
-    itself is left as it was. A client litellm didn't build, such as one a caller supplied that an earlier request
-    cached, is refused before any send"""
+    itself is left as it was. A client litellm didn't build is refused before any send"""
     if not in_single_attempt():
         return client
-    resources: Final = _RESOURCES_BOUND_TO_THE_CLIENT.get(type(client))
+    resources: Final = _RESOURCES_BOUND_TO_THE_CLIENT.get(type(client)) if is_litellm_built(client) else None
     if resources is None:
         raise _supplied_client_refused(client)
     request_client: Final = copy.copy(client)

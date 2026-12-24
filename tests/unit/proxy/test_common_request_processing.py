@@ -10743,3 +10743,109 @@ async def test_one_requests_single_attempt_does_not_reach_a_concurrent_request(m
     )
 
     assert sends == [1, 2]
+
+
+_TEXT_COMPLETION_STREAM: Final = (
+    b'data: {"id": "cmpl-1", "object": "text_completion", "created": 0, "model": "gpt-3.5-turbo-instruct", '
+    b'"choices": [{"text": "ok", "index": 0, "logprobs": null, "finish_reason": "stop"}]}\n\n'
+    b"data: [DONE]\n\n"
+)
+
+
+def _redirecting_text_completions(sends: list[httpx.Request]) -> httpx.MockTransport:
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append(request)
+        if request.url.path.endswith("/completions"):
+            return httpx.Response(307, headers={"location": "https://text.example/moved"})
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_TEXT_COMPLETION_STREAM)
+
+    return httpx.MockTransport(respond)
+
+
+async def _sse_frames(
+    response: AsyncGenerator[litellm.ModelResponseStream, None],
+    user_api_key_dict: ProxyUserAPIKeyAuth,
+    request_data: dict,
+    request: Request | None = None,
+) -> AsyncGenerator[str, None]:
+    async for chunk in response:
+        yield f"data: {chunk.model_dump_json()}\n\n"
+
+
+async def _never_disconnects() -> dict:
+    await asyncio.Event().wait()
+    return {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("setting, expected_sends", [("no_flags", 2), ("both_explicit", 1)])
+async def test_a_streamed_chat_to_a_text_model_keeps_the_opt_in_when_the_server_drains_it(
+    monkeypatch: pytest.MonkeyPatch, setting: str, expected_sends: int
+) -> None:
+    headers, body, setup_writes = _REQUEST_SETTINGS[setting]
+    sends: Final[list[httpx.Request]] = []  # mutable-ok: the mock upstream records every send
+    session: Final = httpx.AsyncClient(transport=_redirecting_text_completions(sends), follow_redirects=True)
+    monkeypatch.setattr(litellm, "aclient_session", session)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "instruct",
+                "litellm_params": {
+                    "model": "text-completion-openai/gpt-3.5-turbo-instruct",
+                    "api_base": f"https://text.example/{setting}",
+                    "api_key": "k",
+                },
+            }
+        ],
+        num_retries=0,
+    )
+    caller_body: Final = {"model": "instruct", "messages": [{"role": "user", "content": "hi"}], "stream": True, **body}
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="instruct",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime.datetime.now(),
+        litellm_call_id=f"text-stream-{setting}",
+        function_id=f"text-stream-{setting}",
+    )
+    processor: Final = ProxyBaseLLMRequestProcessing(data=dict(caller_body))
+    monkeypatch.setattr(
+        processor,
+        "common_processing_pre_call_logic",
+        AsyncMock(return_value=({**caller_body, **setup_writes}, logging_obj)),
+    )
+    proxy_logging: Final = MagicMock(spec=ProxyLogging)
+    proxy_logging.during_call_hook = AsyncMock(return_value=None)
+    proxy_logging.post_call_response_headers_hook = AsyncMock(return_value=None)
+    proxy_logging._callback_capabilities_cache = {}
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "headers": [(name.encode(), value.encode()) for name, value in headers.items()],
+            "query_string": b"",
+        },
+        receive=_never_disconnects,
+    )
+    try:
+        response: Final = await processor.base_process_llm_request(
+            request=request,
+            fastapi_response=Response(),
+            user_api_key_dict=ProxyUserAPIKeyAuth(),
+            route_type="acompletion",
+            proxy_logging_obj=proxy_logging,
+            general_settings={},
+            proxy_config=MagicMock(spec=ProxyConfig),
+            select_data_generator=_sse_frames,
+            llm_router=router,
+            version=None,
+        )
+        if isinstance(response, StreamingResponse):
+            async for _ in response.body_iterator:
+                pass
+    finally:
+        await session.aclose()
+
+    assert len(sends) == expected_sends
