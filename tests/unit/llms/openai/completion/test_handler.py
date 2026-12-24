@@ -106,7 +106,7 @@ async def test_acompletion_uses_optimized_http_client():
 
     with patch.object(BaseOpenAILLM, "_get_async_http_client", return_value=mock_http_client) as mock_get_client:
         with patch(
-            "litellm.llms.openai.completion.handler.SingleAttemptAsyncOpenAI",
+            "litellm.llms.openai.completion.handler.AsyncOpenAI",
             return_value=mock_async_openai,
         ) as mock_openai_class:
             handler = OpenAITextCompletion()
@@ -132,6 +132,53 @@ async def test_acompletion_uses_optimized_http_client():
             mock_openai_class.assert_called_once()
             call_kwargs = mock_openai_class.call_args.kwargs
             assert call_kwargs["http_client"] == mock_http_client
+
+
+_TEXT_COMPLETION = {
+    "id": "cmpl-1",
+    "object": "text_completion",
+    "created": 0,
+    "model": "gpt-3.5-turbo-instruct",
+    "choices": [{"text": "ok", "index": 0, "logprobs": None, "finish_reason": "stop"}],
+}
+
+
+async def _status_of_a_chat_to_a_text_model(client) -> int:
+    import openai
+
+    try:
+        await litellm.acompletion(
+            model="text-completion-openai/gpt-3.5-turbo-instruct",
+            api_base="https://text.example/v1",
+            api_key="k",
+            messages=[{"role": "user", "content": "hi"}],
+            client=client,
+        )
+    except openai.APIStatusError as error:
+        return error.status_code
+    return 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled, expected", [(False, [200, 1]), (True, [400, 0])], ids=["default", "single_attempt"])
+async def test_a_chat_to_a_text_model_refuses_a_supplied_client_only_under_single_attempt(enabled, expected):
+    import httpx
+    from openai import AsyncOpenAI
+
+    from litellm._internal_context import single_attempt
+
+    sends = []  # mutable-ok: the mock upstream records every send
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append(request)
+        return httpx.Response(200, json=_TEXT_COMPLETION)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http_client:
+        supplied = AsyncOpenAI(api_key="k", base_url="https://text.example/v1", http_client=http_client, max_retries=0)
+        with single_attempt(enabled):
+            status = await _status_of_a_chat_to_a_text_model(supplied)
+
+    assert [status, len(sends)] == expected
 
 
 @pytest.fixture(autouse=True)

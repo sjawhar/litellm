@@ -9494,6 +9494,78 @@ def test_the_sync_wrapper_resends_honour_single_attempt(resend: str, enabled: bo
     assert models == todays_models[:sends]
 
 
+_CALLER_SESSIONS: Final = pytest.mark.parametrize(
+    "session_name, session_class",
+    [("aclient_session", httpx.AsyncClient), ("client_session", httpx.Client)],
+    ids=["async_session", "sync_session"],
+)
+_REFUSED_ONLY_UNDER_SINGLE_ATTEMPT: Final = pytest.mark.parametrize(
+    "enabled, outcome", [(False, [503, 1]), (True, [400, 0])], ids=["default", "single_attempt"]
+)
+_OVERLOADED: Final = '{"error": {"message": "overloaded"}}'
+
+
+@pytest.mark.asyncio
+@_CALLER_SESSIONS
+@_REFUSED_ONLY_UNDER_SINGLE_ATTEMPT
+async def test_the_async_wrapper_refuses_a_single_attempt_request_while_a_caller_session_is_set(
+    monkeypatch: pytest.MonkeyPatch,
+    session_name: str,
+    session_class: type[httpx.AsyncClient | httpx.Client],
+    enabled: bool,
+    outcome: list[int],
+) -> None:
+    import openai
+
+    from litellm._internal_context import single_attempt
+
+    monkeypatch.setattr(litellm, session_name, session_class())
+    models: Final[list[str]] = []  # mutable-ok: the mock upstream records every send
+    client: Final = AsyncHTTPHandler(transport=_recording_models(503, _OVERLOADED, models))
+    try:
+        with single_attempt(enabled), pytest.raises(openai.APIStatusError) as failed:
+            await litellm.acompletion(
+                model="azure_ai/Kimi-K2.5",
+                api_base="https://kimi.example/models",
+                api_key="k",
+                messages=[{"role": "user", "content": "hi"}],
+                client=client,
+            )
+    finally:
+        await client.close()
+
+    assert [failed.value.status_code, len(models)] == outcome
+
+
+@_CALLER_SESSIONS
+@_REFUSED_ONLY_UNDER_SINGLE_ATTEMPT
+def test_the_sync_wrapper_refuses_a_single_attempt_request_while_a_caller_session_is_set(
+    monkeypatch: pytest.MonkeyPatch,
+    session_name: str,
+    session_class: type[httpx.AsyncClient | httpx.Client],
+    enabled: bool,
+    outcome: list[int],
+) -> None:
+    import openai
+
+    from litellm._internal_context import single_attempt
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
+
+    monkeypatch.setattr(litellm, session_name, session_class())
+    models: Final[list[str]] = []  # mutable-ok: the mock upstream records every send
+    with httpx.Client(transport=_recording_models(503, _OVERLOADED, models)) as http_client:
+        with single_attempt(enabled), pytest.raises(openai.APIStatusError) as failed:
+            litellm.completion(
+                model="azure_ai/Kimi-K2.5",
+                api_base="https://kimi.example/models",
+                api_key="k",
+                messages=[{"role": "user", "content": "hi"}],
+                client=HTTPHandler(client=http_client),
+            )
+
+    assert [failed.value.status_code, len(models)] == outcome
+
+
 def _overloaded_paths(paths: list[str]) -> httpx.MockTransport:
     def respond(request: httpx.Request) -> httpx.Response:
         paths.append(request.url.path)

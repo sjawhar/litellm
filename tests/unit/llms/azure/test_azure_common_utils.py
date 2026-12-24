@@ -877,9 +877,9 @@ async def test_azure_client_reuse(function_name, is_async, args):
 
     # Determine which client class to mock based on whether the test is async
     client_path = (
-        "litellm.llms.azure.common_utils.SingleAttemptAsyncAzureOpenAI"
+        "litellm.llms.azure.common_utils.AsyncAzureOpenAI"
         if is_async
-        else "litellm.llms.azure.common_utils.SingleAttemptAzureOpenAI"
+        else "litellm.llms.azure.common_utils.AzureOpenAI"
     )
 
     # Create a proper mock class that can pass isinstance checks
@@ -961,9 +961,9 @@ async def test_azure_client_cache_separates_sync_and_async():
 
     # Patch the Azure client classes
     with (
-        patch("litellm.llms.azure.common_utils.SingleAttemptAzureOpenAI") as mock_sync_client_class,
+        patch("litellm.llms.azure.common_utils.AzureOpenAI") as mock_sync_client_class,
         patch(
-            "litellm.llms.azure.common_utils.SingleAttemptAsyncAzureOpenAI"
+            "litellm.llms.azure.common_utils.AsyncAzureOpenAI"
         ) as mock_async_client_class,
         patch.object(BaseAzureLLM, "initialize_azure_sdk_client") as mock_init_azure,
     ):
@@ -2196,43 +2196,61 @@ def test_an_azure_client_litellm_built_its_own_http_client_for_is_still_closed(m
     assert wrapper.is_closed() is True
 
 
-@pytest.mark.asyncio
-async def test_a_single_attempt_request_turns_off_the_sdk_retries_of_a_cached_azure_client(monkeypatch):
+def _always_overloaded(sends):
     import httpx
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append(request)
+        return httpx.Response(503, headers={"retry-after-ms": "1"}, json={"error": {"message": "overloaded"}})
+
+    return respond
+
+
+def _with_a_resending_post(client):
+    """An instance-level override that sends every post twice"""
+    original_post = client.post
+
+    async def post(*args, **kwargs):
+        await original_post(*args, **kwargs)
+        return await original_post(*args, **kwargs)
+
+    client.post = post
+    return client
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api_version", ["2024-10-21", "v1"], ids=["azure_api", "v1_api"])
+async def test_an_opted_in_azure_request_sends_through_a_client_built_for_it_and_leaves_the_cached_one(
+    litellm_http_upstream, api_version
+):
     import openai
 
     from litellm._internal_context import single_attempt
 
     sends = []  # mutable-ok: the mock upstream records every send
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        sends.append(request)
-        return httpx.Response(503, json={"error": {"message": "overloaded"}})
-
-    http_client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
-    monkeypatch.setattr(litellm, "aclient_session", http_client)
-    target = {
-        "api_key": "k",
-        "api_base": "https://single-attempt-cache.openai.azure.com",
-        "api_version": "2024-10-21",
-        "_is_async": True,
-    }
-    BaseAzureLLM().get_azure_openai_client(litellm_params={"max_retries": 2}, **target)
-    try:
-        with single_attempt(True):
-            client = BaseAzureLLM().get_azure_openai_client(litellm_params={"max_retries": 0}, **target)
-            with pytest.raises(openai.APIStatusError):
-                await client.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "hi"}])
-    finally:
-        await http_client.aclose()
+    litellm_http_upstream.route().mock(side_effect=_always_overloaded(sends))
+    resolve = functools.partial(
+        BaseAzureLLM().get_azure_openai_client,
+        api_key="k",
+        api_base=f"https://cached-then-changed-{api_version}.openai.azure.com",
+        api_version=api_version,
+        litellm_params={"max_retries": 2},
+        _is_async=True,
+    )
+    cached = _with_a_resending_post(resolve())
+    with single_attempt(True):
+        client = resolve()
+        with pytest.raises(openai.InternalServerError):
+            await client.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "hi"}])
 
     assert len(sends) == 1
+    assert resolve() is cached
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("enabled, expected_sends", [(False, 2), (True, 1)], ids=["default", "single_attempt"])
-async def test_a_caller_session_under_an_azure_client_follows_a_redirect_only_outside_single_attempt(
-    monkeypatch, enabled, expected_sends
+async def test_an_azure_client_litellm_builds_follows_a_redirect_only_outside_single_attempt(
+    litellm_http_upstream, enabled, expected_sends
 ):
     import httpx
     import openai
@@ -2247,20 +2265,17 @@ async def test_a_caller_session_under_an_azure_client_follows_a_redirect_only_ou
             return httpx.Response(307, headers={"location": f"https://{request.url.host}/moved"})
         return httpx.Response(503, json={"error": {"message": "overloaded"}})
 
-    session = httpx.AsyncClient(transport=httpx.MockTransport(respond), follow_redirects=True)
-    monkeypatch.setattr(litellm, "aclient_session", session)
-    client = BaseAzureLLM().get_azure_openai_client(
-        api_key="k",
-        api_base=f"https://session-redirect-{enabled}.openai.azure.com",
-        api_version="2024-10-21",
-        litellm_params={"max_retries": 0},
-        _is_async=True,
-    )
-    try:
-        with single_attempt(enabled), pytest.raises(openai.APIStatusError):
+    litellm_http_upstream.route().mock(side_effect=respond)
+    with single_attempt(enabled):
+        client = BaseAzureLLM().get_azure_openai_client(
+            api_key="k",
+            api_base=f"https://redirect-{enabled}.openai.azure.com",
+            api_version="2024-10-21",
+            litellm_params={"max_retries": 0},
+            _is_async=True,
+        )
+        with pytest.raises(openai.APIStatusError):
             await client.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "hi"}])
-    finally:
-        await session.aclose()
 
     assert len(sends) == expected_sends
 
@@ -2321,9 +2336,7 @@ async def test_a_single_attempt_request_refuses_a_supplied_azure_client_before_a
         await http_client.aclose()
 
     assert refused.value.status_code == 400
-    assert f"clients litellm builds, so it can't use the supplied {client_class.__name__} client" in (
-        refused.value.message
-    )
+    assert f"it can't use the supplied {client_class.__name__} client" in refused.value.message
     assert [sent_by_an_ordinary_call, len(sends)] == [1, 1]
 
 
@@ -2367,23 +2380,7 @@ def test_a_single_attempt_request_refuses_a_supplied_sync_azure_client_before_an
 _CLOUDFLARE_GATEWAY = "https://gateway.ai.cloudflare.com/v1/account/gateway/azure-openai/resource"
 
 
-def _cloudflare_gateway_client(client=None):
-    return BaseAzureLLM()._init_azure_client_for_cloudflare_ai_gateway(
-        api_base=_CLOUDFLARE_GATEWAY,
-        model="gpt-4o",
-        api_version="2024-10-21",
-        max_retries=2,
-        timeout=600,
-        litellm_params={},
-        api_key="k",
-        azure_ad_token=None,
-        azure_ad_token_provider=None,
-        acompletion=True,
-        client=client,
-    )
-
-
-def _cloudflare_chat_completion_status() -> int:
+def _cloudflare_chat_completion_status(**request) -> int:
     import openai
 
     try:
@@ -2394,6 +2391,7 @@ def _cloudflare_chat_completion_status() -> int:
             api_version="2024-10-21",
             max_retries=2,
             messages=[{"role": "user", "content": "hi"}],
+            **request,
         )
     except openai.APIStatusError as error:
         return error.status_code
@@ -2406,7 +2404,7 @@ def _cloudflare_chat_completion_status() -> int:
     ids=["ok-default", "ok-single_attempt", "overloaded-default", "overloaded-single_attempt"],
 )
 def test_a_cloudflare_gateway_azure_chat_completion_sends_once_under_single_attempt(
-    monkeypatch, status, enabled, expected_sends
+    litellm_http_upstream, status, enabled, expected_sends
 ):
     import httpx
 
@@ -2420,34 +2418,19 @@ def test_a_cloudflare_gateway_azure_chat_completion_sends_once_under_single_atte
             return httpx.Response(200, json=_CHAT_COMPLETION)
         return httpx.Response(status, headers={"retry-after-ms": "1"}, json={"error": {"message": "overloaded"}})
 
-    with httpx.Client(transport=httpx.MockTransport(respond)) as http_client:
-        monkeypatch.setattr(litellm, "client_session", http_client)
-        with single_attempt(enabled):
-            outcome = _cloudflare_chat_completion_status()
+    litellm_http_upstream.route().mock(side_effect=respond)
+    with single_attempt(enabled):
+        outcome = _cloudflare_chat_completion_status()
 
     assert [outcome, len(sends)] == [status, expected_sends]
 
 
-def _with_a_resending_post(supplied):
-    """An instance-level override that sends every post twice"""
-    original_post = supplied.post
-
-    async def post(*args, **kwargs):
-        await original_post(*args, **kwargs)
-        return await original_post(*args, **kwargs)
-
-    supplied.post = post
-    return supplied
-
-
-@pytest.mark.asyncio
-async def test_a_single_attempt_request_skips_a_cached_client_litellm_did_not_build_and_leaves_it_cached(
-    monkeypatch,
-):
+@pytest.mark.parametrize("enabled, expected", [(False, [200, 1]), (True, [400, 0])], ids=["default", "single_attempt"])
+def test_a_supplied_client_on_the_cloudflare_gateway_is_refused_only_under_single_attempt(enabled, expected):
     import httpx
+    from openai import AzureOpenAI
 
     from litellm._internal_context import single_attempt
-    from litellm.llms.openai.common_utils import SingleAttemptAsyncAzureOpenAI
 
     sends = []  # mutable-ok: the mock upstream records every send
 
@@ -2455,50 +2438,15 @@ async def test_a_single_attempt_request_skips_a_cached_client_litellm_did_not_bu
         sends.append(request)
         return httpx.Response(200, json=_CHAT_COMPLETION)
 
-    http_client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
-    monkeypatch.setattr(litellm, "aclient_session", http_client)
-    resolve = functools.partial(
-        BaseAzureLLM().get_azure_openai_client,
-        api_key="k",
-        api_base="https://cached-caller-client.openai.azure.com",
-        api_version="2024-10-21",
-        litellm_params={"max_retries": 0},
-        _is_async=True,
-    )
-    callers = _with_a_resending_post(
-        SingleAttemptAsyncAzureOpenAI(
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http_client:
+        supplied = AzureOpenAI(
             api_key="k",
-            azure_endpoint="https://cached-caller-client.openai.azure.com",
+            base_url=f"{_CLOUDFLARE_GATEWAY}/gpt-4o",
             api_version="2024-10-21",
             http_client=http_client,
             max_retries=0,
         )
-    )
-    resolve(client=callers)
-    try:
-        with single_attempt(True):
-            client = resolve()
-            await client.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "hi"}])
-    finally:
-        await http_client.aclose()
+        with single_attempt(enabled):
+            outcome = _cloudflare_chat_completion_status(client=supplied)
 
-    assert len(sends) == 1
-    assert resolve() is callers
-
-
-def test_a_supplied_client_on_the_cloudflare_gateway_is_used_as_it_is_outside_single_attempt():
-    supplied = AsyncAzureOpenAI(api_key="k", base_url=_CLOUDFLARE_GATEWAY, api_version="2024-10-21")
-
-    assert _cloudflare_gateway_client(supplied) is supplied
-
-
-def test_a_supplied_client_on_the_cloudflare_gateway_is_refused_under_single_attempt():
-    from litellm._internal_context import single_attempt
-    from litellm.llms.openai.common_utils import OpenAIError
-
-    supplied = AsyncAzureOpenAI(api_key="k", base_url=_CLOUDFLARE_GATEWAY, api_version="2024-10-21")
-    with single_attempt(True), pytest.raises(OpenAIError) as refused:
-        _cloudflare_gateway_client(supplied)
-
-    assert refused.value.status_code == 400
-    assert "supplied AsyncAzureOpenAI client" in refused.value.message
+    assert [outcome, len(sends)] == expected

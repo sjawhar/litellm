@@ -41,6 +41,7 @@ from litellm.constants import (
     DEFAULT_SSL_CIPHERS,
     HTTP_HANDLER_CONNECT_TIMEOUT_SECONDS,
 )
+from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.logging_utils import track_llm_api_timing
 from litellm.litellm_core_utils.request_timeout_resolver import (
     get_configured_request_timeout,
@@ -158,6 +159,21 @@ def single_attempt_send(
         return follow_redirects, auth
     send_auth: Final = client._build_request_auth(request, auth)  # pyright: ignore[reportPrivateUsage]  # the auth httpx itself would use for this send, URL credentials included
     return False, send_auth if isinstance(send_auth, FirstRequestOnlyAuth) else FirstRequestOnlyAuth(send_auth)
+
+
+def refuse_caller_sessions_under_single_attempt() -> None:
+    """A caller's ``litellm.aclient_session`` or ``litellm.client_session`` runs the caller's own send code, which can
+    send a request again, so a single-attempt request is refused before any send while either is set"""
+    if in_single_attempt() and (litellm.aclient_session is not None or litellm.client_session is not None):
+        raise BadRequestError(
+            message=(
+                "A single-attempt request (x-litellm-num-retries: 0 with disable_fallbacks: true) sends only through "
+                "litellm's own HTTP clients, so it is refused while litellm.aclient_session or "
+                "litellm.client_session is set"
+            ),
+            model="",
+            llm_provider="",
+        )
 
 
 class SingleAttemptAsyncClient(httpx.AsyncClient):

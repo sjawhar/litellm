@@ -5,6 +5,7 @@ from typing import Final, TypeVar
 from openai import AsyncOpenAI, OpenAI
 
 import litellm
+from litellm._internal_context import in_single_attempt
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.base import BaseLLM
@@ -12,27 +13,23 @@ from litellm.types.llms.openai import AllMessageValues, OpenAITextCompletionUser
 from litellm.types.utils import LlmProviders, ModelResponse, TextCompletionResponse
 from litellm.utils import ProviderConfigManager
 
-from ..common_utils import (
-    BaseOpenAILLM,
-    OpenAIError,
-    SingleAttemptAsyncOpenAI,
-    SingleAttemptOpenAI,
-    litellm_built,
-    refuse_supplied_client_under_single_attempt,
-    single_attempt_sdk_client,
-)
+from ..common_utils import BaseOpenAILLM, OpenAIError, refuse_supplied_client_under_single_attempt
 from .transformation import OpenAITextCompletionConfig
 
 _TextClientT: Final = TypeVar("_TextClientT", bound=OpenAI | AsyncOpenAI)
 
 
-def _request_client(supplied: _TextClientT | None, build: Callable[[], _TextClientT]) -> _TextClientT:
-    """The client a text completion sends through: the caller's, which a single-attempt request refuses unless
-    litellm built it, or one litellm builds now; a single-attempt request sends through its own copy of it"""
-    if supplied is None:
-        return single_attempt_sdk_client(build())
-    refuse_supplied_client_under_single_attempt(supplied)
-    return single_attempt_sdk_client(supplied)
+def _request_client(
+    supplied: _TextClientT | None,
+    ordinary: Callable[[], _TextClientT],
+    single_attempt_client: Callable[[], _TextClientT],
+) -> _TextClientT:
+    """The client a text completion sends through: the caller's, which a single-attempt request refuses, or one
+    litellm builds, which for a single-attempt request is built for it alone"""
+    if supplied is not None:
+        refuse_supplied_client_under_single_attempt(supplied)
+        return supplied
+    return single_attempt_client() if in_single_attempt() else ordinary()
 
 
 class OpenAITextCompletion(BaseLLM):
@@ -146,15 +143,16 @@ class OpenAITextCompletion(BaseLLM):
             else:
                 openai_client = _request_client(
                     client,  # pyright: ignore[reportUnknownArgumentType]  # the client parameter is untyped
-                    lambda: litellm_built(
-                        SingleAttemptOpenAI(
-                            api_key=api_key,
-                            base_url=api_base,
-                            http_client=litellm.client_session,
-                            timeout=timeout,
-                            max_retries=max_retries,
-                            organization=organization,
-                        )
+                    lambda: OpenAI(
+                        api_key=api_key,
+                        base_url=api_base,
+                        http_client=litellm.client_session,
+                        timeout=timeout,
+                        max_retries=max_retries,
+                        organization=organization,
+                    ),
+                    lambda: BaseOpenAILLM.single_attempt_sync_client(
+                        api_key=api_key, base_url=api_base, timeout=timeout, organization=organization
                     ),
                 )
 
@@ -200,15 +198,16 @@ class OpenAITextCompletion(BaseLLM):
         try:
             openai_aclient = _request_client(
                 client,  # pyright: ignore[reportUnknownArgumentType]  # the client parameter is untyped
-                lambda: litellm_built(
-                    SingleAttemptAsyncOpenAI(
-                        api_key=api_key,
-                        base_url=api_base,
-                        http_client=BaseOpenAILLM.get_async_http_client(),
-                        timeout=timeout,
-                        max_retries=max_retries,
-                        organization=organization,
-                    )
+                lambda: AsyncOpenAI(
+                    api_key=api_key,
+                    base_url=api_base,
+                    http_client=BaseOpenAILLM.get_async_http_client(),
+                    timeout=timeout,
+                    max_retries=max_retries,
+                    organization=organization,
+                ),
+                lambda: BaseOpenAILLM.single_attempt_async_client(
+                    api_key=api_key, base_url=api_base, timeout=timeout, organization=organization
                 ),
             )
 
@@ -254,15 +253,19 @@ class OpenAITextCompletion(BaseLLM):
     ):
         openai_client = _request_client(
             client,  # pyright: ignore[reportUnknownArgumentType]  # the client parameter is untyped
-            lambda: litellm_built(
-                SingleAttemptOpenAI(
-                    api_key=api_key,
-                    base_url=api_base,
-                    http_client=litellm.client_session,
-                    timeout=timeout,
-                    max_retries=max_retries,
-                    organization=organization,
-                )
+            lambda: OpenAI(
+                api_key=api_key,
+                base_url=api_base,
+                http_client=litellm.client_session,
+                timeout=timeout,
+                max_retries=max_retries,
+                organization=organization,
+            ),
+            lambda: BaseOpenAILLM.single_attempt_sync_client(
+                api_key=api_key,
+                base_url=api_base,
+                timeout=timeout,
+                organization=organization,  # pyright: ignore[reportUnknownArgumentType]  # the organization parameter is untyped
             ),
         )
 
@@ -313,15 +316,19 @@ class OpenAITextCompletion(BaseLLM):
     ):
         openai_client = _request_client(
             client,  # pyright: ignore[reportUnknownArgumentType]  # the client parameter is untyped
-            lambda: litellm_built(
-                SingleAttemptAsyncOpenAI(
-                    api_key=api_key,
-                    base_url=api_base,
-                    http_client=litellm.aclient_session,
-                    timeout=timeout,
-                    max_retries=max_retries,
-                    organization=organization,
-                )
+            lambda: AsyncOpenAI(
+                api_key=api_key,
+                base_url=api_base,
+                http_client=litellm.aclient_session,
+                timeout=timeout,
+                max_retries=max_retries,
+                organization=organization,
+            ),
+            lambda: BaseOpenAILLM.single_attempt_async_client(
+                api_key=api_key,
+                base_url=api_base,
+                timeout=timeout,
+                organization=organization,  # pyright: ignore[reportUnknownArgumentType]  # the organization parameter is untyped
             ),
         )
 

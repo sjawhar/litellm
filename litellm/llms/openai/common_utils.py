@@ -2,8 +2,6 @@
 Common helpers / utils across al OpenAI endpoints
 """
 
-import copy
-import functools
 import hashlib
 import inspect
 import json
@@ -11,15 +9,12 @@ import os
 import ssl
 import time
 import uuid
-import weakref
 from collections.abc import AsyncIterator, Iterator, Mapping
-from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, NamedTuple, Optional, TypeVar
+from typing import TYPE_CHECKING, Final, Literal, NamedTuple, Optional
 from urllib.parse import urlsplit
 
 import httpx
 import openai
-from httpx import USE_CLIENT_DEFAULT
 from openai import AsyncAzureOpenAI, AsyncOpenAI, AzureOpenAI, OpenAI
 from openai._types import HttpxSendArgs
 from openai.types.chat import ChatCompletion, ChatCompletionChunk, ChatCompletionMessage
@@ -31,6 +26,7 @@ from typing_extensions import Unpack, override
 
 if TYPE_CHECKING:
     from aiohttp import ClientSession
+    from openai.auth import WorkloadIdentity
 
 import litellm
 from litellm._internal_context import in_single_attempt
@@ -43,7 +39,7 @@ from litellm.llms.custom_httpx.http_handler import (
     SingleAttemptClient,
     get_ssl_configuration,
     http2_enabled,
-    single_attempt_send,
+    refuse_caller_sessions_under_single_attempt,
 )
 
 
@@ -64,16 +60,10 @@ def is_openai_backed_api_base(api_base: str) -> bool:
     return hostname is not None and (hostname == _OPENAI_API_HOST or hostname.endswith(f".{_OPENAI_API_HOST}"))
 
 
-def _single_attempt_send(
-    retried: bool, send_args: HttpxSendArgs, http_client: httpx.Client | httpx.AsyncClient, request: httpx.Request
-) -> tuple[bool, HttpxSendArgs]:
-    """The SDK resends after a workload-identity 401 whatever max_retries says, and sends through an http client that
-    may be a caller's session: a single-attempt send counts as already retried and keeps httpx to one transmission"""
-    if not in_single_attempt():
-        return retried, send_args
-    _, send_auth = single_attempt_send(http_client, request, auth=send_args.get("auth", USE_CLIENT_DEFAULT))
-    one_send: Final[HttpxSendArgs] = {**send_args, "follow_redirects": False}
-    return True, {**one_send, "auth": send_auth} if isinstance(send_auth, httpx.Auth) else one_send
+def _auth_retried(retried: bool) -> bool:
+    """The SDK resends after a workload-identity 401 whatever max_retries says, so a single-attempt send counts as
+    already retried"""
+    return retried or in_single_attempt()
 
 
 class SingleAttemptOpenAI(OpenAI):
@@ -86,8 +76,7 @@ class SingleAttemptOpenAI(OpenAI):
         retried: bool = False,
         **kwargs: Unpack[HttpxSendArgs],  # kwargs-ok: the SDK hook this overrides takes httpx send args as kwargs
     ) -> httpx.Response:
-        auth_retried, send_args = _single_attempt_send(retried, kwargs, self._client, request)
-        return super()._send_with_auth_retry(request, stream=stream, retried=auth_retried, **send_args)
+        return super()._send_with_auth_retry(request, stream=stream, retried=_auth_retried(retried), **kwargs)
 
 
 class SingleAttemptAsyncOpenAI(AsyncOpenAI):
@@ -100,8 +89,7 @@ class SingleAttemptAsyncOpenAI(AsyncOpenAI):
         retried: bool = False,
         **kwargs: Unpack[HttpxSendArgs],  # kwargs-ok: the SDK hook this overrides takes httpx send args as kwargs
     ) -> httpx.Response:
-        auth_retried, send_args = _single_attempt_send(retried, kwargs, self._client, request)
-        return await super()._send_with_auth_retry(request, stream=stream, retried=auth_retried, **send_args)
+        return await super()._send_with_auth_retry(request, stream=stream, retried=_auth_retried(retried), **kwargs)
 
 
 class SingleAttemptAzureOpenAI(AzureOpenAI):
@@ -114,8 +102,7 @@ class SingleAttemptAzureOpenAI(AzureOpenAI):
         retried: bool = False,
         **kwargs: Unpack[HttpxSendArgs],  # kwargs-ok: the SDK hook this overrides takes httpx send args as kwargs
     ) -> httpx.Response:
-        auth_retried, send_args = _single_attempt_send(retried, kwargs, self._client, request)
-        return super()._send_with_auth_retry(request, stream=stream, retried=auth_retried, **send_args)
+        return super()._send_with_auth_retry(request, stream=stream, retried=_auth_retried(retried), **kwargs)
 
 
 class SingleAttemptAsyncAzureOpenAI(AsyncAzureOpenAI):
@@ -128,88 +115,20 @@ class SingleAttemptAsyncAzureOpenAI(AsyncAzureOpenAI):
         retried: bool = False,
         **kwargs: Unpack[HttpxSendArgs],  # kwargs-ok: the SDK hook this overrides takes httpx send args as kwargs
     ) -> httpx.Response:
-        auth_retried, send_args = _single_attempt_send(retried, kwargs, self._client, request)
-        return await super()._send_with_auth_retry(request, stream=stream, retried=auth_retried, **send_args)
-
-
-def _sdk_resources(sdk_class: type) -> frozenset[str]:
-    """The SDK's own resources, such as `chat`, which a client builds on first use and which send through it"""
-    return frozenset(
-        name
-        for name in dir(sdk_class)
-        if isinstance(inspect.getattr_static(sdk_class, name), functools.cached_property)
-    )
-
-
-_RESOURCES_BOUND_TO_THE_CLIENT: Final[Mapping[type, frozenset[str]]] = MappingProxyType(
-    {
-        SingleAttemptOpenAI: _sdk_resources(OpenAI),
-        SingleAttemptAsyncOpenAI: _sdk_resources(AsyncOpenAI),
-        SingleAttemptAzureOpenAI: _sdk_resources(AzureOpenAI),
-        SingleAttemptAsyncAzureOpenAI: _sdk_resources(AsyncAzureOpenAI),
-    }
-)
-_PER_REQUEST_CONFIGURATION: Final = ("_custom_headers", "_custom_query")
-_SdkClientT: Final = TypeVar("_SdkClientT", bound=OpenAI | AsyncOpenAI)
-_LitellmClientT: Final = TypeVar(
-    "_LitellmClientT",
-    bound=SingleAttemptOpenAI | SingleAttemptAsyncOpenAI | SingleAttemptAzureOpenAI | SingleAttemptAsyncAzureOpenAI,
-)
-_LITELLM_BUILT_CLIENTS: Final = weakref.WeakSet[OpenAI | AsyncOpenAI]()
-
-
-def litellm_built(client: _LitellmClientT) -> _LitellmClientT:
-    """Records a client litellm itself constructs: a single-attempt request sends only through such clients"""
-    _LITELLM_BUILT_CLIENTS.add(client)
-    return client
-
-
-def is_litellm_built(client: object) -> bool:
-    return client in _LITELLM_BUILT_CLIENTS
-
-
-def cached_client_usable(cached_client: object) -> bool:
-    """A single-attempt request reuses only a cached client litellm built; a client a caller supplied that an earlier
-    request cached stays in the cache, unused by it"""
-    return not in_single_attempt() or is_litellm_built(cached_client)
-
-
-def _supplied_client_refused(client: object) -> "OpenAIError":
-    return OpenAIError(
-        status_code=400,
-        message=(
-            "A single-attempt request (x-litellm-num-retries: 0 with disable_fallbacks: true) sends only through "
-            f"clients litellm builds, so it can't use the supplied {type(client).__name__} client"
-        ),
-    )
+        return await super()._send_with_auth_retry(request, stream=stream, retried=_auth_retried(retried), **kwargs)
 
 
 def refuse_supplied_client_under_single_attempt(client: object) -> None:
     """A client the caller supplies runs the caller's own code, which can send again whatever litellm does, so a
-    single-attempt request refuses any client litellm didn't build before any send; any other request uses it as it
-    is"""
-    if in_single_attempt() and not is_litellm_built(client):
-        raise _supplied_client_refused(client)
-
-
-def single_attempt_sdk_client(client: _SdkClientT) -> _SdkClientT:
-    """A single-attempt request sends through its own copy of a client litellm built. The copy shares every
-    attribute of the client, its http client and auth or token providers included, except its own default headers
-    and query and its own resources, makes no SDK retries and keeps each send to one transmission; the client
-    itself is left as it was. A client litellm didn't build is refused before any send"""
-    if not in_single_attempt():
-        return client
-    resources: Final = _RESOURCES_BOUND_TO_THE_CLIENT.get(type(client)) if is_litellm_built(client) else None
-    if resources is None:
-        raise _supplied_client_refused(client)
-    request_client: Final = copy.copy(client)
-    configuration: Final = vars(request_client)
-    for resource in resources & configuration.keys():
-        del configuration[resource]
-    for name in _PER_REQUEST_CONFIGURATION:
-        configuration[name] = dict(configuration[name])  # pyright: ignore[reportAny]  # instance attributes are untyped
-    request_client.max_retries = 0
-    return request_client
+    single-attempt request refuses it before any send; any other request uses it as it is"""
+    if in_single_attempt():
+        raise OpenAIError(
+            status_code=400,
+            message=(
+                "A single-attempt request (x-litellm-num-retries: 0 with disable_fallbacks: true) sends only through "
+                f"an SDK client litellm builds for it, so it can't use the supplied {type(client).__name__} client"
+            ),
+        )
 
 
 class OpenAIError(BaseLLMException):
@@ -464,6 +383,7 @@ class BaseOpenAILLM:
     def _get_async_http_client(
         shared_session: Optional["ClientSession"] = None,
     ) -> httpx.AsyncClient | None:
+        refuse_caller_sessions_under_single_attempt()
         if litellm.aclient_session is not None:
             return litellm.aclient_session
 
@@ -497,6 +417,7 @@ class BaseOpenAILLM:
 
     @staticmethod
     def _get_sync_http_client() -> httpx.Client | None:
+        refuse_caller_sessions_under_single_attempt()
         if litellm.client_session is not None:
             return litellm.client_session
 
@@ -512,6 +433,46 @@ class BaseOpenAILLM:
             verify=ssl_config,
             follow_redirects=True,
             http2=http2_enabled(),
+        )
+
+    @staticmethod
+    def single_attempt_async_client(
+        api_key: str | None,
+        base_url: str | None,
+        timeout: float | httpx.Timeout | None,
+        organization: str | None,
+        workload_identity: "WorkloadIdentity | None" = None,
+        shared_session: Optional["ClientSession"] = None,
+    ) -> SingleAttemptAsyncOpenAI:
+        """The client a single-attempt request sends through: built for that request alone from litellm's
+        configuration, over litellm's own HTTP client, with no SDK retries"""
+        return SingleAttemptAsyncOpenAI(
+            api_key=None if workload_identity is not None else api_key,
+            workload_identity=workload_identity,
+            base_url=base_url,
+            http_client=BaseOpenAILLM._get_async_http_client(shared_session=shared_session),
+            timeout=timeout,
+            max_retries=0,
+            organization=organization,
+        )
+
+    @staticmethod
+    def single_attempt_sync_client(
+        api_key: str | None,
+        base_url: str | None,
+        timeout: float | httpx.Timeout | None,
+        organization: str | None,
+        workload_identity: "WorkloadIdentity | None" = None,
+    ) -> SingleAttemptOpenAI:
+        """The sync counterpart of single_attempt_async_client"""
+        return SingleAttemptOpenAI(
+            api_key=None if workload_identity is not None else api_key,
+            workload_identity=workload_identity,
+            base_url=base_url,
+            http_client=BaseOpenAILLM._get_sync_http_client(),
+            timeout=timeout,
+            max_retries=0,
+            organization=organization,
         )
 
 

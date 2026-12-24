@@ -11,6 +11,7 @@ import anthropic
 import openai
 import httpx
 import pytest
+import respx
 from fastapi import HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse, StreamingResponse
 
@@ -10638,6 +10639,19 @@ async def test_a_request_with_both_explicit_opt_ins_sends_to_the_provider_once(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "setting, raises, expected_sends",
+    [("no_flags", openai.APIError, 1), ("both_explicit", litellm.BadRequestError, 0)],
+)
+async def test_an_opted_in_request_is_refused_before_any_send_while_a_caller_session_is_set(
+    monkeypatch: pytest.MonkeyPatch, setting: str, raises: type[BaseException], expected_sends: int
+) -> None:
+    monkeypatch.setattr(litellm, "aclient_session", httpx.AsyncClient())
+
+    assert await _proxy_chat_sends(monkeypatch, setting, _overloaded, raises=raises) == expected_sends
+
+
+@pytest.mark.asyncio
 async def test_a_body_the_setup_already_wrote_over_never_opts_in(monkeypatch: pytest.MonkeyPatch) -> None:
     respond, todays_sends = _UPSTREAM_FAILURES["connect_error_before_send"]
 
@@ -10752,14 +10766,14 @@ _TEXT_COMPLETION_STREAM: Final = (
 )
 
 
-def _redirecting_text_completions(sends: list[httpx.Request]) -> httpx.MockTransport:
+def _redirecting_text_completions(sends: list[httpx.Request]) -> Callable[[httpx.Request], httpx.Response]:
     def respond(request: httpx.Request) -> httpx.Response:
         sends.append(request)
         if request.url.path.endswith("/completions"):
             return httpx.Response(307, headers={"location": "https://text.example/moved"})
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_TEXT_COMPLETION_STREAM)
 
-    return httpx.MockTransport(respond)
+    return respond
 
 
 async def _sse_frames(
@@ -10780,12 +10794,11 @@ async def _never_disconnects() -> dict:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("setting, expected_sends", [("no_flags", 2), ("both_explicit", 1)])
 async def test_a_streamed_chat_to_a_text_model_keeps_the_opt_in_when_the_server_drains_it(
-    monkeypatch: pytest.MonkeyPatch, setting: str, expected_sends: int
+    monkeypatch: pytest.MonkeyPatch, litellm_http_upstream: respx.MockRouter, setting: str, expected_sends: int
 ) -> None:
     headers, body, setup_writes = _REQUEST_SETTINGS[setting]
     sends: Final[list[httpx.Request]] = []  # mutable-ok: the mock upstream records every send
-    session: Final = httpx.AsyncClient(transport=_redirecting_text_completions(sends), follow_redirects=True)
-    monkeypatch.setattr(litellm, "aclient_session", session)
+    litellm_http_upstream.route().mock(side_effect=_redirecting_text_completions(sends))
     router: Final = Router(
         model_list=[
             {
@@ -10829,23 +10842,20 @@ async def test_a_streamed_chat_to_a_text_model_keeps_the_opt_in_when_the_server_
         },
         receive=_never_disconnects,
     )
-    try:
-        response: Final = await processor.base_process_llm_request(
-            request=request,
-            fastapi_response=Response(),
-            user_api_key_dict=ProxyUserAPIKeyAuth(),
-            route_type="acompletion",
-            proxy_logging_obj=proxy_logging,
-            general_settings={},
-            proxy_config=MagicMock(spec=ProxyConfig),
-            select_data_generator=_sse_frames,
-            llm_router=router,
-            version=None,
-        )
-        if isinstance(response, StreamingResponse):
-            async for _ in response.body_iterator:
-                pass
-    finally:
-        await session.aclose()
+    response: Final = await processor.base_process_llm_request(
+        request=request,
+        fastapi_response=Response(),
+        user_api_key_dict=ProxyUserAPIKeyAuth(),
+        route_type="acompletion",
+        proxy_logging_obj=proxy_logging,
+        general_settings={},
+        proxy_config=MagicMock(spec=ProxyConfig),
+        select_data_generator=_sse_frames,
+        llm_router=router,
+        version=None,
+    )
+    if isinstance(response, StreamingResponse):
+        async for _ in response.body_iterator:
+            pass
 
     assert len(sends) == expected_sends

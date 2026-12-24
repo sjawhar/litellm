@@ -55,16 +55,11 @@ from .chat.o_series_transformation import OpenAIOSeriesConfig
 from .common_utils import (
     BaseOpenAILLM,
     OpenAIError,
-    SingleAttemptAsyncOpenAI,
-    SingleAttemptOpenAI,
     build_output_token_limit_response,
-    cached_client_usable,
     drop_params_from_unprocessable_entity_error,
     is_openai_backed_api_base,
     is_output_token_limit_error,
-    litellm_built,
     refuse_supplied_client_under_single_attempt,
-    single_attempt_sdk_client,
 )
 from .workload_identity import resolve_openai_workload_identity_config
 
@@ -408,18 +403,41 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                     status_code=422,
                     message=f"max retries must be an int. Passed in value: {max_retries}",
                 )
+            if in_single_attempt():
+                workload_identity: Final = (
+                    None if workload_identity_config is None else workload_identity_config.to_sdk_workload_identity()
+                )
+                return (
+                    self.single_attempt_async_client(
+                        api_key=api_key,
+                        base_url=api_base,
+                        timeout=timeout,
+                        organization=organization,
+                        workload_identity=workload_identity,
+                        shared_session=shared_session,
+                    )
+                    if is_async
+                    else self.single_attempt_sync_client(
+                        api_key=api_key,
+                        base_url=api_base,
+                        timeout=timeout,
+                        organization=organization,
+                        workload_identity=workload_identity,
+                    )
+                )
             cached_client: Final = self.get_cached_openai_client(
                 client_initialization_params=client_initialization_params,
                 client_type="openai",
             )
 
-            if isinstance(cached_client, (OpenAI, AsyncOpenAI)) and cached_client_usable(cached_client):
-                return single_attempt_sdk_client(cached_client)
+            if cached_client:
+                if isinstance(cached_client, OpenAI) or isinstance(cached_client, AsyncOpenAI):
+                    return cached_client
             if is_async:
                 async_http_client: Final = OpenAIChatCompletion._get_async_http_client(shared_session=shared_session)
                 http_client: httpx.Client | httpx.AsyncClient | None = async_http_client
-                _new_client: OpenAI | AsyncOpenAI = litellm_built(
-                    SingleAttemptAsyncOpenAI(
+                _new_client: OpenAI | AsyncOpenAI = (
+                    AsyncOpenAI(
                         workload_identity=workload_identity_config.to_sdk_workload_identity(),
                         base_url=api_base,
                         http_client=async_http_client,
@@ -428,7 +446,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                         organization=organization,
                     )
                     if workload_identity_config is not None
-                    else SingleAttemptAsyncOpenAI(
+                    else AsyncOpenAI(
                         api_key=api_key,
                         base_url=api_base,
                         http_client=async_http_client,
@@ -440,8 +458,8 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
             else:
                 sync_http_client: Final = OpenAIChatCompletion._get_sync_http_client()
                 http_client = sync_http_client
-                _new_client = litellm_built(
-                    SingleAttemptOpenAI(
+                _new_client = (
+                    OpenAI(
                         workload_identity=workload_identity_config.to_sdk_workload_identity(),
                         base_url=api_base,
                         http_client=sync_http_client,
@@ -450,7 +468,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                         organization=organization,
                     )
                     if workload_identity_config is not None
-                    else SingleAttemptOpenAI(
+                    else OpenAI(
                         api_key=api_key,
                         base_url=api_base,
                         http_client=sync_http_client,
@@ -460,25 +478,23 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                     )
                 )
 
-            ## SAVE CACHE KEY, unless a single-attempt request found a cached client it may not use, which stays
-            if cached_client is None or not in_single_attempt():
-                self.set_cached_openai_client(
-                    openai_client=_new_client,
-                    client_initialization_params=client_initialization_params,
-                    client_type="openai",
-                    litellm_owned_client=self.owns_wrapped_http_client(http_client),
-                )
-            return single_attempt_sdk_client(_new_client)
+            ## SAVE CACHE KEY
+            self.set_cached_openai_client(
+                openai_client=_new_client,
+                client_initialization_params=client_initialization_params,
+                client_type="openai",
+                litellm_owned_client=self.owns_wrapped_http_client(http_client),
+            )
+            return _new_client
 
         else:
             refuse_supplied_client_under_single_attempt(client)
-            request_client: Final = single_attempt_sdk_client(client)
             self._set_dynamic_params_on_client(
-                client=request_client,
+                client=client,
                 organization=organization,
-                max_retries=None if in_single_attempt() else max_retries,
+                max_retries=max_retries,
             )
-            return request_client
+            return client
 
     def get_openai_client(
         self,

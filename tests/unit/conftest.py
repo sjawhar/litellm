@@ -11,6 +11,7 @@ from typing import Final
 import boto3
 import httpx
 import pytest
+import respx
 from pytest_socket import enable_socket, socket_allow_hosts
 
 HOST_ENVIRONMENT_ALLOWLIST: Final = frozenset(
@@ -101,7 +102,7 @@ CALLBACK_LISTS: Final = (
     "_async_failure_callback",
     "_async_input_callback",
 )
-RESET_TO_NONE_GLOBALS: Final = ("model_fallbacks", "cache")
+RESET_TO_NONE_GLOBALS: Final = ("model_fallbacks", "cache", "aclient_session", "client_session")
 RESTORED_GLOBALS: Final = (
     "disable_aiohttp_transport",
     "force_ipv4",
@@ -382,6 +383,14 @@ FAKE_PROVIDER_CREDENTIALS: Final = MappingProxyType(
 def fake_provider_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
     for name, value in FAKE_PROVIDER_CREDENTIALS.items():
         monkeypatch.setenv(name, value)
+
+
+@pytest.fixture
+def litellm_http_upstream(monkeypatch: pytest.MonkeyPatch) -> Iterator[respx.MockRouter]:
+    """The provider behind litellm's own HTTP clients, which send through httpx's transport once aiohttp's is off"""
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock(assert_all_called=False) as router:
+        yield router
 
 
 @pytest.fixture

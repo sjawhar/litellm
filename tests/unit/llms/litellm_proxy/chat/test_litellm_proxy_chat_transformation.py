@@ -573,7 +573,7 @@ async def test_litellm_gateway_image_generation_direct(is_async):
         mock_async_client.images.with_raw_response.generate = AsyncMock(return_value=mock_raw_response)
 
         with patch(
-            "litellm.llms.openai.openai.SingleAttemptAsyncOpenAI", return_value=mock_async_client
+            "litellm.llms.openai.openai.AsyncOpenAI", return_value=mock_async_client
         ) as mock_async_constructor:
             response = await litellm.aimage_generation(
                 model="litellm_proxy/dall-e-3",
@@ -600,7 +600,7 @@ async def test_litellm_gateway_image_generation_direct(is_async):
         mock_sync_client.images.with_raw_response.generate.return_value = mock_raw_response
 
         with patch(
-            "litellm.llms.openai.openai.SingleAttemptOpenAI", return_value=mock_sync_client
+            "litellm.llms.openai.openai.OpenAI", return_value=mock_sync_client
         ) as mock_sync_constructor:
             response = litellm.image_generation(
                 model="litellm_proxy/dall-e-3",
