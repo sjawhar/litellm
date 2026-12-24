@@ -51,7 +51,9 @@ def request_routing_caller(kwargs: Mapping[str, object] | None) -> "UserAPIKeyAu
         caller: Final = fields.get("user_api_key_auth")
         if caller is None:
             continue
-        from litellm.proxy._types import UserAPIKeyAuth  # noqa: PLC0415  # avoid loading proxy models for SDK-only requests
+        from litellm.proxy._types import (  # noqa: PLC0415  # avoid loading proxy models for SDK-only requests
+            UserAPIKeyAuth,
+        )
 
         if isinstance(caller, UserAPIKeyAuth):
             return caller
