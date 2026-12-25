@@ -13,7 +13,7 @@ from litellm.types.llms.openai import AllMessageValues, OpenAITextCompletionUser
 from litellm.types.utils import LlmProviders, ModelResponse, TextCompletionResponse
 from litellm.utils import ProviderConfigManager
 
-from ..._single_attempt_clients import single_attempt_async_openai_client, single_attempt_openai_client
+from ... import _single_attempt_clients
 from ...custom_httpx.http_handler import refuse_supplied_client_under_single_attempt
 from ..common_utils import BaseOpenAILLM, OpenAIError
 from .transformation import OpenAITextCompletionConfig
@@ -153,7 +153,7 @@ class OpenAITextCompletion(BaseLLM):
                         max_retries=max_retries,
                         organization=organization,
                     ),
-                    lambda: single_attempt_openai_client(
+                    lambda: _single_attempt_clients.single_attempt_openai_client(
                         api_key=api_key, base_url=api_base, timeout=timeout, organization=organization
                     ),
                 )
@@ -208,7 +208,7 @@ class OpenAITextCompletion(BaseLLM):
                     max_retries=max_retries,
                     organization=organization,
                 ),
-                lambda: single_attempt_async_openai_client(
+                lambda: _single_attempt_clients.single_attempt_async_openai_client(
                     api_key=api_key, base_url=api_base, timeout=timeout, organization=organization
                 ),
             )
@@ -263,7 +263,7 @@ class OpenAITextCompletion(BaseLLM):
                 max_retries=max_retries,
                 organization=organization,
             ),
-            lambda: single_attempt_openai_client(
+            lambda: _single_attempt_clients.single_attempt_openai_client(
                 api_key=api_key,
                 base_url=api_base,
                 timeout=timeout,
@@ -326,7 +326,7 @@ class OpenAITextCompletion(BaseLLM):
                 max_retries=max_retries,
                 organization=organization,
             ),
-            lambda: single_attempt_async_openai_client(
+            lambda: _single_attempt_clients.single_attempt_async_openai_client(
                 api_key=api_key,
                 base_url=api_base,
                 timeout=timeout,

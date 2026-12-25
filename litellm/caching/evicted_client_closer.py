@@ -123,6 +123,16 @@ def _pool_has_busy_connection(transport: object) -> bool | None:
     )
 
 
+def _transport_in_flight(transport: object) -> bool:
+    """Whether one transport is servicing a request: its httpcore pool has a busy connection, or its aiohttp session
+    holds an acquired one."""
+    pooled_busy: Final = _pool_has_busy_connection(transport)
+    if pooled_busy is not None:
+        return pooled_busy
+    session: Final[object] = getattr(transport, "client", None)
+    return bool(getattr(getattr(session, "connector", None), "_acquired", None))
+
+
 def _has_connection_in_flight(client: object) -> bool:
     """Whether the client is servicing a request right now.
 
@@ -138,12 +148,39 @@ def _has_connection_in_flight(client: object) -> bool:
     try:
         if getattr(getattr(client, "connection_pool", None), "_in_use_connections", None):
             return True
-        transport: Final = _transport_of(client)
-        pooled_busy: Final = _pool_has_busy_connection(transport)
-        if pooled_busy is not None:
-            return pooled_busy
-        session: Final[object] = getattr(transport, "client", None)
-        return bool(getattr(getattr(session, "connector", None), "_acquired", None))
+        return _transport_in_flight(_transport_of(client))
+    except Exception:  # noqa: BLE001 - a client that cannot report its state is treated as idle
+        return False
+
+
+def _mounted_transports_of(client: object) -> tuple[object, ...]:
+    """The transports the httpx client behind an SDK wrapper, a litellm handler, or a bare client has mounted besides
+    its default one, such as one per proxy. It skips a handler's ``client`` property, which builds a new client when the
+    one it holds is closed."""
+    wrapped: Final[object] = getattr(client, "_client", None)
+    mounts: Final[object] = getattr(client if wrapped is None else wrapped, "_mounts", None)
+    if not isinstance(mounts, dict):
+        return ()
+    mounted: Final[tuple[object, ...]] = tuple(
+        mounts.values()  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # httpx's untyped mount table
+    )
+    return tuple(transport for transport in mounted if transport is not None)
+
+
+def has_connection_in_flight_on_any_transport(client: object) -> bool:
+    """Whether the client is servicing a request on any transport it sends through.
+
+    ``_has_connection_in_flight``, the default check, reads only the httpx
+    client's default transport. httpx sends a request whose URL one of its mounts
+    matches, such as a request through a proxy, through that mounted transport,
+    and closing the client closes every mount, so the default check reads a
+    stream through a proxy as idle. This check reads the default transport and
+    every mounted one. A client that cannot answer is reported as idle, as there.
+    """
+    try:
+        return _has_connection_in_flight(client) or any(
+            _transport_in_flight(transport) for transport in _mounted_transports_of(client)
+        )
     except Exception:  # noqa: BLE001 - a client that cannot report its state is treated as idle
         return False
 
@@ -154,17 +191,23 @@ async def _close_quietly(closing: Awaitable[object]) -> None:
 
 
 class EvictedClientCloser:
-    """Closes evicted, litellm-owned clients once they are idle and out of grace."""
+    """Closes evicted, litellm-owned clients once they are idle and out of grace.
+
+    ``in_flight`` says whether a client is servicing a request, which holds its
+    close back. The default reads the httpx client's default transport.
+    """
 
     def __init__(
         self,
         grace_seconds: float = EVICTED_LLM_CLIENT_CLOSE_GRACE_SECONDS,
         max_pending: int = EVICTED_LLM_CLIENT_CLOSE_MAX_PENDING,
         clock: Callable[[], float] = time.monotonic,
+        in_flight: Callable[[object], bool] = _has_connection_in_flight,
     ) -> None:
         self._grace_seconds = grace_seconds
         self._max_pending = max_pending
         self._clock = clock
+        self._in_flight = in_flight
         self._owned: weakref.WeakSet[object] = weakref.WeakSet()
         self._buckets: dict[_BucketKey, deque[_PendingClose]] = {}  # mutable-ok: deadline-ordered queues
         self._pending_count = 0
@@ -221,7 +264,7 @@ class EvictedClientCloser:
             client = pending.client_ref()
             if client is None:
                 continue
-            if _has_connection_in_flight(client):
+            if self._in_flight(client):
                 self._enqueue(replace(pending, close_after=now + self._grace_seconds))
                 continue
             self._close(client)

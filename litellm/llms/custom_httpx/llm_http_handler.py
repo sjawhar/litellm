@@ -59,7 +59,7 @@ from litellm.litellm_core_utils.realtime_errors import (
 )
 from litellm.litellm_core_utils.realtime_streaming import RealTimeStreaming
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment
-from litellm.llms._single_attempt_clients import single_attempt_async_handler, single_attempt_sync_handler
+from litellm.llms import _single_attempt_clients
 from litellm.llms.base_llm.anthropic_messages.transformation import (
     BaseAnthropicMessagesConfig,
 )
@@ -354,7 +354,7 @@ def _async_httpx_client(
     """The handler litellm picks for a provider request: under the opt-in its own single-attempt handler, otherwise the
     shared cached one get_async_httpx_client returns"""
     if in_single_attempt():
-        return single_attempt_async_handler(
+        return _single_attempt_clients.single_attempt_async_handler(
             llm_provider, ssl_verify=None if params is None else params.get("ssl_verify"), shared_session=shared_session
         )
     return get_async_httpx_client(
@@ -365,7 +365,9 @@ def _async_httpx_client(
 def _httpx_client(params: Mapping[str, "VerifyTypes | None"] | None = None) -> HTTPHandler:
     """The sync counterpart of _async_httpx_client"""
     if in_single_attempt():
-        return single_attempt_sync_handler(ssl_verify=None if params is None else params.get("ssl_verify"))
+        return _single_attempt_clients.single_attempt_sync_handler(
+            ssl_verify=None if params is None else params.get("ssl_verify")
+        )
     return get_httpx_client(None if params is None else dict(params))
 
 
@@ -909,7 +911,7 @@ class BaseLLMHTTPHandler:
                     data=data,
                     signed_json_body=signed_json_body,
                     messages=messages,
-                    client=single_attempt_sync_handler() if in_single_attempt() else client,
+                    client=_single_attempt_clients.single_attempt_sync_handler() if in_single_attempt() else client,
                     json_mode=json_mode,
                     litellm_params=litellm_params,
                     timeout=timeout,
@@ -1075,7 +1077,11 @@ class BaseLLMHTTPHandler:
                 headers=headers,
                 data=data,
                 messages=messages,
-                client=single_attempt_async_handler(custom_llm_provider) if in_single_attempt() else client,
+                client=(
+                    _single_attempt_clients.single_attempt_async_handler(custom_llm_provider)
+                    if in_single_attempt()
+                    else client
+                ),
                 json_mode=json_mode,
                 signed_json_body=signed_json_body,
                 litellm_params=litellm_params,

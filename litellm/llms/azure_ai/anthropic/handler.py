@@ -11,7 +11,7 @@ import httpx
 
 from litellm._internal_context import in_single_attempt
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.llms._single_attempt_clients import single_attempt_sync_handler
+from litellm.llms import _single_attempt_clients
 from litellm.llms.anthropic.chat.handler import AnthropicChatCompletion
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
@@ -184,7 +184,7 @@ class AzureAnthropicChatCompletion(AnthropicChatCompletion):
                     from litellm.llms.custom_httpx.http_handler import get_httpx_client
 
                     client = (
-                        single_attempt_sync_handler(timeout=timeout)
+                        _single_attempt_clients.single_attempt_sync_handler(timeout=timeout)
                         if in_single_attempt()
                         else get_httpx_client(params={"timeout": timeout})
                     )

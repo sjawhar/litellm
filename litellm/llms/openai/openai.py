@@ -31,7 +31,7 @@ from litellm.files.types import FileContentStreamingResult
 from litellm.litellm_core_utils.core_helpers import set_provider_response_headers_in_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.logging_utils import speech_request_body, track_llm_api_timing
-from litellm.llms._single_attempt_clients import single_attempt_async_openai_client, single_attempt_openai_client
+from litellm.llms import _single_attempt_clients
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
 from litellm.llms.bedrock.chat.invoke_handler import MockResponseIterator
@@ -556,10 +556,12 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
             api_key=api_key, api_base=api_base, litellm_params=litellm_params
         )
         if is_async:
-            return single_attempt_async_openai_client(
+            return _single_attempt_clients.single_attempt_async_openai_client(
                 api_key, api_base, timeout, organization, workload_identity_config, shared_session
             )
-        return single_attempt_openai_client(api_key, api_base, timeout, organization, workload_identity_config)
+        return _single_attempt_clients.single_attempt_openai_client(
+            api_key, api_base, timeout, organization, workload_identity_config
+        )
 
     @track_llm_api_timing()
     async def make_openai_chat_completion_request(

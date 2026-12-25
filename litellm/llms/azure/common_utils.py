@@ -17,7 +17,7 @@ from litellm._internal_context import in_single_attempt
 from litellm._logging import verbose_logger
 from litellm.caching.caching import DualCache
 from litellm.constants import DEFAULT_MAX_RETRIES
-from litellm.llms._single_attempt_clients import single_attempt_client
+from litellm.llms import _single_attempt_clients
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.custom_httpx.http_handler import refuse_supplied_client_under_single_attempt
 from litellm.llms.openai.common_utils import (
@@ -702,7 +702,7 @@ class BaseAzureLLM(BaseOpenAILLM):
         model: str | None = None,
     ) -> OpenAI | AsyncOpenAI:
         """litellm's own single-attempt Azure client for this configuration"""
-        return single_attempt_client(
+        return _single_attempt_clients.single_attempt_client(
             AsyncOpenAI if _is_async else OpenAI,
             {
                 "provider": "azure",
@@ -735,7 +735,7 @@ class BaseAzureLLM(BaseOpenAILLM):
             }
             return SingleAttemptAsyncAzureOpenAI(**params) if gateway.is_async else SingleAttemptAzureOpenAI(**params)
 
-        return single_attempt_client(
+        return _single_attempt_clients.single_attempt_client(
             AsyncAzureOpenAI if gateway.is_async else AzureOpenAI,
             {"provider": "azure_cloudflare_gateway", "is_async": gateway.is_async, **gateway.params},
             build,

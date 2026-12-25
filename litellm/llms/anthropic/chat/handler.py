@@ -21,7 +21,7 @@ from litellm.anthropic_beta_headers_manager import (
 from litellm.constants import RESPONSE_FORMAT_TOOL_NAME
 from litellm.litellm_core_utils.core_helpers import map_finish_reason
 from litellm.litellm_core_utils.json_fragment_accumulator import JSONFragmentAccumulator
-from litellm.llms._single_attempt_clients import single_attempt_async_handler, single_attempt_sync_handler
+from litellm.llms import _single_attempt_clients
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     HTTPHandler,
@@ -88,7 +88,9 @@ async def make_call(
     refuse_supplied_client_under_single_attempt(client)
     if client is None:
         client = (
-            single_attempt_async_handler(LlmProviders.ANTHROPIC) if in_single_attempt() else litellm.module_level_aclient
+            _single_attempt_clients.single_attempt_async_handler(LlmProviders.ANTHROPIC)
+            if in_single_attempt()
+            else litellm.module_level_aclient
         )
 
     try:
@@ -151,7 +153,9 @@ def make_sync_call(
     refuse_supplied_client_under_single_attempt(client)
     if client is None:
         client = (  # re-use a module level client
-            single_attempt_sync_handler() if in_single_attempt() else litellm.module_level_client
+            _single_attempt_clients.single_attempt_sync_handler()
+            if in_single_attempt()
+            else litellm.module_level_client
         )
 
     try:
@@ -285,7 +289,7 @@ class AnthropicChatCompletion(BaseLLM):
     ) -> Union[ModelResponse, "CustomStreamWrapper"]:
         refuse_supplied_client_under_single_attempt(client)
         async_handler: Final = client or (
-            single_attempt_async_handler(litellm.LlmProviders.ANTHROPIC)
+            _single_attempt_clients.single_attempt_async_handler(litellm.LlmProviders.ANTHROPIC)
             if in_single_attempt()
             else get_async_httpx_client(llm_provider=litellm.LlmProviders.ANTHROPIC)
         )
@@ -513,7 +517,7 @@ class AnthropicChatCompletion(BaseLLM):
             else:
                 if client is None or not isinstance(client, HTTPHandler):
                     client = (
-                        single_attempt_sync_handler(timeout=timeout)
+                        _single_attempt_clients.single_attempt_sync_handler(timeout=timeout)
                         if in_single_attempt()
                         else get_httpx_client(params={"timeout": timeout})
                     )
