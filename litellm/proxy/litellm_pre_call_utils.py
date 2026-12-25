@@ -30,6 +30,7 @@ from litellm.constants import (
     SESSION_DEPLOYMENT_AFFINITY_TTL_METADATA_KEY,
     SESSION_ID_GENERATED_METADATA_KEY,
     SESSION_ID_OMITTED_METADATA_KEY,
+    SINGLE_ATTEMPT_METADATA_KEY,
     TYPESAFE_DANGER_ZONE_HEADER_PREFIX,
     VECTOR_STORE_CALLER_METADATA_KWARG,
     X_LITELLM_DISABLE_CALLBACKS,
@@ -352,6 +353,7 @@ _UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
 
 _UNTRUSTED_METADATA_CONTROL_FIELDS: Final = (
     "disable_global_guardrails",
+    SINGLE_ATTEMPT_METADATA_KEY,
     "disable_global_guardrail",
     "opted_out_global_guardrails",
     "pillar_response_headers",
@@ -1313,6 +1315,12 @@ def redact_credential_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
         header: (_REDACTED_HEADER_VALUE if _is_credential_header(header) else value)
         for header, value in headers.items()
     }
+
+
+def requests_single_attempt(headers: Mapping[str, str], body: Mapping[str, object]) -> bool:
+    """Both opt-ins must be the caller's own: a zero or a disable_fallbacks from a key, a router default or a hook
+    keeps the lower layers' resends"""
+    return headers.get("x-litellm-num-retries") == "0" and body.get("disable_fallbacks") is True
 
 
 class LiteLLMProxyRequestSetup:

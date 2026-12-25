@@ -9,11 +9,14 @@ from typing import Final
 
 import httpx
 
+from litellm._internal_context import in_single_attempt
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.llms import _single_attempt_clients
 from litellm.llms.anthropic.chat.handler import AnthropicChatCompletion
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     HTTPHandler,
+    refuse_supplied_client_under_single_attempt,
 )
 from litellm.types.utils import ModelResponse
 from litellm.utils import CustomStreamWrapper
@@ -55,6 +58,7 @@ class AzureAnthropicChatCompletion(AnthropicChatCompletion):
         All other logic is the same as AnthropicChatCompletion.
         """
 
+        refuse_supplied_client_under_single_attempt(client)
         optional_params = copy.deepcopy(optional_params)
         stream: Final = optional_params.pop("stream", None)
         json_mode: Final[bool] = optional_params.pop("json_mode", False)
@@ -179,7 +183,11 @@ class AzureAnthropicChatCompletion(AnthropicChatCompletion):
                 if client is None or not isinstance(client, HTTPHandler):
                     from litellm.llms.custom_httpx.http_handler import get_httpx_client
 
-                    client = get_httpx_client(params={"timeout": timeout})
+                    client = (
+                        _single_attempt_clients.single_attempt_sync_handler(timeout=timeout)
+                        if in_single_attempt()
+                        else get_httpx_client(params={"timeout": timeout})
+                    )
                 else:
                     client = client
 

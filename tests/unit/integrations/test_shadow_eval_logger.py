@@ -11,7 +11,7 @@ import pytest
 from pydantic import ValidationError
 
 from litellm.caching.in_memory_cache import InMemoryCache
-from litellm.constants import INTERNAL_CALL_ORIGIN_METADATA_KEY
+from litellm.constants import INTERNAL_CALL_ORIGIN_METADATA_KEY, SINGLE_ATTEMPT_METADATA_KEY
 from litellm.integrations.shadow_eval_logger import (
     _MAX_CONCURRENT_SHADOW_TASKS,
     _MAX_ERROR_CHARS,
@@ -1124,6 +1124,7 @@ class TestSuccessHookSkipChain:
         "kwargs_mutation,job_mutation",
         [
             ({"request_metadata": {INTERNAL_CALL_ORIGIN_METADATA_KEY: "shadow_eval_router"}}, {}),
+            ({"request_metadata": {SINGLE_ATTEMPT_METADATA_KEY: True}}, {}),
             ({"api_key_hash": "other-key"}, {}),
             ({"call_type": "aembedding"}, {}),
             ({"call_type": None}, {}),
@@ -1135,6 +1136,7 @@ class TestSuccessHookSkipChain:
         ],
         ids=[
             "internal-origin",
+            "single-attempt",
             "no-job-for-key",
             "non-chat",
             "missing-call-type",

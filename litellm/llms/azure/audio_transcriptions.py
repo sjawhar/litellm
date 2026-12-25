@@ -57,7 +57,7 @@ class AzureAudioTranscription(AzureChatCompletion):
                 custom_llm_provider=custom_llm_provider,
             )
 
-        azure_client: Final = self.get_azure_openai_client(
+        azure_client: Final = self._request_azure_client(
             api_version=api_version,
             api_base=api_base,
             api_key=api_key,
@@ -128,7 +128,7 @@ class AzureAudioTranscription(AzureChatCompletion):
     ) -> TranscriptionResponse:
         response = None
         try:
-            async_azure_client: Final = self.get_azure_openai_client(
+            async_azure_client: Final = self._request_azure_client(
                 api_version=api_version,
                 api_base=api_base,
                 api_key=api_key,

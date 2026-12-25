@@ -31,6 +31,7 @@ from starlette.types import Receive, Scope, Send
 from typing_extensions import Never
 
 import litellm
+from litellm._internal_context import in_single_attempt, single_attempt, single_attempt_stream
 from litellm._logging import redact_internal_details_from_client_message, verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.anthropic_interface.exceptions import AnthropicErrorSseFrame, anthropic_error_sse_frame
@@ -43,6 +44,7 @@ from litellm.constants import (
     MAX_PAYLOAD_SIZE_FOR_DEBUG_LOG,
     NON_INFERENCE_CALL_TYPES,
     RETURN_RAW_MODEL_NAME_METADATA_KEY,
+    SINGLE_ATTEMPT_METADATA_KEY,
     STREAM_SSE_DATA_PREFIX,
     STREAM_SSE_KEEPALIVE_PING_BYTES,
     UNSAFE_PROXY_RESPONSE_HEADERS,
@@ -251,6 +253,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     add_litellm_data_to_request,
     refresh_proxy_server_request_body_snapshot,
     reject_url_valued_destination,
+    requests_single_attempt,
     sanitize_for_log,
 )
 from litellm.proxy.policy_engine.response_retrieval import attach_post_call_pipelines_to_retrieval
@@ -2610,6 +2613,11 @@ class ProxyBaseLLMRequestProcessing:
         """
         client_model: Final = get_client_requested_model(request) or self.data.get("model")
         requested_model_from_client: Final[str | None] = client_model if isinstance(client_model, str) else None
+        # Read the caller's own body before the pre-call setup writes the key's disable_fallbacks over it. A skipped
+        # setup has already done so, and its caller (background responses) read the opt-in and started this task in it
+        single_attempt_requested: Final = (
+            in_single_attempt() if skip_pre_call_logic else requests_single_attempt(request.headers, self.data)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # untyped request body
+        )
         self._debug_log_request_payload()
 
         if skip_pre_call_logic:
@@ -2675,16 +2683,24 @@ class ProxyBaseLLMRequestProcessing:
         if contents:
             self.data["contents"] = contents
 
+        # The setup and its hooks may have written a key's fallbacks or a retry count over the caller's opt-in. The
+        # metadata mark reaches callbacks that run after this request's own context is gone, such as stream logging
+        if single_attempt_requested:
+            self.data.update(disable_fallbacks=True, num_retries=0)  # pyright: ignore[reportUnknownMemberType]  # untyped request body
+            _, metadata = get_or_create_metadata_bucket(self.data)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # untyped request body
+            metadata[SINGLE_ATTEMPT_METADATA_KEY] = True
+
         ### ROUTE THE REQUEST ###
         # Do not change this - it should be a constant time fetch - ALWAYS
-        llm_call: Final = await route_request(
-            data=self.data,
-            route_type=route_type,
-            llm_router=llm_router,
-            user_model=user_model,
-            user_api_key_dict=user_api_key_dict,
-        )
-        llm_call_task: Final = asyncio.create_task(with_proxy_compaction_executor(llm_call, request))
+        with single_attempt(single_attempt_requested):
+            llm_call: Final = await route_request(
+                data=self.data,
+                route_type=route_type,
+                llm_router=llm_router,
+                user_model=user_model,
+                user_api_key_dict=user_api_key_dict,
+            )
+            llm_call_task: Final = asyncio.create_task(with_proxy_compaction_executor(llm_call, request))
         tasks.append(llm_call_task)
 
         llm_responses: Final = asyncio.gather(*tasks)  # run the moderation check in parallel to the actual llm api call
@@ -2875,7 +2891,11 @@ class ProxyBaseLLMRequestProcessing:
                         )
                 if selected_data_generator is not None:
                     return await create_response(
-                        generator=selected_data_generator,
+                        generator=(
+                            single_attempt_stream(selected_data_generator, enabled=True)
+                            if single_attempt_requested
+                            else selected_data_generator
+                        ),
                         media_type="text/event-stream",
                         headers=custom_headers,
                         request=request,

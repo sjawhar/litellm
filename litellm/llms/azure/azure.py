@@ -334,7 +334,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
                 if not isinstance(max_retries, int):
                     raise AzureOpenAIError(status_code=422, message="max retries must be an int")
                 # init AzureOpenAI Client
-                azure_client: Final = self.get_azure_openai_client(
+                azure_client: Final = self._request_azure_client(
                     api_version=api_version,
                     api_base=api_base,
                     api_key=api_key,
@@ -412,7 +412,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
         response = None
         try:
             # setting Azure client
-            azure_client: Final = self.get_azure_openai_client(
+            azure_client: Final = self._request_azure_client(
                 api_version=api_version,
                 api_base=api_base,
                 api_key=api_key,
@@ -535,7 +535,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
         elif azure_ad_token_provider is not None:
             azure_client_params["azure_ad_token_provider"] = azure_ad_token_provider
 
-        azure_client: Final = self.get_azure_openai_client(
+        azure_client: Final = self._request_azure_client(
             api_version=api_version,
             api_base=api_base,
             api_key=api_key,
@@ -594,7 +594,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
         litellm_params: dict | None = {},
     ):
         try:
-            azure_client: Final = self.get_azure_openai_client(
+            azure_client: Final = self._request_azure_client(
                 api_version=api_version,
                 api_base=api_base,
                 api_key=api_key,
@@ -673,7 +673,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
     ) -> EmbeddingResponse:
         response = None
         try:
-            openai_aclient: Final = self.get_azure_openai_client(
+            openai_aclient: Final = self._request_azure_client(
                 api_version=api_version,
                 api_base=api_base,
                 api_key=api_key,
@@ -795,7 +795,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
                     api_base=api_base,
                     api_version=api_version,
                 )
-            azure_client: Final = self.get_azure_openai_client(
+            azure_client: Final = self._request_azure_client(
                 api_version=api_version,
                 api_base=api_base,
                 api_key=api_key,
@@ -1401,7 +1401,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
                 litellm_params=litellm_params,
             )
 
-        azure_client: Final[AzureOpenAI] = self.get_azure_openai_client(
+        azure_client: Final[AzureOpenAI] = self._request_azure_client(
             api_base=api_base,
             api_version=api_version,
             api_key=api_key,
@@ -1445,7 +1445,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
         client=None,
         litellm_params: dict | None = None,
     ) -> HttpxBinaryResponseContent:
-        azure_client: Final[AsyncAzureOpenAI] = self.get_azure_openai_client(
+        azure_client: Final[AsyncAzureOpenAI] = self._request_azure_client(
             api_base=api_base,
             api_version=api_version,
             api_key=api_key,

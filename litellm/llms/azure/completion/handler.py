@@ -141,7 +141,7 @@ class AzureTextCompletion(BaseAzureLLM):
                 if not isinstance(max_retries, int):
                     raise AzureOpenAIError(status_code=422, message="max retries must be an int")
                 # init AzureOpenAI Client
-                azure_client: Final = self.get_azure_openai_client(
+                azure_client: Final = self._request_azure_client(
                     api_key=api_key,
                     api_base=api_base,
                     api_version=api_version,
@@ -204,7 +204,7 @@ class AzureTextCompletion(BaseAzureLLM):
         try:
             # init AzureOpenAI Client
             # setting Azure client
-            azure_client: Final = self.get_azure_openai_client(
+            azure_client: Final = self._request_azure_client(
                 api_version=api_version,
                 api_base=api_base,
                 api_key=api_key,
@@ -263,7 +263,7 @@ class AzureTextCompletion(BaseAzureLLM):
         if not isinstance(max_retries, int):
             raise AzureOpenAIError(status_code=422, message="max retries must be an int")
         # init AzureOpenAI Client
-        azure_client: Final = self.get_azure_openai_client(
+        azure_client: Final = self._request_azure_client(
             api_version=api_version,
             api_base=api_base,
             api_key=api_key,
@@ -314,7 +314,7 @@ class AzureTextCompletion(BaseAzureLLM):
     ):
         try:
             # init AzureOpenAI Client
-            azure_client: Final = self.get_azure_openai_client(
+            azure_client: Final = self._request_azure_client(
                 api_version=api_version,
                 api_base=api_base,
                 api_key=api_key,

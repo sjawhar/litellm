@@ -99,7 +99,7 @@ class OpenAIAudioTranscription(OpenAIChatCompletion):
                 shared_session=shared_session,
             )
 
-        openai_client: Final[OpenAI] = self._get_openai_client(
+        openai_client: Final[OpenAI] = self._request_openai_client(
             is_async=False,
             api_key=api_key,
             api_base=api_base,
@@ -161,7 +161,7 @@ class OpenAIAudioTranscription(OpenAIChatCompletion):
         shared_session: Optional["ClientSession"] = None,
     ):
         try:
-            openai_aclient: Final[AsyncOpenAI] = self._get_openai_client(
+            openai_aclient: Final[AsyncOpenAI] = self._request_openai_client(
                 is_async=True,
                 api_key=api_key,
                 api_base=api_base,

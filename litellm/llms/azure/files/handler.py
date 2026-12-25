@@ -62,7 +62,7 @@ class AzureOpenAIFilesAPI(BaseAzureLLM):
         client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = None,
         litellm_params: dict[str, object] | None = None,
     ) -> OpenAIFileObject | Coroutine[object, object, OpenAIFileObject]:
-        openai_client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = self.get_azure_openai_client(
+        openai_client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = self._request_azure_client(
             litellm_params=litellm_params or {},
             api_key=api_key,
             api_base=api_base,
@@ -106,7 +106,7 @@ class AzureOpenAIFilesAPI(BaseAzureLLM):
         client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = None,
         litellm_params: dict[str, object] | None = None,
     ) -> HttpxBinaryResponseContent | Coroutine[object, object, HttpxBinaryResponseContent]:
-        openai_client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = self.get_azure_openai_client(
+        openai_client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = self._request_azure_client(
             litellm_params=litellm_params or {},
             api_key=api_key,
             api_base=api_base,
@@ -152,7 +152,7 @@ class AzureOpenAIFilesAPI(BaseAzureLLM):
         client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = None,
         litellm_params: dict[str, object] | None = None,
     ):
-        openai_client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = self.get_azure_openai_client(
+        openai_client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = self._request_azure_client(
             litellm_params=litellm_params or {},
             api_key=api_key,
             api_base=api_base,
@@ -202,7 +202,7 @@ class AzureOpenAIFilesAPI(BaseAzureLLM):
         client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = None,
         litellm_params: dict[str, object] | None = None,
     ):
-        openai_client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = self.get_azure_openai_client(
+        openai_client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = self._request_azure_client(
             litellm_params=litellm_params or {},
             api_key=api_key,
             api_base=api_base,
@@ -254,7 +254,7 @@ class AzureOpenAIFilesAPI(BaseAzureLLM):
         client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = None,
         litellm_params: dict[str, object] | None = None,
     ):
-        openai_client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = self.get_azure_openai_client(
+        openai_client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = self._request_azure_client(
             litellm_params=litellm_params or {},
             api_key=api_key,
             api_base=api_base,

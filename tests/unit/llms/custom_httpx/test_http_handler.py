@@ -1,4 +1,5 @@
 import asyncio, importlib, json, time
+import contextlib
 import gc
 import io
 import os
@@ -6,17 +7,19 @@ import pathlib
 import ssl
 import threading
 import weakref
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from typing import Final
 from unittest.mock import MagicMock, patch
 
 import certifi
+import httpcore
 import httpx
 import pytest
 from aiohttp import ClientSession, TCPConnector
 
 import litellm
+from litellm._internal_context import single_attempt
 from litellm.llms.custom_httpx.aiohttp_transport import LiteLLMAiohttpTransport
 from litellm.llms.custom_httpx.http_handler import (
     _CLIENT_REFCOUNT_WHEN_HANDLER_IS_SOLE_REFERRER,
@@ -1493,6 +1496,418 @@ async def test_connection_error_retry_forwards_content(method: str):
 
         assert captured == [body], "the retried request must carry the same content= body"
         await handler.close()
+
+
+def _dropping_first_send(error: type[httpx.TransportError], sends: list[httpx.Request]) -> httpx.MockTransport:
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append(request)
+        if len(sends) == 1:
+            raise error("upstream dropped the connection", request=request)
+        return httpx.Response(200, request=request)
+
+    return httpx.MockTransport(respond)
+
+
+_DROPPED_CONNECTIONS: Final = pytest.mark.parametrize(
+    "error",
+    [httpx.ConnectError, httpx.RemoteProtocolError],
+    ids=["connect_error_before_send", "protocol_error_after_send"],
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["post", "put", "patch", "delete"])
+@_DROPPED_CONNECTIONS
+async def test_a_dropped_connection_is_resent_once_on_a_new_client(
+    method: str, error: type[httpx.TransportError]
+) -> None:
+    sends: Final[list[httpx.Request]] = []  # mutable-ok: the mock upstream records every send
+    handler: Final = AsyncHTTPHandler(transport=_dropping_first_send(error, sends))
+    try:
+        response: Final = await getattr(handler, method)("https://upstream.example/v1/chat", content=b"{}")
+    finally:
+        await handler.close()
+
+    assert response.status_code == 200
+    assert len(sends) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["post", "put", "patch", "delete"])
+@_DROPPED_CONNECTIONS
+async def test_single_attempt_surfaces_the_dropped_connection_without_resending(
+    method: str, error: type[httpx.TransportError]
+) -> None:
+    sends: Final[list[httpx.Request]] = []  # mutable-ok: the mock upstream records every send
+    handler: Final = AsyncHTTPHandler(transport=_dropping_first_send(error, sends))
+    try:
+        with single_attempt(True), pytest.raises(error) as dropped:
+            await getattr(handler, method)("https://upstream.example/v1/chat", content=b"{}")
+    finally:
+        await handler.close()
+
+    assert len(sends) == 1
+    assert dropped.value.request is sends[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [False, True], ids=["default", "single_attempt"])
+async def test_a_503_is_sent_once_and_surfaced(enabled: bool) -> None:
+    sends: Final[list[httpx.Request]] = []  # mutable-ok: the mock upstream records every send
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append(request)
+        return httpx.Response(503, request=request, text="upstream overloaded")
+
+    handler: Final = AsyncHTTPHandler(transport=httpx.MockTransport(respond))
+    try:
+        with single_attempt(enabled), pytest.raises(MaskedHTTPStatusError) as rejected:
+            await handler.post("https://upstream.example/v1/chat", content=b"{}")
+    finally:
+        await handler.close()
+
+    assert rejected.value.status_code == 503
+    assert len(sends) == 1
+
+
+def _redirecting_first_send(status: int, sends: list[httpx.Request]) -> httpx.MockTransport:
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append(request)
+        if len(sends) == 1:
+            return httpx.Response(status, request=request, headers={"location": "https://upstream.example/v1/moved"})
+        return httpx.Response(200, request=request)
+
+    return httpx.MockTransport(respond)
+
+
+_REDIRECTS: Final = pytest.mark.parametrize("status", [307, 308])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["post", "put", "patch", "delete"])
+@_REDIRECTS
+async def test_a_redirect_is_followed_with_the_body_sent_again(method: str, status: int) -> None:
+    sends: Final[list[httpx.Request]] = []  # mutable-ok: the mock upstream records every send
+    handler: Final = AsyncHTTPHandler(transport=_redirecting_first_send(status, sends))
+    try:
+        response: Final = await getattr(handler, method)("https://upstream.example/v1/chat", content=b"{}")
+    finally:
+        await handler.close()
+
+    assert response.status_code == 200
+    assert [request.content for request in sends] == [b"{}", b"{}"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["post", "put", "patch", "delete"])
+@_REDIRECTS
+async def test_single_attempt_surfaces_the_redirect_without_following_it(method: str, status: int) -> None:
+    sends: Final[list[httpx.Request]] = []  # mutable-ok: the mock upstream records every send
+    handler: Final = AsyncHTTPHandler(transport=_redirecting_first_send(status, sends))
+    try:
+        with single_attempt(True), pytest.raises(MaskedHTTPStatusError) as redirected:
+            await getattr(handler, method)("https://upstream.example/v1/chat", content=b"{}")
+    finally:
+        await handler.close()
+
+    assert redirected.value.status_code == status
+    assert len(sends) == 1
+
+
+@pytest.mark.parametrize("method", ["post", "put", "patch", "delete"])
+@_REDIRECTS
+@pytest.mark.parametrize("enabled, expected_sends", [(False, 2), (True, 1)], ids=["default", "single_attempt"])
+def test_the_sync_handler_follows_a_redirect_only_outside_single_attempt(
+    method: str, status: int, enabled: bool, expected_sends: int
+) -> None:
+    sends: Final[list[httpx.Request]] = []  # mutable-ok: the mock upstream records every send
+    with httpx.Client(transport=_redirecting_first_send(status, sends), follow_redirects=True) as client:
+        with single_attempt(enabled), contextlib.suppress(MaskedHTTPStatusError):
+            getattr(HTTPHandler(client=client), method)("https://upstream.example/v1/chat", content=b"{}")
+
+    assert len(sends) == expected_sends
+
+
+def _goaway_after_one_stream() -> list[bytes]:
+    """What an HTTP/2 server sends on each connection: its settings, a reply on stream 1, then a GOAWAY that leaves
+    any later stream unprocessed, which httpcore answers by sending that stream again on a new connection"""
+    from hpack import Encoder
+    from hyperframe.frame import DataFrame, GoAwayFrame, HeadersFrame, SettingsFrame
+
+    headers: Final = HeadersFrame(1, data=Encoder().encode([(":status", "200")]), flags=["END_HEADERS"])
+    body: Final = DataFrame(1, data=b"{}", flags=["END_STREAM"])
+    return [SettingsFrame(0).serialize(), headers.serialize() + body.serialize(), GoAwayFrame(0, 1).serialize()]
+
+
+def _frame_types(data: bytes) -> Iterator[int]:
+    if len(data) < 9:
+        return
+    yield data[3]
+    yield from _frame_types(data[9 + int.from_bytes(data[:3], "big") :])
+
+
+_PREFACE: Final = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+_HEADERS_FRAME: Final = 0x1
+
+
+_CONNECT: Final = b"CONNECT "
+_TUNNEL_OPENED: Final = b"HTTP/1.1 200 Connection established\r\n\r\n"
+_PROXY_URL: Final = "http://egress.example:3128"
+
+
+def _requests_sent(writes: list[bytes]) -> int:
+    return sum(
+        frame_type == _HEADERS_FRAME
+        for chunk in writes
+        if not chunk.startswith(_CONNECT)
+        for frame_type in _frame_types(chunk.removeprefix(_PREFACE))
+    )
+
+
+class _RecordingAsyncStream(httpcore.AsyncMockStream):
+    """A connection that records what the client writes and speaks TLS only after the client starts it, so a plain
+    connection to a proxy negotiates no HTTP/2"""
+
+    def __init__(self, buffer: list[bytes], writes: list[bytes], http2: bool, tls: bool = False) -> None:
+        super().__init__(buffer, http2=http2)
+        self._replies = buffer
+        self._writes = writes
+        self._tls = tls
+
+    async def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        self._writes.append(buffer)
+
+    async def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+        return _RecordingAsyncStream(self._replies, self._writes, self._http2, tls=True)
+
+    def get_extra_info(self, info: str) -> object:
+        return super().get_extra_info(info) if self._tls else None
+
+
+class _RecordingAsyncBackend(httpcore.AsyncMockBackend):
+    """Every connection replays `replies`, after a proxy's answer to CONNECT when `through_proxy`"""
+
+    def __init__(self, writes: list[bytes], replies: Callable[[], list[bytes]], through_proxy: bool, http2: bool):
+        super().__init__([], http2=http2)
+        self._writes = writes
+        self._replies = replies
+        self._through_proxy = through_proxy
+
+    async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        tunnel: Final = [_TUNNEL_OPENED] if self._through_proxy else []
+        return _RecordingAsyncStream([*tunnel, *self._replies()], self._writes, self._http2)
+
+
+class _RecordingStream(httpcore.MockStream):
+    """A connection that records what the client writes and speaks TLS only after the client starts it, so a plain
+    connection to a proxy negotiates no HTTP/2"""
+
+    def __init__(self, buffer: list[bytes], writes: list[bytes], http2: bool, tls: bool = False) -> None:
+        super().__init__(buffer, http2=http2)
+        self._replies = buffer
+        self._writes = writes
+        self._tls = tls
+
+    def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        self._writes.append(buffer)
+
+    def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+        return _RecordingStream(self._replies, self._writes, self._http2, tls=True)
+
+    def get_extra_info(self, info: str) -> object:
+        return super().get_extra_info(info) if self._tls else None
+
+
+class _RecordingBackend(httpcore.MockBackend):
+    """Every connection replays `replies`, after a proxy's answer to CONNECT when `through_proxy`"""
+
+    def __init__(self, writes: list[bytes], replies: Callable[[], list[bytes]], through_proxy: bool, http2: bool):
+        super().__init__([], http2=http2)
+        self._writes = writes
+        self._replies = replies
+        self._through_proxy = through_proxy
+
+    def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        tunnel: Final = [_TUNNEL_OPENED] if self._through_proxy else []
+        return _RecordingStream([*tunnel, *self._replies()], self._writes, self._http2)
+
+
+def _async_transport(
+    writes: list[bytes], replies: Callable[[], list[bytes]], through_proxy: bool, http2: bool
+) -> httpx.AsyncHTTPTransport:
+    backend: Final = _RecordingAsyncBackend(writes, replies, through_proxy, http2)
+    transport: Final = httpx.AsyncHTTPTransport(http2=http2)
+    transport._pool = (
+        httpcore.AsyncHTTPProxy(proxy_url=_PROXY_URL, http2=http2, network_backend=backend)
+        if through_proxy
+        else httpcore.AsyncConnectionPool(http2=http2, network_backend=backend)
+    )
+    return transport
+
+
+def _sync_transport(
+    writes: list[bytes], replies: Callable[[], list[bytes]], through_proxy: bool, http2: bool
+) -> httpx.HTTPTransport:
+    backend: Final = _RecordingBackend(writes, replies, through_proxy, http2)
+    transport: Final = httpx.HTTPTransport(http2=http2)
+    transport._pool = (
+        httpcore.HTTPProxy(proxy_url=_PROXY_URL, http2=http2, network_backend=backend)
+        if through_proxy
+        else httpcore.ConnectionPool(http2=http2, network_backend=backend)
+    )
+    return transport
+
+
+class _RebuildsTheRequest(httpx.Auth):
+    """Signs by building a new request, as some auth flows do, so httpx sends a request it was never given"""
+
+    def auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response, None]:
+        yield httpx.Request(
+            request.method, request.url, headers={**request.headers, "x-signed": "yes"}, content=request.content
+        )
+
+
+_GOAWAY_RESENDS: Final = pytest.mark.parametrize(
+    "enabled, expected_sends", [(False, 2), (True, 1)], ids=["default", "single_attempt"]
+)
+_GOAWAY_ROUTES: Final = pytest.mark.parametrize(
+    "through_proxy, auth",
+    [(False, None), (True, None), (False, _RebuildsTheRequest())],
+    ids=["direct", "connect_proxy", "rebuilding_auth"],
+)
+
+
+@pytest.mark.asyncio
+@_GOAWAY_RESENDS
+@_GOAWAY_ROUTES
+async def test_an_http2_goaway_resend_honours_single_attempt(
+    enabled: bool, expected_sends: int, through_proxy: bool, auth: httpx.Auth | None
+) -> None:
+    writes: Final[list[bytes]] = []  # mutable-ok: every byte string the client writes to the server
+    transport: Final = _async_transport(writes, _goaway_after_one_stream, through_proxy, http2=True)
+    handler: Final = AsyncHTTPHandler(transport=transport)
+    handler.client.auth = auth
+    try:
+        await handler.post("https://kimi.example/models/chat/completions", content=b"{}")
+        first_request_writes: Final = len(writes)
+        with single_attempt(enabled), contextlib.suppress(httpx.RemoteProtocolError):
+            await handler.post("https://kimi.example/models/chat/completions", content=b"{}")
+    finally:
+        await handler.close()
+
+    assert _requests_sent(writes[first_request_writes:]) == expected_sends
+
+
+@_GOAWAY_RESENDS
+@_GOAWAY_ROUTES
+def test_a_sync_http2_goaway_resend_honours_single_attempt(
+    enabled: bool, expected_sends: int, through_proxy: bool, auth: httpx.Auth | None
+) -> None:
+    writes: Final[list[bytes]] = []  # mutable-ok: every byte string the client writes to the server
+    transport: Final = _sync_transport(writes, _goaway_after_one_stream, through_proxy, http2=True)
+    with httpx.Client(transport=transport, auth=auth) as client:
+        handler: Final = HTTPHandler(client=client)
+        handler.post("https://kimi.example/models/chat/completions", content=b"{}")
+        first_request_writes: Final = len(writes)
+        with single_attempt(enabled), contextlib.suppress(httpx.RemoteProtocolError):
+            handler.post("https://kimi.example/models/chat/completions", content=b"{}")
+
+    assert _requests_sent(writes[first_request_writes:]) == expected_sends
+
+
+def _replies_ok() -> list[bytes]:
+    return [b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"]
+
+
+def _request_lines(writes: list[bytes]) -> list[bytes]:
+    return [chunk.split(b" ", 1)[0] for chunk in writes if chunk.startswith((_CONNECT, b"POST "))]
+
+
+_BOTH_MODES: Final = pytest.mark.parametrize("enabled", [False, True], ids=["default", "single_attempt"])
+
+
+@pytest.mark.asyncio
+@_BOTH_MODES
+async def test_a_request_through_a_connect_proxy_tunnel_is_sent_once_in_either_mode(enabled: bool) -> None:
+    writes: Final[list[bytes]] = []  # mutable-ok: every byte string the client writes to the proxy
+    handler: Final = AsyncHTTPHandler(transport=_async_transport(writes, _replies_ok, through_proxy=True, http2=False))
+    try:
+        with single_attempt(enabled):
+            response: Final = await handler.post("https://kimi.example/models/chat/completions", content=b"{}")
+    finally:
+        await handler.close()
+
+    assert response.status_code == 200
+    assert _request_lines(writes) == [b"CONNECT", b"POST"]
+
+
+@_BOTH_MODES
+def test_a_sync_request_through_a_connect_proxy_tunnel_is_sent_once_in_either_mode(enabled: bool) -> None:
+    writes: Final[list[bytes]] = []  # mutable-ok: every byte string the client writes to the proxy
+    transport: Final = _sync_transport(writes, _replies_ok, through_proxy=True, http2=False)
+    with httpx.Client(transport=transport) as client, single_attempt(enabled):
+        response: Final = HTTPHandler(client=client).post("https://kimi.example/models/chat/completions", content=b"{}")
+
+    assert response.status_code == 200
+    assert _request_lines(writes) == [b"CONNECT", b"POST"]
+
+
+_CHALLENGE_ANSWER_HEADER: Final = "x-challenge-answer"
+
+
+class _AnswersChallenges(httpx.Auth):
+    """A two-step auth flow, like digest auth: it answers a 401 challenge by sending the request again"""
+
+    def auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response, None]:
+        response: Final = yield request
+        if response.status_code == 401:
+            request.headers[_CHALLENGE_ANSWER_HEADER] = "answered"
+            yield request
+
+
+def _always_challenging(answers: list[bool]) -> httpx.MockTransport:
+    def respond(request: httpx.Request) -> httpx.Response:
+        answers.append(_CHALLENGE_ANSWER_HEADER in request.headers)
+        return httpx.Response(401, request=request)
+
+    return httpx.MockTransport(respond)
+
+
+_CHALLENGE_ANSWERS: Final = pytest.mark.parametrize(
+    "enabled, expected_answers", [(False, [False, True]), (True, [False])], ids=["default", "single_attempt"]
+)
+
+
+@pytest.mark.asyncio
+@_CHALLENGE_ANSWERS
+async def test_a_supplied_handler_client_answers_an_auth_challenge_only_outside_single_attempt(
+    enabled: bool, expected_answers: list[bool]
+) -> None:
+    answers: Final[list[bool]] = []  # mutable-ok: the mock upstream records every send
+    handler: Final = AsyncHTTPHandler()
+    await handler.client.aclose()
+    handler.client = httpx.AsyncClient(transport=_always_challenging(answers), auth=_AnswersChallenges())
+    try:
+        with single_attempt(enabled), pytest.raises(MaskedHTTPStatusError) as rejected:
+            await handler.post("https://upstream.example/v1/chat", content=b"{}")
+    finally:
+        await handler.client.aclose()
+
+    assert rejected.value.status_code == 401
+    assert answers == expected_answers
+
+
+@_CHALLENGE_ANSWERS
+def test_a_supplied_sync_handler_client_answers_an_auth_challenge_only_outside_single_attempt(
+    enabled: bool, expected_answers: list[bool]
+) -> None:
+    answers: Final[list[bool]] = []  # mutable-ok: the mock upstream records every send
+    with httpx.Client(transport=_always_challenging(answers), auth=_AnswersChallenges()) as client:
+        with single_attempt(enabled), pytest.raises(MaskedHTTPStatusError) as rejected:
+            HTTPHandler(client=client).post("https://upstream.example/v1/chat", content=b"{}")
+
+    assert rejected.value.status_code == 401
+    assert answers == expected_answers
 
 
 @pytest.fixture

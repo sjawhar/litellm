@@ -11,6 +11,7 @@ from typing import Final
 import boto3
 import httpx
 import pytest
+import respx
 from pytest_socket import enable_socket, socket_allow_hosts
 
 HOST_ENVIRONMENT_ALLOWLIST: Final = frozenset(
@@ -42,12 +43,14 @@ os.environ["PYTHON_DOTENV_DISABLED"] = "1"
 os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
 
 import litellm  # noqa: E402  # litellm reads LITELLM_LOCAL_MODEL_COST_MAP at import
+import litellm.llms._single_attempt_clients as single_attempt_clients_module  # noqa: E402  # same import-time dependency
 import litellm.router as litellm_router_module  # noqa: E402  # same import-time dependency
 import litellm.utils as litellm_utils_module  # noqa: E402  # same import-time dependency
 from litellm._logging import ALL_LOGGERS  # noqa: E402  # same import-time dependency
 from litellm.anthropic_beta_headers_manager import (
     reload_beta_headers_config,  # noqa: E402  # same import-time dependency
 )
+from litellm.caching.llm_caching_handler import LLMClientCache  # noqa: E402  # same import-time dependency
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER  # noqa: E402  # same import-time dependency
 from litellm.litellm_core_utils.prompt_templates import (
     factory as prompt_factory_module,  # noqa: E402  # same import-time dependency
@@ -101,7 +104,7 @@ CALLBACK_LISTS: Final = (
     "_async_failure_callback",
     "_async_input_callback",
 )
-RESET_TO_NONE_GLOBALS: Final = ("model_fallbacks", "cache")
+RESET_TO_NONE_GLOBALS: Final = ("model_fallbacks", "cache", "aclient_session", "client_session")
 RESTORED_GLOBALS: Final = (
     "disable_aiohttp_transport",
     "force_ipv4",
@@ -213,6 +216,7 @@ def _reset_aws_auth_caches() -> None:
 
 def _flush_client_caches() -> None:
     litellm.in_memory_llm_clients_cache.flush_cache()
+    single_attempt_clients_module._clients().flush_cache()
     image_handling_module.in_memory_cache.flush_cache()
     _reset_aws_auth_caches()
 
@@ -382,6 +386,24 @@ FAKE_PROVIDER_CREDENTIALS: Final = MappingProxyType(
 def fake_provider_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
     for name, value in FAKE_PROVIDER_CREDENTIALS.items():
         monkeypatch.setenv(name, value)
+
+
+@pytest.fixture
+def litellm_http_upstream(monkeypatch: pytest.MonkeyPatch) -> Iterator[respx.MockRouter]:
+    """The provider behind litellm's own HTTP clients, which send through httpx's transport once aiohttp's is off"""
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock(assert_all_called=False) as router:
+        yield router
+
+
+@pytest.fixture
+def single_attempt_client_cache() -> Iterator[LLMClientCache]:
+    """litellm's private cache of the clients and handlers single-attempt requests send through, empty before and
+    after the test"""
+    cache: Final = single_attempt_clients_module._clients()
+    cache.flush_cache()
+    yield cache
+    cache.flush_cache()
 
 
 @pytest.fixture

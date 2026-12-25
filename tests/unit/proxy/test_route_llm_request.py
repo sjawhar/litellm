@@ -5,8 +5,13 @@ from types import SimpleNamespace
 from typing import Final
 from unittest.mock import MagicMock
 
+import httpx
 from fastapi import HTTPException
 
+from litellm import Router
+from litellm._internal_context import single_attempt
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.proxy._types import ProxyException
 from litellm.proxy.route_llm_request import ProxyModelNotFoundError, route_request
 
 
@@ -1760,3 +1765,66 @@ async def test_route_request_router_settings_override_skips_null_fields():
     assert "context_window_fallbacks" not in call_kwargs
     assert "num_retries" not in call_kwargs
     assert "model_group_retry_policy" not in call_kwargs
+
+
+_KIMI_PARAMS: Final = {"model": "azure_ai/Kimi-K2.5", "api_base": "https://kimi.example/models", "api_key": "k"}
+
+
+def _replying(sends: list[httpx.Request]) -> httpx.MockTransport:
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "Kimi-K2.5",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            },
+        )
+
+    return httpx.MockTransport(respond)
+
+
+async def _route_to_two_models(client: AsyncHTTPHandler, fastest_response: bool = False) -> object:
+    router: Final = Router(
+        model_list=[{"model_name": name, "litellm_params": _KIMI_PARAMS} for name in ("kimi", "kimi-backup")],
+        num_retries=0,
+    )
+    data: Final = {
+        "model": "kimi,kimi-backup",
+        "messages": [{"role": "user", "content": "hi"}],
+        "client": client,
+        "fastest_response": fastest_response,
+    }
+    llm_call: Final = await route_request(data=data, llm_router=router, user_model=None, route_type="acompletion")
+    return await llm_call
+
+
+@pytest.mark.asyncio
+async def test_a_request_naming_several_models_is_sent_to_each_of_them():
+    sends: Final[list[httpx.Request]] = []  # mutable-ok: the mock upstream records every send
+    client: Final = AsyncHTTPHandler(transport=_replying(sends))
+    try:
+        await _route_to_two_models(client)
+    finally:
+        await client.close()
+
+    assert len(sends) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fastest_response", [False, True], ids=["batch", "fastest_response"])
+async def test_a_single_attempt_request_naming_several_models_is_refused_before_any_send(fastest_response):
+    sends: Final[list[httpx.Request]] = []  # mutable-ok: the mock upstream records every send
+    client: Final = AsyncHTTPHandler(transport=_replying(sends))
+    try:
+        with single_attempt(True), pytest.raises(ProxyException) as refused:
+            await _route_to_two_models(client, fastest_response)
+    finally:
+        await client.close()
+
+    assert refused.value.code == "400"
+    assert "several models" in refused.value.message
+    assert sends == []

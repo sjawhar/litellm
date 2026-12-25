@@ -1,3 +1,4 @@
+import functools
 import json
 import os
 import traceback
@@ -5,6 +6,7 @@ from typing import Callable, Optional
 from unittest.mock import MagicMock, patch
 
 import pytest
+from openai import AsyncAzureOpenAI
 
 import litellm
 from litellm.llms.azure.common_utils import (
@@ -881,7 +883,9 @@ async def test_azure_client_reuse(function_name, is_async, args):
     )
 
     # Create a proper mock class that can pass isinstance checks
-    mock_client = MagicMock()
+    from openai import AsyncAzureOpenAI, AzureOpenAI
+
+    mock_client = MagicMock(spec=AsyncAzureOpenAI if is_async else AzureOpenAI)
 
     # Create the appropriate patches
     with (
@@ -2190,3 +2194,260 @@ def test_an_azure_client_litellm_built_its_own_http_client_for_is_still_closed(m
     closer.reap()
 
     assert wrapper.is_closed() is True
+
+
+def _always_overloaded(sends):
+    import httpx
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append(request)
+        return httpx.Response(503, headers={"retry-after-ms": "1"}, json={"error": {"message": "overloaded"}})
+
+    return respond
+
+
+def _with_a_resending_post(client):
+    """An instance-level override that sends every post twice"""
+    original_post = client.post
+
+    async def post(*args, **kwargs):
+        await original_post(*args, **kwargs)
+        return await original_post(*args, **kwargs)
+
+    client.post = post
+    return client
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api_version", ["2024-10-21", "v1"], ids=["azure_api", "v1_api"])
+async def test_an_opted_in_azure_request_sends_through_litellms_own_client_and_leaves_the_cached_one(
+    litellm_http_upstream, api_version
+):
+    import openai
+
+    from litellm._internal_context import single_attempt
+
+    sends = []  # mutable-ok: the mock upstream records every send
+    litellm_http_upstream.route().mock(side_effect=_always_overloaded(sends))
+    azure = BaseAzureLLM()
+    config = {
+        "api_key": "k",
+        "api_base": f"https://cached-then-changed-{api_version}.openai.azure.com",
+        "api_version": api_version,
+        "litellm_params": {"max_retries": 2},
+        "_is_async": True,
+    }
+    cached = _with_a_resending_post(azure.get_azure_openai_client(**config))
+    with single_attempt(True):
+        client = azure._request_azure_client(**config)
+        assert client is not cached
+        assert azure._request_azure_client(**config) is client
+        with pytest.raises(openai.InternalServerError):
+            await client.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "hi"}])
+        assert azure.get_azure_openai_client(**config) is cached
+
+    assert len(sends) == 1
+    assert azure._request_azure_client(**config) is cached
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled, expected_sends", [(False, 2), (True, 1)], ids=["default", "single_attempt"])
+async def test_an_azure_client_litellm_builds_follows_a_redirect_only_outside_single_attempt(
+    litellm_http_upstream, enabled, expected_sends
+):
+    import httpx
+    import openai
+
+    from litellm._internal_context import single_attempt
+
+    sends = []  # mutable-ok: the mock upstream records every send
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append(request)
+        if len(sends) == 1:
+            return httpx.Response(307, headers={"location": f"https://{request.url.host}/moved"})
+        return httpx.Response(503, json={"error": {"message": "overloaded"}})
+
+    litellm_http_upstream.route().mock(side_effect=respond)
+    with single_attempt(enabled):
+        client = BaseAzureLLM()._request_azure_client(
+            api_key="k",
+            api_base=f"https://redirect-{enabled}.openai.azure.com",
+            api_version="2024-10-21",
+            litellm_params={"max_retries": 0},
+            _is_async=True,
+        )
+        with pytest.raises(openai.APIStatusError):
+            await client.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "hi"}])
+
+    assert len(sends) == expected_sends
+
+
+_CHAT_COMPLETION = {
+    "id": "chatcmpl-1",
+    "object": "chat.completion",
+    "created": 0,
+    "model": "gpt-4o",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+}
+
+
+class _EmptyAsyncAzureSubclass(AsyncAzureOpenAI):
+    pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("client_class", [AsyncAzureOpenAI, _EmptyAsyncAzureSubclass])
+async def test_a_single_attempt_request_refuses_a_supplied_azure_client_before_any_send(client_class):
+    import httpx
+
+    from litellm._internal_context import single_attempt
+
+    sends = []  # mutable-ok: the mock upstream records every send
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append(request)
+        return httpx.Response(200, json=_CHAT_COMPLETION)
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    supplied = client_class(
+        api_key="k",
+        azure_endpoint="https://supplied-client.openai.azure.com",
+        api_version="2024-10-21",
+        http_client=http_client,
+        max_retries=0,
+    )
+
+    async def resolve_and_send():
+        client = BaseAzureLLM()._request_azure_client(
+            api_key="k",
+            api_base="https://supplied-client.openai.azure.com",
+            api_version="2024-10-21",
+            client=supplied,
+            litellm_params={"max_retries": 0},
+            _is_async=True,
+        )
+        await client.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "hi"}])
+
+    try:
+        await resolve_and_send()
+        sent_by_an_ordinary_call = len(sends)
+        with single_attempt(True), pytest.raises(litellm.BadRequestError) as refused:
+            await resolve_and_send()
+    finally:
+        await http_client.aclose()
+
+    assert refused.value.status_code == 400
+    assert f"it can't use the supplied {client_class.__name__} client" in refused.value.message
+    assert [sent_by_an_ordinary_call, len(sends)] == [1, 1]
+
+
+def test_a_single_attempt_request_refuses_a_supplied_sync_azure_client_before_any_send():
+    import httpx
+    from openai import AzureOpenAI
+
+    from litellm._internal_context import single_attempt
+
+    sends = []  # mutable-ok: the mock upstream records every send
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append(request)
+        return httpx.Response(200, json=_CHAT_COMPLETION)
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http_client:
+        supplied = AzureOpenAI(
+            api_key="k",
+            azure_endpoint="https://supplied-sync-client.openai.azure.com",
+            api_version="2024-10-21",
+            http_client=http_client,
+            max_retries=0,
+        )
+        resolve = functools.partial(
+            BaseAzureLLM()._request_azure_client,
+            api_key="k",
+            api_base="https://supplied-sync-client.openai.azure.com",
+            api_version="2024-10-21",
+            client=supplied,
+            litellm_params={"max_retries": 0},
+        )
+        resolve().chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "hi"}])
+        with single_attempt(True), pytest.raises(litellm.BadRequestError) as refused:
+            resolve()
+
+    assert "supplied AzureOpenAI client" in refused.value.message
+    assert len(sends) == 1
+
+
+_CLOUDFLARE_GATEWAY = "https://gateway.ai.cloudflare.com/v1/account/gateway/azure-openai/resource"
+
+
+def _cloudflare_chat_completion_status(**request) -> int:
+    import openai
+
+    try:
+        litellm.completion(
+            model="azure/gpt-4o",
+            api_base=_CLOUDFLARE_GATEWAY,
+            api_key="k",
+            api_version="2024-10-21",
+            max_retries=2,
+            messages=[{"role": "user", "content": "hi"}],
+            **request,
+        )
+    except openai.APIStatusError as error:
+        return error.status_code
+    return 200
+
+
+@pytest.mark.parametrize(
+    "status, enabled, expected_sends",
+    [(200, False, 1), (200, True, 1), (503, False, 3), (503, True, 1)],
+    ids=["ok-default", "ok-single_attempt", "overloaded-default", "overloaded-single_attempt"],
+)
+def test_a_cloudflare_gateway_azure_chat_completion_sends_once_under_single_attempt(
+    litellm_http_upstream, status, enabled, expected_sends
+):
+    import httpx
+
+    from litellm._internal_context import single_attempt
+
+    sends = []  # mutable-ok: the mock upstream records every send
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append(request)
+        if status == 200:
+            return httpx.Response(200, json=_CHAT_COMPLETION)
+        return httpx.Response(status, headers={"retry-after-ms": "1"}, json={"error": {"message": "overloaded"}})
+
+    litellm_http_upstream.route().mock(side_effect=respond)
+    with single_attempt(enabled):
+        outcome = _cloudflare_chat_completion_status()
+
+    assert [outcome, len(sends)] == [status, expected_sends]
+
+
+@pytest.mark.parametrize("enabled, expected", [(False, [200, 1]), (True, [400, 0])], ids=["default", "single_attempt"])
+def test_a_supplied_client_on_the_cloudflare_gateway_is_refused_only_under_single_attempt(enabled, expected):
+    import httpx
+    from openai import AzureOpenAI
+
+    from litellm._internal_context import single_attempt
+
+    sends = []  # mutable-ok: the mock upstream records every send
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append(request)
+        return httpx.Response(200, json=_CHAT_COMPLETION)
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http_client:
+        supplied = AzureOpenAI(
+            api_key="k",
+            base_url=f"{_CLOUDFLARE_GATEWAY}/gpt-4o",
+            api_version="2024-10-21",
+            http_client=http_client,
+            max_retries=0,
+        )
+        with single_attempt(enabled):
+            outcome = _cloudflare_chat_completion_status(client=supplied)
+
+    assert [outcome, len(sends)] == expected

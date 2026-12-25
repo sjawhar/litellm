@@ -14,17 +14,20 @@ import litellm
 import litellm.litellm_core_utils
 import litellm.types
 import litellm.types.utils
+from litellm._internal_context import in_single_attempt
 from litellm.anthropic_beta_headers_manager import (
     update_request_with_filtered_beta,
 )
 from litellm.constants import RESPONSE_FORMAT_TOOL_NAME
 from litellm.litellm_core_utils.core_helpers import map_finish_reason
 from litellm.litellm_core_utils.json_fragment_accumulator import JSONFragmentAccumulator
+from litellm.llms import _single_attempt_clients
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     HTTPHandler,
     get_async_httpx_client,
     get_httpx_client,
+    refuse_supplied_client_under_single_attempt,
 )
 from litellm.types.llms.anthropic import (
     ContentBlockDelta,
@@ -82,8 +85,13 @@ async def make_call(
     speed: str | None = None,
     tool_name_reverse_map: dict[str, str] | None = None,
 ) -> tuple["ModelResponseIterator", httpx.Headers]:
+    refuse_supplied_client_under_single_attempt(client)
     if client is None:
-        client = litellm.module_level_aclient
+        client = (
+            _single_attempt_clients.single_attempt_async_handler(LlmProviders.ANTHROPIC)
+            if in_single_attempt()
+            else litellm.module_level_aclient
+        )
 
     try:
         response: Final = await client.post(
@@ -142,8 +150,13 @@ def make_sync_call(
     speed: str | None = None,
     tool_name_reverse_map: dict[str, str] | None = None,
 ) -> tuple["ModelResponseIterator", httpx.Headers]:
+    refuse_supplied_client_under_single_attempt(client)
     if client is None:
-        client = litellm.module_level_client  # re-use a module level client
+        client = (  # re-use a module level client
+            _single_attempt_clients.single_attempt_sync_handler()
+            if in_single_attempt()
+            else litellm.module_level_client
+        )
 
     try:
         response: Final = client.post(
@@ -274,7 +287,12 @@ class AnthropicChatCompletion(BaseLLM):
         headers={},
         client: AsyncHTTPHandler | None = None,
     ) -> Union[ModelResponse, "CustomStreamWrapper"]:
-        async_handler: Final = client or get_async_httpx_client(llm_provider=litellm.LlmProviders.ANTHROPIC)
+        refuse_supplied_client_under_single_attempt(client)
+        async_handler: Final = client or (
+            _single_attempt_clients.single_attempt_async_handler(litellm.LlmProviders.ANTHROPIC)
+            if in_single_attempt()
+            else get_async_httpx_client(llm_provider=litellm.LlmProviders.ANTHROPIC)
+        )
 
         try:
             response: Final = await async_handler.post(
@@ -342,6 +360,8 @@ class AnthropicChatCompletion(BaseLLM):
     ):
         from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
         from litellm.utils import ProviderConfigManager
+
+        refuse_supplied_client_under_single_attempt(client)
 
         optional_params = copy.deepcopy(optional_params)
         stream: Final = optional_params.pop("stream", None)
@@ -496,7 +516,11 @@ class AnthropicChatCompletion(BaseLLM):
 
             else:
                 if client is None or not isinstance(client, HTTPHandler):
-                    client = get_httpx_client(params={"timeout": timeout})
+                    client = (
+                        _single_attempt_clients.single_attempt_sync_handler(timeout=timeout)
+                        if in_single_attempt()
+                        else get_httpx_client(params={"timeout": timeout})
+                    )
                 else:
                     client = client
 

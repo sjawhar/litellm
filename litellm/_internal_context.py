@@ -7,7 +7,7 @@ asyncio task and cannot be injected via HTTP request bodies.
 """
 
 import inspect
-from collections.abc import Awaitable, Callable, Generator
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar, Token
 from datetime import datetime, timezone
@@ -36,6 +36,8 @@ REDIS_FAMILIES_METADATA_KEY: Final = "families"
 
 _service_caller: Final[ContextVar[str | None]] = ContextVar("service_caller", default=None)
 
+_single_attempt: Final[ContextVar[bool]] = ContextVar("single_attempt", default=False)
+
 
 @contextmanager
 def post_response_phase() -> Generator[None]:
@@ -49,6 +51,39 @@ def post_response_phase() -> Generator[None]:
 
 def in_post_response_phase() -> bool:
     return _post_response.get()
+
+
+@contextmanager
+def single_attempt(enabled: bool) -> Generator[None]:
+    """Send each provider request made inside this block, tasks it spawns included, at most once when ``enabled``."""
+    token: Final = _single_attempt.set(enabled)
+    try:
+        yield
+    finally:
+        _restore(_single_attempt, token)
+
+
+def in_single_attempt() -> bool:
+    return _single_attempt.get()
+
+
+async def _next_in_single_attempt(stream: AsyncGenerator[_T, None], enabled: bool) -> tuple[_T] | None:
+    with single_attempt(enabled):
+        try:
+            return (await anext(stream),)
+        except StopAsyncIteration:
+            return None
+
+
+async def single_attempt_stream(stream: AsyncGenerator[_T, None], enabled: bool) -> AsyncGenerator[_T, None]:
+    """Reads ``stream`` with the single-attempt flag the request had. The server drains a response stream outside the
+    request's own context, and a provider may first send when the stream is first read"""
+    try:
+        while (step := await _next_in_single_attempt(stream, enabled)) is not None:
+            yield step[0]
+    finally:
+        with single_attempt(enabled):
+            await stream.aclose()
 
 
 def _restore(var: ContextVar[_T], token: Token[_T]) -> None:

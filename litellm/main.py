@@ -28,6 +28,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Optional, Protocol, Union, cast, get_args
 from urllib.parse import urlsplit
 
+from litellm._internal_context import in_single_attempt
 from litellm._logging import redact_string
 from litellm._uuid import uuid
 
@@ -126,7 +127,12 @@ from litellm.llms.bedrock.common_utils import (
 )
 from litellm.llms.bedrock_mantle.chat.claude_transformation import bedrock_mantle_chat_config
 from litellm.llms.cohere.common_utils import CohereModelInfo
-from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler, http2_enabled
+from litellm.llms.custom_httpx.http_handler import (
+    AsyncHTTPHandler,
+    HTTPHandler,
+    http2_enabled,
+    refuse_supplied_client_under_single_attempt,
+)
 from litellm.llms.openai.chat.gpt_5_transformation import OpenAIGPT5Config
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 from litellm.llms.vertex_ai.common_utils import (
@@ -656,7 +662,7 @@ async def acompletion(
         )
 
     fallbacks = fallbacks or litellm.model_fallbacks
-    if fallbacks is not None:
+    if fallbacks is not None and not in_single_attempt():
         response = await async_completion_with_fallbacks(**completion_kwargs, kwargs={"fallbacks": fallbacks, **kwargs})
         if response is None:
             raise Exception(
@@ -5493,7 +5499,7 @@ def completion(
             max_retries = num_retries
         logging: Final[LiteLLMLoggingObj] = cast(LiteLLMLoggingObj, litellm_logging_obj)
         fallbacks = fallbacks or litellm.model_fallbacks
-        if fallbacks is not None:
+        if fallbacks is not None and not in_single_attempt():
             return completion_with_fallbacks(  # pyright: ignore[reportReturnType]  # fallback runner is untyped; resolves to ModelResponse|CustomStreamWrapper at runtime
                 **args
             )
@@ -7882,13 +7888,18 @@ async def amoderation(
         pass
 
     openai_client: Final = kwargs.get("client", None)
+    refuse_supplied_client_under_single_attempt(openai_client)
     if openai_client is None or not isinstance(openai_client, AsyncOpenAI):
-        # call helper to get OpenAI client
-        # _get_openai_client maintains in-memory caching logic for OpenAI clients
-        _openai_client: AsyncOpenAI = openai_chat_completions.get_openai_client(
-            is_async=True,
-            api_key=api_key,
-            api_base=optional_params.api_base or _dynamic_api_base,
+        # call helper to get OpenAI client: litellm's own single-attempt client under the opt-in, otherwise the one
+        # _get_openai_client caches
+        _openai_client: AsyncOpenAI = (
+            openai_chat_completions._request_openai_client(  # pyright: ignore[reportPrivateUsage]  # moderation picks its client as the chat route does
+                is_async=True, api_key=api_key, api_base=optional_params.api_base or _dynamic_api_base
+            )
+            if in_single_attempt()
+            else openai_chat_completions.get_openai_client(
+                is_async=True, api_key=api_key, api_base=optional_params.api_base or _dynamic_api_base
+            )
         )
     else:
         _openai_client = openai_client

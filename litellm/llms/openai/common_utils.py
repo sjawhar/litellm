@@ -16,23 +16,29 @@ from urllib.parse import urlsplit
 import httpx
 import openai
 from openai import AsyncAzureOpenAI, AsyncOpenAI, AzureOpenAI, OpenAI
+from openai._types import HttpxSendArgs
 from openai.types.chat import ChatCompletion, ChatCompletionChunk, ChatCompletionMessage
 from openai.types.chat.chat_completion import Choice
 from openai.types.chat.chat_completion_chunk import Choice as ChunkChoice
 from openai.types.chat.chat_completion_chunk import ChoiceDelta
 from openai.types.completion_usage import CompletionUsage
+from typing_extensions import Unpack, override
 
 if TYPE_CHECKING:
     from aiohttp import ClientSession
 
 import litellm
+from litellm._internal_context import in_single_attempt
 from litellm.litellm_core_utils.token_counter import token_counter
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.custom_httpx.http_handler import (
     _DEFAULT_TTL_FOR_HTTPX_CLIENTS,
     AsyncHTTPHandler,
+    SingleAttemptAsyncClient,
+    SingleAttemptClient,
     get_ssl_configuration,
     http2_enabled,
+    refuse_caller_sessions_under_single_attempt,
 )
 
 
@@ -51,6 +57,64 @@ _OPENAI_API_HOST: Final[str] = "api.openai.com"
 def is_openai_backed_api_base(api_base: str) -> bool:
     hostname: Final = urlsplit(api_base).hostname
     return hostname is not None and (hostname == _OPENAI_API_HOST or hostname.endswith(f".{_OPENAI_API_HOST}"))
+
+
+def _auth_retried(retried: bool) -> bool:
+    """The SDK resends after a workload-identity 401 whatever max_retries says, so a single-attempt send counts as
+    already retried"""
+    return retried or in_single_attempt()
+
+
+class SingleAttemptOpenAI(OpenAI):
+    @override
+    def _send_with_auth_retry(
+        self,
+        request: httpx.Request,
+        *,
+        stream: bool,
+        retried: bool = False,
+        **kwargs: Unpack[HttpxSendArgs],  # kwargs-ok: the SDK hook this overrides takes httpx send args as kwargs
+    ) -> httpx.Response:
+        return super()._send_with_auth_retry(request, stream=stream, retried=_auth_retried(retried), **kwargs)
+
+
+class SingleAttemptAsyncOpenAI(AsyncOpenAI):
+    @override
+    async def _send_with_auth_retry(
+        self,
+        request: httpx.Request,
+        *,
+        stream: bool,
+        retried: bool = False,
+        **kwargs: Unpack[HttpxSendArgs],  # kwargs-ok: the SDK hook this overrides takes httpx send args as kwargs
+    ) -> httpx.Response:
+        return await super()._send_with_auth_retry(request, stream=stream, retried=_auth_retried(retried), **kwargs)
+
+
+class SingleAttemptAzureOpenAI(AzureOpenAI):
+    @override
+    def _send_with_auth_retry(
+        self,
+        request: httpx.Request,
+        *,
+        stream: bool,
+        retried: bool = False,
+        **kwargs: Unpack[HttpxSendArgs],  # kwargs-ok: the SDK hook this overrides takes httpx send args as kwargs
+    ) -> httpx.Response:
+        return super()._send_with_auth_retry(request, stream=stream, retried=_auth_retried(retried), **kwargs)
+
+
+class SingleAttemptAsyncAzureOpenAI(AsyncAzureOpenAI):
+    @override
+    async def _send_with_auth_retry(
+        self,
+        request: httpx.Request,
+        *,
+        stream: bool,
+        retried: bool = False,
+        **kwargs: Unpack[HttpxSendArgs],  # kwargs-ok: the SDK hook this overrides takes httpx send args as kwargs
+    ) -> httpx.Response:
+        return await super()._send_with_auth_retry(request, stream=stream, retried=_auth_retried(retried), **kwargs)
 
 
 class OpenAIError(BaseLLMException):
@@ -305,6 +369,7 @@ class BaseOpenAILLM:
     def _get_async_http_client(
         shared_session: Optional["ClientSession"] = None,
     ) -> httpx.AsyncClient | None:
+        refuse_caller_sessions_under_single_attempt()
         if litellm.aclient_session is not None:
             return litellm.aclient_session
 
@@ -321,7 +386,7 @@ class BaseOpenAILLM:
             shared_session=shared_session,
         )
 
-        return httpx.AsyncClient(
+        return SingleAttemptAsyncClient(
             verify=ssl_config,
             transport=transport,
             mounts=AsyncHTTPHandler.create_httpx_proxy_mounts(transport, verify=ssl_config, cert=None),
@@ -338,6 +403,7 @@ class BaseOpenAILLM:
 
     @staticmethod
     def _get_sync_http_client() -> httpx.Client | None:
+        refuse_caller_sessions_under_single_attempt()
         if litellm.client_session is not None:
             return litellm.client_session
 
@@ -349,7 +415,7 @@ class BaseOpenAILLM:
         # Get unified SSL configuration
         ssl_config: Final = get_ssl_configuration()
 
-        return httpx.Client(
+        return SingleAttemptClient(
             verify=ssl_config,
             follow_redirects=True,
             http2=http2_enabled(),

@@ -9,6 +9,7 @@ from fastapi import HTTPException, status
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
+from litellm._internal_context import in_single_attempt
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.router_utils.common_utils import is_proxy_admin_request
 
@@ -650,6 +651,16 @@ async def _route_request_single_attempt(  # noqa: ANN202  # returns unawaited pr
         and "," in data.get("model", "")
         and llm_router is not None
     ):
+        if in_single_attempt():
+            raise ProxyException(
+                message=(
+                    "A single-attempt request (x-litellm-num-retries: 0 with disable_fallbacks: true) can't be sent "
+                    "to several models at once; send it to one model"
+                ),
+                type="invalid_request_error",
+                param="model",
+                code=status.HTTP_400_BAD_REQUEST,
+            )
         # Handle batch completions with comma-separated models BEFORE user_config check
         # This ensures batch completion logic is applied even when user_config is set
         if data.get("fastest_response", False):

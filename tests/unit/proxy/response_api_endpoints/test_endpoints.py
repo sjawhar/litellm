@@ -255,6 +255,78 @@ async def test_responses_api_background_polling_accepts_input_from_prompt_templa
     assert request_data["input"] == "hello from prompt"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "headers, expected",
+    [([(b"x-litellm-num-retries", b"0")], [True]), ([], [False])],
+    ids=["both_opt_ins", "body_only"],
+)
+async def test_a_background_response_starts_in_single_attempt_only_when_the_caller_opted_in(headers, expected):
+    from fastapi import Response as FastAPIResponse
+    from starlette.requests import Request
+
+    from litellm._internal_context import in_single_attempt
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.response_api_endpoints.endpoints import responses_api
+
+    processor = MagicMock()
+    processor.common_processing_pre_call_logic = AsyncMock(
+        return_value=({"model": "gpt-4o", "input": "hi", "disable_fallbacks": False}, MagicMock())
+    )
+    started_in_single_attempt = []  # mutable-ok: what each background task was started under
+
+    def record_start(coroutine):
+        started_in_single_attempt.append(in_single_attempt())
+        coroutine.close()
+
+    async def receive():
+        return {
+            "type": "http.request",
+            "body": b'{"model":"gpt-4o","input":"hi","background":true,"disable_fallbacks":true}',
+            "more_body": False,
+        }
+
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/responses",
+            "headers": [(b"content-type", b"application/json"), *headers],
+        },
+        receive,
+    )
+
+    with (
+        patch(  # test-quality-ok: endpoint constructs the processor directly
+            "litellm.proxy.response_api_endpoints.endpoints.ProxyBaseLLMRequestProcessing",
+            return_value=processor,
+        ),
+        patch(  # test-quality-ok: polling decision is imported inside the endpoint
+            "litellm.proxy.response_polling.polling_handler.should_use_polling_for_request",
+            return_value=True,
+        ),
+        patch(  # test-quality-ok: background task is imported inside the endpoint
+            "litellm.proxy.response_polling.background_streaming.background_streaming_task",
+            new_callable=AsyncMock,
+        ),
+        patch(  # test-quality-ok: records the context each background task starts in
+            "litellm.proxy.response_api_endpoints.endpoints.asyncio.create_task",
+            side_effect=record_start,
+        ),
+        patch(  # test-quality-ok: polling handler is imported inside the endpoint
+            "litellm.proxy.response_polling.polling_handler.ResponsePollingHandler.create_initial_state",
+            new_callable=AsyncMock,
+        ),
+    ):
+        await responses_api(
+            request=request,
+            fastapi_response=FastAPIResponse(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
+        )
+
+    assert started_in_single_attempt == expected
+
+
 class TestResponsesAPIEndpoints(unittest.TestCase):
     @pytest.mark.asyncio
     @patch("litellm.proxy.proxy_server.llm_router")

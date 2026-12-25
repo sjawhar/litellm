@@ -16,6 +16,7 @@ from pydantic import ConfigDict, TypeAdapter, ValidationError
 from starlette.websockets import WebSocket, WebSocketDisconnect
 from typing_extensions import ReadOnly, TypedDict
 
+from litellm._internal_context import single_attempt
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import EMPTY_MAPPING
 from litellm.integrations.custom_guardrail import ModifyResponseException
@@ -37,6 +38,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     safe_set_request_parsed_body,
 )
 from litellm.proxy.common_utils.token_count_settings import count_source_fields
+from litellm.proxy.litellm_pre_call_utils import requests_single_attempt
 from litellm.proxy.route_llm_request import raise_if_required_body_param_missing
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import (
@@ -298,6 +300,8 @@ async def responses_api(
         # Run pre-call checks (rate limits, guardrails, budget) BEFORE creating
         # polling ID. This ensures rate-limited requests get a synchronous 429
         # instead of a polling ID that immediately fails in the background task.
+        # The background task gets a body the setup has already written over, so the caller's opt-in is read here
+        single_attempt_requested: Final = requests_single_attempt(request.headers, data)  # pyright: ignore[reportUnknownArgumentType]  # untyped request body
         processor = ProxyBaseLLMRequestProcessing(data=data)
         try:
             data, _logging_obj = await processor.common_processing_pre_call_logic(
@@ -343,27 +347,28 @@ async def responses_api(
         # Start background task to stream and update cache.
         # Pass pre-processed data so the background task skips pre-call logic
         # (rate limits, guardrails already checked above).
-        asyncio.create_task(
-            background_streaming_task(
-                polling_id=polling_id,
-                data=data.copy(),
-                polling_handler=polling_handler,
-                request=request,
-                fastapi_response=fastapi_response,
-                user_api_key_dict=user_api_key_dict,
-                general_settings=general_settings,
-                llm_router=llm_router,
-                proxy_config=proxy_config,
-                proxy_logging_obj=proxy_logging_obj,
-                select_data_generator=native_data_generator,
-                user_model=user_model,
-                user_temperature=user_temperature,
-                user_request_timeout=user_request_timeout,
-                user_max_tokens=user_max_tokens,
-                user_api_base=user_api_base,
-                version=version,
+        with single_attempt(single_attempt_requested):
+            asyncio.create_task(
+                background_streaming_task(
+                    polling_id=polling_id,
+                    data=data.copy(),
+                    polling_handler=polling_handler,
+                    request=request,
+                    fastapi_response=fastapi_response,
+                    user_api_key_dict=user_api_key_dict,
+                    general_settings=general_settings,
+                    llm_router=llm_router,
+                    proxy_config=proxy_config,
+                    proxy_logging_obj=proxy_logging_obj,
+                    select_data_generator=native_data_generator,
+                    user_model=user_model,
+                    user_temperature=user_temperature,
+                    user_request_timeout=user_request_timeout,
+                    user_max_tokens=user_max_tokens,
+                    user_api_base=user_api_base,
+                    version=version,
+                )
             )
-        )
 
         # Return OpenAI Response object format (initial state)
         # https://platform.openai.com/docs/api-reference/responses/object
