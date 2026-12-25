@@ -4,7 +4,9 @@ Under the opt-in, litellm sends a provider request only through a client or hand
 client, with no SDK retries and with the one-send rules on every send. Each one is built once for its configuration and
 kept in this module's own cache. No public litellm name or function returns one or takes one, so caller code never holds
 one: it can't change how one sends, and it can't hand one back in. A module that uses this one binds it, and anything
-from it, only to an underscore name. The cache closes a client once it has evicted it and no transport the client sends
+from it, only to an underscore name. A value a cache key carries by value is a copy made here that no caller holds, and
+the client is built from that same copy, so a caller changing what it passed can't change a cached client while its key
+still describes the old value. The cache closes a client once it has evicted it and no transport the client sends
 through is servicing a request.
 """
 
@@ -16,8 +18,8 @@ import threading
 import time
 import weakref
 from collections.abc import Callable, Mapping, Sequence
-from types import NoneType
-from typing import TYPE_CHECKING, Final, TypeVar
+from types import MappingProxyType, NoneType
+from typing import TYPE_CHECKING, Final, TypeVar, overload
 
 import httpx
 
@@ -49,7 +51,8 @@ _ClientT = TypeVar("_ClientT")
 _SECRET_FIELDS: Final = frozenset({"api_key", "azure_ad_token", "client_secret", "azure_password"})
 
 # The types whose repr is all of what a value of them is, so a cache key carries such a value by its repr. The workload
-# identity configuration is a frozen dataclass of strings, whose generated repr shows each one
+# identity configuration is a frozen dataclass of strings, whose generated repr shows each one. httpx.Timeout is the one
+# a caller can change, so a key carries only a copy made by timeout_snapshot or settings_snapshot
 _VALUE_TYPES: Final = frozenset({NoneType, bool, int, float, str, bytes, httpx.Timeout, OpenAIWorkloadIdentityConfig})
 
 _build_lock: Final = threading.Lock()
@@ -97,14 +100,45 @@ def _http_settings() -> Mapping[str, object]:
         "network_mock": getattr(litellm, "network_mock", False),
         "ssl": get_ssl_configuration(),
         "cert": os.getenv("SSL_CERTIFICATE", litellm.ssl_certificate),
-        "default_headers": sorted(get_default_headers().items()),
+        "default_headers": tuple(sorted(get_default_headers().items())),
     }
 
 
-def _by_value(value: object) -> bool:
-    """Whether a cache key carries ``value`` by its repr: a value of exactly one of _VALUE_TYPES, or a tuple or list of
-    such values. A subclass can give values that differ one repr, so a subclass's value doesn't count"""
+def _timeout_copy(timeout: httpx.Timeout) -> httpx.Timeout:
+    return httpx.Timeout(connect=timeout.connect, read=timeout.read, write=timeout.write, pool=timeout.pool)
+
+
+@overload
+def timeout_snapshot(timeout: float | httpx.Timeout) -> float | httpx.Timeout: ...
+@overload
+def timeout_snapshot(timeout: float | httpx.Timeout | None) -> float | httpx.Timeout | None: ...
+def timeout_snapshot(timeout: float | httpx.Timeout | None) -> float | httpx.Timeout | None:
+    """``timeout`` as a value no caller holds, for both a cache key and the client built for it: an httpx.Timeout is
+    rebuilt from its four values, since a caller can change the one it passed once the key describes it"""
+    return _timeout_copy(timeout) if isinstance(timeout, httpx.Timeout) else timeout
+
+
+def _value_snapshot(value: object) -> object:
+    if isinstance(value, httpx.Timeout):
+        return _timeout_copy(value)
     if type(value) in (tuple, list) and isinstance(value, (tuple, list)):
+        items: Final[Sequence[object]] = value
+        return tuple(_value_snapshot(item) for item in items)
+    return value
+
+
+def settings_snapshot(settings: Mapping[str, object]) -> Mapping[str, object]:
+    """``settings`` with each value as one no caller holds, for both a cache key and the client built for it: an
+    httpx.Timeout rebuilt from its four values, a list or tuple as a tuple of such values, and any other value as it is,
+    which is either immutable or keyed by identity"""
+    return MappingProxyType({name: _value_snapshot(value) for name, value in settings.items()})
+
+
+def _by_value(value: object) -> bool:
+    """Whether a cache key carries ``value`` by its repr: a value of exactly one of _VALUE_TYPES, or a tuple of such
+    values. A subclass can give values that differ one repr, so a subclass's value doesn't count, and a list, which its
+    holder can change, is keyed by identity"""
+    if type(value) is tuple and isinstance(value, tuple):
         items: Final[Sequence[object]] = value
         return all(_by_value(item) for item in items)
     return type(value) in _VALUE_TYPES
@@ -148,7 +182,8 @@ def single_attempt_client(
     client_class: type[_ClientT], config: Mapping[str, object], build: Callable[[], _ClientT]
 ) -> _ClientT:
     """The ``client_class`` client for ``config``, built by ``build`` on first use. ``config`` holds everything ``build``
-    reads that decides what the client sends, default headers and query included"""
+    reads that decides what the client sends, default headers and query included, and ``build`` reads the same objects:
+    an httpx.Timeout or list among them is a snapshot (timeout_snapshot, settings_snapshot) no caller holds"""
     refuse_caller_sessions_under_single_attempt()
     key, keyed_objects = _cache_key(client_class, config)
     with _build_lock:
@@ -169,10 +204,18 @@ def single_attempt_async_handler(
 ) -> AsyncHTTPHandler:
     """The private counterpart of get_async_httpx_client. Under aiohttp it sends through the shared aiohttp session, as
     that one does"""
+    handler_timeout: Final = timeout_snapshot(timeout)
     return single_attempt_client(
         _SingleAttemptAsyncHTTPHandler,
-        {"llm_provider": llm_provider, "ssl_verify": ssl_verify, "timeout": timeout, "shared_session": shared_session},
-        lambda: _SingleAttemptAsyncHTTPHandler(timeout=timeout, ssl_verify=ssl_verify, shared_session=shared_session),
+        {
+            "llm_provider": llm_provider,
+            "ssl_verify": ssl_verify,
+            "timeout": handler_timeout,
+            "shared_session": shared_session,
+        },
+        lambda: _SingleAttemptAsyncHTTPHandler(
+            timeout=handler_timeout, ssl_verify=ssl_verify, shared_session=shared_session
+        ),
     )
 
 
@@ -180,10 +223,11 @@ def single_attempt_sync_handler(
     ssl_verify: VerifyTypes | None = None, timeout: float | httpx.Timeout | None = None
 ) -> HTTPHandler:
     """The private counterpart of get_httpx_client"""
+    handler_timeout: Final = timeout_snapshot(timeout)
     return single_attempt_client(
         _SingleAttemptHTTPHandler,
-        {"ssl_verify": ssl_verify, "timeout": timeout},
-        lambda: _SingleAttemptHTTPHandler(timeout=timeout, ssl_verify=ssl_verify),
+        {"ssl_verify": ssl_verify, "timeout": handler_timeout},
+        lambda: _SingleAttemptHTTPHandler(timeout=handler_timeout, ssl_verify=ssl_verify),
     )
 
 
@@ -210,9 +254,10 @@ def single_attempt_openai_client(
     organization: str | None,
     workload_identity_config: OpenAIWorkloadIdentityConfig | None = None,
 ) -> SingleAttemptOpenAI:
+    sdk_timeout: Final = timeout_snapshot(timeout)
     return single_attempt_client(
         SingleAttemptOpenAI,
-        _openai_config(api_key, base_url, timeout, organization, workload_identity_config),
+        _openai_config(api_key, base_url, sdk_timeout, organization, workload_identity_config),
         lambda: SingleAttemptOpenAI(
             api_key=None if workload_identity_config is not None else api_key,
             workload_identity=(
@@ -220,7 +265,7 @@ def single_attempt_openai_client(
             ),
             base_url=base_url,
             http_client=BaseOpenAILLM._get_sync_http_client(),  # pyright: ignore[reportPrivateUsage]  # litellm's own HTTP client for its SDK clients
-            timeout=timeout,
+            timeout=sdk_timeout,
             max_retries=0,
             organization=organization,
         ),
@@ -235,10 +280,11 @@ def single_attempt_async_openai_client(
     workload_identity_config: OpenAIWorkloadIdentityConfig | None = None,
     shared_session: "ClientSession | None" = None,
 ) -> SingleAttemptAsyncOpenAI:
+    sdk_timeout: Final = timeout_snapshot(timeout)
     return single_attempt_client(
         SingleAttemptAsyncOpenAI,
         {
-            **_openai_config(api_key, base_url, timeout, organization, workload_identity_config),
+            **_openai_config(api_key, base_url, sdk_timeout, organization, workload_identity_config),
             "shared_session": shared_session,
         },
         lambda: SingleAttemptAsyncOpenAI(
@@ -248,7 +294,7 @@ def single_attempt_async_openai_client(
             ),
             base_url=base_url,
             http_client=BaseOpenAILLM.get_async_http_client(shared_session),
-            timeout=timeout,
+            timeout=sdk_timeout,
             max_retries=0,
             organization=organization,
         ),

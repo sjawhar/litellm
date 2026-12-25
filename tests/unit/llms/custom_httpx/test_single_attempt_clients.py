@@ -4,6 +4,7 @@ import ast
 import asyncio
 import gc
 import importlib
+import inspect
 import pathlib
 import sys
 import weakref
@@ -24,8 +25,10 @@ from litellm.llms._single_attempt_clients import (
     single_attempt_async_handler,
     single_attempt_async_openai_client,
     single_attempt_client,
+    single_attempt_openai_client,
+    single_attempt_sync_handler,
 )
-from litellm.llms.azure.common_utils import BaseAzureLLM
+from litellm.llms.azure.common_utils import AzureGatewayClient, BaseAzureLLM
 from litellm.llms.openai.common_utils import SingleAttemptAsyncOpenAI
 
 _CHAT_COMPLETION: Final = MappingProxyType(
@@ -290,6 +293,134 @@ def test_the_private_cache_keys_an_object_by_identity_and_holds_it_while_the_ent
     gc.collect()
 
     assert [reused, distinct, held_while_cached, keyed_ref() is None] == [True, True, True, True]
+
+
+_TIMEOUT: Final = MappingProxyType({"connect": 3.0, "read": 10.0, "write": 10.0, "pool": 10.0})
+
+
+def _timeout() -> httpx.Timeout:
+    return httpx.Timeout(**_TIMEOUT)
+
+
+async def _sent(reply: object) -> None:
+    if inspect.isawaitable(reply):
+        await reply
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["async", "sync"])
+async def test_a_caller_changing_its_timeout_after_a_request_changes_no_private_handler(
+    litellm_http_upstream: respx.MockRouter, single_attempt_client_cache: LLMClientCache, is_async: bool
+) -> None:
+    sends: Final[list[httpx.Request]] = []  # mutable-ok: the mock upstream records every send
+    litellm_http_upstream.route().mock(side_effect=_replying(sends))
+
+    async def request_with(timeout: httpx.Timeout) -> object:
+        handler: Final = (
+            single_attempt_async_handler("openai", timeout=timeout)
+            if is_async
+            else single_attempt_sync_handler(timeout=timeout)
+        )
+        await _sent(handler.post("https://timeout.example/v1/chat/completions", json={}))
+        return handler
+
+    original: Final = _timeout()
+    with single_attempt(True):
+        first: Final = await request_with(original)
+        original.read = 99.0
+        again: Final = await request_with(_timeout())
+
+    assert [again is first, len(single_attempt_client_cache.cache_dict)] == [True, 1]
+    assert [first.timeout == _timeout(), first.timeout is original] == [True, False]
+    assert [request.extensions["timeout"] for request in sends] == [dict(_TIMEOUT), dict(_TIMEOUT)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["async", "sync"])
+async def test_a_caller_changing_its_timeout_after_a_request_changes_no_private_openai_client(
+    litellm_http_upstream: respx.MockRouter, single_attempt_client_cache: LLMClientCache, is_async: bool
+) -> None:
+    sends: Final[list[httpx.Request]] = []  # mutable-ok: the mock upstream records every send
+    litellm_http_upstream.route().mock(side_effect=_replying(sends))
+
+    async def request_with(timeout: httpx.Timeout) -> object:
+        build: Final = single_attempt_async_openai_client if is_async else single_attempt_openai_client
+        client: Final = build(api_key="k", base_url="https://timeout.example/v1", timeout=timeout, organization=None)
+        await _sent(client.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "hi"}]))
+        return client
+
+    original: Final = _timeout()
+    with single_attempt(True):
+        first: Final = await request_with(original)
+        original.read = 99.0
+        again: Final = await request_with(_timeout())
+
+    assert [again is first, len(single_attempt_client_cache.cache_dict)] == [True, 1]
+    assert [first.timeout == _timeout(), first.timeout is original] == [True, False]
+    assert [request.extensions["timeout"] for request in sends] == [dict(_TIMEOUT), dict(_TIMEOUT)]
+
+
+@pytest.mark.asyncio
+async def test_a_caller_changing_its_timeout_after_a_request_changes_no_private_azure_client(
+    litellm_http_upstream: respx.MockRouter, single_attempt_client_cache: LLMClientCache
+) -> None:
+    sends: Final[list[httpx.Request]] = []  # mutable-ok: the mock upstream records every send
+    litellm_http_upstream.route().mock(side_effect=_replying(sends))
+    azure: Final = BaseAzureLLM()
+
+    async def request_with(timeout: httpx.Timeout) -> object:
+        client: Final = azure._request_azure_client(
+            api_key="k",
+            api_base="https://timeout.openai.azure.com",
+            api_version="2024-10-21",
+            litellm_params={"timeout": timeout},
+            _is_async=True,
+        )
+        await client.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "hi"}])
+        return client
+
+    original: Final = _timeout()
+    with single_attempt(True):
+        first: Final = await request_with(original)
+        original.read = 99.0
+        again: Final = await request_with(_timeout())
+
+    assert [again is first, len(single_attempt_client_cache.cache_dict)] == [True, 1]
+    assert [first.timeout == _timeout(), first.timeout is original] == [True, False]
+    assert [request.extensions["timeout"] for request in sends] == [dict(_TIMEOUT), dict(_TIMEOUT)]
+
+
+@pytest.mark.asyncio
+async def test_a_caller_changing_its_timeout_after_a_request_changes_no_private_cloudflare_gateway_client(
+    litellm_http_upstream: respx.MockRouter, single_attempt_client_cache: LLMClientCache
+) -> None:
+    sends: Final[list[httpx.Request]] = []  # mutable-ok: the mock upstream records every send
+    litellm_http_upstream.route().mock(side_effect=_replying(sends))
+    azure: Final = BaseAzureLLM()
+
+    async def request_with(timeout: httpx.Timeout) -> object:
+        gateway: Final = AzureGatewayClient(
+            params={
+                "api_version": "2024-10-21",
+                "base_url": "https://gateway.example/azure-openai/resource/gpt-4o",
+                "timeout": timeout,
+                "api_key": "k",
+            },
+            is_async=True,
+        )
+        client: Final = azure._request_azure_client(api_key=None, api_base=None, client=gateway, _is_async=True)
+        await client.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "hi"}])
+        return client
+
+    original: Final = _timeout()
+    with single_attempt(True):
+        first: Final = await request_with(original)
+        original.read = 99.0
+        again: Final = await request_with(_timeout())
+
+    assert [again is first, len(single_attempt_client_cache.cache_dict)] == [True, 1]
+    assert [first.timeout == _timeout(), first.timeout is original] == [True, False]
+    assert [request.extensions["timeout"] for request in sends] == [dict(_TIMEOUT), dict(_TIMEOUT)]
 
 
 _PRIVATE_MODULE: Final = single_attempt_clients_module.__name__
