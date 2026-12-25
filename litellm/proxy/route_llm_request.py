@@ -29,7 +29,7 @@ GATED_MOCK_PARAM_NAMES: Final[tuple[str, ...]] = (
 )
 
 MOCK_TESTING_CONFIG_KEY: Final = "dangerously_allow_mock_testing_request_params"
-MODEL_GROUP_BLOCKED_RETRY_AFTER_SECONDS: Final = 60
+MODEL_GROUP_BLOCKED_RETRY_AFTER_SECONDS: Final = 311
 
 if TYPE_CHECKING:
     from litellm.router import Router as _Router
