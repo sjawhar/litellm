@@ -13,11 +13,13 @@ from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import PurePath
+from types import MappingProxyType
 from typing import Final, cast
 from unittest import mock
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import httpx
+import openai
 import pytest
 import respx
 from jsonschema import validate
@@ -9435,61 +9437,59 @@ _WRAPPER_RESENDS: Final = {
 }
 
 
-def _recording_models(status: int, text: str, models: list[str]) -> httpx.MockTransport:
+def _recording_models(status: int, text: str, models: list[str]) -> Callable[[httpx.Request], httpx.Response]:
     def respond(request: httpx.Request) -> httpx.Response:
         models.append(json.loads(request.content)["model"])
         return httpx.Response(status, request=request, text=text)
 
-    return httpx.MockTransport(respond)
+    return respond
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("resend", tuple(_WRAPPER_RESENDS))
 @pytest.mark.parametrize("enabled, sends", [(False, 2), (True, 1)], ids=["default", "single_attempt"])
-async def test_the_async_wrapper_resends_honour_single_attempt(resend: str, enabled: bool, sends: int) -> None:
+async def test_the_async_wrapper_resends_honour_single_attempt(
+    litellm_http_upstream: respx.MockRouter, resend: str, enabled: bool, sends: int
+) -> None:
     import openai
 
     from litellm._internal_context import single_attempt
 
     status, text, extra, todays_models = _WRAPPER_RESENDS[resend]
     models: Final[list[str]] = []  # mutable-ok: the mock upstream records every send
-    client: Final = AsyncHTTPHandler(transport=_recording_models(status, text, models))
-    try:
-        with single_attempt(enabled), pytest.raises(openai.APIStatusError):
-            await litellm.acompletion(
-                model="azure_ai/Kimi-K2.5",
-                api_base="https://kimi.example/models",
-                api_key="k",
-                messages=[{"role": "user", "content": "hi"}],
-                client=client,
-                **extra,
-            )
-    finally:
-        await client.close()
+    litellm_http_upstream.route().mock(side_effect=_recording_models(status, text, models))
+    with single_attempt(enabled), pytest.raises(openai.APIStatusError):
+        await litellm.acompletion(
+            model="azure_ai/Kimi-K2.5",
+            api_base="https://kimi.example/models",
+            api_key="k",
+            messages=[{"role": "user", "content": "hi"}],
+            **extra,
+        )
 
     assert models == todays_models[:sends]
 
 
 @pytest.mark.parametrize("resend", tuple(_WRAPPER_RESENDS))
 @pytest.mark.parametrize("enabled, sends", [(False, 2), (True, 1)], ids=["default", "single_attempt"])
-def test_the_sync_wrapper_resends_honour_single_attempt(resend: str, enabled: bool, sends: int) -> None:
+def test_the_sync_wrapper_resends_honour_single_attempt(
+    litellm_http_upstream: respx.MockRouter, resend: str, enabled: bool, sends: int
+) -> None:
     import openai
 
     from litellm._internal_context import single_attempt
-    from litellm.llms.custom_httpx.http_handler import HTTPHandler
 
     status, text, extra, todays_models = _WRAPPER_RESENDS[resend]
     models: Final[list[str]] = []  # mutable-ok: the mock upstream records every send
-    with httpx.Client(transport=_recording_models(status, text, models)) as http_client:
-        with single_attempt(enabled), pytest.raises(openai.APIStatusError):
-            litellm.completion(
-                model="azure_ai/Kimi-K2.5",
-                api_base="https://kimi.example/models",
-                api_key="k",
-                messages=[{"role": "user", "content": "hi"}],
-                client=HTTPHandler(client=http_client),
-                **extra,
-            )
+    litellm_http_upstream.route().mock(side_effect=_recording_models(status, text, models))
+    with single_attempt(enabled), pytest.raises(openai.APIStatusError):
+        litellm.completion(
+            model="azure_ai/Kimi-K2.5",
+            api_base="https://kimi.example/models",
+            api_key="k",
+            messages=[{"role": "user", "content": "hi"}],
+            **extra,
+        )
 
     assert models == todays_models[:sends]
 
@@ -9510,6 +9510,7 @@ _OVERLOADED: Final = '{"error": {"message": "overloaded"}}'
 @_REFUSED_ONLY_UNDER_SINGLE_ATTEMPT
 async def test_the_async_wrapper_refuses_a_single_attempt_request_while_a_caller_session_is_set(
     monkeypatch: pytest.MonkeyPatch,
+    litellm_http_upstream: respx.MockRouter,
     session_name: str,
     session_class: type[httpx.AsyncClient | httpx.Client],
     enabled: bool,
@@ -9521,18 +9522,14 @@ async def test_the_async_wrapper_refuses_a_single_attempt_request_while_a_caller
 
     monkeypatch.setattr(litellm, session_name, session_class())
     models: Final[list[str]] = []  # mutable-ok: the mock upstream records every send
-    client: Final = AsyncHTTPHandler(transport=_recording_models(503, _OVERLOADED, models))
-    try:
-        with single_attempt(enabled), pytest.raises(openai.APIStatusError) as failed:
-            await litellm.acompletion(
-                model="azure_ai/Kimi-K2.5",
-                api_base="https://kimi.example/models",
-                api_key="k",
-                messages=[{"role": "user", "content": "hi"}],
-                client=client,
-            )
-    finally:
-        await client.close()
+    litellm_http_upstream.route().mock(side_effect=_recording_models(503, _OVERLOADED, models))
+    with single_attempt(enabled), pytest.raises(openai.APIStatusError) as failed:
+        await litellm.acompletion(
+            model="azure_ai/Kimi-K2.5",
+            api_base="https://kimi.example/models",
+            api_key="k",
+            messages=[{"role": "user", "content": "hi"}],
+        )
 
     assert [failed.value.status_code, len(models)] == outcome
 
@@ -9541,6 +9538,7 @@ async def test_the_async_wrapper_refuses_a_single_attempt_request_while_a_caller
 @_REFUSED_ONLY_UNDER_SINGLE_ATTEMPT
 def test_the_sync_wrapper_refuses_a_single_attempt_request_while_a_caller_session_is_set(
     monkeypatch: pytest.MonkeyPatch,
+    litellm_http_upstream: respx.MockRouter,
     session_name: str,
     session_class: type[httpx.AsyncClient | httpx.Client],
     enabled: bool,
@@ -9549,35 +9547,113 @@ def test_the_sync_wrapper_refuses_a_single_attempt_request_while_a_caller_sessio
     import openai
 
     from litellm._internal_context import single_attempt
-    from litellm.llms.custom_httpx.http_handler import HTTPHandler
 
     monkeypatch.setattr(litellm, session_name, session_class())
     models: Final[list[str]] = []  # mutable-ok: the mock upstream records every send
-    with httpx.Client(transport=_recording_models(503, _OVERLOADED, models)) as http_client:
-        with single_attempt(enabled), pytest.raises(openai.APIStatusError) as failed:
-            litellm.completion(
-                model="azure_ai/Kimi-K2.5",
-                api_base="https://kimi.example/models",
-                api_key="k",
-                messages=[{"role": "user", "content": "hi"}],
-                client=HTTPHandler(client=http_client),
-            )
+    litellm_http_upstream.route().mock(side_effect=_recording_models(503, _OVERLOADED, models))
+    with single_attempt(enabled), pytest.raises(openai.APIStatusError) as failed:
+        litellm.completion(
+            model="azure_ai/Kimi-K2.5",
+            api_base="https://kimi.example/models",
+            api_key="k",
+            messages=[{"role": "user", "content": "hi"}],
+        )
 
     assert [failed.value.status_code, len(models)] == outcome
 
 
-def _overloaded_paths(paths: list[str]) -> httpx.MockTransport:
+def _supplied_handler(transport: httpx.MockTransport) -> AsyncHTTPHandler | openai.AsyncOpenAI:
+    return AsyncHTTPHandler(transport=transport)
+
+
+def _supplied_sdk_client(transport: httpx.MockTransport) -> AsyncHTTPHandler | openai.AsyncOpenAI:
+    return openai.AsyncOpenAI(
+        api_key="k", base_url="https://kimi.example/models", http_client=httpx.AsyncClient(transport=transport)
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model, supplied",
+    [("azure_ai/Kimi-K2.5", _supplied_handler), ("openai/gpt-4o", _supplied_sdk_client)],
+    ids=["http_handler", "sdk_client"],
+)
+@_REFUSED_ONLY_UNDER_SINGLE_ATTEMPT
+async def test_the_wrapper_refuses_a_supplied_client_only_under_single_attempt(
+    model: str,
+    supplied: Callable[[httpx.MockTransport], AsyncHTTPHandler | openai.AsyncOpenAI],
+    enabled: bool,
+    outcome: list[int],
+) -> None:
+    from litellm._internal_context import single_attempt
+
+    models: Final[list[str]] = []  # mutable-ok: the mock upstream records every send
+    client: Final = supplied(httpx.MockTransport(_recording_models(503, _OVERLOADED, models)))
+    try:
+        with single_attempt(enabled), pytest.raises(openai.APIStatusError) as failed:
+            await litellm.acompletion(
+                model=model,
+                api_base="https://kimi.example/models",
+                api_key="k",
+                messages=[{"role": "user", "content": "hi"}],
+                max_retries=0,
+                client=client,
+            )
+    finally:
+        await client.close()
+
+    assert [failed.value.status_code, len(models)] == outcome
+
+
+# An embedding route whose handler sends through a supplied handler as it is, so only the wrapper refuses it
+_EMBEDDING_REQUEST: Final = MappingProxyType(
+    {"model": "hosted_vllm/embedder", "api_base": "https://vllm.example/v1", "api_key": "k", "input": ["hi"]}
+)
+
+
+@pytest.mark.asyncio
+@_REFUSED_ONLY_UNDER_SINGLE_ATTEMPT
+async def test_the_async_wrapper_refuses_a_supplied_handler_a_route_would_send_through(
+    enabled: bool, outcome: list[int]
+) -> None:
+    from litellm._internal_context import single_attempt
+
+    models: Final[list[str]] = []  # mutable-ok: the mock upstream records every send
+    client: Final = AsyncHTTPHandler(transport=httpx.MockTransport(_recording_models(503, _OVERLOADED, models)))
+    try:
+        with single_attempt(enabled), pytest.raises(openai.APIStatusError) as failed:
+            await litellm.aembedding(**_EMBEDDING_REQUEST, client=client)
+    finally:
+        await client.close()
+
+    assert [failed.value.status_code, len(models)] == outcome
+
+
+@_REFUSED_ONLY_UNDER_SINGLE_ATTEMPT
+def test_the_sync_wrapper_refuses_a_supplied_handler_a_route_would_send_through(enabled: bool, outcome: list[int]) -> None:
+    from litellm._internal_context import single_attempt
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
+
+    models: Final[list[str]] = []  # mutable-ok: the mock upstream records every send
+    with httpx.Client(transport=httpx.MockTransport(_recording_models(503, _OVERLOADED, models))) as http_client:
+        with single_attempt(enabled), pytest.raises(openai.APIStatusError) as failed:
+            litellm.embedding(**_EMBEDDING_REQUEST, client=HTTPHandler(client=http_client))
+
+    assert [failed.value.status_code, len(models)] == outcome
+
+
+def _overloaded_paths(paths: list[str]) -> Callable[[httpx.Request], httpx.Response]:
     def respond(request: httpx.Request) -> httpx.Response:
         paths.append(request.url.path)
         return httpx.Response(503, request=request, json={"error": {"message": "overloaded"}})
 
-    return httpx.MockTransport(respond)
+    return respond
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("enabled, sends", [(False, 2), (True, 1)], ids=["default", "single_attempt"])
 async def test_a_messages_request_bridged_to_responses_honours_single_attempt_over_a_retry_policy(
-    enabled: bool, sends: int
+    litellm_http_upstream: respx.MockRouter, enabled: bool, sends: int
 ) -> None:
     import openai
 
@@ -9586,44 +9662,40 @@ async def test_a_messages_request_bridged_to_responses_honours_single_attempt_ov
     from litellm.types.router import RetryPolicy
 
     paths: Final[list[str]] = []  # mutable-ok: the mock upstream records every send
-    client: Final = AsyncHTTPHandler(transport=_overloaded_paths(paths))
-    try:
-        with single_attempt(enabled), pytest.raises(openai.APIStatusError):
-            await messages.acreate(
-                model="openai/gpt-4o",
-                messages=[{"role": "user", "content": "hi"}],
-                max_tokens=16,
-                api_key="k",
-                api_base="https://upstream.example/v1",
-                client=client,
-                num_retries=0,
-                retry_policy=RetryPolicy(ServiceUnavailableErrorRetries=1),
-            )
-    finally:
-        await client.close()
+    litellm_http_upstream.route().mock(side_effect=_overloaded_paths(paths))
+    with single_attempt(enabled), pytest.raises(openai.APIStatusError):
+        await messages.acreate(
+            model="openai/gpt-4o",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=16,
+            api_key="k",
+            api_base="https://upstream.example/v1",
+            num_retries=0,
+            retry_policy=RetryPolicy(ServiceUnavailableErrorRetries=1),
+        )
 
     assert paths == ["/v1/responses"] * sends
 
 
 @pytest.mark.parametrize("enabled, sends", [(False, 2), (True, 1)], ids=["default", "single_attempt"])
-def test_the_sync_responses_retry_policy_honours_single_attempt(enabled: bool, sends: int) -> None:
+def test_the_sync_responses_retry_policy_honours_single_attempt(
+    litellm_http_upstream: respx.MockRouter, enabled: bool, sends: int
+) -> None:
     import openai
 
     from litellm._internal_context import single_attempt
-    from litellm.llms.custom_httpx.http_handler import HTTPHandler
     from litellm.types.router import RetryPolicy
 
     paths: Final[list[str]] = []  # mutable-ok: the mock upstream records every send
-    with httpx.Client(transport=_overloaded_paths(paths)) as http_client:
-        with single_attempt(enabled), pytest.raises(openai.APIStatusError):
-            litellm.responses(
-                model="openai/gpt-4o",
-                input="hi",
-                api_key="k",
-                api_base="https://upstream.example/v1",
-                client=HTTPHandler(client=http_client),
-                num_retries=0,
-                retry_policy=RetryPolicy(ServiceUnavailableErrorRetries=1),
-            )
+    litellm_http_upstream.route().mock(side_effect=_overloaded_paths(paths))
+    with single_attempt(enabled), pytest.raises(openai.APIStatusError):
+        litellm.responses(
+            model="openai/gpt-4o",
+            input="hi",
+            api_key="k",
+            api_base="https://upstream.example/v1",
+            num_retries=0,
+            retry_policy=RetryPolicy(ServiceUnavailableErrorRetries=1),
+        )
 
     assert paths == ["/v1/responses"] * sends

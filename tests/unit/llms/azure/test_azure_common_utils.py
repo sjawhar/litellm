@@ -2220,7 +2220,7 @@ def _with_a_resending_post(client):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("api_version", ["2024-10-21", "v1"], ids=["azure_api", "v1_api"])
-async def test_an_opted_in_azure_request_sends_through_a_client_built_for_it_and_leaves_the_cached_one(
+async def test_an_opted_in_azure_request_sends_through_litellms_own_client_and_leaves_the_cached_one(
     litellm_http_upstream, api_version
 ):
     import openai
@@ -2229,22 +2229,25 @@ async def test_an_opted_in_azure_request_sends_through_a_client_built_for_it_and
 
     sends = []  # mutable-ok: the mock upstream records every send
     litellm_http_upstream.route().mock(side_effect=_always_overloaded(sends))
-    resolve = functools.partial(
-        BaseAzureLLM().get_azure_openai_client,
-        api_key="k",
-        api_base=f"https://cached-then-changed-{api_version}.openai.azure.com",
-        api_version=api_version,
-        litellm_params={"max_retries": 2},
-        _is_async=True,
-    )
-    cached = _with_a_resending_post(resolve())
+    azure = BaseAzureLLM()
+    config = {
+        "api_key": "k",
+        "api_base": f"https://cached-then-changed-{api_version}.openai.azure.com",
+        "api_version": api_version,
+        "litellm_params": {"max_retries": 2},
+        "_is_async": True,
+    }
+    cached = _with_a_resending_post(azure.get_azure_openai_client(**config))
     with single_attempt(True):
-        client = resolve()
+        client = azure._request_azure_client(**config)
+        assert client is not cached
+        assert azure._request_azure_client(**config) is client
         with pytest.raises(openai.InternalServerError):
             await client.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "hi"}])
+        assert azure.get_azure_openai_client(**config) is cached
 
     assert len(sends) == 1
-    assert resolve() is cached
+    assert azure._request_azure_client(**config) is cached
 
 
 @pytest.mark.asyncio
@@ -2267,7 +2270,7 @@ async def test_an_azure_client_litellm_builds_follows_a_redirect_only_outside_si
 
     litellm_http_upstream.route().mock(side_effect=respond)
     with single_attempt(enabled):
-        client = BaseAzureLLM().get_azure_openai_client(
+        client = BaseAzureLLM()._request_azure_client(
             api_key="k",
             api_base=f"https://redirect-{enabled}.openai.azure.com",
             api_version="2024-10-21",
@@ -2299,7 +2302,6 @@ async def test_a_single_attempt_request_refuses_a_supplied_azure_client_before_a
     import httpx
 
     from litellm._internal_context import single_attempt
-    from litellm.llms.openai.common_utils import OpenAIError
 
     sends = []  # mutable-ok: the mock upstream records every send
 
@@ -2317,7 +2319,7 @@ async def test_a_single_attempt_request_refuses_a_supplied_azure_client_before_a
     )
 
     async def resolve_and_send():
-        client = BaseAzureLLM().get_azure_openai_client(
+        client = BaseAzureLLM()._request_azure_client(
             api_key="k",
             api_base="https://supplied-client.openai.azure.com",
             api_version="2024-10-21",
@@ -2330,7 +2332,7 @@ async def test_a_single_attempt_request_refuses_a_supplied_azure_client_before_a
     try:
         await resolve_and_send()
         sent_by_an_ordinary_call = len(sends)
-        with single_attempt(True), pytest.raises(OpenAIError) as refused:
+        with single_attempt(True), pytest.raises(litellm.BadRequestError) as refused:
             await resolve_and_send()
     finally:
         await http_client.aclose()
@@ -2345,7 +2347,6 @@ def test_a_single_attempt_request_refuses_a_supplied_sync_azure_client_before_an
     from openai import AzureOpenAI
 
     from litellm._internal_context import single_attempt
-    from litellm.llms.openai.common_utils import OpenAIError
 
     sends = []  # mutable-ok: the mock upstream records every send
 
@@ -2362,7 +2363,7 @@ def test_a_single_attempt_request_refuses_a_supplied_sync_azure_client_before_an
             max_retries=0,
         )
         resolve = functools.partial(
-            BaseAzureLLM().get_azure_openai_client,
+            BaseAzureLLM()._request_azure_client,
             api_key="k",
             api_base="https://supplied-sync-client.openai.azure.com",
             api_version="2024-10-21",
@@ -2370,7 +2371,7 @@ def test_a_single_attempt_request_refuses_a_supplied_sync_azure_client_before_an
             litellm_params={"max_retries": 0},
         )
         resolve().chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "hi"}])
-        with single_attempt(True), pytest.raises(OpenAIError) as refused:
+        with single_attempt(True), pytest.raises(litellm.BadRequestError) as refused:
             resolve()
 
     assert "supplied AzureOpenAI client" in refused.value.message

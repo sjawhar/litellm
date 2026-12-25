@@ -59,6 +59,7 @@ from litellm.litellm_core_utils.realtime_errors import (
 )
 from litellm.litellm_core_utils.realtime_streaming import RealTimeStreaming
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment
+from litellm.llms._single_attempt_clients import single_attempt_async_handler, single_attempt_sync_handler
 from litellm.llms.base_llm.anthropic_messages.transformation import (
     BaseAnthropicMessagesConfig,
 )
@@ -110,6 +111,7 @@ from litellm.llms.custom_httpx.http_handler import (
     HTTPHandler,
     get_async_httpx_client,
     get_httpx_client,
+    refuse_supplied_client_under_single_attempt,
 )
 from litellm.responses.streaming_iterator import (
     BaseResponsesAPIStreamingIterator,
@@ -217,6 +219,7 @@ if TYPE_CHECKING:
     from litellm.llms.base_llm.passthrough.transformation import BasePassthroughConfig
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.types.google_genai.main import GenerateContentResponse
+    from litellm.types.llms.custom_http import VerifyTypes
     from litellm.types.llms.openai_evals import (
         CancelEvalResponse,
         CancelRunResponse,
@@ -341,6 +344,29 @@ def _signed_body_kwargs(*, signed_body: bytes | None, data: dict[str, object]) -
     if signed_body is not None:
         return {"data": signed_body}
     return {"json": data}
+
+
+def _async_httpx_client(
+    llm_provider: str,
+    params: Mapping[str, "VerifyTypes | None"] | None = None,
+    shared_session: Optional["ClientSession"] = None,
+) -> AsyncHTTPHandler:
+    """The handler litellm picks for a provider request: under the opt-in its own single-attempt handler, otherwise the
+    shared cached one get_async_httpx_client returns"""
+    if in_single_attempt():
+        return single_attempt_async_handler(
+            llm_provider, ssl_verify=None if params is None else params.get("ssl_verify"), shared_session=shared_session
+        )
+    return get_async_httpx_client(
+        llm_provider=llm_provider, params=None if params is None else dict(params), shared_session=shared_session
+    )
+
+
+def _httpx_client(params: Mapping[str, "VerifyTypes | None"] | None = None) -> HTTPHandler:
+    """The sync counterpart of _async_httpx_client"""
+    if in_single_attempt():
+        return single_attempt_sync_handler(ssl_verify=None if params is None else params.get("ssl_verify"))
+    return get_httpx_client(None if params is None else dict(params))
 
 
 def _google_genai_streaming_hidden_params(
@@ -628,11 +654,12 @@ class BaseLLMHTTPHandler:
         signed_json_body: bytes | None = None,
         shared_session: Optional["ClientSession"] = None,
     ):
+        refuse_supplied_client_under_single_attempt(client)
         if client is None:
             verbose_logger.debug(
                 "Creating HTTP client with shared_session: %s", id(shared_session) if shared_session else None
             )
-            async_httpx_client = get_async_httpx_client(
+            async_httpx_client = _async_httpx_client(
                 llm_provider=litellm.LlmProviders(custom_llm_provider),
                 params={"ssl_verify": litellm_params.get("ssl_verify", None)},
                 shared_session=shared_session,
@@ -701,6 +728,7 @@ class BaseLLMHTTPHandler:
         provider_config: BaseConfig | None = None,
         shared_session: Optional["ClientSession"] = None,
     ):
+        refuse_supplied_client_under_single_attempt(client)
         json_mode: Final[bool] = optional_params.pop("json_mode", False)
         extra_body: Final[Mapping[str, object] | None] = optional_params.pop("extra_body", None)
 
@@ -881,7 +909,7 @@ class BaseLLMHTTPHandler:
                     data=data,
                     signed_json_body=signed_json_body,
                     messages=messages,
-                    client=client,
+                    client=single_attempt_sync_handler() if in_single_attempt() else client,
                     json_mode=json_mode,
                     litellm_params=litellm_params,
                     timeout=timeout,
@@ -912,7 +940,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(
+            sync_httpx_client = _httpx_client(
                 params={"ssl_verify": litellm_params.get("ssl_verify", None)},
             )
         else:
@@ -961,8 +989,9 @@ class BaseLLMHTTPHandler:
         client: HTTPHandler | None = None,
         json_mode: bool = False,
     ) -> tuple[object, dict]:
+        refuse_supplied_client_under_single_attempt(client)
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(
+            sync_httpx_client = _httpx_client(
                 {
                     "ssl_verify": litellm_params.get("ssl_verify", None),
                 }
@@ -1036,6 +1065,7 @@ class BaseLLMHTTPHandler:
         json_mode: bool | None = None,
         signed_json_body: bytes | None = None,
     ):
+        refuse_supplied_client_under_single_attempt(client)
         if provider_config.has_custom_stream_wrapper is True:
             return await provider_config.get_async_custom_stream_wrapper(
                 model=model,
@@ -1045,7 +1075,7 @@ class BaseLLMHTTPHandler:
                 headers=headers,
                 data=data,
                 messages=messages,
-                client=client,
+                client=single_attempt_async_handler(custom_llm_provider) if in_single_attempt() else client,
                 json_mode=json_mode,
                 signed_json_body=signed_json_body,
                 litellm_params=litellm_params,
@@ -1101,8 +1131,9 @@ class BaseLLMHTTPHandler:
 
         Handles fake stream as well.
         """
+        refuse_supplied_client_under_single_attempt(client)
         if client is None:
-            async_httpx_client = get_async_httpx_client(
+            async_httpx_client = _async_httpx_client(
                 llm_provider=litellm.LlmProviders(custom_llm_provider),
                 params={"ssl_verify": litellm_params.get("ssl_verify", None)},
             )
@@ -2201,8 +2232,9 @@ class BaseLLMHTTPHandler:
             ProviderSpecificHeaderUtils,
         )
 
+        refuse_supplied_client_under_single_attempt(client)
         if client is None or not isinstance(client, AsyncHTTPHandler):
-            async_httpx_client = get_async_httpx_client(llm_provider=litellm.LlmProviders.ANTHROPIC)
+            async_httpx_client = _async_httpx_client(llm_provider=litellm.LlmProviders.ANTHROPIC)
         else:
             async_httpx_client = client
 
@@ -2473,6 +2505,7 @@ class BaseLLMHTTPHandler:
         """
         LLM HTTP Handler for Anthropic Messages
         """
+        refuse_supplied_client_under_single_attempt(client)
         if _is_async:
             # Return the async coroutine if called with _is_async=True
             return self.async_anthropic_messages_handler(
@@ -2597,6 +2630,7 @@ class BaseLLMHTTPHandler:
         the provider-shaped body that caused them to be skipped before.
         """
 
+        refuse_supplied_client_under_single_attempt(client)
         if _is_async:
             # Return the async coroutine if called with _is_async=True
             return self.async_response_api_handler(
@@ -2632,7 +2666,7 @@ class BaseLLMHTTPHandler:
         )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = _httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
         else:
             sync_httpx_client = client
 
@@ -2818,12 +2852,13 @@ class BaseLLMHTTPHandler:
         Async version of the responses API handler.
         Uses async HTTP client to make requests.
         """
+        refuse_supplied_client_under_single_attempt(client)
         if client is None or not isinstance(client, AsyncHTTPHandler):
             verbose_logger.debug(
                 "Creating HTTP client for responses API with shared_session: %s",
                 id(shared_session) if shared_session else None,
             )
-            async_httpx_client = get_async_httpx_client(
+            async_httpx_client = _async_httpx_client(
                 llm_provider=custom_llm_provider,
                 params={"ssl_verify": litellm_params.get("ssl_verify", None)},
                 shared_session=shared_session,

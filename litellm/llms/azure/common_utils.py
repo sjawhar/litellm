@@ -17,14 +17,15 @@ from litellm._internal_context import in_single_attempt
 from litellm._logging import verbose_logger
 from litellm.caching.caching import DualCache
 from litellm.constants import DEFAULT_MAX_RETRIES
+from litellm.llms._single_attempt_clients import single_attempt_client
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.custom_httpx.http_handler import refuse_supplied_client_under_single_attempt
 from litellm.llms.openai.common_utils import (
     BaseOpenAILLM,
     SingleAttemptAsyncAzureOpenAI,
     SingleAttemptAsyncOpenAI,
     SingleAttemptAzureOpenAI,
     SingleAttemptOpenAI,
-    refuse_supplied_client_under_single_attempt,
 )
 from litellm.secret_managers.get_azure_ad_token_provider import (
     get_azure_ad_token_provider,
@@ -34,6 +35,19 @@ from litellm.types.router import GenericLiteLLMParams
 from litellm.utils import add_path_to_api_base
 
 azure_ad_cache: Final = DualCache()
+
+# What initialize_azure_sdk_client builds a client from in litellm_params, apart from max_retries
+_AZURE_CLIENT_SETTINGS: Final = (
+    "azure_ad_token",
+    "azure_ad_token_provider",
+    "tenant_id",
+    "client_id",
+    "client_secret",
+    "azure_username",
+    "azure_password",
+    "azure_scope",
+    "timeout",
+)
 
 
 class _AzureAdTokenJson(TypedDict, total=False):
@@ -55,7 +69,7 @@ class _AzureGatewayClientParams(TypedDict, total=False, extra_items=object):
 @dataclass(frozen=True)
 class AzureGatewayClient:
     """A Cloudflare AI Gateway's Azure client, handed down by a single-attempt request as the configuration it is built
-    from, so the client it sends through is built for that request alone"""
+    from, so the client it sends through is litellm's own single-attempt client for that configuration"""
 
     params: _AzureGatewayClientParams
     is_async: bool
@@ -507,14 +521,11 @@ class BaseAzureLLM(BaseOpenAILLM):
         api_key: str | None,
         api_base: str | None,
         api_version: str | None = None,
-        client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | AzureGatewayClient | None = None,
+        client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = None,
         litellm_params: dict | None = None,
         _is_async: bool = False,
         model: str | None = None,
     ) -> AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None:
-        if isinstance(client, AzureGatewayClient):
-            return self._single_attempt_gateway_client(client)
-        openai_client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = None
         client_initialization_params: Final[dict] = locals()
         client_initialization_params["is_async"] = _is_async
         _lp: Final = litellm_params or {}
@@ -535,7 +546,6 @@ class BaseAzureLLM(BaseOpenAILLM):
             f"|azure_scope={_lp.get('azure_scope')}"
         )
         if client is not None:
-            refuse_supplied_client_under_single_attempt(client)
             if (
                 api_version is not None
                 and isinstance(client, (AzureOpenAI, AsyncAzureOpenAI))
@@ -553,23 +563,46 @@ class BaseAzureLLM(BaseOpenAILLM):
             )
             return client
 
-        single_attempt_request: Final = in_single_attempt()
-        cached_client: Final = (
-            None
-            if single_attempt_request
-            else self.get_cached_openai_client(
-                client_initialization_params=client_initialization_params,
-                client_type="azure",
-            )
+        cached_client: Final = self.get_cached_openai_client(
+            client_initialization_params=client_initialization_params,
+            client_type="azure",
         )
         if cached_client:
             if isinstance(cached_client, (AzureOpenAI, AsyncAzureOpenAI, OpenAI, AsyncOpenAI)):
                 return cached_client
 
+        openai_client: Final = self._build_azure_sdk_client(
+            api_key=api_key,
+            api_base=api_base,
+            api_version=api_version,
+            litellm_params=litellm_params or {},
+            _is_async=_is_async,
+            model=model,
+            single_attempt=False,
+        )
+        # save client in-memory cache
+        self.set_cached_openai_client(
+            openai_client=openai_client,
+            client_initialization_params=client_initialization_params,
+            client_type="azure",
+            litellm_owned_client=self.owns_wrapped_http_client(getattr(openai_client, "_client", None)),
+        )
+        return openai_client
+
+    def _build_azure_sdk_client(
+        self,
+        api_key: str | None,
+        api_base: str | None,
+        api_version: str | None,
+        litellm_params: Mapping[str, object],
+        _is_async: bool,
+        model: str | None,
+        single_attempt: bool,
+    ) -> AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI:
+        """An SDK client for this configuration: an OpenAI client for the Azure v1 API, an Azure one otherwise. A
+        single-attempt client gets the single-attempt classes and no SDK retries"""
         azure_client_params: Final = self.initialize_azure_sdk_client(
-            litellm_params={**(litellm_params or {}), "max_retries": 0}
-            if single_attempt_request
-            else litellm_params or {},
+            litellm_params={**litellm_params, "max_retries": 0} if single_attempt else dict(litellm_params),
             api_key=api_key,
             api_base=api_base,
             model_name=model,
@@ -617,46 +650,96 @@ class BaseAzureLLM(BaseOpenAILLM):
             verbose_logger.debug("Using Azure v1 API with base_url: %s", v1_params["base_url"])
 
             if _is_async is True:
-                async_v1_class: Final[type[AsyncOpenAI]] = (
-                    SingleAttemptAsyncOpenAI if single_attempt_request else AsyncOpenAI
-                )
-                openai_client = async_v1_class(**v1_params)
-            else:
-                v1_class: Final[type[OpenAI]] = SingleAttemptOpenAI if single_attempt_request else OpenAI
-                openai_client = v1_class(**v1_params)
-        else:
-            # Traditional Azure API uses AzureOpenAI client
-            if _is_async is True:
-                async_azure_class: Final[type[AsyncAzureOpenAI]] = (
-                    SingleAttemptAsyncAzureOpenAI if single_attempt_request else AsyncAzureOpenAI
-                )
-                openai_client = async_azure_class(**azure_client_params)
-            else:
-                azure_class: Final[type[AzureOpenAI]] = (
-                    SingleAttemptAzureOpenAI if single_attempt_request else AzureOpenAI
-                )
-                openai_client = azure_class(**azure_client_params)
+                return (SingleAttemptAsyncOpenAI if single_attempt else AsyncOpenAI)(**v1_params)
+            return (SingleAttemptOpenAI if single_attempt else OpenAI)(**v1_params)
+        # Traditional Azure API uses AzureOpenAI client
+        if _is_async is True:
+            return (SingleAttemptAsyncAzureOpenAI if single_attempt else AsyncAzureOpenAI)(**azure_client_params)
+        return (SingleAttemptAzureOpenAI if single_attempt else AzureOpenAI)(**azure_client_params)
 
-        if single_attempt_request:
-            return openai_client
-        # save client in-memory cache
-        self.set_cached_openai_client(
-            openai_client=openai_client,
-            client_initialization_params=client_initialization_params,
-            client_type="azure",
-            litellm_owned_client=self.owns_wrapped_http_client(azure_client_params.get("http_client")),
+    def _request_azure_client(
+        self,
+        api_key: str | None,
+        api_base: str | None,
+        api_version: str | None = None,
+        client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | AzureGatewayClient | None = None,
+        litellm_params: dict | None = None,  # mutable-ok: forwarded unchanged to get_azure_openai_client, which takes a dict
+        _is_async: bool = False,
+        model: str | None = None,
+    ) -> AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None:
+        """The SDK client an Azure request sends through. Under the opt-in it is litellm's own single-attempt client,
+        built from the Cloudflare gateway configuration when the gateway builder handed one down, and a supplied client
+        is refused; any other request gets get_azure_openai_client's"""
+        if isinstance(client, AzureGatewayClient):
+            return self._single_attempt_gateway_client(client)
+        if not in_single_attempt():
+            return self.get_azure_openai_client(
+                api_key=api_key,
+                api_base=api_base,
+                api_version=api_version,
+                client=client,
+                litellm_params=litellm_params,
+                _is_async=_is_async,
+                model=model,
+            )
+        refuse_supplied_client_under_single_attempt(client)
+        return self._single_attempt_azure_client(
+            api_key=api_key,
+            api_base=api_base,
+            api_version=api_version,
+            litellm_params=litellm_params or {},
+            _is_async=_is_async,
+            model=model,
         )
-        return openai_client
+
+    def _single_attempt_azure_client(
+        self,
+        api_key: str | None,
+        api_base: str | None,
+        api_version: str | None,
+        litellm_params: Mapping[str, object],
+        _is_async: bool,
+        model: str | None = None,
+    ) -> OpenAI | AsyncOpenAI:
+        """litellm's own single-attempt Azure client for this configuration"""
+        return single_attempt_client(
+            AsyncOpenAI if _is_async else OpenAI,
+            {
+                "provider": "azure",
+                "api_key": api_key,
+                "api_base": api_base,
+                "api_version": api_version,
+                "model": model,
+                **{name: litellm_params.get(name) for name in _AZURE_CLIENT_SETTINGS},
+            },
+            lambda: self._build_azure_sdk_client(
+                api_key=api_key,
+                api_base=api_base,
+                api_version=api_version,
+                litellm_params=litellm_params,
+                _is_async=_is_async,
+                model=model,
+                single_attempt=True,
+            ),
+        )
 
     def _single_attempt_gateway_client(self, gateway: AzureGatewayClient) -> AzureOpenAI | AsyncAzureOpenAI:
-        """A Cloudflare AI Gateway client built for a single-attempt request alone, over litellm's own HTTP client, with
-        no SDK retries"""
-        params: Final[_AzureGatewayClientParams] = {
-            **gateway.params,
-            "http_client": self._get_async_http_client() if gateway.is_async else self._get_sync_http_client(),
-            "max_retries": 0,
-        }
-        return SingleAttemptAsyncAzureOpenAI(**params) if gateway.is_async else SingleAttemptAzureOpenAI(**params)
+        """litellm's own single-attempt Cloudflare AI Gateway client for the configuration the gateway builder handed
+        down, over litellm's own HTTP client"""
+
+        def build() -> AzureOpenAI | AsyncAzureOpenAI:
+            params: Final[_AzureGatewayClientParams] = {
+                **gateway.params,
+                "http_client": self._get_async_http_client() if gateway.is_async else self._get_sync_http_client(),
+                "max_retries": 0,
+            }
+            return SingleAttemptAsyncAzureOpenAI(**params) if gateway.is_async else SingleAttemptAzureOpenAI(**params)
+
+        return single_attempt_client(
+            AsyncAzureOpenAI if gateway.is_async else AzureOpenAI,
+            {"provider": "azure_cloudflare_gateway", "is_async": gateway.is_async, **gateway.params},
+            build,
+        )
 
     def initialize_azure_sdk_client(
         self,

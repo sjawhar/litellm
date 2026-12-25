@@ -51,7 +51,7 @@ class AzureBatchesAPI(BaseAzureLLM):
         client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = None,
         litellm_params: dict | None = None,
     ) -> LiteLLMBatch | Coroutine[object, object, LiteLLMBatch]:
-        azure_client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = self.get_azure_openai_client(
+        azure_client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = self._request_azure_client(
             api_key=api_key,
             api_base=api_base,
             api_version=api_version,
@@ -93,7 +93,7 @@ class AzureBatchesAPI(BaseAzureLLM):
         client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = None,
         litellm_params: dict | None = None,
     ):
-        azure_client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = self.get_azure_openai_client(
+        azure_client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = self._request_azure_client(
             api_key=api_key,
             api_base=api_base,
             api_version=api_version,
@@ -135,7 +135,7 @@ class AzureBatchesAPI(BaseAzureLLM):
         client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = None,
         litellm_params: dict | None = None,
     ):
-        azure_client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = self.get_azure_openai_client(
+        azure_client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = self._request_azure_client(
             api_key=api_key,
             api_base=api_base,
             api_version=api_version,
@@ -185,7 +185,7 @@ class AzureBatchesAPI(BaseAzureLLM):
         client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = None,
         litellm_params: dict | None = None,
     ):
-        azure_client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = self.get_azure_openai_client(
+        azure_client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = self._request_azure_client(
             api_key=api_key,
             api_base=api_base,
             api_version=api_version,

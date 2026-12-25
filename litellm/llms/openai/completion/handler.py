@@ -13,7 +13,9 @@ from litellm.types.llms.openai import AllMessageValues, OpenAITextCompletionUser
 from litellm.types.utils import LlmProviders, ModelResponse, TextCompletionResponse
 from litellm.utils import ProviderConfigManager
 
-from ..common_utils import BaseOpenAILLM, OpenAIError, refuse_supplied_client_under_single_attempt
+from ..._single_attempt_clients import single_attempt_async_openai_client, single_attempt_openai_client
+from ...custom_httpx.http_handler import refuse_supplied_client_under_single_attempt
+from ..common_utils import BaseOpenAILLM, OpenAIError
 from .transformation import OpenAITextCompletionConfig
 
 _TextClientT: Final = TypeVar("_TextClientT", bound=OpenAI | AsyncOpenAI)
@@ -25,7 +27,7 @@ def _request_client(
     single_attempt_client: Callable[[], _TextClientT],
 ) -> _TextClientT:
     """The client a text completion sends through: the caller's, which a single-attempt request refuses, or one
-    litellm builds, which for a single-attempt request is built for it alone"""
+    litellm builds, which for a single-attempt request is litellm's own single-attempt client"""
     if supplied is not None:
         refuse_supplied_client_under_single_attempt(supplied)
         return supplied
@@ -151,7 +153,7 @@ class OpenAITextCompletion(BaseLLM):
                         max_retries=max_retries,
                         organization=organization,
                     ),
-                    lambda: BaseOpenAILLM.single_attempt_sync_client(
+                    lambda: single_attempt_openai_client(
                         api_key=api_key, base_url=api_base, timeout=timeout, organization=organization
                     ),
                 )
@@ -206,7 +208,7 @@ class OpenAITextCompletion(BaseLLM):
                     max_retries=max_retries,
                     organization=organization,
                 ),
-                lambda: BaseOpenAILLM.single_attempt_async_client(
+                lambda: single_attempt_async_openai_client(
                     api_key=api_key, base_url=api_base, timeout=timeout, organization=organization
                 ),
             )
@@ -261,7 +263,7 @@ class OpenAITextCompletion(BaseLLM):
                 max_retries=max_retries,
                 organization=organization,
             ),
-            lambda: BaseOpenAILLM.single_attempt_sync_client(
+            lambda: single_attempt_openai_client(
                 api_key=api_key,
                 base_url=api_base,
                 timeout=timeout,
@@ -324,7 +326,7 @@ class OpenAITextCompletion(BaseLLM):
                 max_retries=max_retries,
                 organization=organization,
             ),
-            lambda: BaseOpenAILLM.single_attempt_async_client(
+            lambda: single_attempt_async_openai_client(
                 api_key=api_key,
                 base_url=api_base,
                 timeout=timeout,

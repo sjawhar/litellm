@@ -176,6 +176,20 @@ def refuse_caller_sessions_under_single_attempt() -> None:
         )
 
 
+def refuse_supplied_client_under_single_attempt(client: object) -> None:
+    """A client the caller supplies, an SDK client or an HTTP handler, runs the caller's own send code, which can send
+    a request again, so a single-attempt request refuses it with a 400 before any send"""
+    if client is not None and in_single_attempt():
+        raise BadRequestError(
+            message=(
+                "A single-attempt request (x-litellm-num-retries: 0 with disable_fallbacks: true) sends only through "
+                f"litellm's own clients, so it can't use the supplied {type(client).__name__} client"
+            ),
+            model="",
+            llm_provider="",
+        )
+
+
 class SingleAttemptAsyncClient(httpx.AsyncClient):
     """httpx client for provider SDKs, which set redirects client-wide: single-attempt sends follow the one-send rules"""
 
@@ -752,6 +766,10 @@ class MaskedHTTPStatusError(httpx.HTTPStatusError):
 
 
 class AsyncHTTPHandler:
+    # The httpx client class this handler sends through, httpx.AsyncClient when unset; litellm's single-attempt handlers
+    # send through one that keeps every send, a direct one on ``client`` included, to the one-send rules
+    _httpx_client_class: ClassVar[type[httpx.AsyncClient] | None] = None
+
     def __init__(
         self,
         timeout: float | httpx.Timeout | None = None,
@@ -802,7 +820,7 @@ class AsyncHTTPHandler:
         shared_session: Optional["ClientSession"] = None,
     ) -> httpx.AsyncClient:
         if self.transport is not None:
-            return httpx.AsyncClient(
+            return (self._httpx_client_class or httpx.AsyncClient)(
                 transport=self.transport,
                 event_hooks=event_hooks,
                 timeout=timeout if timeout is not None else _DEFAULT_TIMEOUT,
@@ -831,7 +849,7 @@ class AsyncHTTPHandler:
         # Get default headers (User-Agent, overridable via LITELLM_USER_AGENT)
         default_headers: Final = get_default_headers()
 
-        return httpx.AsyncClient(
+        return (self._httpx_client_class or httpx.AsyncClient)(
             transport=transport,
             mounts=AsyncHTTPHandler.create_httpx_proxy_mounts(transport, verify=ssl_config, cert=cert),
             event_hooks=event_hooks,
@@ -1544,6 +1562,9 @@ class AsyncHTTPHandler:
 
 
 class HTTPHandler:
+    # The sync counterpart of AsyncHTTPHandler._httpx_client_class, httpx.Client when unset
+    _httpx_client_class: ClassVar[type[httpx.Client] | None] = None
+
     def __init__(
         self,
         timeout: float | httpx.Timeout | None = None,
@@ -1574,7 +1595,7 @@ class HTTPHandler:
         default_headers: Final = get_default_headers() if not self.disable_default_headers else None
 
         # Create a client with a connection pool
-        return httpx.Client(
+        return (self._httpx_client_class or httpx.Client)(
             transport=self._create_sync_transport(),
             mounts=self._create_sync_proxy_mounts(verify=ssl_config, cert=cert),
             timeout=self.timeout if self.timeout is not None else _DEFAULT_TIMEOUT,

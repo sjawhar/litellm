@@ -10492,7 +10492,7 @@ def _redirects_then_overloaded(status: int) -> Callable[[httpx.Request], httpx.R
     def respond(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/moved":
             return _overloaded(request)
-        return httpx.Response(status, request=request, headers={"location": "https://kimi.example/moved"})
+        return httpx.Response(status, request=request, headers={"location": str(request.url.copy_with(path="/moved"))})
 
     return respond
 
@@ -10526,20 +10526,40 @@ _REQUEST_SETTINGS: Final = MappingProxyType(
 )
 
 
-def _kimi_deployment(model_name: str) -> dict[str, object]:
+def _kimi_deployment(model_name: str, host: str) -> dict[str, object]:
     return {
         "model_name": model_name,
         "litellm_params": {
             "model": "azure_ai/Kimi-K2.5",
-            "api_base": "https://kimi.example/models",
+            "api_base": f"https://{host}/models",
             "api_key": "k",
             "drop_params": True,
         },
     }
 
 
-async def _proxy_chat_sends(
+# Each route a test sends through the proxy: the caller's body, the path, and whether a router picks the deployment.
+# The router drops a client= from a messages body, so a messages request goes straight to litellm as a model
+_PROXY_ROUTES: Final = MappingProxyType(
+    {
+        "acompletion": (
+            MappingProxyType({"messages": [{"role": "user", "content": "hi"}], "frequency_penalty": 0.5}),
+            "/v1/chat/completions",
+            True,
+        ),
+        "anthropic_messages": (
+            MappingProxyType({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 16}),
+            "/v1/messages",
+            False,
+        ),
+    }
+)
+_CLAUDE: Final = "anthropic/claude-3-5-sonnet-20240620"
+
+
+async def _proxy_sends(
     monkeypatch: pytest.MonkeyPatch,
+    upstream: respx.MockRouter,
     setting: str,
     respond: Callable[[httpx.Request], object],
     skip_pre_call_logic: bool = False,
@@ -10548,32 +10568,44 @@ async def _proxy_chat_sends(
     model: str = "kimi",
     raises: type[BaseException] = openai.APIError,
     processors: list[ProxyBaseLLMRequestProcessing] | None = None,
+    route_type: str = "acompletion",
+    client: AsyncHTTPHandler | None = None,
 ) -> int:
+    """How many sends reach the provider, which sits behind litellm's own HTTP clients at a host of this call's own"""
     headers, body, setup_writes = _REQUEST_SETTINGS[setting]
+    route_body, path, routed = _PROXY_ROUTES[route_type]
+    host: Final = f"upstream-{uuid.uuid4()}.example"
     sends: Final[list[httpx.Request]] = []  # mutable-ok: the mock upstream records every send
 
     def counting(request: httpx.Request) -> object:
         sends.append(request)
         return respond(request)
 
-    client: Final = AsyncHTTPHandler(transport=httpx.MockTransport(counting))
+    upstream.route(host=host).mock(side_effect=counting)
     router: Final = Router(
-        model_list=[_kimi_deployment(name) for name in (("kimi", "kimi-backup") if with_fallbacks else ("kimi",))],
+        model_list=[
+            _kimi_deployment(name, host) for name in (("kimi", "kimi-backup") if with_fallbacks else ("kimi",))
+        ],
         fallbacks=[{"kimi": ["kimi-backup"]}] if with_fallbacks else None,
         num_retries=0,
     )
     caller_body: Final = {
-        "model": model,
-        "messages": [{"role": "user", "content": "hi"}],
-        "frequency_penalty": 0.5,
+        "model": model if routed else _CLAUDE,
+        **route_body,
+        **({} if routed else {"api_base": f"https://{host}", "api_key": "k"}),
         **body,
     }
-    setup_data: Final = {**caller_body, **setup_writes, **setup_overrides, "client": client}
+    setup_data: Final = {
+        **caller_body,
+        **setup_writes,
+        **setup_overrides,
+        **({} if client is None else {"client": client}),
+    }
     logging_obj: Final = LiteLLMLoggingObj(
-        model="kimi",
+        model=str(caller_body["model"]),
         messages=[{"role": "user", "content": "hi"}],
         stream=False,
-        call_type="acompletion",
+        call_type=route_type,
         start_time=datetime.datetime.now(),
         litellm_call_id="single-attempt",
         function_id="single-attempt",
@@ -10593,27 +10625,25 @@ async def _proxy_chat_sends(
         {
             "type": "http",
             "method": "POST",
-            "path": "/v1/chat/completions",
+            "path": path,
             "headers": [(name.encode(), value.encode()) for name, value in headers.items()],
             "query_string": b"",
         }
     )
-    try:
-        with pytest.raises(raises):
-            await processor.base_process_llm_request(
-                request=request,
-                fastapi_response=Response(),
-                user_api_key_dict=ProxyUserAPIKeyAuth(),
-                route_type="acompletion",
-                proxy_logging_obj=proxy_logging,
-                general_settings={},
-                proxy_config=MagicMock(spec=ProxyConfig),
-                llm_router=router,
-                version=None,
-                skip_pre_call_logic=skip_pre_call_logic,
-            )
-    finally:
-        await client.close()
+    with pytest.raises(raises):
+        await processor.base_process_llm_request(
+            request=request,
+            fastapi_response=Response(),
+            user_api_key_dict=ProxyUserAPIKeyAuth(),
+            route_type=route_type,
+            proxy_logging_obj=proxy_logging,
+            general_settings={},
+            proxy_config=MagicMock(spec=ProxyConfig),
+            llm_router=router if routed else None,
+            user_model=None if routed else _CLAUDE,
+            version=None,
+            skip_pre_call_logic=skip_pre_call_logic,
+        )
     return len(sends)
 
 
@@ -10621,21 +10651,21 @@ async def _proxy_chat_sends(
 @pytest.mark.parametrize("failure", tuple(_UPSTREAM_FAILURES))
 @pytest.mark.parametrize("setting", tuple(name for name in _REQUEST_SETTINGS if name != "both_explicit"))
 async def test_a_request_without_both_explicit_opt_ins_keeps_todays_resends(
-    monkeypatch: pytest.MonkeyPatch, setting: str, failure: str
+    monkeypatch: pytest.MonkeyPatch, litellm_http_upstream: respx.MockRouter, setting: str, failure: str
 ) -> None:
     respond, todays_sends = _UPSTREAM_FAILURES[failure]
 
-    assert await _proxy_chat_sends(monkeypatch, setting, respond) == todays_sends
+    assert await _proxy_sends(monkeypatch, litellm_http_upstream, setting, respond) == todays_sends
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", tuple(_UPSTREAM_FAILURES))
 async def test_a_request_with_both_explicit_opt_ins_sends_to_the_provider_once(
-    monkeypatch: pytest.MonkeyPatch, failure: str
+    monkeypatch: pytest.MonkeyPatch, litellm_http_upstream: respx.MockRouter, failure: str
 ) -> None:
     respond, _ = _UPSTREAM_FAILURES[failure]
 
-    assert await _proxy_chat_sends(monkeypatch, "both_explicit", respond) == 1
+    assert await _proxy_sends(monkeypatch, litellm_http_upstream, "both_explicit", respond) == 1
 
 
 @pytest.mark.asyncio
@@ -10644,30 +10674,46 @@ async def test_a_request_with_both_explicit_opt_ins_sends_to_the_provider_once(
     [("no_flags", openai.APIError, 1), ("both_explicit", litellm.BadRequestError, 0)],
 )
 async def test_an_opted_in_request_is_refused_before_any_send_while_a_caller_session_is_set(
-    monkeypatch: pytest.MonkeyPatch, setting: str, raises: type[BaseException], expected_sends: int
+    monkeypatch: pytest.MonkeyPatch,
+    litellm_http_upstream: respx.MockRouter,
+    setting: str,
+    raises: type[BaseException],
+    expected_sends: int,
 ) -> None:
     monkeypatch.setattr(litellm, "aclient_session", httpx.AsyncClient())
 
-    assert await _proxy_chat_sends(monkeypatch, setting, _overloaded, raises=raises) == expected_sends
+    sends: Final = await _proxy_sends(monkeypatch, litellm_http_upstream, setting, _overloaded, raises=raises)
+
+    assert sends == expected_sends
 
 
 @pytest.mark.asyncio
-async def test_a_body_the_setup_already_wrote_over_never_opts_in(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_a_body_the_setup_already_wrote_over_never_opts_in(
+    monkeypatch: pytest.MonkeyPatch, litellm_http_upstream: respx.MockRouter
+) -> None:
     respond, todays_sends = _UPSTREAM_FAILURES["connect_error_before_send"]
 
-    sends: Final = await _proxy_chat_sends(monkeypatch, "key_disables_fallbacks", respond, skip_pre_call_logic=True)
+    sends: Final = await _proxy_sends(
+        monkeypatch, litellm_http_upstream, "key_disables_fallbacks", respond, skip_pre_call_logic=True
+    )
 
     assert sends == todays_sends
 
 
 @pytest.mark.asyncio
 async def test_an_opted_in_request_naming_several_models_is_refused_before_any_send(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, litellm_http_upstream: respx.MockRouter
 ) -> None:
     respond, _ = _UPSTREAM_FAILURES["service_unavailable_503"]
 
-    sends: Final = await _proxy_chat_sends(
-        monkeypatch, "both_explicit", respond, with_fallbacks=True, model="kimi,kimi-backup", raises=ProxyException
+    sends: Final = await _proxy_sends(
+        monkeypatch,
+        litellm_http_upstream,
+        "both_explicit",
+        respond,
+        with_fallbacks=True,
+        model="kimi,kimi-backup",
+        raises=ProxyException,
     )
 
     assert sends == 0
@@ -10676,28 +10722,30 @@ async def test_an_opted_in_request_naming_several_models_is_refused_before_any_s
 @pytest.mark.asyncio
 @pytest.mark.parametrize("setting, marked", [("both_explicit", True), ("header_only", False)])
 async def test_only_an_opted_in_request_carries_the_single_attempt_mark_to_callbacks(
-    monkeypatch: pytest.MonkeyPatch, setting: str, marked: bool
+    monkeypatch: pytest.MonkeyPatch, litellm_http_upstream: respx.MockRouter, setting: str, marked: bool
 ) -> None:
     from litellm.constants import SINGLE_ATTEMPT_METADATA_KEY
 
     respond, _ = _UPSTREAM_FAILURES["service_unavailable_503"]
     processors: Final[list[ProxyBaseLLMRequestProcessing]] = []  # mutable-ok: the helper hands back its processor
 
-    await _proxy_chat_sends(monkeypatch, setting, respond, processors=processors)
+    await _proxy_sends(monkeypatch, litellm_http_upstream, setting, respond, processors=processors)
 
     assert processors[0].data.get("metadata", {}).get(SINGLE_ATTEMPT_METADATA_KEY) is (True if marked else None)
 
 
 @pytest.mark.asyncio
 async def test_a_request_whose_setup_already_ran_inherits_the_opt_in_its_caller_read(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, litellm_http_upstream: respx.MockRouter
 ) -> None:
     from litellm._internal_context import single_attempt
 
     respond, _ = _UPSTREAM_FAILURES["connect_error_before_send"]
 
     with single_attempt(True):
-        sends: Final = await _proxy_chat_sends(monkeypatch, "both_explicit", respond, skip_pre_call_logic=True)
+        sends: Final = await _proxy_sends(
+            monkeypatch, litellm_http_upstream, "both_explicit", respond, skip_pre_call_logic=True
+        )
 
     assert sends == 1
 
@@ -10709,12 +10757,19 @@ async def test_a_request_whose_setup_already_ran_inherits_the_opt_in_its_caller_
     ids=["key_reenables_fallbacks", "hook_raises_retries"],
 )
 async def test_an_opted_in_request_sends_once_whatever_the_setup_writes_over_it(
-    monkeypatch: pytest.MonkeyPatch, setup_overrides: MappingProxyType[str, object]
+    monkeypatch: pytest.MonkeyPatch,
+    litellm_http_upstream: respx.MockRouter,
+    setup_overrides: MappingProxyType[str, object],
 ) -> None:
     respond, _ = _UPSTREAM_FAILURES["service_unavailable_503"]
 
-    sends: Final = await _proxy_chat_sends(
-        monkeypatch, "both_explicit", respond, with_fallbacks=True, setup_overrides=setup_overrides
+    sends: Final = await _proxy_sends(
+        monkeypatch,
+        litellm_http_upstream,
+        "both_explicit",
+        respond,
+        with_fallbacks=True,
+        setup_overrides=setup_overrides,
     )
 
     assert sends == 1
@@ -10722,12 +10777,13 @@ async def test_an_opted_in_request_sends_once_whatever_the_setup_writes_over_it(
 
 @pytest.mark.asyncio
 async def test_a_key_that_disables_fallbacks_without_the_header_keeps_todays_resends(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, litellm_http_upstream: respx.MockRouter
 ) -> None:
     respond, todays_sends = _UPSTREAM_FAILURES["connect_error_before_send"]
 
-    sends: Final = await _proxy_chat_sends(
+    sends: Final = await _proxy_sends(
         monkeypatch,
+        litellm_http_upstream,
         "no_flags",
         respond,
         with_fallbacks=True,
@@ -10738,7 +10794,9 @@ async def test_a_key_that_disables_fallbacks_without_the_header_keeps_todays_res
 
 
 @pytest.mark.asyncio
-async def test_one_requests_single_attempt_does_not_reach_a_concurrent_request(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_one_requests_single_attempt_does_not_reach_a_concurrent_request(
+    monkeypatch: pytest.MonkeyPatch, litellm_http_upstream: respx.MockRouter
+) -> None:
     both_in_flight: Final = asyncio.Barrier(2)
     first_sends: Final[set[str]] = set()  # mutable-ok: which upstream has seen its first send
 
@@ -10752,11 +10810,90 @@ async def test_one_requests_single_attempt_does_not_reach_a_concurrent_request(m
         return respond
 
     sends: Final = await asyncio.gather(
-        _proxy_chat_sends(monkeypatch, "both_explicit", drops_after_both_are_in_flight("opted_in")),
-        _proxy_chat_sends(monkeypatch, "no_flags", drops_after_both_are_in_flight("default")),
+        _proxy_sends(monkeypatch, litellm_http_upstream, "both_explicit", drops_after_both_are_in_flight("opted_in")),
+        _proxy_sends(monkeypatch, litellm_http_upstream, "no_flags", drops_after_both_are_in_flight("default")),
     )
 
     assert sends == [1, 2]
+
+
+class _ResendingSession(httpx.AsyncClient):
+    """A session that sends every request a second time, rebuilt, as one with its own retries may"""
+
+    async def send(self, request: httpx.Request, **kwargs) -> httpx.Response:
+        await super().send(request, **kwargs)
+        rebuilt: Final = self.build_request(
+            request.method, request.url, headers=request.headers, content=request.content
+        )
+        return await super().send(rebuilt, **kwargs)
+
+
+# The shared handler litellm picks for each route when nothing is supplied
+_SHARED_HANDLERS: Final = MappingProxyType(
+    {
+        "acompletion": MappingProxyType({"llm_provider": litellm.LlmProviders.AZURE_AI, "params": {"ssl_verify": None}}),
+        "anthropic_messages": MappingProxyType({"llm_provider": litellm.LlmProviders.ANTHROPIC}),
+    }
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route_type", tuple(_PROXY_ROUTES))
+@pytest.mark.parametrize(
+    "setting, raises, expected_sends",
+    [("no_flags", openai.APIError, 2), ("both_explicit", litellm.BadRequestError, 0)],
+    ids=["default", "single_attempt"],
+)
+async def test_an_opted_in_request_refuses_a_supplied_handler_before_any_send(
+    monkeypatch: pytest.MonkeyPatch,
+    litellm_http_upstream: respx.MockRouter,
+    route_type: str,
+    setting: str,
+    raises: type[BaseException],
+    expected_sends: int,
+) -> None:
+    supplied: Final = AsyncHTTPHandler()
+    supplied.client = _ResendingSession()
+    try:
+        sends: Final = await _proxy_sends(
+            monkeypatch,
+            litellm_http_upstream,
+            setting,
+            _overloaded,
+            raises=raises,
+            route_type=route_type,
+            client=supplied,
+        )
+    finally:
+        await supplied.client.aclose()
+
+    assert sends == expected_sends
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route_type", tuple(_PROXY_ROUTES))
+@pytest.mark.parametrize(
+    "setting, expected_sends", [("no_flags", 2), ("both_explicit", 1)], ids=["default", "single_attempt"]
+)
+async def test_an_opted_in_request_never_sends_through_a_changed_shared_handler(
+    monkeypatch: pytest.MonkeyPatch,
+    litellm_http_upstream: respx.MockRouter,
+    route_type: str,
+    setting: str,
+    expected_sends: int,
+) -> None:
+    from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+
+    shared: Final = get_async_httpx_client(**_SHARED_HANDLERS[route_type])
+    shared.client = _ResendingSession()
+    try:
+        sends: Final = await _proxy_sends(
+            monkeypatch, litellm_http_upstream, setting, _overloaded, route_type=route_type
+        )
+    finally:
+        await shared.client.aclose()
+
+    assert sends == expected_sends
 
 
 _TEXT_COMPLETION_STREAM: Final = (

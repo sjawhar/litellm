@@ -453,7 +453,10 @@ from litellm.llms.base_llm.completion.transformation import BaseTextCompletionCo
 from litellm.llms.base_llm.evals.transformation import BaseEvalsAPIConfig
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.llms.base_llm.skills.transformation import BaseSkillsAPIConfig
-from litellm.llms.custom_httpx.http_handler import refuse_caller_sessions_under_single_attempt
+from litellm.llms.custom_httpx.http_handler import (
+    refuse_caller_sessions_under_single_attempt,
+    refuse_supplied_client_under_single_attempt,
+)
 from litellm.secret_managers.main import get_secret
 
 from ._logging import is_debugging_on, verbose_logger
@@ -1732,6 +1735,7 @@ def client(original_function):
 
         try:
             refuse_caller_sessions_under_single_attempt()
+            refuse_supplied_client_under_single_attempt(kwargs.get("client"))
             if logging_obj is None:
                 logging_obj, kwargs = function_setup(
                     call_type, rules_obj, start_time, *args, is_async_call=False, **kwargs
@@ -2011,6 +2015,7 @@ def client(original_function):
 
         try:
             refuse_caller_sessions_under_single_attempt()
+            refuse_supplied_client_under_single_attempt(kwargs.get("client"))
             if logging_obj is None:
                 logging_obj, kwargs = function_setup(call_type, rules_obj, start_time, *args, **kwargs)
 

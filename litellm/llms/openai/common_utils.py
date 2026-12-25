@@ -26,7 +26,6 @@ from typing_extensions import Unpack, override
 
 if TYPE_CHECKING:
     from aiohttp import ClientSession
-    from openai.auth import WorkloadIdentity
 
 import litellm
 from litellm._internal_context import in_single_attempt
@@ -116,19 +115,6 @@ class SingleAttemptAsyncAzureOpenAI(AsyncAzureOpenAI):
         **kwargs: Unpack[HttpxSendArgs],  # kwargs-ok: the SDK hook this overrides takes httpx send args as kwargs
     ) -> httpx.Response:
         return await super()._send_with_auth_retry(request, stream=stream, retried=_auth_retried(retried), **kwargs)
-
-
-def refuse_supplied_client_under_single_attempt(client: object) -> None:
-    """A client the caller supplies runs the caller's own code, which can send again whatever litellm does, so a
-    single-attempt request refuses it before any send; any other request uses it as it is"""
-    if in_single_attempt():
-        raise OpenAIError(
-            status_code=400,
-            message=(
-                "A single-attempt request (x-litellm-num-retries: 0 with disable_fallbacks: true) sends only through "
-                f"an SDK client litellm builds for it, so it can't use the supplied {type(client).__name__} client"
-            ),
-        )
 
 
 class OpenAIError(BaseLLMException):
@@ -433,46 +419,6 @@ class BaseOpenAILLM:
             verify=ssl_config,
             follow_redirects=True,
             http2=http2_enabled(),
-        )
-
-    @staticmethod
-    def single_attempt_async_client(
-        api_key: str | None,
-        base_url: str | None,
-        timeout: float | httpx.Timeout | None,
-        organization: str | None,
-        workload_identity: "WorkloadIdentity | None" = None,
-        shared_session: Optional["ClientSession"] = None,
-    ) -> SingleAttemptAsyncOpenAI:
-        """The client a single-attempt request sends through: built for that request alone from litellm's
-        configuration, over litellm's own HTTP client, with no SDK retries"""
-        return SingleAttemptAsyncOpenAI(
-            api_key=None if workload_identity is not None else api_key,
-            workload_identity=workload_identity,
-            base_url=base_url,
-            http_client=BaseOpenAILLM._get_async_http_client(shared_session=shared_session),
-            timeout=timeout,
-            max_retries=0,
-            organization=organization,
-        )
-
-    @staticmethod
-    def single_attempt_sync_client(
-        api_key: str | None,
-        base_url: str | None,
-        timeout: float | httpx.Timeout | None,
-        organization: str | None,
-        workload_identity: "WorkloadIdentity | None" = None,
-    ) -> SingleAttemptOpenAI:
-        """The sync counterpart of single_attempt_async_client"""
-        return SingleAttemptOpenAI(
-            api_key=None if workload_identity is not None else api_key,
-            workload_identity=workload_identity,
-            base_url=base_url,
-            http_client=BaseOpenAILLM._get_sync_http_client(),
-            timeout=timeout,
-            max_retries=0,
-            organization=organization,
         )
 
 

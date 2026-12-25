@@ -1,6 +1,7 @@
 import contextlib
+import json
+from collections.abc import Callable
 from typing import Final
-from unittest.mock import MagicMock, call, patch
 
 import httpx
 import openai
@@ -72,62 +73,92 @@ API_FUNCTION_PARAMS = [
             "voice": "alloy",
         },
     ),
-    ("transcription", False, {"model": "whisper-1", "file": MagicMock()}),
-    ("transcription", True, {"model": "whisper-1", "file": MagicMock()}),
+    ("transcription", False, {"model": "whisper-1", "file": ("speech.wav", b"RIFF0000WAVE", "audio/wav")}),
+    ("transcription", True, {"model": "whisper-1", "file": ("speech.wav", b"RIFF0000WAVE", "audio/wav")}),
 ]
+
+_CHAT_COMPLETION: Final = {
+    "id": "chatcmpl-1",
+    "object": "chat.completion",
+    "created": 0,
+    "model": "gpt-4o-mini",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+}
+_CHAT_CHUNK: Final = {
+    "id": "chatcmpl-1",
+    "object": "chat.completion.chunk",
+    "created": 0,
+    "model": "gpt-4o-mini",
+    "choices": [{"index": 0, "delta": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+}
+_EMBEDDING: Final = {
+    "object": "list",
+    "data": [{"object": "embedding", "embedding": [0.1, 0.2], "index": 0}],
+    "model": "text-embedding-ada-002",
+    "usage": {"prompt_tokens": 2, "total_tokens": 2},
+}
+
+
+def _openai_upstream(sends: list[httpx.Request]) -> Callable[[httpx.Request], httpx.Response]:
+    """An OpenAI API that answers every endpoint the reuse test calls"""
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append(request)
+        path: Final = request.url.path
+        if path.endswith("/chat/completions"):
+            if json.loads(request.content).get("stream"):
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    content=f"data: {json.dumps(_CHAT_CHUNK)}\n\ndata: [DONE]\n\n".encode(),
+                )
+            return httpx.Response(200, json=_CHAT_COMPLETION)
+        if path.endswith("/embeddings"):
+            return httpx.Response(200, json=_EMBEDDING)
+        if path.endswith("/images/generations"):
+            return httpx.Response(200, json={"created": 0, "data": [{"url": "https://images.example/1.png"}]})
+        if path.endswith("/audio/speech"):
+            return httpx.Response(200, headers={"content-type": "audio/mpeg"}, content=b"ID3")
+        if path.endswith("/audio/transcriptions"):
+            return httpx.Response(200, json={"text": "hello"})
+        return httpx.Response(404, json={"error": {"message": f"no route for {path}"}})
+
+    return respond
 
 
 @pytest.mark.parametrize("function_name,is_async,args", API_FUNCTION_PARAMS)
 @pytest.mark.asyncio
-async def test_openai_client_reuse(function_name, is_async, args):
-    """
-    Test that multiple API calls reuse the same OpenAI client
-    """
+async def test_openai_client_reuse(monkeypatch, litellm_http_upstream, function_name, is_async, args):
+    """Ten calls with one configuration all succeed and send through the one SDK client the first call built"""
+    constructed: Final[list[object]] = []  # mutable-ok: every SDK client litellm builds
 
-    # Determine which client class to mock based on whether the test is async
-    client_path = (
-        "litellm.llms.openai.openai.AsyncOpenAI"
-        if is_async
-        else "litellm.llms.openai.openai.OpenAI"
-    )
+    class _CountedOpenAI(openai.OpenAI):
+        def __init__(self, **kwargs: object) -> None:
+            constructed.append(self)
+            super().__init__(**kwargs)
 
-    # Create the appropriate patches
-    with (
-        patch(client_path) as mock_client_class,
-        patch.object(BaseOpenAILLM, "set_cached_openai_client") as mock_set_cache,
-        patch.object(BaseOpenAILLM, "get_cached_openai_client") as mock_get_cache,
-    ):
-        # Setup the mock to return None first time (cache miss) then a client for subsequent calls
-        mock_client = MagicMock()
-        mock_get_cache.side_effect = [None] + [
-            mock_client
-        ] * 9  # First call returns None, rest return the mock client
+    class _CountedAsyncOpenAI(openai.AsyncOpenAI):
+        def __init__(self, **kwargs: object) -> None:
+            constructed.append(self)
+            super().__init__(**kwargs)
 
-        # Make 10 API calls
-        for _ in range(10):
-            try:
-                # Call the appropriate function based on parameters
-                if is_async:
-                    # Add 'a' prefix for async functions
-                    func = getattr(litellm, f"a{function_name}")
-                    await func(**args)
-                else:
-                    func = getattr(litellm, function_name)
-                    func(**args)
-            except Exception:
-                # We expect exceptions since we're mocking the client
+    monkeypatch.setattr("litellm.llms.openai.openai.OpenAI", _CountedOpenAI)
+    monkeypatch.setattr("litellm.llms.openai.openai.AsyncOpenAI", _CountedAsyncOpenAI)
+    sends: Final[list[httpx.Request]] = []  # mutable-ok: the mock upstream records every send
+    litellm_http_upstream.route().mock(side_effect=_openai_upstream(sends))
+    api_call: Final = getattr(litellm, f"a{function_name}" if is_async else function_name)
+    results: Final[list[object]] = []  # mutable-ok: every call's result
+    for _ in range(10):
+        result = api_call(**args, api_key="k", api_base="https://reuse.example/v1")  # rebind-ok: loop body
+        if is_async:
+            result = await result  # rebind-ok: loop body
+        if args.get("stream"):
+            async for _chunk in result:
                 pass
+        results.append(result)
 
-        # Verify client was created only once
-        assert (
-            mock_client_class.call_count == 1
-        ), f"{'Async' if is_async else ''}OpenAI client should be created only once"
-
-        # Verify the client was cached
-        assert mock_set_cache.call_count == 1, "Client should be cached once"
-
-        # Verify we tried to get from cache 10 times (once per request)
-        assert mock_get_cache.call_count == 10, "Should check cache for each request"
+    assert [len(results), len(sends), len(constructed)] == [10, 10, 1]
+    assert all(result is not None for result in results)
 
 
 def test_precomputed_init_params_match_inspect_signature():

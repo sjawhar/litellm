@@ -127,7 +127,12 @@ from litellm.llms.bedrock.common_utils import (
 )
 from litellm.llms.bedrock_mantle.chat.claude_transformation import bedrock_mantle_chat_config
 from litellm.llms.cohere.common_utils import CohereModelInfo
-from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler, http2_enabled
+from litellm.llms.custom_httpx.http_handler import (
+    AsyncHTTPHandler,
+    HTTPHandler,
+    http2_enabled,
+    refuse_supplied_client_under_single_attempt,
+)
 from litellm.llms.openai.chat.gpt_5_transformation import OpenAIGPT5Config
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 from litellm.llms.vertex_ai.common_utils import (
@@ -7877,13 +7882,18 @@ async def amoderation(
         pass
 
     openai_client: Final = kwargs.get("client", None)
+    refuse_supplied_client_under_single_attempt(openai_client)
     if openai_client is None or not isinstance(openai_client, AsyncOpenAI):
-        # call helper to get OpenAI client
-        # _get_openai_client maintains in-memory caching logic for OpenAI clients
-        _openai_client: AsyncOpenAI = openai_chat_completions.get_openai_client(
-            is_async=True,
-            api_key=api_key,
-            api_base=optional_params.api_base or _dynamic_api_base,
+        # call helper to get OpenAI client: litellm's own single-attempt client under the opt-in, otherwise the one
+        # _get_openai_client caches
+        _openai_client: AsyncOpenAI = (
+            openai_chat_completions._request_openai_client(  # pyright: ignore[reportPrivateUsage]  # moderation picks its client as the chat route does
+                is_async=True, api_key=api_key, api_base=optional_params.api_base or _dynamic_api_base
+            )
+            if in_single_attempt()
+            else openai_chat_completions.get_openai_client(
+                is_async=True, api_key=api_key, api_base=optional_params.api_base or _dynamic_api_base
+            )
         )
     else:
         _openai_client = openai_client
