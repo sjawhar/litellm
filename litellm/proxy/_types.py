@@ -4390,6 +4390,8 @@ class ManagementEndpointLoggingPayload(LiteLLMPydanticObjectBase):
 
 
 class ProxyException(Exception):
+    proxy_code: str | None = None
+
     # NOTE: DO NOT MODIFY THIS
     # This is used to map exactly to OPENAI Exceptions
     def __init__(
@@ -4401,12 +4403,15 @@ class ProxyException(Exception):
         headers: dict[str, str] | None = None,
         openai_code: str | None = None,  # maps to 'code'  in openai
         provider_specific_fields: dict | None = None,
+        *,
+        proxy_code: str | None = None,
     ):
         self.message = str(message)
         super().__init__(self.message)
         self.type = type
         self.param = param
         self.openai_code = openai_code or code
+        self.proxy_code = proxy_code
         # If we look on official python OpenAI lib, the code should be a string:
         # https://github.com/openai/openai-python/blob/195c05a64d39c87b2dfdf1eca2d339597f1fce03/src/openai/types/shared/error_object.py#L11
         # Related LiteLLM issue: https://github.com/BerriAI/litellm/discussions/4834
@@ -4431,7 +4436,7 @@ class ProxyException(Exception):
             "message": self.message,
             "type": self.type,
             "param": self.param,
-            "code": self.code,
+            "code": self.proxy_code if self.proxy_code is not None else self.code,
         }
         if self.provider_specific_fields:
             error_dict["provider_specific_fields"] = self.provider_specific_fields

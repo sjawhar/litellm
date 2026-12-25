@@ -20,20 +20,27 @@ def test_model_block_changes_actual_route_and_leaves_other_route_working(gateway
     with gateway.scenario() as scenario:
         model: Final = scenario.model()
         other: Final = scenario.model()
+        key: Final = scenario.key(models=[model])
         identity: Final = model_identity(gateway, model)
+        body: Final = {
+            "model": model,
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "blocked deployment"}],
+        }
         gateway.chat(model)
         gateway.chat(other)
         gateway.post("/model/block", {"model_id": identity})
         assert read_rows(
             'SELECT blocked FROM "LiteLLM_ProxyModelTable" WHERE model_id = %s', (identity,)
         ) == [{"blocked": True}]
-        response: Final = gateway.request(
-            "POST", "/v1/chat/completions",
-            {"model": model, "messages": [{"role": "user", "content": "blocked deployment"}]},
-        )
-        assert response.status_code == 403, response.text
-        assert response.json()["error"]["type"] == "permission_error"
-        assert response.json()["error"]["message"] == "litellm.PermissionDeniedError: Model is blocked"
+        chat: Final = gateway.request("POST", "/v1/chat/completions", body, key=key)
+        messages: Final = gateway.request("POST", "/v1/messages", body, key=key)
+        for response in (chat, messages):
+            assert response.status_code == 503, response.text
+            assert response.json()["error"]["code"] == "model_group_blocked"
+            assert int(response.headers["retry-after"]) > 0
+        assert messages.json()["type"] == "error"
+        assert messages.json()["error"]["type"] == "api_error"
         assert object_value(gateway.chat(other)["usage"])["total_tokens"] == 40
         gateway.post("/model/unblock", {"model_id": identity})
         assert read_rows(

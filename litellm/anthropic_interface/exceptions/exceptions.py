@@ -24,6 +24,7 @@ class AnthropicErrorDetail(TypedDict):
 
     type: AnthropicErrorType
     message: str
+    code: NotRequired[ReadOnly[str]]
     provider_specific_fields: NotRequired[ReadOnly[Mapping[str, object]]]
     litellm_call_id: NotRequired[ReadOnly[str]]
 

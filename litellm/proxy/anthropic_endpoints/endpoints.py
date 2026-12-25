@@ -59,10 +59,14 @@ def _with_provider_specific_fields(exc: ProxyException, detail: AnthropicErrorDe
 def _anthropic_error_detail(
     exc: ProxyException, detail: AnthropicErrorDetail, call_id: str | None
 ) -> AnthropicErrorDetail:
+    fields: Final = _with_provider_specific_fields(exc, detail)
+    with_code: Final[AnthropicErrorDetail] = (
+        {**fields, "code": exc.proxy_code} if exc.proxy_code is not None else fields
+    )
     if call_id is None:
-        return _with_provider_specific_fields(exc, detail)
+        return with_code
     with_call_id: Final[AnthropicErrorDetail] = {
-        **_with_provider_specific_fields(exc, detail),
+        **with_code,
         "litellm_call_id": call_id,
     }
     return with_call_id

@@ -19,6 +19,32 @@ from litellm.types.llms.openai import ResponsesAPIResponse
 from tests._master_key import MASTER_KEY
 
 
+def test_responses_websocket_reports_blocked_model_group(monkeypatch: pytest.MonkeyPatch) -> None:
+    import litellm.proxy.proxy_server as ps
+
+    model: Final = "paused-group"
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": model,
+                "litellm_params": {"model": "openai/gpt-4o"},
+                "model_info": {"id": "paused-deployment", "blocked": True},
+            },
+        ]
+    )
+    monkeypatch.setattr(ps, "llm_router", router)
+    monkeypatch.setattr(ps, "master_key", MASTER_KEY)
+    with TestClient(app).websocket_connect(
+        f"/v1/responses?model={model}", headers={"Authorization": f"Bearer {MASTER_KEY}"}
+    ) as socket:
+        socket.send_json({"type": "response.create", "model": model, "input": "fixture prompt"})
+        event: Final = socket.receive_json()
+
+    assert event["type"] == "error"
+    assert event["status"] == 503
+    assert event["error"]["code"] == "model_group_blocked"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "path,error_kind",

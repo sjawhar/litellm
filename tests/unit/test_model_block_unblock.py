@@ -1,3 +1,4 @@
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -176,14 +177,20 @@ def test_router_returns_no_healthy_deployment_when_model_is_fully_blocked():
 
 
 @pytest.mark.asyncio
-async def test_route_request_returns_403_when_model_is_fully_blocked(monkeypatch):
+@pytest.mark.parametrize(
+    ("model_name", "requested_model"),
+    [("gpt-4o", "gpt-4o"), ("openai/*", "openai/gpt-4o")],
+)
+async def test_route_request_returns_503_when_model_group_is_fully_blocked(
+    monkeypatch: pytest.MonkeyPatch, model_name: str, requested_model: str
+) -> None:
     from litellm.proxy.route_llm_request import route_request
 
     router = litellm.Router(
         model_list=[
             {
-                "model_name": "gpt-4o",
-                "litellm_params": {"model": "openai/gpt-4o"},
+                "model_name": model_name,
+                "litellm_params": {"model": "openai/*" if model_name == "openai/*" else "openai/gpt-4o"},
                 "model_info": {"id": "dep-0", "blocked": True},
             }
         ]
@@ -193,16 +200,59 @@ async def test_route_request_returns_403_when_model_is_fully_blocked(monkeypatch
         AsyncMock(return_value=None),
     )
 
-    with pytest.raises(litellm.PermissionDeniedError) as exc_info:
+    with pytest.raises(ProxyException) as exc_info:
         await route_request(
-            data={"model": "gpt-4o", "data_source_config": {"type": "custom"}, "testing_criteria": []},
+            data={"model": requested_model, "data_source_config": {"type": "custom"}, "testing_criteria": []},
             llm_router=router,
             user_model=None,
             route_type="acreate_eval",
         )
 
-    assert exc_info.value.status_code == 403
-    assert "Model is blocked" in exc_info.value.message
+    assert exc_info.value.code == "503"
+    assert exc_info.value.to_dict()["code"] == "model_group_blocked"
+    assert int(exc_info.value.headers["retry-after"]) > 0
+
+
+@pytest.mark.asyncio
+async def test_team_wildcard_does_not_report_a_direct_id_as_a_blocked_group(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.route_llm_request import route_request
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "gpt-4o",
+                "litellm_params": {"model": "openai/gpt-4o"},
+                "model_info": {"id": "openai/direct-id", "blocked": True},
+            },
+            {
+                "model_name": "team-paused-deployment",
+                "litellm_params": {"model": "openai/*"},
+                "model_info": {
+                    "id": "team-wildcard-id",
+                    "team_id": "test-team",
+                    "team_public_model_name": "openai/*",
+                    "blocked": True,
+                },
+            },
+        ]
+    )
+    monkeypatch.setattr("litellm.proxy.route_llm_request.add_shared_session_to_data", AsyncMock(return_value=None))
+
+    with pytest.raises(litellm.PermissionDeniedError) as error:
+        await route_request(
+            data={
+                "model": "openai/direct-id",
+                "metadata": {"user_api_key_team_id": "test-team"},
+                "data_source_config": {"type": "custom"},
+                "testing_criteria": [],
+            },
+            llm_router=router,
+            user_model=None,
+            route_type="acreate_eval",
+        )
+
+    assert error.value.status_code == 403
+    assert "retry-after" not in error.value.response.headers
 
 
 @pytest.mark.asyncio

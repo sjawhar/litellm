@@ -29,6 +29,7 @@ GATED_MOCK_PARAM_NAMES: Final[tuple[str, ...]] = (
 )
 
 MOCK_TESTING_CONFIG_KEY: Final = "dangerously_allow_mock_testing_request_params"
+MODEL_GROUP_BLOCKED_RETRY_AFTER_SECONDS: Final = 60
 
 if TYPE_CHECKING:
     from litellm.router import Router as _Router
@@ -64,16 +65,29 @@ def _raise_if_model_fully_blocked(llm_router: LitellmRouter, model_name: object,
     if not isinstance(llm_router, litellm.Router):
         return
     deployments: Final = llm_router.get_model_list(model_name=model_name, team_id=team_id) or []
-    if llm_router.are_all_deployments_blocked(deployments):
-        raise litellm.PermissionDeniedError(
-            message="Model is blocked",
-            model=model_name,
-            llm_provider="",
-            response=httpx.Response(
-                status_code=403,
-                request=httpx.Request(method="POST", url="https://github.com/BerriAI/litellm"),
-            ),
+    if not llm_router.are_all_deployments_blocked(deployments):
+        return
+
+    is_direct_id: Final = model_name not in llm_router.model_names and llm_router.has_model_id(model_name)
+    if not is_direct_id:
+        raise ProxyException(
+            message="All deployments for this model group are paused",
+            type="internal_server_error",
+            param=None,
+            code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            headers={"retry-after": str(MODEL_GROUP_BLOCKED_RETRY_AFTER_SECONDS)},
+            proxy_code="model_group_blocked",
         )
+
+    raise litellm.PermissionDeniedError(
+        message="Model is blocked",
+        model=model_name,
+        llm_provider="",
+        response=httpx.Response(
+            status_code=403,
+            request=httpx.Request(method="POST", url="https://github.com/BerriAI/litellm"),
+        ),
+    )
 
 
 ROUTE_ENDPOINT_MAPPING: Final = {

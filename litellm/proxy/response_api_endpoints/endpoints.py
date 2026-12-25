@@ -36,6 +36,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     read_request_body,
     safe_set_request_parsed_body,
 )
+from litellm.proxy.common_utils.openai_error_payload import error_status_code
 from litellm.proxy.common_utils.token_count_settings import count_source_fields
 from litellm.proxy.route_llm_request import raise_if_required_body_param_missing
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -1440,12 +1441,16 @@ def _routing_hints_from_first_ws_frame(first_message: str) -> Mapping[str, objec
 
 
 def _responses_ws_failure_frame(failure: Exception) -> str:
+    proxy_code: Final = failure.proxy_code if isinstance(failure, ProxyException) else None
     raw_status: Final = getattr(failure, "status_code", None)
-    status: Final = raw_status if isinstance(raw_status, int) and not isinstance(raw_status, bool) else 500
+    legacy_status: Final = raw_status if isinstance(raw_status, int) and not isinstance(raw_status, bool) else 500
+    status: Final = legacy_status if proxy_code is None else error_status_code(failure, 500)
     error_type: Final = (
         "rate_limit_exceeded" if status == 429 else "invalid_request_error" if 400 <= status < 500 else "server_error"
     )
-    return json.dumps({"type": "error", "status": status, "error": {"type": error_type, "message": str(failure)}})
+    detail: Final = {"type": error_type, "message": str(failure)}
+    error: Final = detail if proxy_code is None else {**detail, "code": proxy_code}
+    return json.dumps({"type": "error", "status": status, "error": error})
 
 
 async def _enforce_responses_ws_first_frame_model_auth(
