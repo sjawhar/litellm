@@ -6665,6 +6665,7 @@ class BaseLLMHTTPHandler:
         if fake_stream is True:
             stream = False
             data.pop("stream", None)
+            data.pop("stream_options", None)
             return stream, data
         return stream, data
 

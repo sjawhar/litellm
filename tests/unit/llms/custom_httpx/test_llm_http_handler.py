@@ -9452,6 +9452,56 @@ async def test_an_async_fake_streamed_responses_dispatch_bounds_call_ids_only_fo
     _assert_fake_streamed_call_ids(sent.body, event_types, bounded=bridged)
 
 
+def test_a_fake_streamed_responses_dispatch_sends_no_stream_options() -> None:
+    from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+
+    sent: Final = _SentRequestRecorder()
+    with httpx.Client(transport=httpx.MockTransport(sent.respond)) as http_client:
+        stream: Final = BaseLLMHTTPHandler().response_api_handler(
+            model="gpt-6.2-sol",
+            input="hello",
+            responses_api_provider_config=OpenAIResponsesAPIConfig(),
+            response_api_optional_request_params={"stream": True, "stream_options": {"include_obfuscation": False}},
+            custom_llm_provider="openai",
+            litellm_params=GenericLiteLLMParams(api_key="sk-test", api_base=_OPENAI_BASE),
+            logging_obj=_logging_obj(bridged=False),
+            client=HTTPHandler(client=http_client),
+            fake_stream=True,
+        )
+        assert isinstance(stream, MockResponsesAPIStreamingIterator), stream
+        assert [event.type for event in stream][-1] == "response.completed"
+
+    assert "stream" not in sent.body, sent.body
+    assert "stream_options" not in sent.body, sent.body
+
+
+@pytest.mark.asyncio
+async def test_an_async_fake_streamed_responses_dispatch_sends_no_stream_options() -> None:
+    from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+
+    sent: Final = _SentRequestRecorder()
+    client: Final = AsyncHTTPHandler(transport=httpx.MockTransport(sent.respond))
+    try:
+        stream: Final = await BaseLLMHTTPHandler().async_response_api_handler(
+            model="gpt-6.2-sol",
+            input="hello",
+            responses_api_provider_config=OpenAIResponsesAPIConfig(),
+            response_api_optional_request_params={"stream": True, "stream_options": {"include_obfuscation": False}},
+            custom_llm_provider="openai",
+            litellm_params=GenericLiteLLMParams(api_key="sk-test", api_base=_OPENAI_BASE),
+            logging_obj=_logging_obj(bridged=False),
+            client=client,
+            fake_stream=True,
+        )
+        assert isinstance(stream, MockResponsesAPIStreamingIterator), stream
+        assert [event.type async for event in stream][-1] == "response.completed"
+    finally:
+        await client.close()
+
+    assert "stream" not in sent.body, sent.body
+    assert "stream_options" not in sent.body, sent.body
+
+
 _FOREIGN_REASONING_BLOB: Final = "gAAAA_minted_by_another_account"
 _STRIPPED_SWITCHED_THREAD: Final[tuple[Mapping[str, object], ...]] = (
     MappingProxyType({"role": "user", "content": "read the file"}),
