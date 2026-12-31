@@ -1,6 +1,8 @@
 import base64
+import itertools
 import json
 import os
+from collections.abc import Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final, Optional
 
@@ -11,6 +13,7 @@ from litellm.integrations.langfuse.langfuse_otel_attributes import (
 )
 from litellm.integrations.opentelemetry import OpenTelemetry, OpenTelemetryConfig
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
+from litellm.llms.base_llm.guardrail_translation.utils import stream_item_field, stream_item_items
 from litellm.types.integrations.langfuse_otel import (
     LangfuseSpanAttributes,
 )
@@ -28,6 +31,52 @@ LANGFUSE_CLOUD_EU_ENDPOINT: Final = "https://cloud.langfuse.com/api/public/otel"
 LANGFUSE_CLOUD_US_ENDPOINT: Final = "https://us.cloud.langfuse.com/api/public/otel"
 LANGFUSE_INGESTION_VERSION_HEADER: Final = "x-langfuse-ingestion-version"
 LANGFUSE_INGESTION_VERSION: Final = "4"
+_ITEM_STUB_FIELDS: Final = ("type", "id", "status")
+
+
+def _item_stub(item: object) -> dict[str, object]:
+    return {name: value for name in _ITEM_STUB_FIELDS if (value := stream_item_field(item, name)) is not None}
+
+
+def _responses_output_entries(item: object) -> tuple[object, ...]:
+    match stream_item_field(item, "type"):
+        case "reasoning":
+            summary_texts: Final = (
+                stream_item_field(summary, "text") for summary in stream_item_items(item, "summary")
+            )
+            return tuple({"role": "reasoning_summary", "content": text} for text in summary_texts if text is not None)
+        case "message":
+            parts: Final = stream_item_items(item, "content")
+            first_text: Final = (stream_item_field(parts[0], "text") if parts else None) or ""
+            return ({"role": stream_item_field(item, "role") or "assistant", "content": first_text},)
+        case "function_call":
+            arguments: Final = stream_item_field(item, "arguments") or "{}"
+            return (
+                {
+                    "id": stream_item_field(item, "id"),
+                    "name": stream_item_field(item, "name"),
+                    "call_id": stream_item_field(item, "call_id"),
+                    "type": "function_call",
+                    "arguments": safe_json_loads(arguments, default={}) if isinstance(arguments, str) else arguments,
+                },
+            )
+        case "custom_tool_call":
+            return (
+                {
+                    "id": stream_item_field(item, "id"),
+                    "name": stream_item_field(item, "name"),
+                    "call_id": stream_item_field(item, "call_id"),
+                    "type": "custom_tool_call",
+                    "input": stream_item_field(item, "input"),
+                },
+            )
+        case _:
+            return ()
+
+
+def _responses_output_data(output: Sequence[object]) -> tuple[object, ...]:
+    rendered: Final = tuple(itertools.chain.from_iterable(map(_responses_output_entries, output)))
+    return rendered or tuple(stub for stub in map(_item_stub, output) if stub)
 
 
 class LangfuseOtelLogger(OpenTelemetry):
@@ -176,41 +225,7 @@ class LangfuseOtelLogger(OpenTelemetry):
 
         output: Final = response_obj.get("output", [])
         if output:
-            output_items_data: Final[list[dict]] = []
-            for item in output:
-                if hasattr(item, "type"):
-                    item_type = item.type
-                    if item_type == "reasoning" and hasattr(item, "summary"):
-                        for summary in item.summary:
-                            if hasattr(summary, "text"):
-                                output_items_data.append(
-                                    {
-                                        "role": "reasoning_summary",
-                                        "content": summary.text,
-                                    }
-                                )
-                    elif item_type == "message":
-                        output_items_data.append(
-                            {
-                                "role": getattr(item, "role", "assistant"),
-                                "content": getattr(getattr(item, "content", [{}])[0], "text", ""),
-                            }
-                        )
-                    elif item_type == "function_call":
-                        arguments_str = getattr(item, "arguments", "{}")
-                        arguments_obj = (
-                            safe_json_loads(arguments_str, default={})
-                            if isinstance(arguments_str, str)
-                            else arguments_str
-                        )
-                        langfuse_tool_call = {
-                            "id": getattr(item, "id", ""),
-                            "name": getattr(item, "name", ""),
-                            "call_id": getattr(item, "call_id", ""),
-                            "type": "function_call",
-                            "arguments": arguments_obj,
-                        }
-                        output_items_data.append(langfuse_tool_call)
+            output_items_data: Final = _responses_output_data(output)
             if output_items_data:
                 safe_set_attribute(
                     span,

@@ -123,6 +123,7 @@ def _redact_choice_content(choice):
 
 def _redact_responses_api_output(output_items):
     """Helper to redact ResponsesAPIResponse output items."""
+    _redact_responses_api_output_dict(output_items, REDACTED_BY_LITELLM)
     for output_item in output_items:
         if getattr(output_item, "text", None) is not None:
             output_item.text = REDACTED_BY_LITELLM
@@ -147,6 +148,15 @@ def _redact_responses_api_output(output_items):
             output_item.input = REDACTED_BY_LITELLM
 
 
+def _redact_part_fields(part: object, fields: tuple[str, ...], redacted_str: str) -> None:
+    for field in fields:
+        if isinstance(part, dict):
+            if part.get(field) is not None:
+                part[field] = redacted_str  # rebind-ok: redaction rewrites the caller's deep copy in place
+        elif getattr(part, field, None) is not None:
+            setattr(part, field, redacted_str)
+
+
 def _redact_responses_api_output_dict(output_items, redacted_str: str):
     """Helper to redact ResponsesAPIResponse output items in dict form."""
     for output_item in output_items:
@@ -158,15 +168,11 @@ def _redact_responses_api_output_dict(output_items, redacted_str: str):
 
         if isinstance(output_item.get("content"), list):
             for content_item in output_item["content"]:
-                if isinstance(content_item, dict) and content_item.get("text") is not None:
-                    content_item["text"] = redacted_str
-                if isinstance(content_item, dict) and content_item.get("refusal") is not None:
-                    content_item["refusal"] = redacted_str
+                _redact_part_fields(content_item, ("text", "refusal"), redacted_str)
 
         if output_item.get("type") == "reasoning" and isinstance(output_item.get("summary"), list):
             for summary_item in output_item["summary"]:
-                if isinstance(summary_item, dict) and summary_item.get("text") is not None:
-                    summary_item["text"] = redacted_str
+                _redact_part_fields(summary_item, ("text",), redacted_str)
 
         if output_item.get("type") == "function_call" and "arguments" in output_item:
             output_item["arguments"] = redacted_str

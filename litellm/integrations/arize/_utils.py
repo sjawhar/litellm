@@ -14,6 +14,7 @@ from litellm.litellm_core_utils.redact_messages import (
     should_redact_message_logging,
 )
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
+from litellm.llms.base_llm.guardrail_translation.utils import stream_item_field, stream_item_items
 from litellm.types.utils import CallTypes, StandardLoggingMCPToolCall, StandardLoggingPayload
 
 if TYPE_CHECKING:
@@ -200,29 +201,29 @@ def _set_embedding_outputs(span: "Span", response_obj, embedding_attrs, span_att
 def _set_structured_outputs(span: "Span", response_obj, msg_attrs, span_attrs):
     output_items: Final = response_obj.get("output", [])
     for i, item in enumerate(output_items):
-        prefix = f"{span_attrs.LLM_OUTPUT_MESSAGES}.{i}"
-        if not hasattr(item, "type"):
-            continue
+        _set_structured_output_item(span, f"{span_attrs.LLM_OUTPUT_MESSAGES}.{i}", item, msg_attrs, span_attrs)
 
-        item_type = item.type
-        if item_type == "reasoning" and hasattr(item, "summary"):
-            for summary in item.summary:
-                if hasattr(summary, "text"):
-                    safe_set_attribute(
-                        span,
-                        f"{prefix}.{msg_attrs.MESSAGE_REASONING_SUMMARY}",
-                        summary.text,
-                    )
-        elif item_type == "message" and hasattr(item, "content"):
-            message_content = ""
-            content_list = item.content
-            if content_list and len(content_list) > 0:
-                first_content = content_list[0]
-                message_content = getattr(first_content, "text", "")
-            message_role = getattr(item, "role", "assistant")
+
+def _set_structured_output_item(
+    span: "Span", prefix: str, item: object, msg_attrs: type[MessageAttributes], span_attrs: type[SpanAttributes]
+) -> None:
+    match stream_item_field(item, "type"):
+        case "reasoning":
+            summary_texts: Final = (
+                stream_item_field(summary, "text") for summary in stream_item_items(item, "summary")
+            )
+            for text in summary_texts:
+                if text is not None:
+                    safe_set_attribute(span, f"{prefix}.{msg_attrs.MESSAGE_REASONING_SUMMARY}", text)
+        case "message":
+            parts: Final = stream_item_items(item, "content")
+            message_content: Final = (stream_item_field(parts[0], "text") if parts else None) or ""
+            message_role: Final = stream_item_field(item, "role") or "assistant"
             safe_set_attribute(span, span_attrs.OUTPUT_VALUE, message_content)
             safe_set_attribute(span, f"{prefix}.{msg_attrs.MESSAGE_CONTENT}", message_content)
             safe_set_attribute(span, f"{prefix}.{msg_attrs.MESSAGE_ROLE}", message_role)
+        case _:
+            return
 
 
 def _safe_get(obj, key, default=None):
@@ -245,6 +246,13 @@ def _safe_get(obj, key, default=None):
             # Some objects expose `.get` with a different signature
             pass
     return getattr(obj, key, default)
+
+
+def _token_count(*counts: object) -> int | None:
+    return max(
+        (count for count in counts if isinstance(count, int) and not isinstance(count, bool) and count >= 0),
+        default=None,
+    )
 
 
 def _set_usage_outputs(span: "Span", response_obj, span_attrs):
@@ -273,25 +281,22 @@ def _set_usage_outputs(span: "Span", response_obj, span_attrs):
             reasoning_tokens,
         )
 
-    # Additive: cache token breakdown so prompt-caching savings render in
-    # Arize. Sources covered:
-    #   - OpenAI Chat Completions: `prompt_tokens_details.cached_tokens`
-    #   - Anthropic / Bedrock-Anthropic: `cache_read_input_tokens`,
-    #     `cache_creation_input_tokens`
-    # All emits are conditional, so when none of these fields exist (the
-    # situation in the existing test fixtures) no extra attributes are set.
     prompt_token_details: Final = _safe_get(usage, "prompt_tokens_details") or _safe_get(usage, "input_tokens_details")
-    cache_read: Final = _safe_get(prompt_token_details, "cached_tokens") or _safe_get(usage, "cache_read_input_tokens")
-    if cache_read:
+    cache_read: Final = _token_count(
+        _safe_get(prompt_token_details, "cached_tokens"), _safe_get(usage, "cache_read_input_tokens")
+    )
+    if cache_read is not None:
         safe_set_attribute(
             span,
             span_attrs.LLM_TOKEN_COUNT_PROMPT_DETAILS_CACHE_READ,
             cache_read,
         )
-    # Anthropic / Bedrock-Anthropic only — OpenAI's `prompt_tokens_details`
-    # does not expose a cache-write count, so we read straight off `usage`.
-    cache_write: Final = _safe_get(usage, "cache_creation_input_tokens")
-    if cache_write:
+    cache_write: Final = _token_count(
+        _safe_get(usage, "cache_creation_input_tokens"),
+        _safe_get(prompt_token_details, "cache_write_tokens"),
+        _safe_get(prompt_token_details, "cache_creation_tokens"),
+    )
+    if cache_write is not None:
         safe_set_attribute(
             span,
             span_attrs.LLM_TOKEN_COUNT_PROMPT_DETAILS_CACHE_WRITE,

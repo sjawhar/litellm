@@ -1078,6 +1078,91 @@ async def test_streaming_logging_copy_keeps_client_usage_when_response_fails_val
     assert client_usage.cost == pytest.approx(0.0001)
 
 
+_STREAMED_TOOL_CALL: Final = {
+    "type": "custom_tool_call",
+    "id": "ctc_1",
+    "call_id": "call_1",
+    "name": "apply_patch",
+    "input": "*** Begin Patch",
+    "status": "completed",
+}
+_TERMINAL_MESSAGE: Final = {
+    "type": "message",
+    "id": "msg_final",
+    "role": "assistant",
+    "status": "completed",
+    "content": [{"type": "output_text", "text": "terminal reply", "annotations": []}],
+}
+
+
+def _logged_item_summary(item: dict) -> tuple[str, str]:
+    return item["type"], item["input"] if item["type"] == "custom_tool_call" else item["content"][0]["text"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("terminal_output", "expected"),
+    [
+        ([], [("custom_tool_call", "*** Begin Patch"), ("message", "streamed reply")]),
+        ([_TERMINAL_MESSAGE], [("message", "terminal reply")]),
+    ],
+)
+async def test_streaming_logging_recovers_output_streamed_only_as_done_events(terminal_output, expected):
+    """Providers may stream items only as output_item.done / output_text.done and close with
+    ``output: []``. Logging must see those items, a terminal output still wins, and the caller's
+    terminal event stays as the provider sent it."""
+    from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+
+    logging_obj = _logging_obj_stub()
+    logged: list[object] = []
+    logging_obj.dispatch_success_handlers = _capture_dispatch(logged)
+    logging_obj._on_deferred_stream_complete = None
+    shell: Final = {"id": "resp_items", "object": "response", "created_at": 1, "model": "gpt-4o", "output": []}
+    usage: Final = {"input_tokens": 3, "output_tokens": 4, "total_tokens": 7}
+    iterator = _make_iterator(
+        sse_events=[
+            _sse_event({"type": "response.created", "sequence_number": 0, "response": shell}),
+            _sse_event(
+                {
+                    "type": "response.output_item.done",
+                    "sequence_number": 1,
+                    "output_index": 0,
+                    "item": _STREAMED_TOOL_CALL,
+                }
+            ),
+            _sse_event(
+                {
+                    "type": "response.output_text.done",
+                    "sequence_number": 2,
+                    "output_index": 1,
+                    "content_index": 0,
+                    "item_id": "msg_1",
+                    "text": "streamed reply",
+                }
+            ),
+            _sse_event(
+                {
+                    "type": "response.completed",
+                    "sequence_number": 3,
+                    "response": {**shell, "status": "completed", "output": terminal_output, "usage": usage},
+                }
+            ),
+        ],
+        logging_obj=logging_obj,
+        config=OpenAIResponsesAPIConfig(),
+    )
+    async for _ in iterator:
+        pass
+
+    assert len(logged) == 1
+    logged_output: Final = logged[0].response.model_dump(mode="json")["output"]
+    assert [_logged_item_summary(item) for item in logged_output] == expected
+    client_output: Final = iterator.completed_response.response.model_dump(mode="json")["output"]
+    assert [_logged_item_summary(item) for item in client_output] == [
+        _logged_item_summary(item) for item in terminal_output
+    ]
+
+
 @pytest.mark.asyncio
 async def test_completed_event_without_usage_counts_tool_call_arguments():
     """A function-call-only stream still bills output tokens: streamed

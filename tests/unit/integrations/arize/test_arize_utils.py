@@ -284,6 +284,28 @@ def test_arize_set_attributes_responses_api():
     )
 
 
+def test_arize_structured_outputs_read_dict_items():
+    """Responses output items can be plain dicts, for example when they are recovered from streamed events."""
+    from unittest.mock import MagicMock
+
+    from litellm.integrations.arize._utils import _set_structured_outputs
+
+    span = MagicMock()
+    response_obj = {
+        "output": [
+            {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "Thinking it over"}]},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "The answer is 42"}]},
+        ]
+    }
+    _set_structured_outputs(span, response_obj, MessageAttributes, SpanAttributes)
+    attrs = _collect_calls(span)
+    reasoning_key = f"{SpanAttributes.LLM_OUTPUT_MESSAGES}.0.{MessageAttributes.MESSAGE_REASONING_SUMMARY}"
+    assert attrs[reasoning_key] == "Thinking it over"
+    assert attrs[SpanAttributes.OUTPUT_VALUE] == "The answer is 42"
+    assert attrs[f"{SpanAttributes.LLM_OUTPUT_MESSAGES}.1.{MessageAttributes.MESSAGE_CONTENT}"] == "The answer is 42"
+    assert attrs[f"{SpanAttributes.LLM_OUTPUT_MESSAGES}.1.{MessageAttributes.MESSAGE_ROLE}"] == "assistant"
+
+
 def test_set_usage_outputs_pydantic_completion_usage():
     """
     Regression test for https://github.com/BerriAI/litellm/issues/13672
@@ -521,6 +543,30 @@ def test_arize_emits_cache_tokens_anthropic_style():
     attrs = _collect_calls(span)
     assert attrs[SpanAttributes.LLM_TOKEN_COUNT_PROMPT_DETAILS_CACHE_READ] == 80
     assert attrs[SpanAttributes.LLM_TOKEN_COUNT_PROMPT_DETAILS_CACHE_WRITE] == 20
+
+
+@pytest.mark.parametrize(("cached_tokens", "cache_write_tokens"), [(7, 5), (0, 0)])
+def test_arize_emits_cache_tokens_from_responses_usage(cached_tokens, cache_write_tokens):
+    """Responses usage carries both cache counts in prompt_tokens_details, and 0 is a real count."""
+    from unittest.mock import MagicMock
+
+    from litellm.integrations.arize._utils import _set_usage_outputs
+    from litellm.responses.utils import ResponseAPILoggingUtils
+    from litellm.types.llms.openai import ResponseAPIUsage
+
+    usage = ResponseAPILoggingUtils._transform_response_api_usage_to_chat_usage(
+        ResponseAPIUsage(
+            input_tokens=40,
+            output_tokens=2,
+            total_tokens=42,
+            input_tokens_details={"cached_tokens": cached_tokens, "cache_write_tokens": cache_write_tokens},
+        )
+    )
+    span = MagicMock()
+    _set_usage_outputs(span, {"usage": usage}, SpanAttributes)
+    attrs = _collect_calls(span)
+    assert attrs[SpanAttributes.LLM_TOKEN_COUNT_PROMPT_DETAILS_CACHE_WRITE] == cache_write_tokens
+    assert attrs[SpanAttributes.LLM_TOKEN_COUNT_PROMPT_DETAILS_CACHE_READ] == cached_tokens
 
 
 def test_arize_emits_no_cache_tokens_when_absent():

@@ -1028,6 +1028,135 @@ class TestLangfuseOtelResponsesAPI:
             assert output_data[0]["name"] == "get_weather"
             assert output_data[0]["arguments"] == {}
 
+    _SECRET: Final = "prompt-derived-secret"
+
+    @staticmethod
+    def _logged_output(response_obj: object) -> str:
+        from litellm.types.integrations.langfuse_otel import LangfuseSpanAttributes
+
+        span: Final = MagicMock()
+        LangfuseOtelLogger._set_observation_output(span=span, response_obj=response_obj)
+        outputs: Final = [
+            call.args[1]
+            for call in span.set_attribute.call_args_list
+            if call.args[0] == LangfuseSpanAttributes.OBSERVATION_OUTPUT.value
+        ]
+        assert len(outputs) == 1
+        return outputs[0]
+
+    def test_responses_api_output_keeps_items_without_a_text_rendering(self):
+        """A reply whose items have no rendering, such as a Compact reply, logs their type and id instead of nothing."""
+        from openai.types.responses import ResponseCompactionItem, ResponseReasoningItem
+
+        compaction: Final = ResponseCompactionItem(id="cmp_1", type="compaction", encrypted_content="opaque-state")
+        reasoning: Final = ResponseReasoningItem(id="rs_1", type="reasoning", summary=[], encrypted_content="opaque")
+        response_obj: Final = ResponsesAPIResponse.model_construct(
+            id="resp_items", created_at=1, output=[compaction, reasoning]
+        )
+
+        assert json.loads(self._logged_output(response_obj)) == [
+            {"type": "compaction", "id": compaction.id},
+            {"type": "reasoning", "id": reasoning.id},
+        ]
+
+    def test_responses_api_output_renders_custom_tool_calls_and_dict_items(self):
+        """Custom tool calls and dict items render, and items without a rendering add nothing beside them."""
+        from openai.types.responses import ResponseCompactionItem, ResponseCustomToolCall, ResponseReasoningItem
+
+        custom_call: Final = ResponseCustomToolCall(
+            call_id="call_1", input="*** Begin Patch", name="apply_patch", type="custom_tool_call"
+        )
+        dict_message: Final = {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "done", "annotations": []}],
+        }
+        response_obj: Final = ResponsesAPIResponse.model_construct(
+            id="resp_items",
+            created_at=1,
+            output=[
+                ResponseCompactionItem(id="cmp_1", type="compaction", encrypted_content="opaque-state"),
+                custom_call,
+                ResponseReasoningItem(id="rs_1", type="reasoning", summary=[], encrypted_content="opaque"),
+                dict_message,
+            ],
+        )
+
+        assert json.loads(self._logged_output(response_obj)) == [
+            {
+                "id": custom_call.id,
+                "name": custom_call.name,
+                "call_id": custom_call.call_id,
+                "type": "custom_tool_call",
+                "input": custom_call.input,
+            },
+            {"role": "assistant", "content": "done"},
+        ]
+
+    def _assert_redacted_output_holds_no_secret(self, output: list[object], expected_entries: list[str]) -> None:
+        from litellm.litellm_core_utils.redact_messages import perform_redaction
+
+        response_obj: Final = ResponsesAPIResponse.model_construct(id="resp_redacted", created_at=1, output=output)
+        logged: Final = self._logged_output(perform_redaction({}, response_obj))
+
+        assert self._SECRET not in logged
+        assert [entry.get("type", entry.get("role")) for entry in json.loads(logged)] == expected_entries
+
+    def test_redacted_items_without_a_rendering_log_no_prompt_derived_field(self):
+        """Stubs carry only type, id and status, so fields the redactor leaves in place never reach the trace."""
+        from openai.types.responses import ResponseCodeInterpreterToolCall, ResponseFunctionWebSearch
+        from openai.types.responses.response_function_web_search import ActionSearch
+        from openai.types.responses.response_output_item import McpCall
+
+        self._assert_redacted_output_holds_no_secret(
+            [
+                ResponseCodeInterpreterToolCall(
+                    id="ci_1",
+                    type="code_interpreter_call",
+                    status="completed",
+                    container_id="c_1",
+                    code=self._SECRET,
+                    outputs=None,
+                ),
+                ResponseFunctionWebSearch(
+                    id="ws_1",
+                    type="web_search_call",
+                    status="completed",
+                    action=ActionSearch(type="search", query=self._SECRET),
+                ),
+                McpCall(
+                    id="mcp_1",
+                    type="mcp_call",
+                    name="lookup",
+                    server_label="srv",
+                    arguments=self._SECRET,
+                    output=self._SECRET,
+                ),
+            ],
+            ["code_interpreter_call", "web_search_call", "mcp_call"],
+        )
+
+    def test_redacted_rendered_items_log_no_prompt_derived_field(self):
+        """Rendered fields of typed and dict items, and typed parts inside dict items, are all redacted."""
+        from openai.types.responses import ResponseCustomToolCall, ResponseOutputText
+        from openai.types.responses.response_reasoning_item import Summary
+
+        self._assert_redacted_output_holds_no_secret(
+            [
+                ResponseCustomToolCall(
+                    call_id="call_1", input=self._SECRET, name="apply_patch", type="custom_tool_call"
+                ),
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": self._SECRET}]},
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [ResponseOutputText(type="output_text", text=self._SECRET, annotations=[])],
+                },
+                {"type": "reasoning", "id": "rs_1", "summary": [Summary(type="summary_text", text=self._SECRET)]},
+            ],
+            ["custom_tool_call", "assistant", "assistant", "reasoning_summary"],
+        )
+
 
 LANGFUSE_ENV_ONLY: Final = {
     key: value

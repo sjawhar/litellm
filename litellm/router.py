@@ -3495,6 +3495,8 @@ class Router:
                 self._completed_response_cache_hit = None
                 self._persist_completed_response_before_logging = True
                 self._stream_created_time = time.time()
+                self._streamed_output_items = {}
+                self._streamed_text_items = {}
                 self.litellm_metadata = getattr(source_iterator, "litellm_metadata", None)
                 self.custom_llm_provider = getattr(source_iterator, "custom_llm_provider", None)
                 self.request_data = getattr(source_iterator, "request_data", {}) or {}
