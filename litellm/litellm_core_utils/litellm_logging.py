@@ -15,7 +15,7 @@ from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Se
 from datetime import datetime as dt_object
 from functools import lru_cache
 from types import MappingProxyType, TracebackType
-from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, TypeAlias, cast
 
 from httpx import Response
 from pydantic import BaseModel, JsonValue, TypeAdapter
@@ -559,6 +559,28 @@ def _timestamp_seconds(moment: object) -> float | None:
     return None
 
 
+FailureLogging: TypeAlias = Literal["every_call", "deferred_to_request_end", "request_end"]
+
+
+def _is_router_attempt_callback(callback: object) -> bool:
+    return isinstance(getattr(callback, "__self__", None), litellm.Router)
+
+
+def _failure_callbacks_for(
+    failure_logging: FailureLogging, callbacks: Sequence[litellm.CALLBACK_TYPES]
+) -> tuple[litellm.CALLBACK_TYPES, ...]:
+    """A proxy request's attempts share one Logging object. Its router cools down each failed deployment
+    as the attempt fails, while every other failure callback hears once, at request end, the error the
+    request failed with."""
+    match failure_logging:
+        case "every_call":
+            return tuple(callbacks)
+        case "deferred_to_request_end":
+            return tuple(callback for callback in callbacks if _is_router_attempt_callback(callback))
+        case "request_end":
+            return tuple(callback for callback in callbacks if not _is_router_attempt_callback(callback))
+
+
 class Logging(LiteLLMLoggingBaseClass):
     global \
         supabaseClient, \
@@ -761,6 +783,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.enqueue_deferred_logging: Callable[[], None] | None = None
         self._async_success_scheduled: bool = False
         self._async_success_enqueued: bool = False
+        self.failure_logging: FailureLogging = "every_call"
         self.on_detached_stream_failure: Callable[[Exception], Awaitable[None]] | None = None
         self.shadow_eval_request_snapshot: GuardrailRequestSnapshot | None = None
 
@@ -2256,6 +2279,27 @@ class Logging(LiteLLMLoggingBaseClass):
         usage: Final = getattr(assembled, "usage", None)
         if isinstance(usage, Usage):
             self.record_partial_usage_for_failure(usage, self.response_cost_calculator(result=assembled) or 0.0)
+
+    def defer_failure_logging_to_request_end(self) -> None:
+        self.failure_logging = "deferred_to_request_end"
+
+    def resume_failure_logging_per_call(self) -> None:
+        self.failure_logging = "every_call"
+
+    async def log_request_failure(
+        self, exception: Exception, traceback_exception: str, billed: tuple[Usage, float] | None
+    ) -> None:
+        """The request's one failure event: the exception the request failed with, and the usage and cost its
+        spend row bills, rebuilt over whatever the first failed attempt logged."""
+        if self.failure_logging != "deferred_to_request_end":
+            return
+        self.failure_logging = "request_end"
+        if billed is not None:
+            self.record_partial_usage_for_failure(*billed)
+        self.model_call_details.pop("standard_logging_object", None)
+        self.model_call_details["has_logged_async_failure"] = False
+        self.model_call_details["has_logged_sync_failure"] = False
+        await self.dispatch_failure_handlers(exception, traceback_exception, prefer_async_handlers=True)
 
     async def dispatch_failure_handlers(
         self,
@@ -3802,9 +3846,12 @@ class Logging(LiteLLMLoggingBaseClass):
                 start_time=start_time,
                 end_time=end_time,
             )
-            callbacks: Final = self.get_combined_callback_list(
-                dynamic_success_callbacks=self.dynamic_failure_callbacks,
-                global_callbacks=litellm.failure_callback,
+            callbacks: Final = _failure_callbacks_for(
+                self.failure_logging,
+                self.get_combined_callback_list(
+                    dynamic_success_callbacks=self.dynamic_failure_callbacks,
+                    global_callbacks=litellm.failure_callback,
+                ),
             )
 
             result: object = None  # result sent to all loggers, init this to None incase it's not created
@@ -3998,9 +4045,12 @@ class Logging(LiteLLMLoggingBaseClass):
             end_time=end_time,
         )
 
-        callbacks: Final = self.get_combined_callback_list(
-            dynamic_success_callbacks=self.dynamic_async_failure_callbacks,
-            global_callbacks=litellm._async_failure_callback,
+        callbacks: Final = _failure_callbacks_for(
+            self.failure_logging,
+            self.get_combined_callback_list(
+                dynamic_success_callbacks=self.dynamic_async_failure_callbacks,
+                global_callbacks=litellm._async_failure_callback,
+            ),
         )
 
         result: Final = None  # result sent to all loggers, init this to None incase it's not created

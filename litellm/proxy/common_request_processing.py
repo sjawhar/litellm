@@ -2638,6 +2638,8 @@ class ProxyBaseLLMRequestProcessing:
             )
             phase_event("litellm.request.pre_call_completed")
 
+        logging_obj.defer_failure_logging_to_request_end()  # pyright: ignore[reportUnknownMemberType]  # Logging is partially unknown
+
         # Defer async logging when post-call guardrails are configured so the
         # StandardLoggingPayload is built after guardrails write to metadata.
         # Cache the result to avoid scanning litellm.callbacks twice.
@@ -2726,6 +2728,7 @@ class ProxyBaseLLMRequestProcessing:
             if self._is_streaming_request(
                 data=self.data, is_streaming_request=is_streaming_request
             ) or self._is_streaming_response(response):  # use generate_responses to stream responses
+                logging_obj.resume_failure_logging_per_call()  # pyright: ignore[reportUnknownMemberType]  # Logging is partially unknown
                 selected_data_generator: AsyncGenerator[str, None] | None = None
                 # Call response headers hook for streaming success
                 stream_callback_headers: Final = await proxy_logging_obj.post_call_response_headers_hook(
