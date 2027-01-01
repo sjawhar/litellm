@@ -199,14 +199,16 @@ def _redact_response_in_place(response: object) -> None:
 
 def _redact_tool_calls(tool_calls: Iterable[object] | None) -> None:
     """Redact tool call arguments (assistant tool calls carry prompt-derived data)."""
-    if not tool_calls:
-        return
-    for tool_call in tool_calls:
-        function = getattr(tool_call, "function", None)
-        if function is not None and hasattr(function, "arguments"):
-            function.arguments = REDACTED_BY_LITELLM
-        if (custom := stream_item_field(tool_call, "custom")) is not None:
-            _set_output_field(tool_call, "custom", _redacted_custom_tool(custom))
+    for tool_call in tool_calls or ():
+        _redact_tool_call(tool_call)
+
+
+def _redact_tool_call(tool_call: object) -> None:
+    function: Final = stream_item_field(tool_call, "function")
+    if _as_mapping(function) is not None or hasattr(function, "arguments"):
+        _set_output_field(function, "arguments", REDACTED_BY_LITELLM)
+    if (custom := stream_item_field(tool_call, "custom")) is not None:
+        _set_output_field(tool_call, "custom", _redacted_custom_tool(custom))
 
 
 def _redacted_custom_tool(custom: object) -> object:
@@ -217,10 +219,11 @@ def _redacted_custom_tool(custom: object) -> object:
     return {**(_as_mapping(custom) or _named_fields(custom, ("name",))), "input": REDACTED_BY_LITELLM}
 
 
-def _redact_function_call(function_call) -> None:
+def _redact_function_call(function_call: object) -> None:
     """Redact legacy assistant function_call arguments."""
-    if function_call is not None and hasattr(function_call, "arguments"):
-        function_call.arguments = REDACTED_BY_LITELLM
+    mapping: Final = _as_mapping(function_call)
+    if (mapping is not None and "arguments" in mapping) or hasattr(function_call, "arguments"):
+        _set_output_field(function_call, "arguments", REDACTED_BY_LITELLM)
 
 
 def _redact_choice_content(choice):
@@ -429,17 +432,8 @@ def _redact_standard_logging_object(payload: Mapping[str, object]) -> dict[str, 
 
 def _redact_tool_calls_dict(message: Mapping[str, object]) -> None:
     """Redact tool call / function_call arguments in a dict-form message or delta."""
-    tool_calls: Final = message.get("tool_calls")
-    if isinstance(tool_calls, (list, tuple)):
-        for tool_call in tool_calls:
-            if isinstance(tool_call, dict) and isinstance(tool_call.get("function"), dict):
-                tool_call["function"]["arguments"] = REDACTED_BY_LITELLM
-            if isinstance(tool_call, dict) and "custom" in tool_call:
-                tool_call["custom"] = _redacted_custom_tool(tool_call["custom"])
-
-    function_call: Final = message.get("function_call")
-    if isinstance(function_call, dict) and "arguments" in function_call:
-        function_call["arguments"] = REDACTED_BY_LITELLM
+    _redact_tool_calls(stream_item_items(message, "tool_calls"))
+    _redact_function_call(message.get("function_call"))
 
 
 def _redact_model_response_dict_choices(choices, redacted_str: str):

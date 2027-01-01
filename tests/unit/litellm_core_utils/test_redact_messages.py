@@ -2503,6 +2503,40 @@ def test_redaction_replaces_custom_tool_input_in_chat_choices(typed: bool, conta
     assert "run_shell" in _logged_text(redacted)
 
 
+def _dict_reply_with_an_object_call(kind: str, choice_key: str) -> tuple[dict[str, object], SimpleNamespace]:
+    fields: Final = {"name": "run_shell", "input" if kind == "custom" else "arguments": SECRET}
+    if kind == "function_call":
+        call: Final = SimpleNamespace(**fields)
+        return {"id": "chat_1", "choices": [{"index": 0, choice_key: {"role": "assistant", kind: call}}]}, call
+    tool_call: Final = SimpleNamespace(id="call_1", type=kind, **{kind: fields})
+    message: Final = {"role": "assistant", "tool_calls": (tool_call,)}
+    return {"id": "chat_1", "choices": [{"index": 0, choice_key: message}]}, tool_call
+
+
+def _redacted_through(path: str, reply: object) -> object:
+    if path == "result":
+        return perform_redaction({}, reply)
+    details: Final[dict[str, object]] = {"stream": True, "complete_response": reply}
+    perform_redaction(details, None)
+    return details["complete_response"]
+
+
+@pytest.mark.parametrize("choice_key", ["message", "delta"])
+@pytest.mark.parametrize("kind", ["custom", "function", "function_call"])
+@pytest.mark.parametrize("path", ["result", "complete_response"])
+def test_redaction_masks_an_object_tool_call_in_a_dict_reply_and_leaves_the_callers_intact(
+    path: str, kind: str, choice_key: str
+) -> None:
+    reply, call = _dict_reply_with_an_object_call(kind, choice_key)
+    payload: Final = call if kind == "function_call" else stream_item_field(call, kind)
+    masked_field: Final = "input" if kind == "custom" else "arguments"
+
+    logged: Final = _redacted_through(path, reply)
+
+    assert (SECRET in _logged_text(logged), "run_shell" in _logged_text(logged)) == (False, True)
+    assert stream_item_field(payload, masked_field) == SECRET
+
+
 def test_redaction_logs_the_marker_when_the_reply_refuses_every_copy() -> None:
     from pydantic import BaseModel, ConfigDict
 
