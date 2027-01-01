@@ -46,9 +46,12 @@ def _responses_output_entries(item: object) -> tuple[object, ...]:
             )
             return tuple({"role": "reasoning_summary", "content": text} for text in summary_texts if text is not None)
         case "message":
-            parts: Final = stream_item_items(item, "content")
-            first_text: Final = (stream_item_field(parts[0], "text") if parts else None) or ""
-            return ({"role": stream_item_field(item, "role") or "assistant", "content": first_text},)
+            return (
+                {
+                    "role": stream_item_field(item, "role") or "assistant",
+                    "content": _utils.responses_message_text(item),
+                },
+            )
         case "function_call":
             arguments: Final = stream_item_field(item, "arguments") or "{}"
             return (

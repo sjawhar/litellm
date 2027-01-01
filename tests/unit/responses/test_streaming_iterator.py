@@ -1164,6 +1164,76 @@ async def test_streaming_logging_recovers_output_streamed_only_as_done_events(te
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("text_events", "expected_text"),
+    [
+        pytest.param([(1, "second part")], "second part", id="only_content_index_1"),
+        pytest.param([(1, "world"), (0, "hello ")], "hello world", id="two_parts_in_reverse_order"),
+    ],
+)
+async def test_streamed_text_parts_all_reach_the_rendered_spans(text_events, expected_text):
+    """Recovered output_text.done parts render in content order whichever index arrives, and the caller's
+    terminal event keeps the provider's empty output."""
+    from litellm.integrations._types.open_inference import MessageAttributes, SpanAttributes
+    from litellm.integrations.arize._utils import _set_structured_outputs
+    from litellm.integrations.langfuse.langfuse_otel import LangfuseOtelLogger
+    from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+    from litellm.types.integrations.langfuse_otel import LangfuseSpanAttributes
+
+    logging_obj = _logging_obj_stub()
+    logged: list[object] = []
+    logging_obj.dispatch_success_handlers = _capture_dispatch(logged)
+    logging_obj._on_deferred_stream_complete = None
+    shell: Final = {"id": "resp_parts", "object": "response", "created_at": 1, "model": "gpt-4o", "output": []}
+    usage: Final = {"input_tokens": 3, "output_tokens": 4, "total_tokens": 7}
+    text_done_events: Final = [
+        _sse_event(
+            {
+                "type": "response.output_text.done",
+                "sequence_number": sequence_number,
+                "output_index": 0,
+                "content_index": content_index,
+                "item_id": "msg_1",
+                "text": text,
+            }
+        )
+        for sequence_number, (content_index, text) in enumerate(text_events, start=1)
+    ]
+    iterator = _make_iterator(
+        sse_events=[
+            _sse_event({"type": "response.created", "sequence_number": 0, "response": shell}),
+            *text_done_events,
+            _sse_event(
+                {
+                    "type": "response.completed",
+                    "sequence_number": len(text_events) + 1,
+                    "response": {**shell, "status": "completed", "usage": usage},
+                }
+            ),
+        ],
+        logging_obj=logging_obj,
+        config=OpenAIResponsesAPIConfig(),
+    )
+    client_events: Final = [event async for event in iterator]
+
+    assert len(logged) == 1
+    langfuse_span: Final = MagicMock()
+    LangfuseOtelLogger._set_observation_output(span=langfuse_span, response_obj=logged[0].response)
+    langfuse_outputs: Final = [
+        json.loads(call.args[1])
+        for call in langfuse_span.set_attribute.call_args_list
+        if call.args[0] == LangfuseSpanAttributes.OBSERVATION_OUTPUT.value
+    ]
+    assert langfuse_outputs == [[{"role": "assistant", "content": expected_text}]]
+    arize_span: Final = MagicMock()
+    _set_structured_outputs(arize_span, logged[0].response, MessageAttributes, SpanAttributes)
+    arize_values: Final = {call.args[0]: call.args[1] for call in arize_span.set_attribute.call_args_list}
+    assert arize_values[SpanAttributes.OUTPUT_VALUE] == expected_text
+    assert client_events[-1].response.output == []
+    assert iterator.completed_response.response.output == []
+
+
+@pytest.mark.asyncio
 async def test_completed_event_without_usage_counts_tool_call_arguments():
     """A function-call-only stream still bills output tokens: streamed
     function_call_arguments deltas feed the text estimate."""

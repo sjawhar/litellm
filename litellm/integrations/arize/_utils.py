@@ -198,6 +198,11 @@ def _set_embedding_outputs(span: "Span", response_obj, embedding_attrs, span_att
             )
 
 
+def responses_message_text(item: object) -> str:
+    texts: Final = (stream_item_field(part, "text") for part in stream_item_items(item, "content"))
+    return "".join(text for text in texts if isinstance(text, str))
+
+
 def _set_structured_outputs(span: "Span", response_obj, msg_attrs, span_attrs):
     output_items: Final = stream_item_items(response_obj, "output")
     for i, item in enumerate(output_items):
@@ -216,8 +221,7 @@ def _set_structured_output_item(
                 if text is not None:
                     safe_set_attribute(span, f"{prefix}.{msg_attrs.MESSAGE_REASONING_SUMMARY}", text)
         case "message":
-            parts: Final = stream_item_items(item, "content")
-            message_content: Final = (stream_item_field(parts[0], "text") if parts else None) or ""
+            message_content: Final = responses_message_text(item)
             message_role: Final = stream_item_field(item, "role") or "assistant"
             safe_set_attribute(span, span_attrs.OUTPUT_VALUE, message_content)
             safe_set_attribute(span, f"{prefix}.{msg_attrs.MESSAGE_CONTENT}", message_content)
