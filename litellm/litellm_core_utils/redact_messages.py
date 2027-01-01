@@ -58,7 +58,7 @@ def redact_streaming_responses_for_custom_logger(model_call_details: dict, custo
     if not (hasattr(custom_logger, "message_logging") and custom_logger.message_logging is not True):
         return model_call_details
     redacted_entries: Final = {
-        streaming_key: _redacted_streaming_response_copy(model_call_details[streaming_key])
+        streaming_key: redacted_response_copy(model_call_details[streaming_key])
         for streaming_key in ("complete_streaming_response", "async_complete_streaming_response")
         if model_call_details.get(streaming_key) is not None
     }
@@ -67,21 +67,21 @@ def redact_streaming_responses_for_custom_logger(model_call_details: dict, custo
     return {**model_call_details, **redacted_entries}
 
 
-def _redacted_streaming_response_copy(streaming_response):
-    redacted_response: Final = copy.deepcopy(streaming_response)
-    _redact_streaming_response(redacted_response)
+def redacted_response_copy(response: object) -> object:
+    """A deep copy of a logged response with its chat choices and Responses output redacted."""
+    redacted_response: Final = copy.deepcopy(response)
+    _redact_response_in_place(redacted_response)
     return redacted_response
 
 
-def _redact_streaming_response(streaming_response):
-    if hasattr(streaming_response, "choices"):
-        for choice in streaming_response.choices:
-            _redact_choice_content(choice)
-        redact_vertex_ai_metadata_from_logged_object(streaming_response)
-    elif hasattr(streaming_response, "output"):
-        _redact_responses_api_output(stream_item_items(streaming_response, "output"))
-        if hasattr(streaming_response, "reasoning") and streaming_response.reasoning is not None:
-            streaming_response.reasoning = None
+def _redact_response_in_place(response: object) -> None:
+    """Redact chat choices and Responses output on one response, dict or object, each independently of the other."""
+    _redact_model_response_dict_choices(stream_item_items(response, "choices"), REDACTED_BY_LITELLM)
+    _redact_responses_api_output(stream_item_items(response, "output"))
+    if isinstance(response, litellm.ResponsesAPIResponse) and response.reasoning is not None:
+        response.reasoning = None  # rebind-ok: redaction rewrites the logged response in place
+    if isinstance(response, dict) or stream_item_field(response, "choices") is not None:
+        redact_vertex_ai_metadata_from_logged_object(response)
 
 
 def _redact_tool_calls(tool_calls) -> None:
@@ -170,15 +170,8 @@ def _redact_standard_logging_object(payload: Mapping[str, object]) -> dict[str, 
 
     response: Final = standard_logging_object.get("response")
     if response is not None:
-        if isinstance(response, dict) and "output" in response:
-            # ResponsesAPIResponse format - redact content in output items
-            _redact_responses_api_output(stream_item_items(response, "output"), redacted_str)
-            redact_vertex_ai_metadata_from_logged_object(response)
-        elif isinstance(response, dict) and "choices" in response:
-            # ModelResponse dict format - redact content in choices
-            if isinstance(response.get("choices"), list):
-                _redact_model_response_dict_choices(response["choices"], redacted_str)
-            redact_vertex_ai_metadata_from_logged_object(response)
+        if isinstance(response, dict) and ("output" in response or "choices" in response):
+            _redact_response_in_place(response)
         elif isinstance(response, str):
             standard_logging_object["response"] = redacted_str
         else:
@@ -273,7 +266,7 @@ def perform_redaction(model_call_details: dict, result, redact_streaming_respons
     # Redact streaming response
     if redact_streaming_responses and model_call_details.get("stream", False) is True:
         for _streaming_key in ("complete_streaming_response", "async_complete_streaming_response"):
-            _redact_streaming_response(model_call_details.get(_streaming_key))
+            _redact_response_in_place(model_call_details.get(_streaming_key))
 
     # Redact result
     if result is not None:
@@ -294,28 +287,11 @@ def perform_redaction(model_call_details: dict, result, redact_streaming_respons
             return {"text": REDACTED_BY_LITELLM}
 
         _result: Final = copy.deepcopy(result)
-        if isinstance(_result, litellm.ModelResponse):
-            if hasattr(_result, "choices") and _result.choices is not None:
-                for choice in _result.choices:
-                    _redact_choice_content(choice)
-            redact_vertex_ai_metadata_from_logged_object(_result)
-        elif isinstance(_result, dict) and "choices" in _result:
-            # Handle dict representation of ModelResponse (e.g., from model_dump())
-            if _result.get("choices") is not None:
-                _redact_model_response_dict_choices(_result["choices"], REDACTED_BY_LITELLM)
-            redact_vertex_ai_metadata_from_logged_object(_result)
-        elif isinstance(_result, dict) and "output" in _result:
-            _redact_responses_api_output(stream_item_items(_result, "output"))
-        elif isinstance(_result, litellm.ResponsesAPIResponse):
-            _redact_responses_api_output(stream_item_items(_result, "output"))
-            # Redact reasoning field in ResponsesAPIResponse
-            if hasattr(_result, "reasoning") and _result.reasoning is not None:
-                _result.reasoning = None
-        elif isinstance(_result, litellm.EmbeddingResponse):
-            if hasattr(_result, "data") and _result.data is not None:
+        if isinstance(_result, litellm.EmbeddingResponse):
+            if _result.data is not None:
                 _result.data = []
         else:
-            return {"text": REDACTED_BY_LITELLM}
+            _redact_response_in_place(_result)
         return _result
 
 

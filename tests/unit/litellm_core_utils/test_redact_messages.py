@@ -29,9 +29,9 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.redact_messages import (
     _redact_responses_api_output,
-    _redacted_streaming_response_copy,
     perform_redaction,
     redact_streaming_responses_for_custom_logger,
+    redacted_response_copy,
     redacted_standard_logging_payload,
     should_redact_message_logging,
 )
@@ -702,7 +702,7 @@ class TestPerformRedaction:
 
     @pytest.mark.parametrize(
         "redact",
-        [lambda response: perform_redaction({}, response), _redacted_streaming_response_copy],
+        [lambda response: perform_redaction({}, response), redacted_response_copy],
         ids=["perform_redaction", "streaming_response_copy"],
     )
     def test_redacts_dict_items_inside_responses_api_response_object(self, redact):

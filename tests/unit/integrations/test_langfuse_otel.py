@@ -1230,6 +1230,59 @@ class TestLangfuseOtelResponsesAPI:
         assert self._SECRET not in redacted
         assert redacted.count(REDACTED_BY_LITELLM) == 3
 
+    def _assert_redacted(self, response: object) -> None:
+        from litellm.constants import REDACTED_BY_LITELLM
+
+        rendered: Final = self._logged_output(response)
+        assert self._SECRET not in rendered
+        assert rendered.count(REDACTED_BY_LITELLM) == 3
+
+    def _assert_unredacted(self, response: object) -> None:
+        assert self._logged_output(response).count(self._SECRET) == 3
+
+    @pytest.mark.parametrize("slot", ["complete_streaming_response", "async_complete_streaming_response"])
+    def test_redaction_covers_streaming_responses_held_as_dicts(self, slot: str):
+        """A streaming response held as a dict is redacted in either slot, in place and for a logger that opted out."""
+        from litellm.integrations.custom_logger import CustomLogger
+        from litellm.litellm_core_utils.redact_messages import (
+            perform_redaction,
+            redact_streaming_responses_for_custom_logger,
+        )
+
+        shared: Final = {"stream": True, slot: self._output_in_shape("typed_items_in_a_dict_result", self._SECRET)}
+        opted_out: Final = redact_streaming_responses_for_custom_logger(shared, CustomLogger(message_logging=False))
+        enabled: Final = redact_streaming_responses_for_custom_logger(shared, CustomLogger())
+
+        self._assert_redacted(opted_out[slot])
+        self._assert_unredacted(enabled[slot])
+        self._assert_unredacted(shared[slot])
+
+        perform_redaction(shared, None)
+
+        self._assert_redacted(shared[slot])
+
+    def test_redaction_covers_output_next_to_empty_choices(self):
+        """A result holding both choices and output has its output redacted too, and the original is left alone."""
+        from litellm.litellm_core_utils.redact_messages import perform_redaction
+
+        original: Final = {"choices": [], **self._output_in_shape("typed_items_in_a_dict_result", self._SECRET)}
+
+        self._assert_redacted(perform_redaction({}, original))
+        self._assert_unredacted(original)
+
+    def test_custom_logger_payload_redaction_covers_typed_items(self):
+        """With message logging off, a logger redacts typed items in the payload response and leaves the original."""
+        from litellm.integrations.custom_logger import CustomLogger
+
+        original: Final = {"choices": [], **self._output_in_shape("typed_items_in_a_dict_result", self._SECRET)}
+        model_call_details: Final = {"standard_logging_object": {"response": original}}
+
+        logger: Final = CustomLogger(turn_off_message_logging=True)
+        redacted: Final = logger.redact_standard_logging_payload_from_model_call_details(model_call_details)
+
+        self._assert_redacted(redacted["standard_logging_object"]["response"])
+        self._assert_unredacted(original)
+
 
 LANGFUSE_ENV_ONLY: Final = {
     key: value
