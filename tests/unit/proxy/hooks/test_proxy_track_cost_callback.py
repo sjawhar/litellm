@@ -3114,6 +3114,57 @@ async def test_batch_accounting_failures_stay_with_their_originating_call() -> N
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("not_recorded", "reservation", "retryable"),
+    [(True, None, True), (True, {"reserved_cost": 0.5, "entries": ()}, False), (False, None, False)],
+    ids=["writer_recorded_nothing", "reservation_settled_before_the_write", "write_may_have_landed"],
+)
+async def test_batch_accounting_retries_a_batch_the_writer_recorded_nothing_for_unless_a_reservation_settled(
+    not_recorded: bool, reservation: dict[str, object] | None, retryable: bool
+) -> None:
+    """A batch whose cost the writer neither wrote nor charged goes back to the poller, unless its budget reservation
+    was already settled before the write or the write failed in a way that may have charged it"""
+    from litellm.proxy.db.db_spend_update_writer import BatchCostNotRecorded
+    from litellm.proxy.hooks.proxy_track_cost_callback import track_batch_accounting
+
+    error: Final = (
+        BatchCostNotRecorded("spend row r could not be taken over")
+        if not_recorded
+        else RuntimeError("spend write failed midway")
+    )
+    dependency: Final = MagicMock()
+    dependency.failed_tracking_alert = AsyncMock()
+    dependency.db_spend_update_writer.update_database = AsyncMock(side_effect=error)
+    reservation_metadata: Final = {} if reservation is None else {"user_api_key_budget_reservation": reservation}
+    with patch(  # test-quality-ok: callback imports proxy_logging_obj off proxy_server in its body, no seam
+        "litellm.proxy.proxy_server.proxy_logging_obj", dependency
+    ):
+        with track_batch_accounting("not-recorded") as outcome:
+            await ProxyDBLogger().async_log_success_event(
+                kwargs={
+                    "litellm_call_id": "not-recorded",
+                    "call_type": "aretrieve_batch",
+                    "model": "batch-model",
+                    "stream": False,
+                    "response_cost": 0.5,
+                    "litellm_params": {
+                        "metadata": {
+                            "user_api_key": "sk-test",
+                            "user_api_key_user_id": "user-1",
+                            **reservation_metadata,
+                        }
+                    },
+                },
+                response_obj=None,
+                start_time=_CALL_START,
+                end_time=_CALL_START,
+            )
+
+    dependency.db_spend_update_writer.update_database.assert_awaited_once()
+    assert outcome.retryable_failure is retryable
+
+
+@pytest.mark.asyncio
 async def test_batch_accounting_does_not_retry_after_settling_a_budget_reservation() -> None:
     from litellm.proxy.hooks.proxy_track_cost_callback import track_batch_accounting
 

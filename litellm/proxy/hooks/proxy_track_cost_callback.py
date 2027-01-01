@@ -30,6 +30,7 @@ from litellm.proxy.auth.auth_checks import (
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
 from litellm.proxy.db.db_spend_update_writer import (
+    BatchCostNotRecorded,
     DBSpendUpdateWriter,
     debitable_model_access_groups,
     get_llm_router,
@@ -961,19 +962,24 @@ async def _update_database_and_spend_counters_in_batch(
         )
         if accounting is not None:
             accounting.write_started = True
-        charged: Final = await writer.update_database(
-            token=user_api_key,
-            response_cost=response_cost,
-            user_id=user_id,
-            end_user_id=end_user_id,
-            team_id=team_id,
-            kwargs=kwargs,
-            completion_response=completion_response,
-            start_time=start_time,
-            end_time=end_time,
-            org_id=org_id,
-            project_id=project_id,
-        )
+        try:
+            charged: Final = await writer.update_database(
+                token=user_api_key,
+                response_cost=response_cost,
+                user_id=user_id,
+                end_user_id=end_user_id,
+                team_id=team_id,
+                kwargs=kwargs,
+                completion_response=completion_response,
+                start_time=start_time,
+                end_time=end_time,
+                org_id=org_id,
+                project_id=project_id,
+            )
+        except BatchCostNotRecorded:
+            if accounting is not None and budget_reservation is None:
+                accounting.write_started = False
+            raise
     except Exception:
         if budget_reservation is not None:
             try:

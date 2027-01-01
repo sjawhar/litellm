@@ -166,6 +166,30 @@ class UnpricedBatchCost:
     last_attempt: datetime
 
 
+class BatchCostNotRecorded(Exception):
+    """A retrieve wrote none of a batch's cost and charged nothing, so retrying it cannot charge the batch twice"""
+
+
+async def _batch_cost_row_still_held(
+    request_id: str, prisma_client: "PrismaClient", held: Mapping[str, object]
+) -> bool:
+    """Whether the batch's cost row still matches `held`, which proves that a failed take-over wrote nothing.
+
+    A row that cannot be read proves nothing, since the take-over may have been written before its error came back.
+    """
+    from litellm.repositories.table_repositories import SpendLogsRepository
+
+    try:
+        row: Final = await SpendLogsRepository(prisma_client).table.find_unique(where={"request_id": request_id})
+    except Exception:  # noqa: BLE001  # prisma raises its own hierarchy; an unread row leaves the take-over unconfirmed
+        return False
+    return (
+        row is not None
+        and row.call_type == CallTypes.aretrieve_batch.value
+        and all(getattr(row, field, None) == value for field, value in held.items())
+    )
+
+
 async def hold_unpriced_batch_cost(request_id: str, now: datetime, prisma_client: "PrismaClient") -> None:
     """Keep the cost of a batch LiteLLM could not price in a row that charges nothing and reads as no free batch.
 
@@ -598,7 +622,9 @@ class DBSpendUpdateWriter:
         """Record the request's spend, answering whether its cost still needs charging.
 
         False only for a batch retrieve whose cost row another retrieve already wrote,
-        so the caller leaves the key, team, and user counters alone (LIT-7048).
+        so the caller leaves the key, team, and user counters alone (LIT-7048). Raises
+        BatchCostNotRecorded for a batch retrieve that wrote and charged nothing, so the
+        caller can retry it.
         """
         from litellm.proxy.proxy_server import (
             disable_spend_logs,
@@ -701,6 +727,8 @@ class DBSpendUpdateWriter:
 
             verbose_proxy_logger.debug("Runs spend update on all tables")
             return True
+        except BatchCostNotRecorded:
+            raise
         except Exception:
             spend_log_error(
                 "Spend tracking - update_database failed. Spend log insertion or daily transaction enqueue "
@@ -759,15 +787,18 @@ class DBSpendUpdateWriter:
                 data=[prisma_client.jsonify_object(row)],
                 skip_duplicates=True,
             )
-            if claimed == 1:
-                return True
-            existing: Final = await spend_logs.find_unique(where={"request_id": request_id})
         except Exception as e:  # noqa: BLE001  # prisma raises its own hierarchy; an unreachable DB queues the row like any other spend log
             verbose_proxy_logger.warning(
                 "Could not claim spend row %s for a batch's cost, queueing it: %s", request_id, e
             )
             await self._insert_spend_log_to_db(payload=prisma_client.jsonify_object(row), prisma_client=prisma_client)
             return True
+        if claimed == 1:
+            return True
+        try:
+            existing: Final = await spend_logs.find_unique(where={"request_id": request_id})
+        except Exception as e:  # noqa: BLE001  # prisma raises its own hierarchy; an unread row may carry a charge
+            raise BatchCostNotRecorded(f"spend row {request_id} exists but could not be read") from e
         if (
             existing is not None
             and existing.call_type == CallTypes.aretrieve_batch.value
@@ -804,7 +835,10 @@ class DBSpendUpdateWriter:
         was still running, or the row a batch LiteLLM could not price waits in. Either way the
         charge is still to be made and the row has to end up carrying it. The row stops matching
         the moment it is taken over, so it is one retrieve that takes it over and charges, and
-        every later one reads the charge and charges nothing.
+        every later one reads the charge and charges nothing. A take-over that fails while the
+        row still matches wrote nothing, so the retrieve is reported as not recorded and can be
+        retried. One that fails with the row changed or unreadable may have been written, so it
+        charges nothing rather than risk charging twice.
         """
         from litellm.repositories.table_repositories import SpendLogsRepository
 
@@ -815,9 +849,13 @@ class DBSpendUpdateWriter:
                 ),
                 where={"request_id": request_id, "call_type": CallTypes.aretrieve_batch.value, **held},
             )
-        except Exception as e:  # noqa: BLE001  # prisma raises its own hierarchy; the next retrieve takes the row over
+        except Exception as e:  # noqa: BLE001  # prisma raises its own hierarchy; only a row still held proves no write
+            if await _batch_cost_row_still_held(request_id, prisma_client, held):
+                raise BatchCostNotRecorded(f"spend row {request_id} could not be taken over") from e
             verbose_proxy_logger.warning(
-                "Could not take over spend row %s, leaving this batch's cost to the next retrieve: %s", request_id, e
+                "Spend row %s may have been taken over before the error, so this batch's cost is not charged again: %s",
+                request_id,
+                e,
             )
             return False
         if taken_over == 0:

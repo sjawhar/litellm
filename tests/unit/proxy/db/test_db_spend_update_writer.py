@@ -24,6 +24,7 @@ from litellm.proxy._types import DailyTagSpendTransaction, Litellm_EntityType, S
 from litellm.proxy.db.db_spend_update_writer import (
     _TEAM_ADVISORY_LOCK_SQL,
     _TEAM_MEMBER_SPEND_SQL,
+    BatchCostNotRecorded,
     DBSpendUpdateWriter,
     _spend_tables_left_to_send,
     _SpendTableName,
@@ -4319,20 +4320,83 @@ async def test_update_database_charges_a_batch_whose_row_a_pre_upgrade_poll_left
 
 
 @pytest.mark.asyncio
-async def test_update_database_leaves_a_batch_whose_zero_row_it_could_not_take_over_to_the_next_retrieve():
+@pytest.mark.parametrize(
+    "held",
+    [
+        SimpleNamespace(call_type="aretrieve_batch", status="unpriced", spend=0.0),
+        SimpleNamespace(call_type="aretrieve_batch", status="success", spend=0.0),
+    ],
+    ids=["unpriced_row", "zero_row_of_a_pre_upgrade_poll"],
+)
+async def test_update_database_reports_a_batch_whose_row_a_refused_take_over_left_unchanged_as_not_recorded(
+    held: SimpleNamespace,
+):
     """
-    A DB that refuses the takeover leaves the row reading $0, so charging here would charge
-    the batch again on every later retrieve. The retrieve that does take the row over is the
-    one that charges.
+    A DB that refuses the take-over and still shows the row as it was wrote nothing, so the retrieve charges nothing
+    and says it recorded nothing, which lets its caller retry it instead of leaving the batch unpaid
     """
     db_writer = DBSpendUpdateWriter()
     db_writer._batch_database_updates = AsyncMock()
-    existing = SimpleNamespace(call_type="aretrieve_batch", status="success", spend=0.0)
-    prisma = _spend_logs_prisma(0, existing)
-    prisma.db.litellm_spendlogs.update_many = AsyncMock(side_effect=RuntimeError("db unreachable"))
+    prisma = _spend_logs_prisma(0, held)
+    prisma.db.litellm_spendlogs.update_many = AsyncMock(side_effect=RuntimeError("update refused"))
+
+    with pytest.raises(BatchCostNotRecorded):
+        await _update_database_with(db_writer, prisma, _batch_cost_payload())
+
+    assert prisma.db.litellm_spendlogs.find_unique.await_count == 2
+    assert prisma.spend_log_transactions == []
+    assert db_writer._batch_database_updates.await_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "read_back",
+    [
+        SimpleNamespace(call_type="aretrieve_batch", status="success", spend=0.25),
+        SimpleNamespace(call_type="aembedding", status="success", spend=0.0),
+        None,
+        RuntimeError("db unreachable"),
+    ],
+    ids=["row_carries_the_charge", "row_belongs_to_another_request", "row_gone", "row_unreadable"],
+)
+async def test_update_database_charges_nothing_for_a_batch_whose_failed_take_over_may_have_been_written(
+    read_back: object,
+):
+    """
+    A take-over whose error came back after the row changed, or with the row unreadable, may have been written, so
+    charging here or retrying could charge the batch twice. The retrieve charges nothing and reports no failure
+    """
+    db_writer = DBSpendUpdateWriter()
+    db_writer._batch_database_updates = AsyncMock()
+    prisma = _spend_logs_prisma(0, None)
+    prisma.db.litellm_spendlogs.find_unique = AsyncMock(
+        side_effect=[SimpleNamespace(call_type="aretrieve_batch", status="success", spend=0.0), read_back]
+    )
+    prisma.db.litellm_spendlogs.update_many = AsyncMock(side_effect=RuntimeError("connection lost"))
 
     assert await _update_database_with(db_writer, prisma, _batch_cost_payload()) is False
 
+    assert prisma.spend_log_transactions == []
+    assert db_writer._batch_database_updates.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_update_database_reports_a_batch_whose_row_it_could_not_read_after_a_refused_insert_as_not_recorded():
+    """
+    The insert found the batch's row already there and the row could not be read, so it may carry the charge or be
+    one this retrieve has to take over. Queueing the row or charging here could charge the batch twice, so the
+    retrieve writes and charges nothing and says so
+    """
+    db_writer = DBSpendUpdateWriter()
+    db_writer._batch_database_updates = AsyncMock()
+    prisma = _spend_logs_prisma(0, None)
+    prisma.db.litellm_spendlogs.find_unique = AsyncMock(side_effect=RuntimeError("connection reset"))
+
+    with pytest.raises(BatchCostNotRecorded):
+        await _update_database_with(db_writer, prisma, _batch_cost_payload())
+
+    prisma.db.litellm_spendlogs.update_many.assert_not_called()
+    assert prisma.spend_log_transactions == []
     assert db_writer._batch_database_updates.await_count == 0
 
 
