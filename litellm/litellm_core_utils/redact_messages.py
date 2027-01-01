@@ -11,7 +11,7 @@ import asyncio
 import copy
 import inspect
 import pickle
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
 from itertools import accumulate, chain, islice, repeat, takewhile
 from typing import TYPE_CHECKING, Any, Final, TypeVar
@@ -63,7 +63,7 @@ def redact_streaming_responses_for_custom_logger(model_call_details: dict, custo
         return model_call_details
     redacted_entries: Final = {
         streaming_key: redacted_response_copy(model_call_details[streaming_key])
-        for streaming_key in ("complete_streaming_response", "async_complete_streaming_response")
+        for streaming_key in _STREAMED_RESPONSE_KEYS
         if model_call_details.get(streaming_key) is not None
     }
     if not redacted_entries:
@@ -82,7 +82,7 @@ DEEPCOPY_REFUSALS: Final = (
 _COPIED_LEVELS: Final = 64
 _OBJECT_DICT: Final = TypeAdapter(dict[object, object])
 _RESPONSE_ITEMS: Final = TypeAdapter(tuple[object, ...])
-_Copied = TypeVar("_Copied")
+_Copied: Final = TypeVar("_Copied")
 
 
 def _logged_copy(value: _Copied) -> _Copied:
@@ -147,7 +147,8 @@ def redacted_response_copy(response: object) -> object:
 def _redact_response_in_place(response: object) -> None:
     """Redact chat choices and Responses output on one response, dict or object, each independently of the other."""
     _redact_model_response_dict_choices(stream_item_items(response, "choices"), REDACTED_BY_LITELLM)
-    _redact_responses_api_output(stream_item_items(response, "output"))
+    for field in ("output", "instructions"):
+        _redact_response_field(response, field)
     if isinstance(response, litellm.ResponsesAPIResponse) and response.reasoning is not None:
         response.reasoning = None  # rebind-ok: redaction rewrites the logged response in place
     if isinstance(response, dict) or stream_item_field(response, "choices") is not None:
@@ -192,32 +193,61 @@ def _redact_choice_content(choice):
         _redact_function_call(getattr(choice.delta, "function_call", None))
 
 
-def _redact_responses_api_output(output_items: Iterable[object], redacted_str: str = REDACTED_BY_LITELLM) -> None:
-    """Redact every field the Responses output renderers read, reading items and parts the same way they do."""
-    for output_item in output_items:
-        _redact_part_fields(output_item, ("text",), redacted_str)
-        for content_part in stream_item_items(output_item, "content"):
-            _redact_part_fields(content_part, ("text", "refusal"), redacted_str)
-        match stream_item_field(output_item, "type"):
-            case "reasoning":
-                for summary_part in stream_item_items(output_item, "summary"):
-                    _redact_part_fields(summary_part, ("text",), redacted_str)
-            case "function_call":
-                _redact_part_fields(output_item, ("arguments",), redacted_str)
-            case "custom_tool_call":
-                _redact_part_fields(output_item, ("input",), redacted_str)
-            case _:
-                pass
+def _redact_response_field(response: object, field: str) -> None:
+    value: Final = stream_item_field(response, field)
+    if value is not None:
+        _set_output_field(response, field, _redacted_output_value(field, value))
 
 
-def _redact_part_fields(part: object, fields: tuple[str, ...], redacted_str: str) -> None:
-    for field in fields:
-        if stream_item_field(part, field) is None:
-            continue
-        if isinstance(part, dict):
-            part[field] = redacted_str  # rebind-ok: redaction rewrites the caller's deep copy in place
-        else:
-            setattr(part, field, redacted_str)
+_STREAMED_RESPONSE_KEYS: Final = (
+    "complete_streaming_response",
+    "async_complete_streaming_response",
+    "complete_response",
+)
+_OUTPUT_IDENTITY_FIELDS: Final = frozenset({"type", "id", "call_id", "name", "server_label", "status", "role", "phase"})
+_OUTPUT_PART_LISTS: Final = frozenset({"output", "content", "summary"})
+
+
+def _output_fields(node: object) -> tuple[tuple[object, object], ...]:
+    if isinstance(node, dict):
+        return tuple(_OBJECT_DICT.validate_python(node).items())
+    if isinstance(node, BaseModel):
+        return (*vars(node).items(), *(node.__pydantic_extra__ or {}).items())
+    return tuple(vars(node).items()) if hasattr(node, "__dict__") else ()
+
+
+def _redact_output_fields(node: object) -> None:
+    for field, value in _output_fields(node):
+        if (redacted := _redacted_output_value(field, value)) is not value:
+            _set_output_field(node, field, redacted)
+
+
+def _redacted_output_value(field: object, value: object) -> object:
+    if value is None or (field in _OUTPUT_IDENTITY_FIELDS and isinstance(value, str)):
+        return value
+    if isinstance(value, str):
+        return REDACTED_BY_LITELLM
+    if isinstance(value, (list, tuple)):
+        parts: Final = _RESPONSE_ITEMS.validate_python(value)
+        if field in _OUTPUT_PART_LISTS:
+            return [_redacted_output_part(part) for part in parts]
+        return parts[:0] if isinstance(value, tuple) else list(parts[:0])
+    _redact_output_fields(value)
+    return value
+
+
+def _redacted_output_part(part: object) -> object:
+    if isinstance(part, str):
+        return REDACTED_BY_LITELLM
+    _redact_output_fields(part)
+    return part
+
+
+def _set_output_field(node: object, field: object, value: object) -> None:
+    if isinstance(node, dict):
+        node[field] = value  # rebind-ok: redaction rewrites the caller's deep copy in place
+    else:
+        setattr(node, str(field), value)
 
 
 def redacted_standard_logging_payload(payload: Mapping[str, object]) -> Mapping[str, object]:
@@ -335,7 +365,7 @@ def perform_redaction(model_call_details: dict, result, redact_streaming_respons
 
     # Redact streaming response
     if redact_streaming_responses and model_call_details.get("stream", False) is True:
-        for _streaming_key in ("complete_streaming_response", "async_complete_streaming_response"):
+        for _streaming_key in _STREAMED_RESPONSE_KEYS:
             _redact_response_in_place(model_call_details.get(_streaming_key))
 
     # Redact result
