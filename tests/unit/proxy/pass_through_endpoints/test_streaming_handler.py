@@ -2,8 +2,10 @@ import json
 import logging
 from collections.abc import Iterator
 from datetime import datetime
+from typing import Final
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 
 import litellm
@@ -352,3 +354,100 @@ def test_a_failed_pass_through_stream_keeps_its_usage_and_an_unknown_price_stays
     assert logging_obj.model_call_details["response_cost"] == (
         None if expected_cost is None else pytest.approx(expected_cost)
     )
+
+
+_ERROR_FRAME = b'data: {"error": {"code": 500, "message": "backend error", "status": "INTERNAL"}}\n\n'
+
+
+class _StreamThatFailsAfter:
+    def __init__(self, frames: list[bytes], failure: Exception) -> None:
+        self.status_code = 200
+        self._frames = frames
+        self._failure = failure
+
+    async def aiter_bytes(self):
+        for frame in self._frames:
+            yield frame
+        raise self._failure
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("endpoint_type", "url_route"),
+    [
+        (EndpointType.GEMINI, f"/v1beta/models/{MODEL}:streamGenerateContent"),
+        (
+            EndpointType.VERTEX_AI,
+            f"/v1/projects/p/locations/us-central1/publishers/google/models/{MODEL}:streamGenerateContent",
+        ),
+    ],
+    ids=["gemini", "vertex"],
+)
+async def test_a_stream_whose_buffered_frames_cannot_be_recovered_still_logs_one_failure_and_raises_its_own_error(
+    endpoint_type: EndpointType, url_route: str
+) -> None:
+    from unittest.mock import AsyncMock
+
+    transport_failure: Final = httpx.ReadError("connection reset by peer")
+    logging_obj: Final = LiteLLMLoggingObj(
+        model=MODEL,
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="pass_through_endpoint",
+        start_time=datetime.now(),
+        litellm_call_id="unrecoverable-pass-through-stream",
+        function_id="unrecoverable-pass-through-stream",
+    )
+    logging_obj.optional_params = {}
+    logging_obj.dispatch_failure_handlers = AsyncMock()
+    relayed: Final = []
+
+    with pytest.raises(httpx.ReadError) as raised:
+        async for chunk in PassThroughStreamingHandler.chunk_processor(
+            response=_StreamThatFailsAfter([_ERROR_FRAME], transport_failure),
+            request_body={"model": MODEL},
+            litellm_logging_obj=logging_obj,
+            endpoint_type=endpoint_type,
+            start_time=datetime.now(),
+            passthrough_success_handler_obj=PassThroughEndpointLogging(),
+            url_route=url_route,
+        ):
+            relayed.append(chunk)
+    await GLOBAL_LOGGING_WORKER.flush()
+
+    assert raised.value is transport_failure
+    assert relayed == [_ERROR_FRAME]
+    logging_obj.dispatch_failure_handlers.assert_awaited_once()
+
+
+def test_a_failed_stream_whose_handler_returns_no_numeric_price_records_its_usage_at_an_unknown_cost(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "completion_cost", lambda *args, **kwargs: None)
+    logging_obj: Final = LiteLLMLoggingObj(
+        model=MODEL,
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="pass_through_endpoint",
+        start_time=datetime.now(),
+        litellm_call_id="unpriced-handler-result",
+        function_id="unpriced-handler-result",
+    )
+    logging_obj.optional_params = {}
+
+    PassThroughStreamingHandler._record_partial_usage_for_failure(
+        litellm_logging_obj=logging_obj,
+        endpoint_type=EndpointType.GEMINI,
+        request_body={"model": MODEL},
+        raw_bytes=_generate_content_chunks(MODEL),
+        stream_context=PassThroughStreamContext(
+            passthrough_success_handler_obj=PassThroughEndpointLogging(),
+            url_route=f"/v1beta/models/{MODEL}:streamGenerateContent",
+            start_time=datetime.now(),
+        ),
+        relayed_to_client=True,
+    )
+
+    usage: Final = logging_obj.model_call_details["combined_usage_object"]
+    assert (usage.prompt_tokens, usage.completion_tokens) == (PROMPT_TOKENS, COMPLETION_TOKENS)
+    assert logging_obj.model_call_details["response_cost"] is None

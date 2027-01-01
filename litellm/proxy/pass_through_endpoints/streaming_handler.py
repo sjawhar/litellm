@@ -107,13 +107,19 @@ class PassThroughStreamingHandler:
     ) -> None:
         """The usage a failed stream reported, for a stream its handler could not price, so the failure row bills
         those tokens at an unknown cost instead of dropping them."""
-        partial_response: Final = PassThroughStreamingHandler._assemble_partial_stream(
-            litellm_logging_obj=litellm_logging_obj,
-            endpoint_type=endpoint_type,
-            model_name=model_name,
-            raw_bytes=raw_bytes,
-            url_route=url_route,
-        )
+        try:
+            partial_response: Final = PassThroughStreamingHandler._assemble_partial_stream(
+                litellm_logging_obj=litellm_logging_obj,
+                endpoint_type=endpoint_type,
+                model_name=model_name,
+                raw_bytes=raw_bytes,
+                url_route=url_route,
+            )
+        except Exception as e:  # noqa: BLE001  # a recovery error must not skip the failure log or mask its exception
+            verbose_proxy_logger.warning(
+                "Could not recover the partial usage of a failed %s pass-through stream: %s", endpoint_type.value, e
+            )
+            return
         usage: Final = getattr(partial_response, "usage", None)
         if isinstance(usage, Usage):
             litellm_logging_obj.record_partial_usage_for_failure(usage=usage, response_cost=None)
