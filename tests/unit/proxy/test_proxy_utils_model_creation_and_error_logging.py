@@ -525,7 +525,7 @@ class TestPostCallFailureHookLiftsRecoveredPartialSpend:
         assert "litellm_logging_obj" not in request_data
 
     @pytest.mark.asyncio
-    async def test_recovered_usage_without_cost_clobbers_client_cost_with_zero(self):
+    async def test_recovered_usage_without_cost_clobbers_client_cost_as_unpriced(self):
         from litellm.types.utils import Usage
 
         recovered_usage = Usage(prompt_tokens=30, completion_tokens=1, total_tokens=31)
@@ -539,7 +539,8 @@ class TestPostCallFailureHookLiftsRecoveredPartialSpend:
         await self._run(request_data)
 
         assert request_data["combined_usage_object"] is recovered_usage
-        assert request_data["response_cost"] == 0.0
+        assert "response_cost" in request_data
+        assert request_data["response_cost"] is None
 
     @pytest.mark.asyncio
     async def test_no_recovered_usage_is_noop(self):
@@ -2203,7 +2204,7 @@ def test_usage_the_stream_already_recovered_beats_an_estimate():
     assert lifted == (recovered, 0.25)
 
 
-def test_a_timed_out_request_on_an_unmapped_model_keeps_its_row_at_zero_cost():
+def test_a_timed_out_request_on_an_unmapped_model_is_lifted_unpriced_not_free():
     from litellm.proxy.utils import _failure_usage_to_lift
 
     lifted = _failure_usage_to_lift(
@@ -2221,7 +2222,36 @@ def test_a_timed_out_request_on_an_unmapped_model_keeps_its_row_at_zero_cost():
     assert lifted is not None
     usage, response_cost = lifted
     assert usage.prompt_tokens > 0
-    assert response_cost == 0.0
+    assert response_cost is None
+
+
+def test_a_timed_out_request_on_a_deployment_whose_registered_rate_cannot_be_priced_is_lifted_unpriced(monkeypatch):
+    from litellm.proxy.utils import _failure_usage_to_lift
+
+    def reject_the_entry(**_: object) -> tuple[float, float]:
+        raise ValueError("the registered entry cannot be priced")
+
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "dep-with-a-malformed-rate",
+        {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 0.25, "output_cost_per_token": 1.0},
+    )
+    monkeypatch.setattr(  # test-quality-ok: the cost calculator has no injection seam in the failure estimate
+        "litellm.proxy.utils.generic_cost_per_token", reject_the_entry
+    )
+
+    lifted = _failure_usage_to_lift(
+        model_call_details={"call_type": "acompletion", "model": FAILURE_USAGE_MODEL, "messages": ONE_USER_MESSAGE},
+        request_body={},
+        dispatched=True,
+        provider_billed=True,
+        deployment_id="dep-with-a-malformed-rate",
+    )
+
+    assert lifted is not None
+    usage, response_cost = lifted
+    assert usage.prompt_tokens > 0
+    assert response_cost is None
 
 
 def test_a_timed_out_request_is_priced_at_the_rate_the_router_registered_for_the_deployment(monkeypatch):

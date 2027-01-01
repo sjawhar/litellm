@@ -78,6 +78,7 @@ from litellm.types.router import (
     ModelGroupInfo,
     ModelInfo,
     PreRoutingHookResponse,
+    RetryAttemptRecord,
     RetryPolicy,
     RoutingContext,
 )
@@ -13122,9 +13123,7 @@ async def test_cyclic_fallback_graph_does_not_amplify_one_request():
     assert sum(len(message) for message in capture.messages) < 5_000
 
 
-_FLAT_ATTEMPT_RECORD_KEYS = frozenset(
-    {"model_group", "deployment_id", "model", "base_model", "exception_type", "exception_string", "attempted_retries"}
-)
+_FLAT_ATTEMPT_RECORD_KEYS = RetryAttemptRecord.__required_keys__ | RetryAttemptRecord.__optional_keys__
 _BREADCRUMB_CREDENTIAL_CANARY = "Bearer sk-ant-oat01-RETRY-BREADCRUMB-CANARY-doNotShip"
 
 

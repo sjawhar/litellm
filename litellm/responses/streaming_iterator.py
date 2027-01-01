@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn, Protocol, cast,
 
 import httpx
 from openai._streaming import SSEDecoder
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 from typing_extensions import TypeIs
 
 import litellm
@@ -260,7 +260,9 @@ def stream_error_status_and_message(error_obj: object) -> tuple[int, str]:
     return _status_code_for_error_fields(error_type, error_code), message
 
 
-def _map_stream_error_to_exception(error_obj: object, model: str, custom_llm_provider: str) -> Exception:
+def _map_stream_error_to_exception(
+    error_obj: object, model: str, custom_llm_provider: str, headers: Mapping[str, str] | None = None
+) -> Exception:
     from litellm.llms.base_llm.chat.transformation import BaseLLMException
 
     error_message, error_type, error_code = _error_event_fields(error_obj)
@@ -269,6 +271,7 @@ def _map_stream_error_to_exception(error_obj: object, model: str, custom_llm_pro
     provider_exception: Final = BaseLLMException(
         status_code=status_code,
         message=f"Error code: {status_code} - {{'error': {error_body}}}",
+        headers=None if headers is None else dict(headers),
         body=error_body,
     )
     try:
@@ -281,6 +284,48 @@ def _map_stream_error_to_exception(error_obj: object, model: str, custom_llm_pro
         )
     except Exception as mapped_exception:
         return mapped_exception
+
+
+_FAILED_RESPONSE_WITHOUT_ERROR: Final[Mapping[str, str]] = MappingProxyType(
+    {"message": "The provider reported a failed response"}
+)
+_RESPONSE_HEADERS: Final = TypeAdapter(dict[str, str])
+
+
+def _provider_headers(response: ResponsesAPIResponse) -> Mapping[str, str] | None:
+    try:
+        return _RESPONSE_HEADERS.validate_python(response.hidden_params.get("headers"))
+    except ValidationError:
+        return None
+
+
+def record_failed_response_usage(response: ResponsesAPIResponse, logging_obj: LiteLLMLoggingObj) -> None:
+    usage_obj: Final[ResponseAPIUsage | None] = _usage_as_model(getattr(response, "usage", None))
+    if usage_obj is None:
+        return
+    try:
+        chat_usage: Final = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage_obj)
+    except (TypeError, ValueError) as usage_error:
+        verbose_logger.debug("could not record usage for a failed response: %s", usage_error)
+        return
+    response_cost: Final = logging_obj.response_cost_calculator(result=response) or 0.0
+    logging_obj.record_partial_usage_for_failure(chat_usage, response_cost)
+
+
+def raise_for_failed_response(
+    response: ResponsesAPIResponse, model: str, custom_llm_provider: str, logging_obj: LiteLLMLoggingObj
+) -> ResponsesAPIResponse:
+    """A provider can answer HTTP 200 with a response whose status is failed. Raise the error the streamed
+    response.failed event raises for it, after billing the usage the provider reported."""
+    if response.status != "failed":
+        return response
+    record_failed_response_usage(response, logging_obj)
+    raise _map_stream_error_to_exception(
+        getattr(response, "error", None) or _FAILED_RESPONSE_WITHOUT_ERROR,
+        model,
+        custom_llm_provider,
+        _provider_headers(response),
+    )
 
 
 def _mid_stream_fallback_eligible(mapped_exception: Exception) -> bool:
@@ -1238,10 +1283,15 @@ class MockResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
         request_data: dict[str, object] | None = None,
         call_type: str | None = None,
     ):
-        transformed: Final = responses_api_provider_config.transform_response_api_response(
-            model=model,
-            raw_response=response,
-            logging_obj=logging_obj,
+        transformed: Final = raise_for_failed_response(
+            responses_api_provider_config.transform_response_api_response(
+                model=model,
+                raw_response=response,
+                logging_obj=logging_obj,
+            ),
+            model,
+            custom_llm_provider or "",
+            logging_obj,
         )
         super().__init__(
             response=httpx.Response(200),

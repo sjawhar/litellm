@@ -3,7 +3,9 @@ import traceback
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol, cast
 
 from pydantic import TypeAdapter
@@ -57,7 +59,7 @@ from litellm.proxy.spend_tracking.spend_tracking_utils import (  # noqa: F401  #
     sanitize_error_information_for_spend_logs,
     should_store_prompts_and_responses_in_spend_logs,
 )
-from litellm.proxy.utils import BilledFailedAttempt, ProxyUpdateSpend
+from litellm.proxy.utils import BilledFailedAttempt, ProxyUpdateSpend, carried_billed_attempts, earlier_read_timeouts
 from litellm.types.utils import (
     CallTypes,
     LiteLLMBatch,
@@ -153,6 +155,91 @@ def _str_keyed_fields(value: object) -> Mapping[str, object]:
     return value if _is_str_keyed_mapping(value) else {}
 
 
+def _spend_log_error_information(
+    failure: Exception | None, traceback_str: str | None = None
+) -> StandardLoggingPayloadErrorInformation | None:
+    """The error information a spend row stores for ``failure``: sanitized, and without the traceback key
+    when the operator suppresses spend-log tracebacks (the UI renders the metadata verbatim)."""
+    error_information: Final = StandardLoggingPayloadSetup.get_error_information(
+        original_exception=failure, traceback_str=traceback_str
+    )
+    if should_suppress_spend_log_tracebacks():
+        error_information.pop("traceback", None)
+    return sanitize_error_information_for_spend_logs(error_information, original_exception=failure)
+
+
+def _failed_attempt_row(row: Mapping[str, object], failure: Exception | None) -> Mapping[str, object]:
+    """The row kwargs of an earlier billed attempt, marked failed with its own error."""
+    litellm_params: Final = _str_keyed_fields(row.get("litellm_params"))
+    failure_fields: Final = MappingProxyType(
+        {"status": "failure", "error_information": _spend_log_error_information(failure)}
+    )
+    buckets: Final = {
+        bucket: {**_str_keyed_fields(litellm_params.get(bucket)), **failure_fields}
+        for bucket in ("metadata", "litellm_metadata")
+        if bucket == "metadata" or isinstance(litellm_params.get(bucket), dict)
+    }
+    return {**row, "litellm_params": {**litellm_params, **buckets}}
+
+
+@dataclass(frozen=True, slots=True)
+class _FailureSpendRow:
+    response_cost: float | None
+    kwargs: Mapping[str, object]
+    failure: Exception | None
+
+
+def _earlier_attempt_row(
+    row_source: Mapping[str, object], attempt: BilledFailedAttempt, position: int
+) -> _FailureSpendRow:
+    return _FailureSpendRow(
+        response_cost=attempt.response_cost,
+        kwargs=_failed_attempt_row(_attempt_spend_row_kwargs(row_source, attempt, position), attempt.exception),
+        failure=attempt.exception,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _SpendOwner:
+    token: str | None
+    user_id: str | None
+    end_user_id: str | None
+    team_id: str | None
+    org_id: str | None
+    project_id: str | None
+
+
+def _key_owner(user_api_key_dict: UserAPIKeyAuth) -> _SpendOwner:
+    return _SpendOwner(
+        token=LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict),
+        user_id=user_api_key_dict.user_id,
+        end_user_id=None if litellm.disable_end_user_cost_tracking else user_api_key_dict.end_user_id,
+        team_id=user_api_key_dict.team_id,
+        org_id=user_api_key_dict.org_id,
+        project_id=user_api_key_dict.project_id,
+    )
+
+
+def _logged_owner(kwargs: Mapping[str, object]) -> _SpendOwner:
+    litellm_params: Final = _str_keyed_fields(kwargs.get("litellm_params"))
+    metadata: Final = {
+        **_str_keyed_fields(litellm_params.get("metadata")),
+        **_str_keyed_fields(litellm_params.get("litellm_metadata")),
+    }
+    return _SpendOwner(
+        token=_optional_str(metadata.get("user_api_key")),
+        user_id=_optional_str(metadata.get("user_api_key_user_id")),
+        end_user_id=get_end_user_id_for_cost_tracking(dict(litellm_params)),
+        team_id=_optional_str(metadata.get("user_api_key_team_id")),
+        org_id=_optional_str(metadata.get("user_api_key_org_id")),
+        project_id=_optional_str(metadata.get("user_api_key_project_id")),
+    )
+
+
+def _optional_str(value: object) -> str | None:
+    return value if isinstance(value, str) else None
+
+
 def _billed_failed_attempts(request_data: Mapping[str, object]) -> tuple[BilledFailedAttempt, ...]:
     """The earlier billed attempts ``_failure_fields_to_lift`` stashed on the request, if any."""
     attempts: Final = request_data.get("billed_failed_attempts")
@@ -163,19 +250,22 @@ def _billed_failed_attempts(request_data: Mapping[str, object]) -> tuple[BilledF
 
 
 def _failure_spend_rows(
-    request_data: Mapping[str, object], final_cost: float, late_guardrails_snapshot: object
-) -> tuple[tuple[float, Mapping[str, object]], ...]:
-    """One ``(response_cost, kwargs)`` per spend row a failure writes: the final attempt under the
-    request id, then every earlier attempt the provider also billed under its own row."""
+    request_data: Mapping[str, object],
+    final_cost: float | None,
+    final_failure: Exception,
+    late_guardrails_snapshot: object,
+) -> tuple[_FailureSpendRow, ...]:
+    """Every spend row a failure writes: the final attempt under the request id with the request's
+    error, then every earlier attempt the provider also billed under its own row and its own error."""
     final_row: Final[Mapping[str, object]] = (
         request_data
         if late_guardrails_snapshot is None
         else {**request_data, "standard_logging_object": late_guardrails_snapshot}
     )
     return (
-        (final_cost, final_row),
+        _FailureSpendRow(response_cost=final_cost, kwargs=final_row, failure=final_failure),
         *(
-            (attempt.response_cost, _attempt_spend_row_kwargs(request_data, attempt, position))
+            _earlier_attempt_row(request_data, attempt, position)
             for position, attempt in enumerate(_billed_failed_attempts(request_data))
         ),
     )
@@ -236,6 +326,7 @@ class _ProxyDBLogger(CustomLogger):
     async def async_log_success_event(
         self, kwargs: ObjectMapping, response_obj: object, start_time: datetime, end_time: datetime
     ) -> None:
+        await self._write_carried_attempt_rows(kwargs, start_time)
         if self.spend_event_producer is None or not is_offloadable_success(response_obj):
             await self._PROXY_track_cost_callback(kwargs, response_obj, start_time, end_time)
             return
@@ -296,25 +387,7 @@ class _ProxyDBLogger(CustomLogger):
         )
         _metadata["user_api_key"] = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict)
         _metadata["status"] = "failure"
-        _error_information = StandardLoggingPayloadSetup.get_error_information(
-            original_exception=original_exception,
-            traceback_str=traceback_str,
-        )
-        if should_suppress_spend_log_tracebacks():
-            # Drop the traceback key entirely so the per-row Metadata pane in
-            # the UI (which renders the JSON blob verbatim) doesn't show a
-            # noisy ``"traceback": ""`` line. Downstream consumers all use
-            # ``.get("traceback")`` / truthy checks, and the TypedDict marks
-            # the field as optional, so omitting is type-safe.
-            _error_information.pop("traceback", None)
-        # Strip echoed request input + apply DB-size cap before storing in
-        # the spend-log metadata column (LIT-2992). Result is never None
-        # here because the input above is constructed non-None.
-        _error_information = cast(
-            StandardLoggingPayloadErrorInformation,
-            sanitize_error_information_for_spend_logs(_error_information, original_exception=original_exception),
-        )
-        _metadata["error_information"] = _error_information
+        _metadata["error_information"] = _spend_log_error_information(original_exception, traceback_str)
 
         _metadata = await ProxyDBLogger._enrich_failure_metadata_unless_db_stalled(  # rebind-ok: pre-existing rebinding on a rename-only line
             metadata=_metadata, original_exception=original_exception
@@ -380,47 +453,60 @@ class _ProxyDBLogger(CustomLogger):
         # recovered cost onto request_data (the usage rides along in
         # ``combined_usage_object`` for the token columns), so attribute the
         # real partial spend to this failure row instead of zero.
+        unpriced: Final = "response_cost" in request_data and request_data["response_cost"] is None
         recovered_stream_cost: Final = (
             max(float(request_data.get("response_cost") or 0.0), 0.0)
             if isinstance(request_data.get("combined_usage_object"), litellm.Usage)
             else 0.0
         )
-        recovered_response_cost: Final = recovered_stream_cost + guardrail_information_cost(
-            existing_metadata.get("standard_logging_guardrail_information")
+        recovered_response_cost: Final = (
+            None
+            if unpriced
+            else recovered_stream_cost
+            + guardrail_information_cost(existing_metadata.get("standard_logging_guardrail_information"))
         )
 
         await self._write_failure_spend_rows(
-            user_api_key_dict=user_api_key_dict,
-            original_exception=original_exception,
+            owner=_key_owner(user_api_key_dict),
             start_time=actual_start_time,
             spend_rows=_failure_spend_rows(
                 cast("Mapping[str, object]", request_data),  # cast-ok: request dict, copied per row below
                 recovered_response_cost,
+                original_exception,
                 None,
             ),
         )
 
+    async def _write_carried_attempt_rows(self, kwargs: ObjectMapping, start_time: datetime) -> None:
+        """Earlier attempts of a request that answered in the end, which the provider billed before they failed."""
+        attempts: Final = (*earlier_read_timeouts(kwargs), *carried_billed_attempts(kwargs))
+        if not attempts:
+            return
+        await self._write_failure_spend_rows(
+            owner=_logged_owner(kwargs),
+            start_time=start_time,
+            spend_rows=tuple(
+                _earlier_attempt_row(kwargs, attempt, position) for position, attempt in enumerate(attempts)
+            ),
+        )
+
     async def _write_failure_spend_rows(
-        self,
-        user_api_key_dict: UserAPIKeyAuth,
-        original_exception: Exception,
-        start_time: datetime,
-        spend_rows: Sequence[tuple[float, Mapping[str, object]]],
+        self, owner: _SpendOwner, start_time: datetime, spend_rows: Sequence[_FailureSpendRow]
     ) -> None:
-        """One spend row (and one key/team/user spend deduction) per ``(response_cost, kwargs)`` pair."""
-        for row_cost, row_kwargs in spend_rows:
+        """One spend row (and one key/team/user spend deduction) per billed attempt, each with its own error."""
+        for row in spend_rows:
             await self._spend_writer().update_database(
-                token=LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict),
-                response_cost=row_cost,
-                user_id=user_api_key_dict.user_id,
-                end_user_id=None if litellm.disable_end_user_cost_tracking else user_api_key_dict.end_user_id,
-                team_id=user_api_key_dict.team_id,
-                kwargs=dict(row_kwargs),
-                completion_response=original_exception,
+                token=owner.token,
+                response_cost=row.response_cost,
+                user_id=owner.user_id,
+                end_user_id=owner.end_user_id,
+                team_id=owner.team_id,
+                kwargs=dict(row.kwargs),
+                completion_response=row.failure,
                 start_time=start_time,
                 end_time=datetime.now(),
-                org_id=user_api_key_dict.org_id,
-                project_id=user_api_key_dict.project_id,
+                org_id=owner.org_id,
+                project_id=owner.project_id,
             )
 
     async def _PROXY_track_cost_callback(

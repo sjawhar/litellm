@@ -12,6 +12,10 @@ import pytest
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy._types import SpendLogsPayload, UserAPIKeyAuth
 from litellm.proxy.collector import SpendEventConsumer
 from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
@@ -25,7 +29,7 @@ from litellm.proxy.hooks.proxy_track_cost_callback import (
     run_spend_event,
 )
 from litellm.proxy.route_llm_request import ProxyModelNotFoundError
-from litellm.proxy.utils import ProxyUpdateSpend
+from litellm.proxy.utils import ProxyUpdateSpend, _failure_fields_to_lift
 from litellm.proxy.spend_tracking.spend_event import SpendEventDecodeError, build_spend_event, decode_spend_event
 from litellm.proxy.spend_tracking.spend_event_producer import SpendEventProducer, UnixAddress
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
@@ -3136,3 +3140,495 @@ async def test_batch_accounting_does_not_retry_after_settling_a_budget_reservati
             )
     assert reservation["finalized"] is True
     assert outcome.retryable_failure is False
+
+
+def _answer_with_usage(status: str, total_tokens: int, error_code: str = "server_error") -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": f"resp_{status}",
+            "object": "response",
+            "created_at": 1,
+            "model": "gpt-4o-mini",
+            "status": status,
+            "error": {"code": error_code, "message": f"the provider failed with {error_code}"}
+            if status == "failed"
+            else None,
+            "output": [],
+            "usage": {"input_tokens": total_tokens - 4, "output_tokens": 4, "total_tokens": total_tokens},
+            "parallel_tool_calls": True,
+            "tool_choice": "auto",
+            "tools": [],
+        },
+    )
+
+
+async def _answer_attempt(logging_obj: LiteLLMLoggingObj, answer: httpx.Response) -> object:
+    client: Final = AsyncHTTPHandler()
+    client.client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _request: answer))
+    return await litellm.aresponses(
+        model="openai/gpt-4o-mini", input="ping", api_key="fake-key", client=client, litellm_logging_obj=logging_obj
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_request_answered_after_failed_attempts_keeps_a_spend_row_for_every_billed_attempt():
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="gpt-4o-mini",
+        messages=[],
+        stream=False,
+        call_type="aresponses",
+        start_time=datetime.now(),
+        litellm_call_id="billed-attempts",
+        function_id="billed-attempts",
+    )
+    raised: Final[list[Exception]] = []
+    for error_code in ("server_error", "rate_limit_exceeded"):
+        with pytest.raises(Exception) as failure:
+            await _answer_attempt(logging_obj, _answer_with_usage("failed", 15, error_code))
+        raised.append(failure.value)
+    answer: Final = await _answer_attempt(logging_obj, _answer_with_usage("completed", 25))
+    await asyncio.sleep(0)
+    await GLOBAL_LOGGING_WORKER.flush()
+    rows: Final[list[SpendLogsPayload]] = []
+
+    async def write_spend(**values: object) -> bool:
+        rows.append(
+            get_logging_payload(values["kwargs"], values["completion_response"], datetime.now(), datetime.now())
+        )
+        return True
+
+    logger: Final = ProxyDBLogger(spend_writer=lambda: SimpleNamespace(update_database=write_spend))
+    with patch.object(logger, "_PROXY_track_cost_callback", AsyncMock()):
+        await logger.async_log_success_event(logging_obj.model_call_details, answer, datetime.now(), datetime.now())
+
+    assert [(row["status"], row["total_tokens"]) for row in rows] == [("failure", 15), ("failure", 15)]
+    assert len({row["request_id"] for row in rows}) == 2
+    assert [_error_information(row)["error_code"] for row in rows] == [
+        StandardLoggingPayloadSetup.get_error_information(failure)["error_code"] for failure in raised
+    ]
+    assert logging_obj.model_call_details["standard_logging_object"]["total_tokens"] == 25
+
+
+def _error_information(row: SpendLogsPayload) -> dict[str, object]:
+    metadata: Final = json.loads(row["metadata"]) if isinstance(row["metadata"], str) else row["metadata"]
+    return metadata["error_information"]
+
+
+async def _fail_every_attempt(
+    attempts: tuple[tuple[str, int], ...],
+) -> tuple[list[Exception], list[tuple[dict[str, object], str, int, float]]]:
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="gpt-4o-mini",
+        messages=[],
+        stream=False,
+        call_type="aresponses",
+        start_time=datetime.now(),
+        litellm_call_id="failed-attempts",
+        function_id="failed-attempts",
+    )
+    raised: Final[list[Exception]] = []
+    for error_code, total_tokens in attempts:
+        with pytest.raises(Exception) as failure:
+            await _answer_attempt(logging_obj, _answer_with_usage("failed", total_tokens, error_code))
+        raised.append(failure.value)
+    request_data: Final = {"litellm_call_id": "failed-attempts", "litellm_logging_obj": logging_obj, "metadata": {}}
+    request_data.update(_failure_fields_to_lift(request_data))
+    rows: Final[list[tuple[dict[str, object], str, int, float]]] = []
+
+    async def write_spend(**values: object) -> bool:
+        row: Final = get_logging_payload(
+            values["kwargs"], values["completion_response"], datetime.now(), datetime.now()
+        )
+        rows.append((_error_information(row), row["request_id"], row["total_tokens"], values["response_cost"]))
+        return True
+
+    await ProxyDBLogger(spend_writer=lambda: SimpleNamespace(update_database=write_spend)).async_post_call_failure_hook(
+        request_data=request_data, original_exception=raised[-1], user_api_key_dict=UserAPIKeyAuth(api_key="sk-key")
+    )
+    return raised, rows
+
+
+@pytest.mark.asyncio
+async def test_a_request_whose_every_attempt_failed_writes_each_billed_attempt_with_its_own_error():
+    raised, rows = await _fail_every_attempt(
+        (("server_error", 15), ("rate_limit_exceeded", 17), ("invalid_prompt", 19))
+    )
+
+    codes: Final = [StandardLoggingPayloadSetup.get_error_information(failure)["error_code"] for failure in raised]
+    assert len(set(codes)) == 3
+    assert [(info["error_code"], tokens) for info, _, tokens, _ in rows] == [
+        (codes[2], 19),
+        (codes[0], 15),
+        (codes[1], 17),
+    ]
+    assert len({request_id for _, request_id, _, _ in rows}) == 3
+    costs: Final = [cost for _, _, _, cost in rows]
+    assert 0 < costs[1] < costs[2] < costs[0]
+
+
+@pytest.mark.asyncio
+async def test_no_billed_attempt_row_keeps_a_traceback_when_spend_log_tracebacks_are_suppressed(monkeypatch):
+    monkeypatch.setenv("LITELLM_SUPPRESS_SPEND_LOG_TRACEBACKS", "true")
+    original_level: Final = verbose_proxy_logger.level
+    verbose_proxy_logger.setLevel(logging.INFO)
+    try:
+        _, rows = await _fail_every_attempt((("server_error", 15), ("invalid_prompt", 19)))
+    finally:
+        verbose_proxy_logger.setLevel(original_level)
+
+    assert len(rows) == 2
+    assert [info.get("traceback") for info, _, _, _ in rows] == [None, None]
+    assert all("traceback" not in info for info, _, _, _ in rows)
+
+
+@pytest.mark.asyncio
+async def test_an_estimated_earlier_timeout_keeps_its_timeout_when_the_request_ends_in_another_failure():
+    from fastapi import HTTPException
+
+    from litellm.constants import LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED
+    from litellm.proxy.utils import _billed_earlier_attempts
+
+    usage: Final = litellm.Usage(prompt_tokens=24, completion_tokens=0, total_tokens=24)
+    timeout: Final = litellm.Timeout("Request timed out.", model="gpt-4.1", llm_provider="openai")
+    record: Final = {"deployment_id": "dep-a", "exception_type": "Timeout", "exception_string": str(timeout)}
+    attempts: Final = _billed_earlier_attempts(
+        model_call_details={"model": "gpt-4.1", "custom_llm_provider": "openai"},
+        litellm_params={
+            "metadata": {
+                "attempted_retries": 1,
+                "previous_models": ({**record, "attempted_retries": 0}, {**record, "attempted_retries": 1}),
+            }
+        },
+        estimated_usage=usage,
+        base_model=None,
+        deployment_id="dep-a",
+    )
+    final_failure: Final = HTTPException(status_code=LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED, detail="client left")
+    rows: Final[list[dict[str, object]]] = []
+
+    async def write_spend(**values: object) -> bool:
+        rows.append(values["kwargs"]["litellm_params"]["metadata"]["error_information"])
+        return True
+
+    await ProxyDBLogger(spend_writer=lambda: SimpleNamespace(update_database=write_spend)).async_post_call_failure_hook(
+        request_data={
+            "model": "gpt-4.1",
+            "litellm_call_id": "call-1",
+            "metadata": {},
+            "combined_usage_object": usage,
+            "response_cost": 0.5,
+            "billed_failed_attempts": attempts,
+        },
+        original_exception=final_failure,
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-key"),
+    )
+
+    expected: Final = [StandardLoggingPayloadSetup.get_error_information(e) for e in (final_failure, timeout)]
+    assert expected[0]["error_code"] != expected[1]["error_code"]
+    assert [(row["error_code"], row["error_class"], row["error_message"]) for row in rows] == [
+        (info["error_code"], info["error_class"], info["error_message"]) for info in expected
+    ]
+
+
+_RETRIED_API_BASE: Final = "http://retried-after-a-timeout.test/v1"
+_RETRIED_CALL_ID: Final = "retried-after-a-timeout"
+
+
+def _chat_answer() -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "chatcmpl-retried",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "gpt-4.1",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "pong"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10},
+        },
+    )
+
+
+def _deployment(group: str, deployment_id: str) -> dict[str, object]:
+    return {
+        "model_name": group,
+        "litellm_params": {"model": "openai/gpt-4.1", "api_key": "fake", "api_base": _RETRIED_API_BASE, "max_retries": 0},
+        "model_info": {"id": deployment_id},
+    }
+
+
+def _retrying_router(num_retries: int) -> litellm.Router:
+    return litellm.Router(model_list=[_deployment("retried", "dep-retried")], num_retries=num_retries, retry_after=0)
+
+
+def _falling_back_router(num_retries: int) -> litellm.Router:
+    return litellm.Router(
+        model_list=[_deployment("retried", "dep-retried"), _deployment("backup", "dep-backup")],
+        fallbacks=[{"retried": ["backup"]}],
+        num_retries=num_retries,
+        retry_after=0,
+    )
+
+
+async def _spend_rows(
+    router: litellm.Router, provider_replies: tuple[httpx.Response | httpx.TimeoutException, ...]
+) -> tuple[tuple[str, float], ...]:
+    """The ``(request id, cost)`` of every spend row a proxy request writes when ``router`` serves it and the
+    provider gives ``provider_replies`` to its attempts in order."""
+    import respx
+
+    from litellm.proxy.utils import _provider_billed_the_failure
+
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="retried",
+        messages=[{"role": "user", "content": "ping"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.now(),
+        litellm_call_id=_RETRIED_CALL_ID,
+        function_id=_RETRIED_CALL_ID,
+    )
+    with (
+        patch(  # test-quality-ok: callback imports proxy_logging_obj off proxy_server in its body, no seam
+            "litellm.proxy.proxy_server.proxy_logging_obj"
+        ) as proxy_logging,
+        patch(  # test-quality-ok: same function-body import, no injection seam
+            "litellm.proxy.proxy_server.increment_spend_counters", new_callable=AsyncMock
+        ),
+        patch(  # test-quality-ok: same function-body import, no injection seam
+            "litellm.proxy.proxy_server.update_cache", new_callable=AsyncMock
+        ),
+        respx.mock(assert_all_called=True) as provider,
+    ):
+        proxy_logging.db_spend_update_writer.update_database = AsyncMock(return_value=True)
+        proxy_logging.slack_alerting_instance.customer_spend_alert = AsyncMock()
+        provider.post(f"{_RETRIED_API_BASE}/chat/completions").mock(side_effect=provider_replies)
+        logger: Final = ProxyDBLogger(spend_writer=lambda: proxy_logging.db_spend_update_writer)
+        metadata: Final = {"user_api_key": "hashed-key", "user_api_key_user_id": "u1"}
+        try:
+            answer: Final = await router.acompletion(
+                model="retried",
+                messages=[{"role": "user", "content": "ping"}],
+                metadata=metadata,
+                litellm_call_id=_RETRIED_CALL_ID,
+                litellm_logging_obj=logging_obj,
+            )
+        except litellm.Timeout as failure:
+            request_data: Final = {"litellm_call_id": _RETRIED_CALL_ID, "litellm_logging_obj": logging_obj}
+            lifted: Final = _failure_fields_to_lift(request_data, provider_billed=_provider_billed_the_failure(failure))
+            await logger.async_post_call_failure_hook(
+                request_data={**request_data, **lifted, "metadata": dict(metadata)},
+                original_exception=failure,
+                user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", user_id="u1"),
+            )
+        else:
+            await logger.async_log_success_event(logging_obj.model_call_details, answer, datetime.now(), datetime.now())
+        return tuple(
+            (call.kwargs["kwargs"]["litellm_call_id"], call.kwargs["response_cost"])
+            for call in proxy_logging.db_spend_update_writer.update_database.await_args_list
+        )
+
+
+def _request_ids(rows: tuple[tuple[str, float], ...]) -> list[str]:
+    return sorted(request_id for request_id, _ in rows)
+
+
+def _attempt_rows(count: int) -> list[str]:
+    return [f"{_RETRIED_CALL_ID}-attempt-{n}" for n in range(count)]
+
+
+def _read_timeouts(group: str, count: int) -> tuple[httpx.ReadTimeout, ...]:
+    return tuple(httpx.ReadTimeout(f"{group} attempt {n} timed out") for n in range(count))
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.parametrize("earlier_timeouts", [1, 5], ids=["one-earlier-timeout", "more-than-the-breadcrumb-limit"])
+async def test_each_earlier_timed_out_attempt_is_billed_the_same_whether_the_retry_answers_or_times_out(
+    earlier_timeouts: int,
+):
+    """The router retried a call whose earlier attempts timed out reading the answer. The provider accepted
+    each of those prompts either way, so their spend rows must not depend on how the last retry ended."""
+    timeouts: Final = _read_timeouts("retried", earlier_timeouts)
+    timed_out: Final = await _spend_rows(
+        _retrying_router(earlier_timeouts), (*timeouts, httpx.ReadTimeout("the last retry timed out too"))
+    )
+    answered: Final = await _spend_rows(_retrying_router(earlier_timeouts), (*timeouts, _chat_answer()))
+
+    earlier_attempts: Final = _attempt_rows(earlier_timeouts)
+    assert _request_ids(timed_out) == sorted([_RETRIED_CALL_ID, *earlier_attempts])
+    assert _request_ids(answered) == sorted([_RETRIED_CALL_ID, *earlier_attempts])
+    timed_out_costs: Final = dict(timed_out)
+    assert all(timed_out_costs[attempt] > 0 for attempt in earlier_attempts)
+    assert [dict(answered)[attempt] for attempt in earlier_attempts] == pytest.approx(
+        [timed_out_costs[attempt] for attempt in earlier_attempts]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+async def test_an_earlier_attempt_that_never_connected_is_not_billed_when_the_retry_answers():
+    rows: Final = await _spend_rows(
+        _retrying_router(1), (httpx.ConnectTimeout("the first attempt never connected"), _chat_answer())
+    )
+
+    assert _request_ids(rows) == [_RETRIED_CALL_ID]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+async def test_a_timed_out_attempt_stays_billed_after_more_failed_retries_than_the_breadcrumb_limit():
+    never_connected: Final = tuple(httpx.ConnectTimeout(f"retry {n} never connected") for n in range(1, 5))
+    rows: Final = await _spend_rows(
+        _retrying_router(5), (httpx.ReadTimeout("the first attempt timed out"), *never_connected, _chat_answer())
+    )
+
+    assert _request_ids(rows) == [_RETRIED_CALL_ID, *_attempt_rows(1)]
+    assert dict(rows)[f"{_RETRIED_CALL_ID}-attempt-0"] > 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+async def test_a_retry_that_never_connected_is_not_billed_when_a_fallback_answers():
+    first_attempt: Final = httpx.ReadTimeout("the first attempt timed out")
+    rows: Final = await _spend_rows(
+        _falling_back_router(1), (first_attempt, httpx.ConnectTimeout("the retry never connected"), _chat_answer())
+    )
+
+    assert _request_ids(rows) == [_RETRIED_CALL_ID, *_attempt_rows(1)]
+
+
+def _unpriced_router() -> litellm.Router:
+    litellm_params: Final = {
+        "model": "openai/model-without-a-price",
+        "api_key": "fake",
+        "api_base": _RETRIED_API_BASE,
+        "max_retries": 0,
+    }
+    unpriced: Final = {**_deployment("retried", "dep-unpriced"), "litellm_params": litellm_params}
+    return litellm.Router(model_list=[unpriced], num_retries=1, retry_after=0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+async def test_a_billed_failure_on_a_model_without_a_price_is_written_unpriced_not_free():
+    """The provider billed both read-timed-out attempts of a request whose model has no price, so neither
+    row may read as a free call."""
+    rows: Final = await _spend_rows(
+        _unpriced_router(),
+        (httpx.ReadTimeout("the first attempt timed out"), httpx.ReadTimeout("the retry timed out")),
+    )
+
+    assert rows == ((_RETRIED_CALL_ID, None), (f"{_RETRIED_CALL_ID}-attempt-0", None))
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+async def test_an_earlier_timed_out_attempt_on_a_model_without_a_price_is_written_unpriced_when_the_retry_answers():
+    rows: Final = await _spend_rows(
+        _unpriced_router(), (httpx.ReadTimeout("the first attempt timed out"), _chat_answer())
+    )
+
+    assert dict(rows)[f"{_RETRIED_CALL_ID}-attempt-0"] is None
+
+
+def _rated_router(deployment_id: str, model: str, rates: dict[str, float]) -> litellm.Router:
+    litellm_params: Final = {
+        "model": model,
+        "api_key": "fake",
+        "api_base": _RETRIED_API_BASE,
+        "max_retries": 0,
+        **rates,
+    }
+    rated: Final = {**_deployment("retried", deployment_id), "litellm_params": litellm_params}
+    return litellm.Router(model_list=[rated], num_retries=1, retry_after=0)
+
+
+_TWO_READ_TIMEOUTS: Final = (httpx.ReadTimeout("the first attempt timed out"), httpx.ReadTimeout("the retry timed out"))
+_UNPRICED_ROWS: Final = ((_RETRIED_CALL_ID, None), (f"{_RETRIED_CALL_ID}-attempt-0", None))
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+async def test_a_billed_failure_on_a_deployment_that_prices_only_its_output_is_written_unpriced_not_free():
+    rows: Final = await _spend_rows(
+        _rated_router("dep-output-rate-only", "openai/model-without-a-price", {"output_cost_per_token": 2e-06}),
+        _TWO_READ_TIMEOUTS,
+    )
+
+    assert rows == _UNPRICED_ROWS
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+async def test_a_billed_failure_on_a_deployment_that_registers_only_a_batch_input_rate_is_written_unpriced_not_free():
+    """A batch input rate takes the input side off the published entry, so an ordinary call has no input price."""
+    rows: Final = await _spend_rows(
+        _rated_router(
+            "dep-batch-input-rate-only",
+            "openai/gpt-4.1",
+            {"input_cost_per_token_batches": 1e-06, "output_cost_per_token": 2e-06},
+        ),
+        _TWO_READ_TIMEOUTS,
+    )
+
+    assert rows == _UNPRICED_ROWS
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.parametrize("input_rate", [0.0, 1e-06], ids=["explicit-zero-input", "explicit-input"])
+async def test_a_billed_failure_on_a_deployment_that_registers_an_input_rate_is_priced_at_it(input_rate: float):
+    rows: Final = await _spend_rows(
+        _rated_router(
+            f"dep-input-rate-{input_rate}",
+            "openai/model-without-a-price",
+            {"input_cost_per_token": input_rate, "output_cost_per_token": 2e-06},
+        ),
+        _TWO_READ_TIMEOUTS,
+    )
+
+    costs: Final = [cost for _, cost in rows]
+    assert [request_id for request_id, _ in rows] == [_RETRIED_CALL_ID, f"{_RETRIED_CALL_ID}-attempt-0"]
+    assert None not in costs
+    assert costs[0] == costs[1]
+    assert (costs[0] > 0) == (input_rate > 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+async def test_a_billed_failure_on_a_deployment_that_overrides_only_its_output_keeps_the_published_input_rate():
+    published_input_rate: Final = litellm.model_cost["gpt-4.1"]["input_cost_per_token"]
+    output_only: Final = await _spend_rows(
+        _rated_router("dep-output-override", "openai/gpt-4.1", {"output_cost_per_token": 2e-06}), _TWO_READ_TIMEOUTS
+    )
+    declared: Final = await _spend_rows(
+        _rated_router(
+            "dep-published-input-declared",
+            "openai/model-without-a-price",
+            {"input_cost_per_token": published_input_rate, "output_cost_per_token": 2e-06},
+        ),
+        _TWO_READ_TIMEOUTS,
+    )
+
+    assert [request_id for request_id, _ in output_only] == [request_id for request_id, _ in declared]
+    assert all(cost is not None and cost > 0 for _, cost in output_only)
+    assert [cost for _, cost in output_only] == pytest.approx([cost for _, cost in declared])
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.parametrize("num_retries", [0, 1])
+async def test_each_attempt_that_timed_out_before_a_fallback_answered_is_billed_once(num_retries: int):
+    timeouts: Final = _read_timeouts("retried", num_retries + 1)
+    all_timed_out: Final = await _spend_rows(
+        _falling_back_router(num_retries), (*timeouts, *_read_timeouts("backup", num_retries + 1))
+    )
+    answered: Final = await _spend_rows(_falling_back_router(num_retries), (*timeouts, _chat_answer()))
+
+    earlier_attempts: Final = _attempt_rows(num_retries + 1)
+    assert _request_ids(all_timed_out) == sorted([_RETRIED_CALL_ID, *_attempt_rows(2 * num_retries + 1)])
+    assert _request_ids(answered) == sorted([_RETRIED_CALL_ID, *earlier_attempts])
+    assert [dict(answered)[row] for row in earlier_attempts] == pytest.approx(
+        [dict(all_timed_out)[row] for row in earlier_attempts]
+    )
