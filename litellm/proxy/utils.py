@@ -1501,6 +1501,18 @@ def _failure_fields_to_lift(request_data: Mapping[str, object], provider_billed:
     return MappingProxyType({**_lifted, "response_cost": None} if _unpriced else _lifted)
 
 
+def _billed_usage(request_data: Mapping[str, object]) -> tuple[Usage, float] | None:
+    usage: Final = request_data.get("combined_usage_object")
+    cost: Final = request_data.get("response_cost")
+    return (usage, float(cost)) if isinstance(usage, Usage) and isinstance(cost, (int, float)) else None
+
+
+def _request_failure_traceback(exception: Exception, traceback_str: str | None) -> str:
+    if is_expected_client_error(exception) and not litellm.log_client_error_tracebacks:
+        return ""
+    return traceback_str or "".join(traceback.format_exception(exception))
+
+
 @dataclass(frozen=True)
 class _CallbackCapabilities:
     """Cached per-hook capability flags derived from ``litellm.callbacks``.
@@ -3708,6 +3720,13 @@ class ProxyLogging:
             )
         )
 
+        if isinstance(logging_obj, Logging):
+            await logging_obj.log_request_failure(
+                original_exception,
+                _request_failure_traceback(original_exception, traceback_str),
+                _billed_usage(request_data),
+            )
+
         # Remove before callbacks iterate — not serialisable
         request_data.pop("litellm_logging_obj", None)
 
@@ -3892,6 +3911,8 @@ class ProxyLogging:
         """Runs the async failure handler plus the threaded sync handler. Expected
         client (4xx) errors skip traceback formatting unless
         litellm.log_client_error_tracebacks is set."""
+        if litellm_logging_obj.failure_logging == "deferred_to_request_end":
+            return
         include_traceback: Final = litellm.log_client_error_tracebacks or not is_expected_client_error(
             original_exception
         )
