@@ -842,9 +842,10 @@ class AnthropicPassthroughLoggingHandler:
         placeholder (typically 1-3), so completion tokens and spend are
         undercounted ~20x. Re-tokenize the buffered output text to recover a
         realistic ``output_tokens`` for usage/cost, as a copy of the streamed usage.
-        A response that holds no text, such as the usage-only fallback of a stream
-        that ended on an error frame, counts the text, tool input and thinking its
-        events relayed instead. Completed streams are untouched because their
+        The count replaces the placeholder whether it is higher or lower, as the failure
+        path counts the same output. A response that holds no text, such as the usage-only
+        fallback of a stream that ended on an error frame, counts the text, tool input and
+        thinking its events relayed instead. Completed streams are untouched because their
         terminal ``message_delta`` short-circuits here.
         """
         if not isinstance(response, ModelResponse):
@@ -865,8 +866,6 @@ class AnthropicPassthroughLoggingHandler:
             verbose_proxy_logger.warning(
                 "Could not re-tokenize interrupted stream output; keeping placeholder completion token count."
             )
-            return None
-        if recovered_output_tokens <= (usage.completion_tokens or 0):
             return None
         # Anthropic costing reads completion_tokens_details.text_tokens, so the
         # stale message_start placeholder there must be corrected too or spend

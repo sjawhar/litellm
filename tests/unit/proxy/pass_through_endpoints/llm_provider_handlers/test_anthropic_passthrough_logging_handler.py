@@ -1,5 +1,6 @@
 import asyncio
 import json
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any, Dict, Final, List
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -2239,21 +2240,75 @@ def test_a_messages_stream_that_relayed_no_content_before_its_error_frame_is_bil
     )
 
 
-def test_a_messages_stream_that_relayed_content_before_its_error_frame_keeps_the_cut_rule():
+def _failed_error_ended_row(chunks: list[str]) -> tuple[tuple[int, int, int], object, object]:
+    """The row the failure path records for `chunks` relayed to the client, as `_error_ended_row` reads the success row"""
+    logging_obj: Final = LiteLLMLoggingObj(
+        model=_ERROR_FRAME_MODEL,
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime.now(),
+        litellm_call_id="error-ended-failure",
+        function_id="error-ended-failure",
+    )
+    AnthropicPassthroughLoggingHandler.record_partial_usage_for_failure(
+        litellm_logging_obj=logging_obj,
+        request_body={"model": _ERROR_FRAME_MODEL, "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]},
+        all_chunks=chunks,
+        relayed_to_client=True,
+    )
+    usage: Final = logging_obj.model_call_details["combined_usage_object"]
+    counts: Final = (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens)
+    return counts, logging_obj.model_call_details["response_cost"], usage.usage_source
+
+
+@pytest.mark.parametrize(
+    ("relayed", "opening_output", "relation"),
+    [
+        pytest.param("ok", lambda reply: reply + 2, "lower", id="recount-below-the-placeholder"),
+        pytest.param("a partial answer", lambda reply: reply, "equal", id="recount-equal-to-the-placeholder"),
+        pytest.param(
+            "a partial answer the deployment relayed before its error frame",
+            lambda reply: 1,
+            "higher",
+            id="recount-above-the-placeholder",
+        ),
+    ],
+)
+def test_a_messages_stream_that_relayed_content_before_its_error_frame_keeps_the_cut_rule(
+    relayed: str, opening_output: Callable[[int], int], relation: str
+):
     """
     A stream that relayed content and then ended on an error frame is a served cut with no final usage: LiteLLM counts
-    the output it relayed in place of message_start's placeholder, beside the input message_start reported
+    the output it relayed in place of message_start's placeholder, lower or higher, beside the input message_start
+    reported, and the success and failure paths bill the same counts at the same cost
+    """
+    reply: Final = litellm.token_counter(model=_ERROR_FRAME_MODEL, text=relayed, count_response_tokens=True)
+    placeholder: Final = opening_output(reply)
+    chunks: Final = _error_ended_stream({"input_tokens": 10, "output_tokens": placeholder}, content=True, text=relayed)
+
+    rates: Final = litellm.model_cost[_ERROR_FRAME_MODEL]
+    spend: Final = pytest.approx(10 * rates["input_cost_per_token"] + reply * rates["output_cost_per_token"])
+    expected: Final = ((10, reply, 10 + reply), spend, "estimated")
+    assert {"lower": reply < placeholder, "equal": reply == placeholder, "higher": reply > placeholder}[relation]
+    assert (_error_ended_row(chunks), _failed_error_ended_row(chunks)) == (expected, expected)
+
+
+def test_a_messages_stream_whose_message_delta_reported_its_output_before_the_error_frame_keeps_that_count():
+    """
+    A message_delta that reported the output before the error frame is the provider's final count, so the success and
+    failure paths both bill it, not the placeholder and not the relayed text counted
     """
     relayed: Final = "a partial answer the deployment relayed before its error frame"
-    billed, spend, label = _error_ended_row(
-        _error_ended_stream({"input_tokens": 10, "output_tokens": 1}, content=True, text=relayed)
-    )
+    opened: Final = _error_ended_stream({"input_tokens": 10, "output_tokens": 3}, content=True, text=relayed)
+    reported: Final = _sse_bytes({"type": "message_delta", "delta": {}, "usage": {"output_tokens": 7}}).decode()
+    chunks: Final = [*opened[:-1], reported, opened[-1]]
 
-    reply: Final = litellm.token_counter(model=_ERROR_FRAME_MODEL, text=relayed, count_response_tokens=True)
     rates: Final = litellm.model_cost[_ERROR_FRAME_MODEL]
-    assert reply > 1
-    assert (billed, label) == ((10, reply, 10 + reply), "estimated")
-    assert spend == pytest.approx(10 * rates["input_cost_per_token"] + reply * rates["output_cost_per_token"])
+    spend: Final = pytest.approx(10 * rates["input_cost_per_token"] + 7 * rates["output_cost_per_token"])
+    expected: Final = ((10, 7, 17), spend, "provider")
+    assert litellm.token_counter(model=_ERROR_FRAME_MODEL, text=relayed, count_response_tokens=True) != 7
+    assert (_error_ended_row(chunks), _failed_error_ended_row(chunks)) == (expected, expected)
 
 
 @pytest.mark.parametrize(
