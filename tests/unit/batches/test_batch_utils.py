@@ -3392,3 +3392,70 @@ def test_invalid_batch_envelopes_preserve_recoverable_cost(
     assert result.usage.prompt_tokens == (200 if include_valid else 0)
     assert result.usage.completion_tokens == (40 if include_valid else 0)
     assert (result.successful_requests, result.failed_requests) == (2 if include_valid else 0, 1)
+
+
+@pytest.mark.asyncio
+async def test_a_batch_priced_for_a_deployment_registered_outside_the_router_inherits_the_published_rate_it_leaves_out(
+    monkeypatch,
+):
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.types.utils import CallTypes
+    from litellm.utils import _invalidate_model_cost_lowercase_map
+
+    async def fake_fetch(batch: object, custom_llm_provider: str, litellm_params: dict | None = None) -> bytes:
+        return _vertex_jsonl([_success_row(model="catalog-priced-backend", usage=_usage(10, 5))])
+
+    monkeypatch.setattr(bu, "_fetch_batch_output_file_content", fake_fetch)
+    monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost})
+    _invalidate_model_cost_lowercase_map()
+    litellm.register_model(
+        {
+            "openai/catalog-priced-backend": {
+                "input_cost_per_token": 2e-06,
+                "output_cost_per_token": 4e-06,
+                "litellm_provider": "openai",
+                "mode": "chat",
+            }
+        },
+        persist_across_reloads=False,
+    )
+    litellm.register_model(
+        {"dep-registered-outside-the-router": {"input_cost_per_token_batches": 1e-06, "litellm_provider": "openai"}},
+        persist_across_reloads=False,
+    )
+    batch: Final = LiteLLMBatch(
+        id="batch-unrouted-deployment",
+        object="batch",
+        endpoint="/v1/chat/completions",
+        input_file_id="file-input",
+        completion_window="24h",
+        status="completed",
+        output_file_id="file-output",
+        created_at=1,
+    )
+    batch._hidden_params = {}
+    logging_obj: Final = Logging(
+        model="openai/catalog-priced-backend",
+        messages=[{"role": "user", "content": "<retrieve_batch>"}],
+        stream=False,
+        call_type=CallTypes.aretrieve_batch.value,
+        litellm_call_id="batch-unrouted-deployment-call",
+        function_id="batch-unrouted-deployment-function",
+        start_time=time.time(),
+        dynamic_success_callbacks=[],
+    )
+    logging_obj.update_environment_variables(
+        litellm_params={"metadata": {"model_info": {"id": "dep-registered-outside-the-router"}}},
+        optional_params={},
+        custom_llm_provider="openai",
+    )
+    try:
+        await logging_obj.async_success_handler(result=batch, start_time=time.time(), end_time=time.time())
+    finally:
+        _invalidate_model_cost_lowercase_map()
+
+    declared_batch_input_cost: Final = 10 * 1e-06
+    published_output_cost_at_the_batch_discount: Final = 5 * 4e-06 / 2
+    assert batch._hidden_params["response_cost"] == pytest.approx(
+        declared_batch_input_cost + published_output_cost_at_the_batch_discount
+    )
