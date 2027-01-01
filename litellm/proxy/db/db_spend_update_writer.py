@@ -155,6 +155,59 @@ def _batch_cost_row_to_write(payload: SpendLogsPayload, disable_spend_logs: bool
     return MappingProxyType({field: value for field, value in payload.items() if field in _BATCH_COST_CLAIM_FIELDS})
 
 
+UNPRICED_BATCH_COST_STATUS: Final = "unpriced"
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class UnpricedBatchCost:
+    """The row a batch's cost waits in while LiteLLM cannot price it: when LiteLLM first and last tried"""
+
+    first_attempt: datetime
+    last_attempt: datetime
+
+
+async def hold_unpriced_batch_cost(request_id: str, now: datetime, prisma_client: "PrismaClient") -> None:
+    """Keep the cost of a batch LiteLLM could not price in a row that charges nothing and reads as no free batch.
+
+    The row has spend 0 under the unpriced status until a retrieve that prices the batch
+    takes it over. The first attempt writes it and each later one moves its endTime to
+    that attempt. A row that already carries the batch's charge stays as it is.
+    """
+    from litellm.repositories.table_repositories import SpendLogsRepository
+
+    spend_logs: Final = SpendLogsRepository(prisma_client).table
+    held: Final = MappingProxyType(
+        {
+            "request_id": request_id,
+            "call_type": CallTypes.aretrieve_batch.value,
+            "spend": 0.0,
+            "startTime": now,
+            "endTime": now,
+            "status": UNPRICED_BATCH_COST_STATUS,
+        }
+    )
+    if await spend_logs.create_many(data=[prisma_client.jsonify_object(held)], skip_duplicates=True) == 1:
+        return
+    await spend_logs.update_many(
+        where={
+            "request_id": request_id,
+            "call_type": CallTypes.aretrieve_batch.value,
+            "status": UNPRICED_BATCH_COST_STATUS,
+        },
+        data={"endTime": now},
+    )
+
+
+async def unpriced_batch_cost(request_id: str, prisma_client: "PrismaClient") -> UnpricedBatchCost | None:
+    """The row a batch's cost waits in while LiteLLM cannot price it, None where the batch has no such row"""
+    from litellm.repositories.table_repositories import SpendLogsRepository
+
+    row: Final = await SpendLogsRepository(prisma_client).table.find_unique(where={"request_id": request_id})
+    if row is None or row.call_type != CallTypes.aretrieve_batch.value or row.status != UNPRICED_BATCH_COST_STATUS:
+        return None
+    return UnpricedBatchCost(first_attempt=row.startTime, last_attempt=row.endTime)
+
+
 class _SpendIncrement(TypedDict):
     increment: ReadOnly[float]
 
@@ -685,8 +738,9 @@ class DBSpendUpdateWriter:
         Every retrieve of one batch shares this row, so the insert that lands first owns
         the charge and every later one finds the row and charges nothing (LIT-7048). Only
         a row that recorded a charge counts: a failed retrieve, a request whose client
-        picked the batch id as its call id, and the $0 row an older proxy left behind
-        while the batch was still running all leave the charge to be made.
+        picked the batch id as its call id, the $0 row an older proxy left behind while
+        the batch was still running, and the row a batch LiteLLM could not price waits in
+        all leave the charge to be made.
         """
         from litellm.repositories.table_repositories import SpendLogsRepository
 
@@ -714,6 +768,14 @@ class DBSpendUpdateWriter:
             )
             await self._insert_spend_log_to_db(payload=prisma_client.jsonify_object(row), prisma_client=prisma_client)
             return True
+        if (
+            existing is not None
+            and existing.call_type == CallTypes.aretrieve_batch.value
+            and existing.status == UNPRICED_BATCH_COST_STATUS
+        ):
+            return await self._take_over_batch_cost_row(
+                request_id, prisma_client, row, MappingProxyType({"status": UNPRICED_BATCH_COST_STATUS})
+            )
         if existing is None or existing.call_type != CallTypes.aretrieve_batch.value or existing.status != "success":
             verbose_proxy_logger.warning(
                 "Spend row %s belongs to a %s request, so this batch's cost is charged without a row of its own",
@@ -724,37 +786,34 @@ class DBSpendUpdateWriter:
         if existing.spend > 0:
             verbose_proxy_logger.debug("Cost tracking skipped: spend row %s already charged this batch", request_id)
             return False
-        return await self._take_over_uncharged_batch_cost_row(payload=payload, prisma_client=prisma_client, row=row)
-
-    async def _take_over_uncharged_batch_cost_row(
-        self, payload: SpendLogsPayload, prisma_client: "PrismaClient", row: Mapping[str, object]
-    ) -> bool:
-        """Take the batch's cost row over from the poll that left it charging nothing.
-
-        A pre-upgrade proxy wrote that row every time it polled the batch while it was still
-        running, so the charge is still to be made and the row still has to end up carrying
-        it. The row stops matching the moment it carries a charge, so it is one retrieve that
-        takes it over and charges, and every later one reads the charge and charges nothing.
-        """
-        from litellm.repositories.table_repositories import SpendLogsRepository
-
-        request_id: Final = payload["request_id"]
         if payload["spend"] <= 0:
             verbose_proxy_logger.debug(
                 "Cost tracking skipped: this batch costs nothing and spend row %s says so", request_id
             )
             return False
+        return await self._take_over_batch_cost_row(
+            request_id, prisma_client, row, MappingProxyType({"status": "success", "spend": 0.0})
+        )
+
+    async def _take_over_batch_cost_row(
+        self, request_id: str, prisma_client: "PrismaClient", row: Mapping[str, object], held: Mapping[str, object]
+    ) -> bool:
+        """Take the batch's cost row over from the retrieve that left it charging nothing, matching it by `held`.
+
+        That is a pre-upgrade proxy's $0 row, written every time it polled the batch while it
+        was still running, or the row a batch LiteLLM could not price waits in. Either way the
+        charge is still to be made and the row has to end up carrying it. The row stops matching
+        the moment it is taken over, so it is one retrieve that takes it over and charges, and
+        every later one reads the charge and charges nothing.
+        """
+        from litellm.repositories.table_repositories import SpendLogsRepository
+
         try:
             taken_over: Final = await SpendLogsRepository(prisma_client).table.update_many(
                 data=prisma_client.jsonify_object(
                     MappingProxyType({field: value for field, value in row.items() if field != "request_id"})
                 ),
-                where={
-                    "request_id": request_id,
-                    "call_type": CallTypes.aretrieve_batch.value,
-                    "status": "success",
-                    "spend": 0.0,
-                },
+                where={"request_id": request_id, "call_type": CallTypes.aretrieve_batch.value, **held},
             )
         except Exception as e:  # noqa: BLE001  # prisma raises its own hierarchy; the next retrieve takes the row over
             verbose_proxy_logger.warning(

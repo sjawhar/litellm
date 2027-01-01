@@ -289,6 +289,11 @@ def _get_spend_logs_metadata(
 BATCH_COST_REQUEST_ID_SUFFIX: Final = "_batch_cost"
 
 
+def batch_cost_request_id(batch_id: str) -> str:
+    """The request_id of the one spend row a batch's cost is charged on"""
+    return f"{batch_id}{BATCH_COST_REQUEST_ID_SUFFIX}"
+
+
 def get_spend_logs_id(call_type: str, response_obj: dict, kwargs: dict) -> str | None:
     standard_logging_payload = kwargs.get("standard_logging_object")
     candidate_ids: Final = (
@@ -300,7 +305,7 @@ def get_spend_logs_id(call_type: str, response_obj: dict, kwargs: dict) -> str |
         (candidate for candidate in candidate_ids if isinstance(candidate, str) and candidate), None
     )
     if resolved_id is not None and call_type == CallTypes.aretrieve_batch.value:
-        return f"{resolved_id}{BATCH_COST_REQUEST_ID_SUFFIX}"
+        return batch_cost_request_id(resolved_id)
     return resolved_id
 
 

@@ -300,6 +300,7 @@ async def test_check_batch_cost_should_call_afile_content_directly_with_credenti
     )
     mock_prisma.db.litellm_managedobjecttable.update = AsyncMock()
     mock_prisma.db.litellm_managedobjecttable.update_many = AsyncMock(return_value=1)
+    mock_prisma.db.litellm_spendlogs.find_unique = AsyncMock(return_value=None)
 
     # Mock proxy_logging_obj — should NOT be called for file content
     mock_proxy_logging = MagicMock()
