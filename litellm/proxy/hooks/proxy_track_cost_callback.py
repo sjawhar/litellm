@@ -304,6 +304,24 @@ def _deployment_attribution(deployment: Deployment) -> Mapping[str, object]:
 _NO_ATTRIBUTION: Final[Mapping[str, object]] = MappingProxyType({})
 
 
+def _attempt_metadata(
+    bucket: Mapping[str, object], attempt: BilledFailedAttempt, attribution: Mapping[str, object]
+) -> Mapping[str, object]:
+    """One metadata bucket of the final row re-keyed for an earlier billed attempt, built as a new dict."""
+    model_info: Final = (
+        {}
+        if attempt.deployment_id is None
+        else {"model_info": {**_str_keyed_fields(bucket.get("model_info")), "id": attempt.deployment_id}}
+    )
+    return {
+        **{key: value for key, value in bucket.items() if key != "previous_models"},
+        "attempted_retries": attempt.attempted_retries,
+        BILLED_RETRY_ATTEMPT_METADATA_KEY: True,
+        **({"model_group": attribution["model_group"]} if "model_group" in attribution else {}),
+        **model_info,
+    }
+
+
 def _attempt_spend_row_kwargs(
     request_data: Mapping[str, object], attempt: BilledFailedAttempt, position: int, deployment: Deployment | None
 ) -> Mapping[str, object]:
@@ -317,23 +335,16 @@ def _attempt_spend_row_kwargs(
     suffix: Final = f"-attempt-{position}"
     attribution: Final = _NO_ATTRIBUTION if deployment is None else _deployment_attribution(deployment)
     raw_params: Final = cast("Mapping[str, object]", request_data.get("litellm_params") or {})  # cast-ok: request dict
+    buckets: Final = {
+        bucket: _attempt_metadata(_str_keyed_fields(raw_params.get(bucket)), attempt, attribution)
+        for bucket in ("metadata", "litellm_metadata")
+        if bucket == "metadata" or isinstance(raw_params.get(bucket), dict)
+    }
     litellm_params: Final = {
         **raw_params,
         **({} if deployment is None else {"api_base": attribution["api_base"]}),
+        **buckets,
     }
-    metadata: Final = {
-        **cast("Mapping[str, object]", litellm_params.get("metadata") or {}),  # cast-ok: request dict
-        "attempted_retries": attempt.attempted_retries,
-        BILLED_RETRY_ATTEMPT_METADATA_KEY: True,
-        **({} if deployment is None else {"model_group": attribution["model_group"]}),
-    }
-    metadata.pop("previous_models", None)
-    if attempt.deployment_id is not None:
-        metadata["model_info"] = {
-            **cast("Mapping[str, object]", metadata.get("model_info") or {}),  # cast-ok: router dict
-            "id": attempt.deployment_id,
-        }
-    litellm_params["metadata"] = metadata
     row: Final = {
         **request_data,
         **({} if deployment is None else {k: attribution[k] for k in ("model", "custom_llm_provider")}),

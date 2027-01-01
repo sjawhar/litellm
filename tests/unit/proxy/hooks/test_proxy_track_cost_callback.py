@@ -320,6 +320,152 @@ async def test_attempt_rows_take_their_deployment_from_the_proxy_router():
     ]
 
 
+_FINAL_ATTEMPT_METADATA: Final = {"attempted_retries": 1, "model_group": "essay", "model_info": {"id": "dep-anthropic"}}
+
+
+def _metadata_maps(placement: str) -> dict[str, dict[str, object]]:
+    """The final attempt's metadata maps as a route leaves them: chat completions keep the router's fields in
+    ``metadata``, while /v1/messages and /v1/responses keep them in ``litellm_metadata`` and leave ``metadata`` to
+    the caller's native metadata. ``get_logging_payload`` reads ``litellm_metadata`` first when it is there."""
+    final_fields: Final = json.loads(json.dumps(_FINAL_ATTEMPT_METADATA))
+    return {
+        "metadata": {"metadata": final_fields},
+        "both maps": {"metadata": final_fields, "litellm_metadata": json.loads(json.dumps(_FINAL_ATTEMPT_METADATA))},
+        "litellm_metadata alone": {"metadata": {"user_id": "caller-native-metadata"}, "litellm_metadata": final_fields},
+    }[placement]
+
+
+def _final_standard_logging_object() -> dict[str, object]:
+    return {
+        "id": "call-1",
+        "model": "anthropic/claude-sonnet-4-6",
+        "custom_llm_provider": "anthropic",
+        "api_base": "https://api.anthropic.com/v1/messages",
+        "model_id": "dep-anthropic",
+        "model_group": "essay",
+        "metadata": {},
+        "hidden_params": {},
+        "model_map_information": {},
+    }
+
+
+async def _final_and_attempt_row_payloads(final_call: str, maps: dict[str, dict[str, object]]) -> list[SpendLogsPayload]:
+    """The spend-log payloads of a request whose final call on the anthropic deployment failed or answered, with
+    the final attempt's metadata in ``maps``: the final row, then the rows of its two billed earlier attempts (one
+    on the anthropic deployment of ``essay``, one on the openai deployment of ``essay-fallback``). The final row of
+    an answered request is built from the same kwargs after the attempt rows are written, as the success callback
+    writes it."""
+    from litellm.litellm_core_utils.litellm_logging import FAILED_ATTEMPTS_SPEND_KEY, FailedAttemptSpend
+    from litellm.proxy.utils import BilledFailedAttempt
+
+    logger: Final = ProxyDBLogger(deployment_lookup=_fallback_deployments().get)
+    usage: Final = litellm.Usage(prompt_tokens=24, completion_tokens=0, total_tokens=24)
+    internal_map: Final = {"litellm_metadata": maps["litellm_metadata"]} if "litellm_metadata" in maps else {}
+    final_row: Final = {
+        "model": "anthropic/claude-sonnet-4-6",
+        "custom_llm_provider": "anthropic",
+        "litellm_call_id": "call-1",
+        "standard_logging_object": _final_standard_logging_object(),
+        "combined_usage_object": usage,
+        "response_cost": 7.2e-05,
+    }
+    exception: Final = litellm.Timeout("Request timed out.", model="claude-sonnet-4-6", llm_provider="anthropic")
+    with patch(
+        "litellm.proxy.db.db_spend_update_writer.DBSpendUpdateWriter.update_database", new_callable=AsyncMock
+    ) as mock_update_database:
+        if final_call == "failed":
+            await logger.async_post_call_failure_hook(
+                request_data={
+                    **final_row,
+                    "metadata": maps["metadata"],
+                    "litellm_params": {"api_base": "https://api.anthropic.com/v1/messages", **internal_map},
+                    "billed_failed_attempts": (
+                        BilledFailedAttempt(1, "dep-anthropic", usage, 7.2e-05),
+                        BilledFailedAttempt(0, "dep-openai", usage, 4.8e-05),
+                    ),
+                },
+                original_exception=exception,
+                user_api_key_dict=UserAPIKeyAuth(api_key="test_api_key", user_id="u1"),
+            )
+        else:
+            answered_kwargs: Final = {
+                **final_row,
+                "litellm_params": {
+                    "api_base": "https://api.anthropic.com/v1/messages",
+                    "metadata": maps["metadata"],
+                    **internal_map,
+                },
+                FAILED_ATTEMPTS_SPEND_KEY: (
+                    FailedAttemptSpend(usage, 7.2e-05, "dep-anthropic", exception),
+                    FailedAttemptSpend(usage, 4.8e-05, "dep-openai", exception),
+                ),
+            }
+            await logger._write_carried_attempt_rows(answered_kwargs, _TIMED_OUT_AT)
+    written: Final = [
+        get_logging_payload(
+            kwargs=call.kwargs["kwargs"],
+            response_obj=exception,
+            start_time=_TIMED_OUT_AT,
+            end_time=_TIMED_OUT_AT + timedelta(seconds=11),
+        )
+        for call in mock_update_database.call_args_list
+    ]
+    if final_call == "failed":
+        return written
+    answered: Final = get_logging_payload(
+        kwargs=answered_kwargs,
+        response_obj=ModelResponse(id="call-1"),
+        start_time=_TIMED_OUT_AT,
+        end_time=_TIMED_OUT_AT + timedelta(seconds=11),
+    )
+    return [answered, *written]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("final_call", ["failed", "answered"])
+@pytest.mark.parametrize("placement", ["metadata", "both maps", "litellm_metadata alone"])
+async def test_attempt_rows_name_their_own_deployment_whichever_metadata_map_the_row_is_read_from(
+    final_call: str, placement: str
+):
+    rows: Final = await _final_and_attempt_row_payloads(final_call, _metadata_maps(placement))
+
+    assert [
+        (row["request_id"], row["model_id"], row["model_group"], json.loads(row["metadata"])["billed_retry_attempt"])
+        for row in rows
+    ] == [
+        ("call-1", "dep-anthropic", "essay", False),
+        ("call-1-attempt-0", "dep-anthropic", "essay", True),
+        ("call-1-attempt-1", "dep-openai", "essay-fallback", True),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("final_call", "final_failed_requests"), [("failed", 1), ("answered", 0)])
+@pytest.mark.parametrize("placement", ["metadata", "both maps", "litellm_metadata alone"])
+async def test_attempt_rows_count_no_request_in_daily_spend_whichever_metadata_map_the_row_is_read_from(
+    final_call: str, final_failed_requests: int, placement: str
+):
+    rows: Final = await _final_and_attempt_row_payloads(final_call, _metadata_maps(placement))
+    answered_request: Final = "call-1" if final_call == "answered" else None
+    prisma: Final = MagicMock()
+    prisma.get_request_status = MagicMock(
+        side_effect=lambda payload: "success" if payload["request_id"] == answered_request else "failure"
+    )
+
+    daily: Final = [
+        await DBSpendUpdateWriter()._common_add_spend_log_transaction_to_daily_transaction(
+            payload=row, prisma_client=prisma, type="user"
+        )
+        for row in rows
+    ]
+
+    assert [None if row is None else (row["api_requests"], row["failed_requests"], row["spend"]) for row in daily] == [
+        (1, final_failed_requests, 7.2e-05),
+        (0, 0, 7.2e-05),
+        (0, 0, 4.8e-05),
+    ]
+
+
 @pytest.mark.asyncio
 async def test_async_post_call_failure_hook_carries_guardrail_info_from_litellm_metadata():
     """
