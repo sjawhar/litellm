@@ -251,3 +251,18 @@ def test_flux2_response_preserves_mapped_dimensions():
         encoding=None,
     )
     assert response.size == "2048x1024"
+
+
+def test_an_unreadable_deployment_price_per_pixel_leaves_the_cost_unknown() -> None:
+    from litellm.litellm_core_utils.llm_cost_calc.utils import UnreadableRate, UnreadableRateError
+    from litellm.llms.azure_ai.image_generation.cost_calculator import cost_calculator
+
+    with pytest.raises(UnreadableRateError) as unreadable:
+        cost_calculator(
+            model="FLUX.2-flex",
+            image_response=ImageResponse(data=[ImageObject(b64_json="aW1n")]),
+            size="1024x1024",
+            model_info={"input_cost_per_pixel": "2e-07 per pixel"},
+        )
+
+    assert unreadable.value.rate == UnreadableRate(key="input_cost_per_pixel", value="2e-07 per pixel")

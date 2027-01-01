@@ -316,3 +316,16 @@ def test_passthrough_without_a_positive_integer_num_images_charges_one_image(num
         == litellm.model_cost["fal_ai/fal-ai/nano-banana-2"]["output_cost_per_image"]
         > 0
     )
+
+
+def test_an_unreadable_deployment_price_per_image_leaves_the_cost_unknown() -> None:
+    from litellm.litellm_core_utils.llm_cost_calc.utils import UnreadableRate, UnreadableRateError
+
+    with pytest.raises(UnreadableRateError) as unreadable:
+        cost_calculator(
+            model="fal-ai/unlisted-image-model",
+            image_response=_image_response(),
+            model_info={"output_cost_per_image": "0.08 USD"},
+        )
+
+    assert unreadable.value.rate == UnreadableRate(key="output_cost_per_image", value="0.08 USD")

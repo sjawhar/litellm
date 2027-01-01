@@ -7,7 +7,7 @@ from typing import Final
 from pydantic import TypeAdapter
 
 import litellm
-from litellm.litellm_core_utils.llm_cost_calc.utils import deployment_pricing, resolve_image_model_info
+from litellm.litellm_core_utils.llm_cost_calc.utils import deployment_pricing, readable, resolve_image_model_info
 from litellm.types.utils import ImageObject, ImageResponse, ModelInfo
 
 FAL_KEYED_PRICING_DEFAULT_QUALITY: Final[str] = "high"
@@ -186,7 +186,7 @@ def cost_calculator(
         raise ValueError(f"image_response must be of type ImageResponse got type={type(image_response)}")
     normalized_model: Final = model.removeprefix(f"{litellm.LlmProviders.FAL_AI.value}/")
     images: Final = tuple(image_response.data or ())
-    deployment_prices: Final = deployment_pricing(model_info)
+    deployment_prices: Final = readable(deployment_pricing(model_info))
     deployment_cost_per_image: Final = (
         None if deployment_prices is None else deployment_prices.get("output_cost_per_image")
     )

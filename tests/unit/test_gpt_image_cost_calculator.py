@@ -86,6 +86,32 @@ class TestGPTImageCostCalculator:
 
         assert cost == pytest.approx(0.10)
 
+    @pytest.mark.parametrize(
+        "image_response",
+        [
+            ImageResponse.model_construct(
+                created=1234567890, data=[ImageObject(url="http://example.com/one.jpg")], usage=None
+            ),
+            ImageResponse(created=1234567890, data=[ImageObject(url="http://example.com/one.jpg")]),
+        ],
+        ids=["no-usage", "zero-token-usage"],
+    )
+    def test_gpt_image_1_leaves_an_unreadable_deployment_output_cost_per_image_unknown(
+        self, image_response: ImageResponse
+    ) -> None:
+        from litellm.litellm_core_utils.llm_cost_calc.utils import UnreadableRate, UnreadableRateError
+        from litellm.llms.openai.image_generation.cost_calculator import cost_calculator
+
+        with pytest.raises(UnreadableRateError) as unreadable:
+            cost_calculator(
+                model="gpt-image-1",
+                image_response=image_response,
+                custom_llm_provider="openai",
+                model_info={"output_cost_per_image": "0.05 USD"},
+            )
+
+        assert unreadable.value.rate == UnreadableRate(key="output_cost_per_image", value="0.05 USD")
+
 
 class TestGPTImageCostRouting:
     """Test that gpt-image models are properly routed to the token-based calculator"""

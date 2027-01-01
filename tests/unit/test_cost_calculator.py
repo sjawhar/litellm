@@ -5006,6 +5006,110 @@ def test_xai_batch_cost_calculator_bills_the_200k_batch_tier_inclusively(
     assert completion_cost_value == pytest.approx(64 * info[f"output_cost_per_token{tier}"])
 
 
+_UNREADABLE_RATE_MODEL: Final = "openai/unreadable-rate-model"
+
+
+@pytest.mark.parametrize(
+    ("declared", "response_model"),
+    [
+        ({"output_cost_per_token": "$1.5e-05"}, _UNREADABLE_RATE_MODEL),
+        ({"cache_read_input_token_cost": "n/a"}, _UNREADABLE_RATE_MODEL),
+    ],
+    ids=["unreadable-output", "unreadable-cache-read"],
+)
+def test_a_call_whose_price_table_declares_an_unreadable_rate_is_logged_unpriced_not_free(
+    monkeypatch: pytest.MonkeyPatch, declared: dict[str, object], response_model: str
+) -> None:
+    from litellm.utils import _invalidate_model_cost_lowercase_map
+
+    monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost})
+    _invalidate_model_cost_lowercase_map()
+    litellm.register_model(
+        {
+            _UNREADABLE_RATE_MODEL: {
+                "input_cost_per_token": 3e-06,
+                "output_cost_per_token": 1.5e-05,
+                **declared,
+                "litellm_provider": "openai",
+                "mode": "chat",
+            }
+        }
+    )
+    try:
+        response: Final = litellm.completion(
+            model=_UNREADABLE_RATE_MODEL,
+            messages=[{"role": "user", "content": "unreadable rate"}],
+            mock_response=litellm.ModelResponse(
+                model=response_model,
+                usage=litellm.Usage(
+                    prompt_tokens=1000,
+                    completion_tokens=100,
+                    total_tokens=1100,
+                    prompt_tokens_details={"cached_tokens": 400},
+                ),
+            ),
+        )
+
+        assert response._hidden_params["response_cost"] is None
+    finally:
+        _invalidate_model_cost_lowercase_map()
+
+
+def test_an_unreadable_base_model_rate_is_not_replaced_by_the_published_rate_of_the_response_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.utils import _invalidate_model_cost_lowercase_map
+
+    monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost})
+    _invalidate_model_cost_lowercase_map()
+    litellm.register_model(
+        {
+            _UNREADABLE_RATE_MODEL: {
+                "input_cost_per_token": 3e-06,
+                "output_cost_per_token": "$1.5e-05",
+                "litellm_provider": "openai",
+                "mode": "chat",
+            }
+        }
+    )
+    try:
+        response: Final = litellm.completion(
+            model="openai/served-deployment",
+            base_model=_UNREADABLE_RATE_MODEL,
+            messages=[{"role": "user", "content": "unreadable rate"}],
+            mock_response=litellm.ModelResponse(
+                model="gpt-4o-mini",
+                usage=litellm.Usage(prompt_tokens=1000, completion_tokens=100, total_tokens=1100),
+            ),
+        )
+
+        assert response._hidden_params["response_cost"] is None
+    finally:
+        _invalidate_model_cost_lowercase_map()
+
+
+def test_batch_cost_of_a_cache_read_at_an_unreadable_rate_is_unknown() -> None:
+    from litellm.litellm_core_utils.llm_cost_calc.utils import UnreadableRate, UnreadableRateError
+
+    with pytest.raises(UnreadableRateError) as unreadable:
+        batch_cost_calculator(
+            usage=litellm.Usage(
+                prompt_tokens=1000,
+                completion_tokens=100,
+                total_tokens=1100,
+                prompt_tokens_details={"cached_tokens": 400},
+            ),
+            model="unreadable-rate-model",
+            custom_llm_provider="openai",
+            model_info=cast(
+                "litellm.types.utils.ModelInfo",
+                {"input_cost_per_token": 3e-06, "output_cost_per_token": 1.5e-05, "cache_read_input_token_cost": "n/a"},
+            ),
+        )
+
+    assert unreadable.value.rate == UnreadableRate(key="cache_read_input_token_cost", value="n/a")
+
+
 def test_batch_cost_calculator_ignores_malformed_batch_tier_keys():
     from litellm.cost_calculator import batch_cost_calculator
 

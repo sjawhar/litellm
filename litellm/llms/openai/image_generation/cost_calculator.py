@@ -11,6 +11,7 @@ from litellm.litellm_core_utils.llm_cost_calc.utils import (
     calculate_image_response_cost_from_usage,
     flat_image_cost,
     generic_cost_per_token,
+    readable,
     resolve_image_model_info,
 )
 from litellm.types.utils import ImageResponse, ModelInfo, Usage
@@ -33,7 +34,7 @@ def cost_calculator(
     usage: Final = getattr(image_response, "usage", None)
     if usage is None:
         verbose_logger.debug("No usage data available for %s, cannot calculate token-based cost", model)
-        return flat_image_cost(price_table, image_response)
+        return readable(flat_image_cost(price_table, image_response))
 
     # A chat Usage with an explicit output breakdown: cost via generic_cost_per_token.
     if isinstance(usage, Usage) and usage.completion_tokens_details is not None:
@@ -61,4 +62,4 @@ def cost_calculator(
         )
         return prompt_cost + completion_cost
 
-    return flat_image_cost(price_table, image_response)
+    return readable(flat_image_cost(price_table, image_response))

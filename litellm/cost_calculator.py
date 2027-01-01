@@ -30,6 +30,7 @@ from litellm.litellm_core_utils.llm_cost_calc.utils import (
     _SERVICE_TIER_TO_COST_KEY_SUFFIX,
     BilledTokenRates,
     CostCalculatorUtils,
+    UnreadableRateError,
     calculate_cost_component,
     generic_cost_per_character,
     generic_cost_per_token,
@@ -40,6 +41,7 @@ from litellm.litellm_core_utils.llm_cost_calc.utils import (
     get_token_type_cost_breakdown,
     get_vertex_regional_endpoint_uplift,
     parse_prompt_tokens_details,
+    readable,
     select_cost_metric_for_model,
 )
 from litellm.llms.anthropic.cost_calculation import (
@@ -2054,11 +2056,17 @@ def completion_cost(
                 verbose_logger.debug(
                     "litellm.cost_calculator.py::completion_cost() - Error calculating cost for model=%s - %s", model, e
                 )
-                if idx == len(potential_model_names) - 1:
+                if _ends_model_name_fallback(e, idx, len(potential_model_names)):
                     raise e
         raise Exception(f"Unable to calculat cost for received potential model names - {potential_model_names}")
     except Exception as e:
         raise e
+
+
+def _ends_model_name_fallback(error: Exception, attempt: int, attempts: int) -> bool:
+    """Whether ``completion_cost`` stops trying the next model name. A price table that declares a rate it cannot
+    read leaves the cost unknown, so pricing the call under another name would bill a rate nobody declared."""
+    return isinstance(error, UnreadableRateError) or attempt == attempts - 1
 
 
 def get_response_cost_from_hidden_params(
@@ -2795,7 +2803,7 @@ def batch_cost_calculator(
 
         # Add cache read cost if applicable
         cache_read_cost_key: Final = get_service_tier_cost_key("cache_read_input_token_cost", None)
-        total_prompt_cost += calculate_cost_component(model_info, cache_read_cost_key, cache_read_tokens) / 2
+        total_prompt_cost += readable(calculate_cost_component(model_info, cache_read_cost_key, cache_read_tokens)) / 2
 
         cache_creation_cost: Final = model_info.get("cache_creation_input_token_cost") or input_cost_per_token
         total_prompt_cost += cache_creation_tokens * cache_creation_cost / 2

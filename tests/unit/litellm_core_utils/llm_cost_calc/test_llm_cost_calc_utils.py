@@ -12,6 +12,8 @@ from litellm.litellm_core_utils.llm_cost_calc.utils import (
     CostCalculatorUtils,
     PromptTokensDetailsResult,
     TokenRates,
+    UnreadableRate,
+    UnreadableRateError,
     _calculate_input_cost,
     _get_token_base_cost,
     _is_off_peak,
@@ -19,6 +21,9 @@ from litellm.litellm_core_utils.llm_cost_calc.utils import (
     apply_off_peak_pricing,
     apply_provider_cache_read_default,
     calculate_cache_writing_cost,
+    calculate_prompt_caching_savings,
+    deployment_pricing,
+    flat_image_cost,
     generic_cost_per_token,
     get_billed_token_rates,
     get_token_type_cost_breakdown,
@@ -1868,10 +1873,10 @@ def test_calculate_cost_component_with_string_values():
     cost = calculate_cost_component(model_info, "input_cost_per_token", 1000)
     assert cost == 1000 * 3e-7
 
-    # Test with invalid string value (should return 0.0)
     model_info = {"input_cost_per_token": "invalid_number"}
     cost = calculate_cost_component(model_info, "input_cost_per_token", 1000)
-    assert cost == 0.0
+    assert cost == UnreadableRate(key="input_cost_per_token", value="invalid_number")
+    assert calculate_cost_component(model_info, "input_cost_per_token", 0) == 0.0
 
     # Test with None value (should return 0.0)
     model_info = {"input_cost_per_token": None}
@@ -1926,14 +1931,21 @@ def test_string_cost_values_edge_cases():
         "litellm.litellm_core_utils.llm_cost_calc.utils.get_model_info",
         return_value=mock_model_info,
     ):
+        with pytest.raises(UnreadableRateError) as unreadable:
+            generic_cost_per_token(model="test-model", usage=usage, custom_llm_provider="test-provider")
+    assert unreadable.value.rate == UnreadableRate(key="input_cost_per_audio_token", value="invalid")
+
+    without_audio_rate = {key: value for key, value in mock_model_info.items() if key != "input_cost_per_audio_token"}
+    with patch(
+        "litellm.litellm_core_utils.llm_cost_calc.utils.get_model_info",
+        return_value=without_audio_rate,
+    ):
         prompt_cost, completion_cost = generic_cost_per_token(
             model="test-model", usage=usage, custom_llm_provider="test-provider"
         )
 
-    # Expected costs:
-    # Prompt: 1000 * 1e-6 + 100 * 0 (invalid string becomes 0)
-    # Completion: 500 * 2e-6 + 50 * 2e-6 (audio tokens fall back to base cost when output_cost_per_audio_token is None)
-    expected_prompt_cost = 1000 * 1e-6
+    # Audio tokens with no audio rate bill at the prompt rate, and at the completion rate on the output side
+    expected_prompt_cost = 1100 * 1e-6
     expected_completion_cost = 500 * 2e-6 + 50 * 2e-6
 
     assert round(prompt_cost, 12) == round(expected_prompt_cost, 12)
@@ -3717,7 +3729,6 @@ _GPT_IMAGE_2_HIGH_1024: Final = {"quality": "high", "image_size": {"width": 1024
         ("fal-ai/unlisted-image-model", None, {"output_cost_per_image": "0.08"}, 1, 0.08),
         ("openai/gpt-image-2", _GPT_IMAGE_2_HIGH_1024, {"output_cost_per_image": 0.5}, 1, 0.5),
         ("openai/gpt-image-2", _GPT_IMAGE_2_HIGH_1024, {"mode": "image_generation"}, 1, 0.211),
-        ("openai/gpt-image-2", _GPT_IMAGE_2_HIGH_1024, {"output_cost_per_image": "0.08 USD"}, 1, 0.211),
     ],
 )
 def test_route_image_generation_cost_honors_deployment_model_info(
@@ -3738,6 +3749,22 @@ def test_route_image_generation_cost_honors_deployment_model_info(
     )
 
     assert cost == pytest.approx(expected_cost)
+
+
+def test_route_image_generation_cost_leaves_an_unreadable_deployment_price_unknown(
+    _local_model_cost_map: None,
+) -> None:
+    with pytest.raises(UnreadableRateError) as unreadable:
+        CostCalculatorUtils.route_image_generation_cost_calculator(
+            model="openai/gpt-image-2",
+            completion_response=_image_response(1),
+            custom_llm_provider="fal_ai",
+            optional_params=_GPT_IMAGE_2_HIGH_1024,
+            call_type="image_generation",
+            model_info={"output_cost_per_image": "0.08 USD"},
+        )
+
+    assert unreadable.value.rate == UnreadableRate(key="output_cost_per_image", value="0.08 USD")
 
 
 def test_route_image_generation_cost_openai_honors_deployment_input_cost_per_image(
@@ -4132,3 +4159,181 @@ def test_token_breakdown_uses_supplied_pricing_without_catalog_lookup(rate: floa
     assert breakdown.rates is not None
     assert prompt_cost == pytest.approx(10 * breakdown.rates.input_cost_per_token + breakdown.cache_read_cost + breakdown.cache_creation_cost)
     assert output_cost == pytest.approx(3 * breakdown.rates.output_cost_per_token)
+
+
+_READABLE_TOKEN_RATES: Final = {"input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6}
+_PLAIN_USAGE: Final = Usage(prompt_tokens=1000, completion_tokens=100, total_tokens=1100)
+
+
+@pytest.mark.parametrize(
+    ("declared", "usage"),
+    [
+        ({"output_cost_per_token": "$2e-6"}, _PLAIN_USAGE),
+        (
+            {"cache_read_input_token_cost": "n/a"},
+            Usage(
+                prompt_tokens=1000,
+                completion_tokens=100,
+                total_tokens=1100,
+                prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=400),
+            ),
+        ),
+        (
+            {"cache_creation_input_token_cost": "n/a"},
+            Usage(
+                prompt_tokens=1000,
+                completion_tokens=100,
+                total_tokens=1100,
+                prompt_tokens_details=PromptTokensDetailsWrapper(cache_creation_tokens=300),
+            ),
+        ),
+        (
+            {"cache_creation_input_token_cost": 1.25e-6, "cache_creation_input_token_cost_above_1hr": "n/a"},
+            Usage(
+                prompt_tokens=1000,
+                completion_tokens=100,
+                total_tokens=1100,
+                prompt_tokens_details=PromptTokensDetailsWrapper(
+                    cache_creation_tokens=300,
+                    cache_creation_token_details=CacheCreationTokenDetails(
+                        ephemeral_5m_input_tokens=100, ephemeral_1h_input_tokens=200
+                    ),
+                ),
+            ),
+        ),
+        ({"input_cost_per_token_above_200k_tokens": "tbd"}, Usage(prompt_tokens=250_000, completion_tokens=100)),
+        (
+            {"output_cost_per_token": "tbd", "tiered_pricing": [{"range": [0, 256000], "input_cost_per_token": 1e-6}]},
+            _PLAIN_USAGE,
+        ),
+        (
+            {"input_cost_per_audio_token": "tbd"},
+            Usage(
+                prompt_tokens=1000,
+                completion_tokens=100,
+                total_tokens=1100,
+                prompt_tokens_details=PromptTokensDetailsWrapper(audio_tokens=100, text_tokens=900),
+            ),
+        ),
+        (
+            {"output_cost_per_reasoning_token": "tbd"},
+            Usage(
+                prompt_tokens=1000,
+                completion_tokens=100,
+                total_tokens=1100,
+                completion_tokens_details=CompletionTokensDetailsWrapper(reasoning_tokens=40),
+            ),
+        ),
+        (
+            {"output_cost_per_audio_token": "tbd"},
+            Usage(
+                prompt_tokens=1000,
+                completion_tokens=100,
+                total_tokens=1100,
+                completion_tokens_details=CompletionTokensDetailsWrapper(audio_tokens=40, text_tokens=60),
+            ),
+        ),
+        (
+            {"input_cost_per_character": "tbd"},
+            Usage(
+                prompt_tokens=1000,
+                completion_tokens=100,
+                total_tokens=1100,
+                prompt_tokens_details=PromptTokensDetailsWrapper(character_count=4000, text_tokens=1000),
+            ),
+        ),
+    ],
+    ids=[
+        "output",
+        "cache-read",
+        "cache-write",
+        "cache-write-1h",
+        "long-context-input",
+        "tier-table-flat-output",
+        "input-audio",
+        "reasoning",
+        "output-audio",
+        "per-character",
+    ],
+)
+def test_a_declared_rate_that_is_not_a_number_leaves_the_token_cost_unknown(
+    declared: dict[str, object], usage: Usage
+) -> None:
+    with pytest.raises(UnreadableRateError) as unreadable:
+        generic_cost_per_token(
+            model="unreadable-rate-model",
+            usage=usage,
+            custom_llm_provider="openai",
+            model_info=cast(ModelInfo, {**_READABLE_TOKEN_RATES, **declared}),
+        )
+
+    rate_key: Final = next(key for key, value in declared.items() if isinstance(value, str))
+    assert unreadable.value.rate == UnreadableRate(key=rate_key, value=cast(str, declared[rate_key]))
+
+
+def test_a_priority_request_billed_at_the_standard_reasoning_rate_leaves_an_unreadable_one_unknown() -> None:
+    with pytest.raises(UnreadableRateError) as unreadable:
+        generic_cost_per_token(
+            model="unreadable-rate-model",
+            usage=Usage(
+                prompt_tokens=1000,
+                completion_tokens=100,
+                total_tokens=1100,
+                completion_tokens_details=CompletionTokensDetailsWrapper(reasoning_tokens=40),
+            ),
+            custom_llm_provider="openai",
+            service_tier="priority",
+            model_info=cast(ModelInfo, {**_READABLE_TOKEN_RATES, "output_cost_per_reasoning_token": "tbd"}),
+        )
+
+    assert unreadable.value.rate == UnreadableRate(key="output_cost_per_reasoning_token", value="tbd")
+
+
+def test_a_rate_the_usage_does_not_bill_at_may_be_unreadable() -> None:
+    prompt_cost, completion_cost = generic_cost_per_token(
+        model="unreadable-rate-model",
+        usage=_PLAIN_USAGE,
+        custom_llm_provider="openai",
+        model_info=cast(
+            ModelInfo,
+            {
+                **_READABLE_TOKEN_RATES,
+                "input_cost_per_audio_token": "tbd",
+                "output_cost_per_reasoning_token": "tbd",
+                "input_cost_per_character": "tbd",
+            },
+        ),
+    )
+
+    assert (prompt_cost, completion_cost) == pytest.approx((1000 * 1e-6, 100 * 2e-6))
+
+
+def test_an_absent_rate_keeps_billing_nothing_and_a_numeric_string_still_bills() -> None:
+    prompt_cost, completion_cost = generic_cost_per_token(
+        model="unreadable-rate-model",
+        usage=_PLAIN_USAGE,
+        custom_llm_provider="openai",
+        model_info=cast(ModelInfo, {"input_cost_per_token": "1e-6"}),
+    )
+
+    assert (prompt_cost, completion_cost) == pytest.approx((1000 * 1e-6, 0.0))
+
+
+def test_rate_readers_that_return_values_report_an_unreadable_rate_instead_of_a_default() -> None:
+    model_info: Final = cast(ModelInfo, {**_READABLE_TOKEN_RATES, "cache_read_input_token_cost": "n/a"})
+    cached_usage: Final = Usage(
+        prompt_tokens=1000,
+        completion_tokens=100,
+        total_tokens=1100,
+        prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=400),
+    )
+
+    assert get_billed_token_rates(model="m", custom_llm_provider="openai", usage=cached_usage, model_info=model_info) is None
+    assert calculate_prompt_caching_savings(model_info=model_info, usage=cached_usage, custom_llm_provider="openai") is None
+    assert deployment_pricing(cast(ModelInfo, {"output_cost_per_image": "0.08 USD", "input_cost_per_token": 1e-6})) == (
+        UnreadableRate(key="output_cost_per_image", value="0.08 USD")
+    )
+    assert flat_image_cost(cast(ModelInfo, {"output_cost_per_image": "0.08 USD"}), _image_response(2)) == (
+        UnreadableRate(key="output_cost_per_image", value="0.08 USD")
+    )
+    assert flat_image_cost(cast(ModelInfo, {}), _image_response(2)) == 0.0
