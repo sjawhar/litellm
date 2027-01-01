@@ -21,7 +21,8 @@ Pydantic ValidationError (previously typed as Optional[str]).
 
 import json
 from importlib import import_module
-from unittest.mock import Mock, patch
+from typing import Final
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
@@ -268,6 +269,23 @@ async def test_async_iterator_raises_mid_stream_fallback_on_rate_limit_error_eve
     assert exc_info.value.generated_content == ""
     assert isinstance(exc_info.value.original_exception, litellm.RateLimitError)
     assert exc_info.value.original_exception.status_code == 429
+
+
+@pytest.mark.asyncio
+async def test_async_iterator_logs_the_provider_error_its_fallback_wrapper_carries():
+    iterator = _make_async_iterator_with_events(
+        [{"type": "error", "error": {"type": "tokens", "code": "rate_limit_exceeded", "message": "rate limited"}}]
+    )
+    failure_handler: Final = AsyncMock()
+    iterator.logging_obj.async_failure_handler = failure_handler
+
+    with pytest.raises(MidStreamFallbackError) as raised:
+        async for _ in iterator:
+            pass
+    await iterator._await_pending_logging()
+
+    assert failure_handler.await_args is not None
+    assert failure_handler.await_args.kwargs["exception"] is raised.value.original_exception
 
 
 @pytest.mark.asyncio

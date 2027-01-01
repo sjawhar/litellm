@@ -671,6 +671,7 @@ class BaseResponsesAPIStreamingIterator:
         mapped_exception: Final = self._map_error_event_exception(error_obj)
         if not _mid_stream_fallback_eligible(mapped_exception):
             raise mapped_exception
+        self._handle_failure(mapped_exception)
         raise MidStreamFallbackError(
             message=str(mapped_exception),
             model=self.model or "",
