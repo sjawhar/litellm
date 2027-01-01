@@ -129,6 +129,7 @@ from litellm._service_logger import ServiceLogging, ServiceTypes
 from litellm.caching.caching import DualCache, RedisCache
 from litellm.caching.dual_cache import LimitedSizeOrderedDict
 from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.cost_calculator import raw_cost_map_entry
 from litellm.exceptions import (
     GuardrailRaisedException,
     RejectedRequestError,
@@ -1252,7 +1253,7 @@ def _deployment_priced_input_cost(
     path prices them, so a long-context tier the deployment declares (``input_cost_per_token_above_200k_tokens``)
     is honoured instead of flattened to the standard rate. None when the registered entry cannot be priced or
     gives no input price of its own and inherits none."""
-    if not _deployment_input_price_known(deployment_id, model, custom_llm_provider, deployment_pricing):
+    if not _deployment_input_price_known(deployment_id, deployment_pricing):
         verbose_proxy_logger.warning(
             "failure spend estimate: deployment %s of %s has no input price, the billed row stays unpriced",
             deployment_id,
@@ -1288,21 +1289,12 @@ def _priced_input_cost(pricing_model: str, custom_llm_provider: str | None, prom
     return estimated_input_cost
 
 
-def _deployment_input_price_known(
-    deployment_id: str | None, model: str, custom_llm_provider: str | None, deployment_pricing: ModelInfo
-) -> bool:
-    """``get_model_info`` fills an absent input price with 0, so a zero input rate on the merged deployment pricing
-    counts only when the deployment registered one or the model's published entry carries one."""
-    registered: Final = litellm.model_cost.get(deployment_id) if deployment_id is not None else None
-    if isinstance(registered, dict) and registered.get("input_cost_per_token") is not None:
-        return True
-    published: Final = tuple(
-        entry
-        for entry in (litellm.model_cost.get(key) for key in (model, f"{custom_llm_provider}/{model}"))
-        if isinstance(entry, dict)
-    )
-    return any(entry.get("input_cost_per_token") is not None for entry in published) or bool(
-        deployment_pricing.get("input_cost_per_token")
+def _deployment_input_price_known(deployment_id: str | None, deployment_pricing: ModelInfo) -> bool:
+    """``get_model_info`` fills an input price nobody set with 0, so the rate the deployment pricing selected counts
+    when it is not zero (the deployment's own or the published one it inherits) or the deployment registered it."""
+    registered: Final = raw_cost_map_entry(deployment_id) if deployment_id is not None else None
+    return bool(deployment_pricing.get("input_cost_per_token")) or (
+        registered is not None and registered.get("input_cost_per_token") is not None
     )
 
 

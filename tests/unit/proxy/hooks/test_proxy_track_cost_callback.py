@@ -3532,7 +3532,7 @@ async def test_an_earlier_timed_out_attempt_on_a_model_without_a_price_is_writte
     assert dict(rows)[f"{_RETRIED_CALL_ID}-attempt-0"] is None
 
 
-def _rated_router(model: str, rates: dict[str, float]) -> litellm.Router:
+def _rated_router(deployment_id: str, model: str, rates: dict[str, float]) -> litellm.Router:
     litellm_params: Final = {
         "model": model,
         "api_key": "fake",
@@ -3540,21 +3540,39 @@ def _rated_router(model: str, rates: dict[str, float]) -> litellm.Router:
         "max_retries": 0,
         **rates,
     }
-    rated: Final = {**_deployment("retried", "dep-rated"), "litellm_params": litellm_params}
+    rated: Final = {**_deployment("retried", deployment_id), "litellm_params": litellm_params}
     return litellm.Router(model_list=[rated], num_retries=1, retry_after=0)
 
 
 _TWO_READ_TIMEOUTS: Final = (httpx.ReadTimeout("the first attempt timed out"), httpx.ReadTimeout("the retry timed out"))
+_UNPRICED_ROWS: Final = ((_RETRIED_CALL_ID, None), (f"{_RETRIED_CALL_ID}-attempt-0", None))
 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("httpx_transport")
 async def test_a_billed_failure_on_a_deployment_that_prices_only_its_output_is_written_unpriced_not_free():
     rows: Final = await _spend_rows(
-        _rated_router("openai/model-without-a-price", {"output_cost_per_token": 2e-06}), _TWO_READ_TIMEOUTS
+        _rated_router("dep-output-rate-only", "openai/model-without-a-price", {"output_cost_per_token": 2e-06}),
+        _TWO_READ_TIMEOUTS,
     )
 
-    assert rows == ((_RETRIED_CALL_ID, None), (f"{_RETRIED_CALL_ID}-attempt-0", None))
+    assert rows == _UNPRICED_ROWS
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+async def test_a_billed_failure_on_a_deployment_that_registers_only_a_batch_input_rate_is_written_unpriced_not_free():
+    """A batch input rate takes the input side off the published entry, so an ordinary call has no input price."""
+    rows: Final = await _spend_rows(
+        _rated_router(
+            "dep-batch-input-rate-only",
+            "openai/gpt-4.1",
+            {"input_cost_per_token_batches": 1e-06, "output_cost_per_token": 2e-06},
+        ),
+        _TWO_READ_TIMEOUTS,
+    )
+
+    assert rows == _UNPRICED_ROWS
 
 
 @pytest.mark.asyncio
@@ -3563,7 +3581,9 @@ async def test_a_billed_failure_on_a_deployment_that_prices_only_its_output_is_w
 async def test_a_billed_failure_on_a_deployment_that_registers_an_input_rate_is_priced_at_it(input_rate: float):
     rows: Final = await _spend_rows(
         _rated_router(
-            "openai/model-without-a-price", {"input_cost_per_token": input_rate, "output_cost_per_token": 2e-06}
+            f"dep-input-rate-{input_rate}",
+            "openai/model-without-a-price",
+            {"input_cost_per_token": input_rate, "output_cost_per_token": 2e-06},
         ),
         _TWO_READ_TIMEOUTS,
     )
@@ -3580,10 +3600,11 @@ async def test_a_billed_failure_on_a_deployment_that_registers_an_input_rate_is_
 async def test_a_billed_failure_on_a_deployment_that_overrides_only_its_output_keeps_the_published_input_rate():
     published_input_rate: Final = litellm.model_cost["gpt-4.1"]["input_cost_per_token"]
     output_only: Final = await _spend_rows(
-        _rated_router("openai/gpt-4.1", {"output_cost_per_token": 2e-06}), _TWO_READ_TIMEOUTS
+        _rated_router("dep-output-override", "openai/gpt-4.1", {"output_cost_per_token": 2e-06}), _TWO_READ_TIMEOUTS
     )
     declared: Final = await _spend_rows(
         _rated_router(
+            "dep-published-input-declared",
             "openai/model-without-a-price",
             {"input_cost_per_token": published_input_rate, "output_cost_per_token": 2e-06},
         ),
