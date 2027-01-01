@@ -861,6 +861,49 @@ set_live_deployment_replay(_replay_live_router_model_cost)
 RETRY_BREADCRUMB_LIMIT: Final = 4
 
 
+def _breadcrumb_fields(record: object) -> Mapping[str, object] | None:
+    return cast("Mapping[str, object]", record) if isinstance(record, dict) else None  # cast-ok: router dict
+
+
+def _provider_billed_breadcrumb(record: object) -> bool:
+    fields: Final = _breadcrumb_fields(record)
+    return fields is not None and fields.get("read_timeout") is True
+
+
+def _kept_retry_breadcrumbs(earlier: object) -> tuple[object, ...]:
+    """The request's earlier retry records a new one joins: the last ``RETRY_BREADCRUMB_LIMIT - 1`` for diagnosis,
+    and every attempt that timed out reading the answer whatever its age, since the provider billed it and its
+    spend row is built from its record."""
+    records: Final[tuple[object, ...]] = tuple(earlier) if isinstance(earlier, (list, tuple)) else ()
+    recent_from: Final = len(records) - (RETRY_BREADCRUMB_LIMIT - 1)
+    return tuple(
+        record for index, record in enumerate(records) if index >= recent_from or _provider_billed_breadcrumb(record)
+    )
+
+
+def _is_attempt(fields: Mapping[str, object] | None, deployment_id: str, attempt: int) -> bool:
+    return (
+        fields is not None
+        and fields.get("deployment_id") == deployment_id
+        and fields.get("attempted_retries") == attempt
+    )
+
+
+def _attempt_read_timeout(
+    records: tuple[object, ...], deployment_id: str | None, attempt: int | None, e: Exception
+) -> bool:
+    """Whether the attempt timed out reading the answer, as classified when it failed. A fallback hop logs the
+    attempt that exhausted the previous group again, after the router re-raised its error inside the handler of
+    the group's first failure, which rewrote that error's context to the first failure's chain."""
+    if deployment_id is None or attempt is None:
+        return timed_out_reading_from_provider(e)
+    logged: Final = (
+        fields for fields in map(_breadcrumb_fields, reversed(records)) if _is_attempt(fields, deployment_id, attempt)
+    )
+    recorded: Final = next((fields.get("read_timeout") for fields in logged if fields is not None), None)
+    return recorded if isinstance(recorded, bool) else timed_out_reading_from_provider(e)
+
+
 class FallbackAwareStreamWrapper(CustomStreamWrapper):
     """Base for the Router's chat-completion stream wrappers, which are built around the
     attempt the Router picked first and have to repoint themselves when a fallback takes over."""
@@ -8767,22 +8810,19 @@ class Router:
         ) or self._deployment_params_base_model(deployment_id if isinstance(deployment_id, str) else None)
         deployment_model: Final = request_metadata.get("deployment")
         attempted_retries: Final = request_metadata.get("attempted_retries")
+        record_deployment_id: Final = deployment_id if isinstance(deployment_id, str) else None
+        record_attempt: Final = attempted_retries if type(attempted_retries) is int else None
+        kept_breadcrumbs: Final = _kept_retry_breadcrumbs(request_metadata.get("previous_models"))
         attempt_record: Final[RetryAttemptRecord] = {
             "model_group": model_group if isinstance(model_group, str) else None,
-            "deployment_id": deployment_id if isinstance(deployment_id, str) else None,
+            "deployment_id": record_deployment_id,
             "model": deployment_model if isinstance(deployment_model, str) else None,
             "base_model": base_model if isinstance(base_model, str) else None,
             "exception_type": type(e).__name__,
             "exception_string": str(e),
-            "attempted_retries": attempted_retries if type(attempted_retries) is int else None,
-            "read_timeout": timed_out_reading_from_provider(e),
+            "attempted_retries": record_attempt,
+            "read_timeout": _attempt_read_timeout(kept_breadcrumbs, record_deployment_id, record_attempt, e),
         }
-        earlier_breadcrumbs: Final = request_metadata.get("previous_models")
-        kept_breadcrumbs: Final[tuple[object, ...]] = (
-            tuple(earlier_breadcrumbs)[-(RETRY_BREADCRUMB_LIMIT - 1) :]
-            if isinstance(earlier_breadcrumbs, (list, tuple))
-            else ()
-        )
         breadcrumbs: Final = (*kept_breadcrumbs, attempt_record)
         earlier: Final = request_metadata.get("request_retry_count")
         request_retry_count: Final = (earlier if type(earlier) is int and 0 <= earlier else 0) + 1

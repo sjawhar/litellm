@@ -3357,8 +3357,8 @@ def _deployment(group: str, deployment_id: str) -> dict[str, object]:
     }
 
 
-def _retrying_router() -> litellm.Router:
-    return litellm.Router(model_list=[_deployment("retried", "dep-retried")], num_retries=1, retry_after=0)
+def _retrying_router(num_retries: int) -> litellm.Router:
+    return litellm.Router(model_list=[_deployment("retried", "dep-retried")], num_retries=num_retries, retry_after=0)
 
 
 def _falling_back_router(num_retries: int) -> litellm.Router:
@@ -3429,44 +3429,88 @@ async def _spend_rows(
         )
 
 
+def _request_ids(rows: tuple[tuple[str, float], ...]) -> list[str]:
+    return sorted(request_id for request_id, _ in rows)
+
+
+def _attempt_rows(count: int) -> list[str]:
+    return [f"{_RETRIED_CALL_ID}-attempt-{n}" for n in range(count)]
+
+
+def _read_timeouts(group: str, count: int) -> tuple[httpx.ReadTimeout, ...]:
+    return tuple(httpx.ReadTimeout(f"{group} attempt {n} timed out") for n in range(count))
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("httpx_transport")
-async def test_an_earlier_timed_out_attempt_is_billed_the_same_whether_the_retry_answers_or_times_out():
-    """The router retried a call whose first attempt timed out reading the answer. The provider accepted
-    that attempt's prompt either way, so its spend row must not depend on how the retry ended."""
-    first_attempt: Final = httpx.ReadTimeout("the first attempt timed out")
-    timed_out_twice: Final = dict(
-        await _spend_rows(_retrying_router(), (first_attempt, httpx.ReadTimeout("the retry timed out too")))
+@pytest.mark.parametrize("earlier_timeouts", [1, 5], ids=["one-earlier-timeout", "more-than-the-breadcrumb-limit"])
+async def test_each_earlier_timed_out_attempt_is_billed_the_same_whether_the_retry_answers_or_times_out(
+    earlier_timeouts: int,
+):
+    """The router retried a call whose earlier attempts timed out reading the answer. The provider accepted
+    each of those prompts either way, so their spend rows must not depend on how the last retry ended."""
+    timeouts: Final = _read_timeouts("retried", earlier_timeouts)
+    timed_out: Final = await _spend_rows(
+        _retrying_router(earlier_timeouts), (*timeouts, httpx.ReadTimeout("the last retry timed out too"))
     )
-    answered: Final = dict(await _spend_rows(_retrying_router(), (first_attempt, _chat_answer())))
+    answered: Final = await _spend_rows(_retrying_router(earlier_timeouts), (*timeouts, _chat_answer()))
 
-    earlier_attempt: Final = f"{_RETRIED_CALL_ID}-attempt-0"
-    assert sorted(timed_out_twice) == [_RETRIED_CALL_ID, earlier_attempt]
-    assert timed_out_twice[earlier_attempt] > 0
-    assert sorted(answered) == [_RETRIED_CALL_ID, earlier_attempt]
-    assert answered[earlier_attempt] == pytest.approx(timed_out_twice[earlier_attempt])
+    earlier_attempts: Final = _attempt_rows(earlier_timeouts)
+    assert _request_ids(timed_out) == sorted([_RETRIED_CALL_ID, *earlier_attempts])
+    assert _request_ids(answered) == sorted([_RETRIED_CALL_ID, *earlier_attempts])
+    timed_out_costs: Final = dict(timed_out)
+    assert all(timed_out_costs[attempt] > 0 for attempt in earlier_attempts)
+    assert [dict(answered)[attempt] for attempt in earlier_attempts] == pytest.approx(
+        [timed_out_costs[attempt] for attempt in earlier_attempts]
+    )
 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("httpx_transport")
 async def test_an_earlier_attempt_that_never_connected_is_not_billed_when_the_retry_answers():
     rows: Final = await _spend_rows(
-        _retrying_router(), (httpx.ConnectTimeout("the first attempt never connected"), _chat_answer())
+        _retrying_router(1), (httpx.ConnectTimeout("the first attempt never connected"), _chat_answer())
     )
 
-    assert [request_id for request_id, _ in rows] == [_RETRIED_CALL_ID]
+    assert _request_ids(rows) == [_RETRIED_CALL_ID]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+async def test_a_timed_out_attempt_stays_billed_after_more_failed_retries_than_the_breadcrumb_limit():
+    never_connected: Final = tuple(httpx.ConnectTimeout(f"retry {n} never connected") for n in range(1, 5))
+    rows: Final = await _spend_rows(
+        _retrying_router(5), (httpx.ReadTimeout("the first attempt timed out"), *never_connected, _chat_answer())
+    )
+
+    assert _request_ids(rows) == [_RETRIED_CALL_ID, *_attempt_rows(1)]
+    assert dict(rows)[f"{_RETRIED_CALL_ID}-attempt-0"] > 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+async def test_a_retry_that_never_connected_is_not_billed_when_a_fallback_answers():
+    first_attempt: Final = httpx.ReadTimeout("the first attempt timed out")
+    rows: Final = await _spend_rows(
+        _falling_back_router(1), (first_attempt, httpx.ConnectTimeout("the retry never connected"), _chat_answer())
+    )
+
+    assert _request_ids(rows) == [_RETRIED_CALL_ID, *_attempt_rows(1)]
 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("httpx_transport")
 @pytest.mark.parametrize("num_retries", [0, 1])
 async def test_each_attempt_that_timed_out_before_a_fallback_answered_is_billed_once(num_retries: int):
-    timeouts: Final = tuple(httpx.ReadTimeout(f"attempt {n} timed out") for n in range(num_retries + 1))
-    all_timed_out: Final = dict(
-        await _spend_rows(_falling_back_router(num_retries), (*timeouts, httpx.ReadTimeout("the fallback too")))
+    timeouts: Final = _read_timeouts("retried", num_retries + 1)
+    all_timed_out: Final = await _spend_rows(
+        _falling_back_router(num_retries), (*timeouts, *_read_timeouts("backup", num_retries + 1))
     )
-    answered: Final = dict(await _spend_rows(_falling_back_router(num_retries), (*timeouts, _chat_answer())))
+    answered: Final = await _spend_rows(_falling_back_router(num_retries), (*timeouts, _chat_answer()))
 
-    earlier_attempts: Final = [f"{_RETRIED_CALL_ID}-attempt-{n}" for n in range(num_retries + 1)]
-    assert sorted(answered) == [_RETRIED_CALL_ID, *earlier_attempts]
-    assert [answered[row] for row in earlier_attempts] == pytest.approx([all_timed_out[row] for row in earlier_attempts])
+    earlier_attempts: Final = _attempt_rows(num_retries + 1)
+    assert _request_ids(all_timed_out) == sorted([_RETRIED_CALL_ID, *_attempt_rows(2 * num_retries + 1)])
+    assert _request_ids(answered) == sorted([_RETRIED_CALL_ID, *earlier_attempts])
+    assert [dict(answered)[row] for row in earlier_attempts] == pytest.approx(
+        [dict(all_timed_out)[row] for row in earlier_attempts]
+    )

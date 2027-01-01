@@ -203,12 +203,16 @@ def _exception_chain(exception: BaseException) -> tuple[BaseException, ...]:
 
 def timed_out_reading_from_provider(exception: BaseException) -> bool:
     """A read timeout means the request was sent and the provider was working on it; a connect
-    timeout (``httpx.ConnectTimeout``) never reached the provider, so it is not billed."""
+    timeout (``httpx.ConnectTimeout``) never reached the provider, so it is not billed. Only the
+    nearest timeout under the exception is its own: the router runs a retry while it still handles
+    the earlier attempt's error, so that error and its timeout follow further down the chain."""
     from litellm.exceptions import Timeout
 
-    return isinstance(exception, Timeout) and any(
-        isinstance(cause, httpx.ReadTimeout) for cause in _exception_chain(exception)
+    own_timeout: Final = next(
+        (cause for cause in _exception_chain(exception) if isinstance(cause, (httpx.TimeoutException, TimeoutError))),
+        None,
     )
+    return isinstance(exception, Timeout) and isinstance(own_timeout, httpx.ReadTimeout)
 
 
 def coerce_token_limit(value: object) -> int | None:
