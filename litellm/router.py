@@ -8810,6 +8810,8 @@ class Router:
         ) or self._deployment_params_base_model(deployment_id if isinstance(deployment_id, str) else None)
         deployment_model: Final = request_metadata.get("deployment")
         attempted_retries: Final = request_metadata.get("attempted_retries")
+        failed_provider: Final = getattr(e, "llm_provider", None)
+        failed_status: Final = getattr(e, "status_code", None)
         record_deployment_id: Final = deployment_id if isinstance(deployment_id, str) else None
         record_attempt: Final = attempted_retries if type(attempted_retries) is int else None
         kept_breadcrumbs: Final = _kept_retry_breadcrumbs(request_metadata.get("previous_models"))
@@ -8820,6 +8822,8 @@ class Router:
             "base_model": base_model if isinstance(base_model, str) else None,
             "exception_type": type(e).__name__,
             "exception_string": str(e),
+            "llm_provider": failed_provider if isinstance(failed_provider, str) else None,
+            "status_code": failed_status if type(failed_status) is int else None,
             "attempted_retries": record_attempt,
             "read_timeout": _attempt_read_timeout(kept_breadcrumbs, record_deployment_id, record_attempt, e),
         }

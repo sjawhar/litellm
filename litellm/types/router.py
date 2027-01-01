@@ -1095,6 +1095,8 @@ class RetryAttemptRecord(TypedDict):
     base_model: ReadOnly[str | None]
     exception_type: ReadOnly[str]
     exception_string: ReadOnly[str]
+    llm_provider: ReadOnly[str | None]
+    status_code: ReadOnly[int | None]
     attempted_retries: ReadOnly[int | None]
     read_timeout: ReadOnly[bool]
 

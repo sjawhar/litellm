@@ -1144,14 +1144,16 @@ def _record_pricing(
 
 
 def _recorded_timeout(model_call_details: Mapping[str, object], record: Mapping[str, object]) -> litellm.Timeout:
-    """The ``Timeout`` an earlier attempt ended in, rebuilt from the text its retry record keeps."""
+    """The ``Timeout`` an earlier attempt ended in, rebuilt from the text, provider and status its retry record keeps."""
     recorded_text: Final = record.get("exception_string")
     recorded_model: Final = record.get("model")
-    provider: Final = model_call_details.get("custom_llm_provider")
+    provider: Final = record.get("llm_provider")
+    status_code: Final = record.get("status_code")
     return litellm.Timeout(
         message=recorded_text.removeprefix("litellm.Timeout: ") if isinstance(recorded_text, str) else "",
         model=recorded_model if isinstance(recorded_model, str) else model_call_details.get("model"),
         llm_provider=provider if isinstance(provider, str) else "",
+        exception_status_code=status_code if type(status_code) is int else None,
     )
 
 

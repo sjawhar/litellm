@@ -3514,3 +3514,64 @@ async def test_each_attempt_that_timed_out_before_a_fallback_answered_is_billed_
     assert [dict(answered)[row] for row in earlier_attempts] == pytest.approx(
         [dict(all_timed_out)[row] for row in earlier_attempts]
     )
+
+
+def test_an_earlier_timeout_on_another_provider_keeps_its_own_provider_and_status_after_a_fallback():
+    from litellm.proxy.utils import _billed_earlier_attempts
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "claude",
+                "litellm_params": {"model": "anthropic/claude-3-5-haiku-20241022", "api_key": "sk-fake"},
+                "model_info": {"id": "dep-anthropic"},
+            },
+            {
+                "model_name": "gpt",
+                "litellm_params": {"model": "openai/gpt-4.1", "api_key": "sk-fake"},
+                "model_info": {"id": "dep-openai"},
+            },
+        ]
+    )
+    earlier_timeout: Final = litellm.Timeout(
+        "Gateway timed out.", model="claude-3-5-haiku-20241022", llm_provider="anthropic", exception_status_code=504
+    )
+    final_timeout: Final = litellm.Timeout("Request timed out.", model="gpt-4.1", llm_provider="openai")
+    after_first_hop: Final = router.log_retry(
+        kwargs={
+            "model": "claude",
+            "metadata": {
+                "model_info": {"id": "dep-anthropic"},
+                "deployment": "anthropic/claude-3-5-haiku-20241022",
+                "attempted_retries": 0,
+            },
+        },
+        e=earlier_timeout,
+    )
+    after_fallback: Final = router.log_retry(
+        kwargs={
+            "model": "gpt",
+            "metadata": {
+                **after_first_hop["metadata"],
+                "model_info": {"id": "dep-openai"},
+                "deployment": "openai/gpt-4.1",
+                "attempted_retries": 0,
+            },
+        },
+        e=final_timeout,
+    )
+
+    attempts: Final = _billed_earlier_attempts(
+        model_call_details={"model": "gpt-4.1", "custom_llm_provider": "openai"},
+        litellm_params={"metadata": after_fallback["metadata"]},
+        estimated_usage=litellm.Usage(prompt_tokens=24, completion_tokens=0, total_tokens=24),
+        base_model=None,
+        deployment_id="dep-openai",
+    )
+
+    def logged(failure: Exception) -> tuple[object, ...]:
+        info: Final = StandardLoggingPayloadSetup.get_error_information(failure)
+        return info["error_code"], info["error_class"], info["llm_provider"], info["error_message"]
+
+    assert logged(earlier_timeout)[:3:2] != logged(final_timeout)[:3:2]
+    assert [logged(attempt.exception) for attempt in attempts] == [logged(earlier_timeout)]

@@ -630,6 +630,8 @@ def test_log_retry(model_list: list[DeploymentTypedDict], metadata_key: str) -> 
             "base_model": "azure/gpt-3.5-turbo",
             "exception_type": "RateLimitError",
             "exception_string": "litellm.RateLimitError: slow down",
+            "llm_provider": "openai",
+            "status_code": 429,
             "attempted_retries": 2,
             "read_timeout": False,
         }
