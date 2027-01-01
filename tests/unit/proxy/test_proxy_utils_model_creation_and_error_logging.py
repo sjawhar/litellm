@@ -3243,6 +3243,23 @@ def _complete_anthropic_stream(input_tokens: int, output_tokens: int) -> httpx.R
     )
 
 
+def _anthropic_stream_ending_in_error(input_tokens: int, error_type: str, text: str | None) -> httpx.Response:
+    content: Final = (
+        ()
+        if text is None
+        else (
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}},
+        )
+    )
+    error: Final = {"type": "error", "error": {"type": error_type, "message": "the provider ended the stream"}}
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        content=_anthropic_sse(_anthropic_message_start(input_tokens), *content, error),
+    )
+
+
 def _responses_text_then_failed_stream(text: str, message: str) -> httpx.Response:
     item: Final = {"id": "msg_fixture", "type": "message", "role": "assistant", "status": "in_progress", "content": []}
     position: Final = {"item_id": "msg_fixture", "output_index": 0, "content_index": 0}
@@ -3278,7 +3295,15 @@ class TestOneFailureEventPerProxyRequest:
                 (error["error_class"], error["error_message"], payload["total_tokens"], payload["response_cost"])
             )
 
-    async def _run(self, monkeypatch, provider_answers, deployments, path="/v1/chat/completions", **router_settings):
+    async def _run(
+        self,
+        monkeypatch,
+        provider_answers,
+        deployments,
+        path="/v1/chat/completions",
+        extra_callbacks: tuple[object, ...] = (),
+        **router_settings,
+    ):
         import json
         from types import SimpleNamespace
 
@@ -3308,7 +3333,7 @@ class TestOneFailureEventPerProxyRequest:
         monkeypatch.setattr(
             litellm,
             "callbacks",
-            [capture, ProxyDBLogger(spend_writer=lambda: SimpleNamespace(update_database=write_row))],
+            [capture, ProxyDBLogger(spend_writer=lambda: SimpleNamespace(update_database=write_row)), *extra_callbacks],
         )
         router = litellm.Router(model_list=deployments, **router_settings)
         monkeypatch.setattr(proxy_server, "llm_router", router)
@@ -3527,6 +3552,85 @@ class TestOneFailureEventPerProxyRequest:
         assert (run.events.failures, run.events.successes) == ([], 1)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("drain_in_reverse", [False, True])
+    @pytest.mark.parametrize(
+        "ending",
+        [
+            "rejected after a retried drop",
+            "overloaded after content",
+            "overloaded after content with a post-call guardrail",
+        ],
+    )
+    async def test_a_native_messages_stream_that_forwards_an_error_frame_logs_one_failure_billing_its_usage(
+        self, monkeypatch, ending, drain_in_reverse
+    ):
+        from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+
+        held: list[Coroutine[object, object, object]] = []
+
+        def hold(async_coroutine: Coroutine[object, object, object]) -> None:
+            held.append(async_coroutine)
+
+        monkeypatch.setattr(GLOBAL_LOGGING_WORKER, "ensure_initialized_and_enqueue", hold)
+        input_tokens: Final = 200
+        after_content: Final = [_anthropic_stream_ending_in_error(input_tokens, "overloaded_error", "partial reply")]
+        post_call_guardrail: Final = CustomGuardrail(guardrail_name="fixture-post-call", event_hook="post_call")
+        provider_answers, extra_callbacks = {
+            "rejected after a retried drop": (
+                [
+                    _dropped_anthropic_stream(100),
+                    _anthropic_stream_ending_in_error(input_tokens, "invalid_request_error", None),
+                ],
+                (),
+            ),
+            "overloaded after content": (after_content, ()),
+            "overloaded after content with a post-call guardrail": (after_content, (post_call_guardrail,)),
+        }[ending]
+        run = await self._run(
+            monkeypatch,
+            provider_answers,
+            [_anthropic_deployment("dep-1"), _anthropic_deployment("dep-2")],
+            path="/v1/messages",
+            extra_callbacks=extra_callbacks,
+            num_retries=1,
+            disable_cooldowns=True,
+        )
+        for late in reversed(held) if drain_in_reverse else held:
+            await late
+
+        assert "the provider ended the stream" in run.reply.text
+        (failure,) = run.events.failures
+        assert "the provider ended the stream" in str(failure[1])
+        assert (run.rows, run.events.successes) == ([failure], 0)
+        placeholder_output_tokens: Final = 1
+        assert failure[2:] == pytest.approx(
+            (input_tokens + placeholder_output_tokens, input_tokens * 1e-06 + placeholder_output_tokens * 5e-06)
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_native_messages_stream_that_drops_after_forwarding_an_error_frame_logs_one_failure(
+        self, monkeypatch
+    ):
+        frames: Final = _anthropic_sse(
+            _anthropic_message_start(200),
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "partial reply"}},
+            {"type": "error", "error": {"type": "overloaded_error", "message": "the provider ended the stream"}},
+        )
+        run = await self._run(
+            monkeypatch,
+            httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_StreamDroppedAfter(frames)),
+            [_anthropic_deployment("dep-1"), _anthropic_deployment("dep-2")],
+            path="/v1/messages",
+            num_retries=1,
+            disable_cooldowns=True,
+        )
+
+        assert "the provider ended the stream" in run.reply.text
+        (failure,) = run.events.failures
+        assert (run.rows, run.events.successes) == ([failure], 0)
+
+    @pytest.mark.asyncio
     async def test_a_messages_stream_that_forwards_an_error_frame_no_retry_takes_logs_one_failure(self, monkeypatch):
         run = await self._run(
             monkeypatch,
@@ -3540,6 +3644,7 @@ class TestOneFailureEventPerProxyRequest:
         assert _FLAGGED in run.reply.text
         (failure,) = run.events.failures
         assert _FLAGGED in str(failure[1])
+        assert (run.rows, run.events.successes) == ([failure], 0)
 
     @pytest.mark.asyncio
     async def test_a_messages_stream_whose_retry_fails_logs_the_retry_error(self, monkeypatch):
@@ -3558,6 +3663,7 @@ class TestOneFailureEventPerProxyRequest:
         assert _FLAGGED in run.reply.text
         (failure,) = run.events.failures
         assert _FLAGGED in str(failure[1])
+        assert (run.rows, run.events.successes) == ([failure], 0)
 
     @pytest.mark.asyncio
     async def test_a_messages_stream_that_fails_after_content_logs_one_failure(self, monkeypatch):
@@ -3573,6 +3679,7 @@ class TestOneFailureEventPerProxyRequest:
         assert "partial reply" in run.reply.text
         (failure,) = run.events.failures
         assert "failed after content" in str(failure[1])
+        assert (run.rows, run.events.successes) == ([failure], 0)
 
     @staticmethod
     def _failed_attempts_the_router_heard(run) -> int:

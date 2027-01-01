@@ -3202,11 +3202,12 @@ class ProxyBaseLLMRequestProcessing:
         user_api_key_dict: "UserAPIKeyAuth",
         proxy_logging_obj: ProxyLogging,
     ) -> None:
-        """Let a stream that fails after the client left still reach ``post_call_failure_hook``.
+        """Let a stream failure the client-facing generator never raises still reach ``post_call_failure_hook``.
 
         The client-facing generator reports a mid-stream failure itself, but once
         the client disconnects that generator is gone and the detached upstream
-        drain is the only code that sees the provider error. It fires this closure
+        drain is the only code that sees the provider error. A provider error frame
+        forwarded as the stream's end raises nothing either. Both fire this closure
         so the failed spend is still written and the budget reservation released;
         a replacement error the hook raises has no client left to reach.
         """

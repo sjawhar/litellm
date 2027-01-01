@@ -650,15 +650,23 @@ def _request_logging(kwargs: Mapping[str, object]) -> LiteLLMLogging | None:
     return logging_obj if isinstance(logging_obj, LiteLLMLogging) else None
 
 
-async def _log_forwarded_error_frame(
+def _forward_error_frame_failure(
     logging_obj: LiteLLMLogging | None, error_event: tuple[str, str, int], model_group: str
 ) -> None:
     if logging_obj is None:
         return
     error_type, message, status_code = error_event
-    await logging_obj.log_request_failure(
-        anthropic_error_frame_exception(error_type, message, status_code, model_group), "", None
-    )
+    logging_obj.forward_stream_failure(anthropic_error_frame_exception(error_type, message, status_code, model_group))
+
+
+async def _log_unclaimed_forwarded_failure(logging_obj: LiteLLMLogging | None) -> None:
+    failure: Final = None if logging_obj is None else logging_obj.take_forwarded_stream_failure()
+    if logging_obj is None or failure is None:
+        return
+    try:
+        await logging_obj.log_forwarded_stream_failure(failure)
+    except Exception:  # noqa: BLE001  # the client already has the error frame; a failed log must not end its stream
+        verbose_router_logger.exception("Could not log the failure an anthropic_messages stream forwarded")
 
 
 def _anthropic_stream_fallback_error_for_raised(
@@ -5759,7 +5767,7 @@ class Router:
                             is_pre_first_chunk=True,
                         )
                     if error_event is not None:
-                        await _log_forwarded_error_frame(request_logging, error_event, model)
+                        _forward_error_frame_failure(request_logging, error_event, model)
                     for buffered_chunk in buffered_lifecycle_chunks:
                         yield buffered_chunk
                     buffered_lifecycle_chunks = ()
@@ -5767,6 +5775,8 @@ class Router:
                 for buffered_chunk in buffered_lifecycle_chunks:
                     yield buffered_chunk
             except Exception as stream_error:  # noqa: BLE001  # any raised provider error must reach the fallback gate
+                if request_logging is not None:
+                    request_logging.take_forwarded_stream_failure()
                 async for item in self._aanthropic_messages_recover_stream_error(
                     stream_error,
                     has_generated_content,
@@ -5779,6 +5789,8 @@ class Router:
             finally:
                 with anyio.CancelScope(shield=True), contextlib.suppress(BaseException):
                     await aclose_if_supported(source_iterator)
+                with anyio.CancelScope(shield=True):
+                    await _log_unclaimed_forwarded_failure(request_logging)
 
         # Referenced by stream_with_fallbacks via closure - assigned here, before
         # the generator body ever runs, so the reference resolves fine despite

@@ -14762,6 +14762,47 @@ async def test_anthropic_messages_streaming_iterator_passthrough():
 
 
 @pytest.mark.asyncio
+async def test_anthropic_messages_stream_that_forwards_an_error_frame_logs_its_failure_without_a_proxy_hook():
+    class _Failures(CustomLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.exceptions: list[object] = []
+
+        async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+            self.exceptions.append(kwargs.get("exception"))
+
+    failures: Final = _Failures()
+    logging_obj: Final = LiteLLMLogging(
+        model="claude-sonnet-4-5",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime.now(),
+        litellm_call_id="forwarded-error-frame",
+        function_id="f",
+        dynamic_async_failure_callbacks=[failures],
+    )
+    logging_obj.model_call_details["litellm_params"] = {}
+    router: Final = _anthropic_messages_make_router(fallbacks=[])
+    wrapped: Final = await router._aanthropic_messages_streaming_iterator(
+        response=_AnthropicMessagesFakeByteStream(
+            [
+                _anthropic_messages_message_start_chunk(),
+                _anthropic_messages_content_chunk("partial"),
+                _anthropic_messages_overloaded_error_chunk(),
+            ]
+        ),
+        initial_kwargs={"model": "primary", "litellm_logging_obj": logging_obj},
+    )
+
+    collected: Final = [chunk async for chunk in wrapped]
+
+    assert collected[-1] == _anthropic_messages_overloaded_error_chunk()
+    (exception,) = failures.exceptions
+    assert "Overloaded" in str(exception)
+
+
+@pytest.mark.asyncio
 async def test_anthropic_messages_streaming_iterator_flushes_buffered_lifecycle_frames_in_order():
     """Regression: lifecycle frames held back to guard against a mid-stream
     fallback must still reach the client, in order, once real content
