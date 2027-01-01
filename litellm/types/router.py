@@ -1096,6 +1096,7 @@ class RetryAttemptRecord(TypedDict):
     exception_type: ReadOnly[str]
     exception_string: ReadOnly[str]
     attempted_retries: ReadOnly[int | None]
+    read_timeout: ReadOnly[bool]
 
 
 VALID_LITELLM_ENVIRONMENTS = [

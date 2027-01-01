@@ -3329,3 +3329,144 @@ async def test_an_estimated_earlier_timeout_keeps_its_timeout_when_the_request_e
     assert [(row["error_code"], row["error_class"], row["error_message"]) for row in rows] == [
         (info["error_code"], info["error_class"], info["error_message"]) for info in expected
     ]
+
+
+_RETRIED_API_BASE: Final = "http://retried-after-a-timeout.test/v1"
+_RETRIED_CALL_ID: Final = "retried-after-a-timeout"
+
+
+def _chat_answer() -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "chatcmpl-retried",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "gpt-4.1",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "pong"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10},
+        },
+    )
+
+
+def _deployment(group: str, deployment_id: str) -> dict[str, object]:
+    return {
+        "model_name": group,
+        "litellm_params": {"model": "openai/gpt-4.1", "api_key": "fake", "api_base": _RETRIED_API_BASE, "max_retries": 0},
+        "model_info": {"id": deployment_id},
+    }
+
+
+def _retrying_router() -> litellm.Router:
+    return litellm.Router(model_list=[_deployment("retried", "dep-retried")], num_retries=1, retry_after=0)
+
+
+def _falling_back_router(num_retries: int) -> litellm.Router:
+    return litellm.Router(
+        model_list=[_deployment("retried", "dep-retried"), _deployment("backup", "dep-backup")],
+        fallbacks=[{"retried": ["backup"]}],
+        num_retries=num_retries,
+        retry_after=0,
+    )
+
+
+async def _spend_rows(
+    router: litellm.Router, provider_replies: tuple[httpx.Response | httpx.TimeoutException, ...]
+) -> tuple[tuple[str, float], ...]:
+    """The ``(request id, cost)`` of every spend row a proxy request writes when ``router`` serves it and the
+    provider gives ``provider_replies`` to its attempts in order."""
+    import respx
+
+    from litellm.proxy.utils import _provider_billed_the_failure
+
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="retried",
+        messages=[{"role": "user", "content": "ping"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.now(),
+        litellm_call_id=_RETRIED_CALL_ID,
+        function_id=_RETRIED_CALL_ID,
+    )
+    with (
+        patch(  # test-quality-ok: callback imports proxy_logging_obj off proxy_server in its body, no seam
+            "litellm.proxy.proxy_server.proxy_logging_obj"
+        ) as proxy_logging,
+        patch(  # test-quality-ok: same function-body import, no injection seam
+            "litellm.proxy.proxy_server.increment_spend_counters", new_callable=AsyncMock
+        ),
+        patch(  # test-quality-ok: same function-body import, no injection seam
+            "litellm.proxy.proxy_server.update_cache", new_callable=AsyncMock
+        ),
+        respx.mock(assert_all_called=True) as provider,
+    ):
+        proxy_logging.db_spend_update_writer.update_database = AsyncMock(return_value=True)
+        proxy_logging.slack_alerting_instance.customer_spend_alert = AsyncMock()
+        provider.post(f"{_RETRIED_API_BASE}/chat/completions").mock(side_effect=provider_replies)
+        logger: Final = ProxyDBLogger(spend_writer=lambda: proxy_logging.db_spend_update_writer)
+        metadata: Final = {"user_api_key": "hashed-key", "user_api_key_user_id": "u1"}
+        try:
+            answer: Final = await router.acompletion(
+                model="retried",
+                messages=[{"role": "user", "content": "ping"}],
+                metadata=metadata,
+                litellm_call_id=_RETRIED_CALL_ID,
+                litellm_logging_obj=logging_obj,
+            )
+        except litellm.Timeout as failure:
+            request_data: Final = {"litellm_call_id": _RETRIED_CALL_ID, "litellm_logging_obj": logging_obj}
+            lifted: Final = _failure_fields_to_lift(request_data, provider_billed=_provider_billed_the_failure(failure))
+            await logger.async_post_call_failure_hook(
+                request_data={**request_data, **lifted, "metadata": dict(metadata)},
+                original_exception=failure,
+                user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", user_id="u1"),
+            )
+        else:
+            await logger.async_log_success_event(logging_obj.model_call_details, answer, datetime.now(), datetime.now())
+        return tuple(
+            (call.kwargs["kwargs"]["litellm_call_id"], call.kwargs["response_cost"])
+            for call in proxy_logging.db_spend_update_writer.update_database.await_args_list
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+async def test_an_earlier_timed_out_attempt_is_billed_the_same_whether_the_retry_answers_or_times_out():
+    """The router retried a call whose first attempt timed out reading the answer. The provider accepted
+    that attempt's prompt either way, so its spend row must not depend on how the retry ended."""
+    first_attempt: Final = httpx.ReadTimeout("the first attempt timed out")
+    timed_out_twice: Final = dict(
+        await _spend_rows(_retrying_router(), (first_attempt, httpx.ReadTimeout("the retry timed out too")))
+    )
+    answered: Final = dict(await _spend_rows(_retrying_router(), (first_attempt, _chat_answer())))
+
+    earlier_attempt: Final = f"{_RETRIED_CALL_ID}-attempt-0"
+    assert sorted(timed_out_twice) == [_RETRIED_CALL_ID, earlier_attempt]
+    assert timed_out_twice[earlier_attempt] > 0
+    assert sorted(answered) == [_RETRIED_CALL_ID, earlier_attempt]
+    assert answered[earlier_attempt] == pytest.approx(timed_out_twice[earlier_attempt])
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+async def test_an_earlier_attempt_that_never_connected_is_not_billed_when_the_retry_answers():
+    rows: Final = await _spend_rows(
+        _retrying_router(), (httpx.ConnectTimeout("the first attempt never connected"), _chat_answer())
+    )
+
+    assert [request_id for request_id, _ in rows] == [_RETRIED_CALL_ID]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.parametrize("num_retries", [0, 1])
+async def test_each_attempt_that_timed_out_before_a_fallback_answered_is_billed_once(num_retries: int):
+    timeouts: Final = tuple(httpx.ReadTimeout(f"attempt {n} timed out") for n in range(num_retries + 1))
+    all_timed_out: Final = dict(
+        await _spend_rows(_falling_back_router(num_retries), (*timeouts, httpx.ReadTimeout("the fallback too")))
+    )
+    answered: Final = dict(await _spend_rows(_falling_back_router(num_retries), (*timeouts, _chat_answer())))
+
+    earlier_attempts: Final = [f"{_RETRIED_CALL_ID}-attempt-{n}" for n in range(num_retries + 1)]
+    assert sorted(answered) == [_RETRIED_CALL_ID, *earlier_attempts]
+    assert [answered[row] for row in earlier_attempts] == pytest.approx([all_timed_out[row] for row in earlier_attempts])

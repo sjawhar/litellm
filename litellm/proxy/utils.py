@@ -148,6 +148,7 @@ from litellm.litellm_core_utils.core_helpers import (
     get_or_create_metadata_bucket,
     independent_snapshot,
     is_expected_client_error,
+    timed_out_reading_from_provider,
 )
 from litellm.litellm_core_utils.duration_parser import get_budget_window_start
 from litellm.litellm_core_utils.litellm_logging import (
@@ -1201,6 +1202,43 @@ def _billed_earlier_attempts(
     )
 
 
+_NO_REQUEST_BODY: Final[Mapping[str, object]] = MappingProxyType({})
+
+
+def _str_keyed_dict(value: object) -> Mapping[str, object] | None:
+    return cast("Mapping[str, object]", value) if isinstance(value, dict) else None  # cast-ok: untyped logging dict
+
+
+def _read_timeout_records(litellm_params: Mapping[str, object] | None) -> tuple[Mapping[str, object], ...]:
+    """The retry breadcrumbs of attempts the router saw time out reading the answer, one per provider call."""
+    by_identity: Final = {
+        _attempt_identity(record): record
+        for record in _retry_attempt_records(litellm_params)
+        if record.get("read_timeout") is True
+    }
+    return tuple(by_identity.values())
+
+
+def earlier_read_timeouts(model_call_details: Mapping[str, object]) -> tuple[BilledFailedAttempt, ...]:
+    """The earlier attempts of a request that answered in the end which timed out reading the answer. The
+    provider had their prompt, so each is billed like the earlier attempts of a request that failed: the
+    estimated prompt at its own deployment's input rate."""
+    litellm_params: Final = _str_keyed_dict(model_call_details.get("litellm_params"))
+    records: Final = _read_timeout_records(litellm_params)
+    if not records:
+        return ()
+    proxy_request: Final = _str_keyed_dict(litellm_params.get("proxy_server_request")) if litellm_params else None
+    request_body: Final = _str_keyed_dict(proxy_request.get("body")) if proxy_request else None
+    estimate: Final = _estimated_prompt_usage(model_call_details, request_body or _NO_REQUEST_BODY)
+    if estimate is None:
+        return ()
+    base_model: Final = get_base_model_from_metadata(model_call_details=model_call_details)
+    return tuple(
+        _billed_earlier_attempt(model_call_details, record, index, estimate, base_model)
+        for index, record in enumerate(records)
+    )
+
+
 def _deployment_priced_input_cost(
     model: str, custom_llm_provider: str | None, prompt_tokens: int, deployment_pricing: ModelInfo
 ) -> float:
@@ -1371,27 +1409,6 @@ _PROXY_ONLY_LLM_API_ERRORS: Final = (HTTPException, ProxyException, GuardrailRai
 _LOG_DB_METRICS_CALL_TYPES: Final = frozenset(("get_data", "insert_data", "update_data", "delete_data"))
 
 
-_EXCEPTION_CHAIN_MAX_DEPTH: Final = 16
-
-
-def _exception_chain(exception: BaseException) -> tuple[BaseException, ...]:
-    chain: Final[list[BaseException]] = [exception]  # mutable-ok: built once, returned frozen
-    for _ in range(_EXCEPTION_CHAIN_MAX_DEPTH):
-        following = chain[-1].__cause__ or chain[-1].__context__
-        if following is None or following in chain:
-            break
-        chain.append(following)
-    return tuple(chain)
-
-
-def _timed_out_reading_from_provider(exception: Exception) -> bool:
-    """A read timeout means the request was sent and the provider was working on it; a connect
-    timeout (``httpx.ConnectTimeout``) never reached the provider, so it is not billed."""
-    return isinstance(exception, litellm.Timeout) and any(
-        isinstance(cause, httpx.ReadTimeout) for cause in _exception_chain(exception)
-    )
-
-
 def _client_disconnected(exception: Exception) -> bool:
     """The 499 the proxy itself raises when the caller hung up while the provider was still working on the
     request. A provider's own 499 arrives as a litellm exception and is a plain upstream failure."""
@@ -1399,7 +1416,7 @@ def _client_disconnected(exception: Exception) -> bool:
 
 
 def _provider_billed_the_failure(exception: Exception) -> bool:
-    return _timed_out_reading_from_provider(exception) or _client_disconnected(exception)
+    return timed_out_reading_from_provider(exception) or _client_disconnected(exception)
 
 
 def _failure_fields_to_lift(request_data: Mapping[str, object], provider_billed: bool = False) -> Mapping[str, object]:

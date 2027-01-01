@@ -59,7 +59,7 @@ from litellm.proxy.spend_tracking.spend_tracking_utils import (  # noqa: F401  #
     sanitize_error_information_for_spend_logs,
     should_store_prompts_and_responses_in_spend_logs,
 )
-from litellm.proxy.utils import BilledFailedAttempt, ProxyUpdateSpend, carried_billed_attempts
+from litellm.proxy.utils import BilledFailedAttempt, ProxyUpdateSpend, carried_billed_attempts, earlier_read_timeouts
 from litellm.types.utils import (
     CallTypes,
     LiteLLMBatch,
@@ -472,7 +472,7 @@ class _ProxyDBLogger(CustomLogger):
 
     async def _write_carried_attempt_rows(self, kwargs: ObjectMapping, start_time: datetime) -> None:
         """Earlier attempts of a request that answered in the end, which the provider billed before they failed."""
-        attempts: Final = carried_billed_attempts(kwargs)
+        attempts: Final = (*earlier_read_timeouts(kwargs), *carried_billed_attempts(kwargs))
         if not attempts:
             return
         await self._write_failure_spend_rows(
