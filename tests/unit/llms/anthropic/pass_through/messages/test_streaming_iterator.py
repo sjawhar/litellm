@@ -1590,3 +1590,94 @@ async def test_a_fully_read_stream_ending_in_an_error_frame_nobody_forwarded_par
     assert worker.enqueued == []
     assert parked is not None
     parked[0].close()
+
+
+CUT_OFF_BEFORE_CONTENT_EVENTS = (
+    {"type": "message_start", "message": {"id": "msg_1", "usage": {"input_tokens": 10, "output_tokens": 1}}},
+    {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+)
+
+
+def _held_after_delivering_the_incomplete_stream_error(
+    logging_obj: LiteLLMLoggingObj, resume: asyncio.Event
+) -> _RecordingLoggingIterator:
+    """An iterator whose pump stops right after the relay queue took its incomplete-stream error frame, until
+    ``resume`` is set, so the reader can take that frame and leave before the pump stores the stream's chunks."""
+
+    class _Held(_RecordingLoggingIterator):
+        @staticmethod
+        async def _enqueue_for_client(queue, client_detached, item):
+            delivered = await BaseAnthropicMessagesStreamingIterator._enqueue_for_client(queue, client_detached, item)
+            if item == _incomplete_stream_error_sse_event():
+                await resume.wait()
+            return delivered
+
+    return _Held(litellm_logging_obj=logging_obj, request_body={})
+
+
+async def _read_the_incomplete_stream_error_and_leave(iterator, resume: asyncio.Event, logging_obj, forwarded) -> list:
+    wrapped = iterator.async_sse_wrapper(_stream_of(CUT_OFF_BEFORE_CONTENT_EVENTS))
+    received = [await wrapped.__anext__() for _ in range(len(CUT_OFF_BEFORE_CONTENT_EVENTS) + 1)]
+    assert received[-1] == _incomplete_stream_error_sse_event()
+    if forwarded is not None:
+        logging_obj.forward_stream_failure(forwarded)
+    await wrapped.aclose()
+    resume.set()
+    await _pumps_drained()
+    return received
+
+
+@pytest.mark.asyncio
+async def test_a_forwarded_incomplete_stream_whose_reader_leaves_before_the_pump_stores_it_logs_its_failure(
+    monkeypatch,
+):
+    """With a full relay queue the pump waits to hand over its incomplete-stream error frame. The reader can take
+    that frame, mark its failure and leave before the pump resumes and stores the stream's chunks, so the pump's own
+    exit settles them: one failure with the stream's usage, no success and nothing left pending."""
+    monkeypatch.setattr(streaming_iterator_module, "ANTHROPIC_MESSAGES_STREAM_RELAY_QUEUE_MAXSIZE", 1)
+    worker = _RecordingLoggingWorker()
+    monkeypatch.setattr(streaming_iterator_module, "GLOBAL_LOGGING_WORKER", worker)
+    recorder = _FailureRecorder()
+    logging_obj = _make_logging_obj("test_forwarded_incomplete_stream_reader_leaves_first", recorder)
+    logging_obj.defer_failure_logging_to_request_end()
+    resume = asyncio.Event()
+    iterator = _held_after_delivering_the_incomplete_stream_error(logging_obj, resume)
+
+    await _read_the_incomplete_stream_error_and_leave(iterator, resume, logging_obj, Exception("incomplete"))
+
+    (logging_coroutine,) = worker.enqueued
+    await logging_coroutine
+    failure = await _wait_for_failure_event(recorder)
+    assert failure["standard_logging_object"]["total_tokens"] == 11
+    assert iterator.logging_call_count == 0
+    assert iterator._stream_end_after_error_frame is None
+
+
+@pytest.mark.asyncio
+async def test_an_unforwarded_incomplete_stream_whose_reader_leaves_before_the_pump_stores_it_bills_it_once(
+    monkeypatch,
+):
+    monkeypatch.setattr(streaming_iterator_module, "ANTHROPIC_MESSAGES_STREAM_RELAY_QUEUE_MAXSIZE", 1)
+    worker = _RecordingLoggingWorker()
+    monkeypatch.setattr(streaming_iterator_module, "GLOBAL_LOGGING_WORKER", worker)
+    logging_obj = _make_logging_obj("test_unforwarded_incomplete_stream_reader_leaves_first")
+    resume = asyncio.Event()
+    iterator = _held_after_delivering_the_incomplete_stream_error(logging_obj, resume)
+
+    received = await _read_the_incomplete_stream_error_and_leave(iterator, resume, logging_obj, None)
+
+    assert (iterator.logging_call_count, iterator.logged_chunks) == (1, received[:-1])
+    assert worker.enqueued == []
+    assert iterator._stream_end_after_error_frame is None
+
+
+@pytest.mark.asyncio
+async def test_a_complete_stream_through_the_held_pump_bills_once(monkeypatch):
+    monkeypatch.setattr(streaming_iterator_module, "ANTHROPIC_MESSAGES_STREAM_RELAY_QUEUE_MAXSIZE", 1)
+    iterator = _held_after_delivering_the_incomplete_stream_error(
+        _make_logging_obj("test_complete_stream_through_held_pump"), asyncio.Event()
+    )
+
+    received = await _collect(iterator, _stream_of(COMPLETE_STREAM_EVENTS))
+
+    assert (iterator.logging_call_count, iterator.logged_chunks) == (1, received)

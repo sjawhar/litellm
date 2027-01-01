@@ -724,6 +724,7 @@ class BaseAnthropicMessagesStreamingIterator:
         else:
             await self._bill_collected_chunks(collected_chunks, stream_teardown=False)
         if not await self._enqueue_for_client(queue, client_detached, None):
+            await self._log_stream_end_after_error_frame(stream_teardown=True)
             self._dispatch_pending_deferred_logging()
 
     async def _handle_pump_upstream_error(
