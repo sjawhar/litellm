@@ -3475,14 +3475,22 @@ def cost_map_omits_token_price(*keys: object) -> bool:
     ``get_model_info`` substitutes 0 for a missing price, which reads exactly like a declared
     zero. Surfaces that report pricing use this to keep an unpriced deployment at ``None``.
     """
+    return _cost_map_entries_omit(keys, ("input_cost_per_token", "output_cost_per_token"))
+
+
+def cost_map_omits_input_price(*keys: object) -> bool:
+    """Whether the raw ``litellm.model_cost`` entries under ``keys`` exist but none carries a per-token input price,
+    so a cost that bills only the prompt stays ``None`` for an entry that publishes only an output price."""
+    return _cost_map_entries_omit(keys, ("input_cost_per_token",))
+
+
+def _cost_map_entries_omit(keys: tuple[object, ...], price_keys: tuple[str, ...]) -> bool:
     entries: Final = tuple(
         entry
         for entry in (litellm.model_cost.get(key) for key in keys if isinstance(key, str))
         if isinstance(entry, dict)
     )
-    return len(entries) > 0 and not any(
-        "input_cost_per_token" in entry or "output_cost_per_token" in entry for entry in entries
-    )
+    return len(entries) > 0 and not any(any(price_key in entry for price_key in price_keys) for entry in entries)
 
 
 def register_model(

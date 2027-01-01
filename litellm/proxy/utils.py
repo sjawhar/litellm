@@ -277,7 +277,7 @@ from litellm.types.proxy.policy_engine.pipeline_types import PipelineExecutionRe
 from litellm.types.utils import LLMResponseTypes, LoggedLiteLLMParams
 from litellm.utils import (
     add_custom_logger_callback_to_specific_event,
-    cost_map_omits_token_price,
+    cost_map_omits_input_price,
     get_base_model_from_metadata,
 )
 
@@ -1275,7 +1275,7 @@ def _deployment_priced_input_cost(
 
 
 def _priced_input_cost(pricing_model: str, custom_llm_provider: str | None, prompt_tokens: int) -> float | None:
-    if cost_map_omits_token_price(pricing_model, f"{custom_llm_provider}/{pricing_model}"):
+    if cost_map_omits_input_price(pricing_model, f"{custom_llm_provider}/{pricing_model}"):
         return None
     try:
         estimated_input_cost, _ = litellm.cost_per_token(

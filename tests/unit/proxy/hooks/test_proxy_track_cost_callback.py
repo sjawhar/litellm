@@ -3611,8 +3611,8 @@ async def test_a_billed_failure_on_a_deployment_that_leaves_out_its_ordinary_inp
 @pytest.mark.usefixtures("httpx_transport")
 @pytest.mark.parametrize(
     "published_rates",
-    [{"input_cost_per_token": 0.0, "output_cost_per_token": 1e-06}],
-    ids=["published-zero-input"],
+    [{"input_cost_per_token": 0.0, "output_cost_per_token": 1e-06}, {"output_cost_per_token": 1e-06}],
+    ids=["published-zero-input", "no-published-input"],
 )
 async def test_a_batch_input_rate_leaves_a_billed_failure_priced_as_the_published_entry_prices_it(
     monkeypatch: pytest.MonkeyPatch, published_rates: dict[str, float]
