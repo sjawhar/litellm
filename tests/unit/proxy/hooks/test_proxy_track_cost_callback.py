@@ -3561,22 +3561,6 @@ async def test_a_billed_failure_on_a_deployment_that_prices_only_its_output_is_w
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("httpx_transport")
-async def test_a_billed_failure_on_a_deployment_that_registers_only_a_batch_input_rate_is_written_unpriced_not_free():
-    """A batch input rate takes the input side off the published entry, so an ordinary call has no input price."""
-    rows: Final = await _spend_rows(
-        _rated_router(
-            "dep-batch-input-rate-only",
-            "openai/gpt-4.1",
-            {"input_cost_per_token_batches": 1e-06, "output_cost_per_token": 2e-06},
-        ),
-        _TWO_READ_TIMEOUTS,
-    )
-
-    assert rows == _UNPRICED_ROWS
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("httpx_transport")
 @pytest.mark.parametrize("input_rate", [0.0, 1e-06], ids=["explicit-zero-input", "explicit-input"])
 async def test_a_billed_failure_on_a_deployment_that_registers_an_input_rate_is_priced_at_it(input_rate: float):
     rows: Final = await _spend_rows(
@@ -3597,10 +3581,17 @@ async def test_a_billed_failure_on_a_deployment_that_registers_an_input_rate_is_
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("httpx_transport")
-async def test_a_billed_failure_on_a_deployment_that_overrides_only_its_output_keeps_the_published_input_rate():
+@pytest.mark.parametrize(
+    "overrides",
+    [{"output_cost_per_token": 2e-06}, {"input_cost_per_token_batches": 1e-06, "output_cost_per_token": 2e-06}],
+    ids=["output-only", "batch-input-and-output"],
+)
+async def test_a_billed_failure_on_a_deployment_that_leaves_out_its_ordinary_input_rate_keeps_the_published_one(
+    overrides: dict[str, float],
+):
     published_input_rate: Final = litellm.model_cost["gpt-4.1"]["input_cost_per_token"]
-    output_only: Final = await _spend_rows(
-        _rated_router("dep-output-override", "openai/gpt-4.1", {"output_cost_per_token": 2e-06}), _TWO_READ_TIMEOUTS
+    left_out: Final = await _spend_rows(
+        _rated_router(f"dep-leaves-out-input-{len(overrides)}", "openai/gpt-4.1", overrides), _TWO_READ_TIMEOUTS
     )
     declared: Final = await _spend_rows(
         _rated_router(
@@ -3611,9 +3602,46 @@ async def test_a_billed_failure_on_a_deployment_that_overrides_only_its_output_k
         _TWO_READ_TIMEOUTS,
     )
 
-    assert [request_id for request_id, _ in output_only] == [request_id for request_id, _ in declared]
-    assert all(cost is not None and cost > 0 for _, cost in output_only)
-    assert [cost for _, cost in output_only] == pytest.approx([cost for _, cost in declared])
+    assert [request_id for request_id, _ in left_out] == [request_id for request_id, _ in declared]
+    assert all(cost is not None and cost > 0 for _, cost in left_out)
+    assert [cost for _, cost in left_out] == pytest.approx([cost for _, cost in declared])
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.parametrize(
+    "published_rates",
+    [{"input_cost_per_token": 0.0, "output_cost_per_token": 1e-06}],
+    ids=["published-zero-input"],
+)
+async def test_a_batch_input_rate_leaves_a_billed_failure_priced_as_the_published_entry_prices_it(
+    monkeypatch: pytest.MonkeyPatch, published_rates: dict[str, float]
+):
+    from litellm.utils import _invalidate_model_cost_lowercase_map
+
+    monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost})
+    _invalidate_model_cost_lowercase_map()
+    litellm.register_model(
+        {"openai/catalog-priced-backend": {**published_rates, "litellm_provider": "openai", "mode": "chat"}}
+    )
+    try:
+        batch_input_only: Final = await _spend_rows(
+            _rated_router(
+                "dep-catalog-batch-input-only",
+                "openai/catalog-priced-backend",
+                {"input_cost_per_token_batches": 1e-06, "output_cost_per_token": 2e-06},
+            ),
+            _TWO_READ_TIMEOUTS,
+        )
+        registers_nothing: Final = await _spend_rows(
+            _rated_router("dep-catalog-registers-nothing", "openai/catalog-priced-backend", {}), _TWO_READ_TIMEOUTS
+        )
+    finally:
+        _invalidate_model_cost_lowercase_map()
+
+    expected_unpriced: Final = "input_cost_per_token" not in published_rates
+    assert [cost is None for _, cost in (*batch_input_only, *registers_nothing)] == [expected_unpriced] * 4
+    assert batch_input_only == registers_nothing
 
 
 @pytest.mark.asyncio
