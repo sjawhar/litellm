@@ -12,6 +12,9 @@ import pytest
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy._types import SpendLogsPayload, UserAPIKeyAuth
 from litellm.proxy.collector import SpendEventConsumer
 from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
@@ -3136,3 +3139,64 @@ async def test_batch_accounting_does_not_retry_after_settling_a_budget_reservati
             )
     assert reservation["finalized"] is True
     assert outcome.retryable_failure is False
+
+
+def _answer_with_usage(status: str, total_tokens: int) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": f"resp_{status}",
+            "object": "response",
+            "created_at": 1,
+            "model": "gpt-4o-mini",
+            "status": status,
+            "error": {"code": "server_error", "message": "the provider failed"} if status == "failed" else None,
+            "output": [],
+            "usage": {"input_tokens": total_tokens - 4, "output_tokens": 4, "total_tokens": total_tokens},
+            "parallel_tool_calls": True,
+            "tool_choice": "auto",
+            "tools": [],
+        },
+    )
+
+
+async def _answer_attempt(logging_obj: LiteLLMLoggingObj, answer: httpx.Response) -> object:
+    client: Final = AsyncHTTPHandler()
+    client.client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _request: answer))
+    return await litellm.aresponses(
+        model="openai/gpt-4o-mini", input="ping", api_key="fake-key", client=client, litellm_logging_obj=logging_obj
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_request_answered_after_failed_attempts_keeps_a_spend_row_for_every_billed_attempt():
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="gpt-4o-mini",
+        messages=[],
+        stream=False,
+        call_type="aresponses",
+        start_time=datetime.now(),
+        litellm_call_id="billed-attempts",
+        function_id="billed-attempts",
+    )
+    for _ in range(2):
+        with pytest.raises(litellm.InternalServerError):
+            await _answer_attempt(logging_obj, _answer_with_usage("failed", 15))
+    answer: Final = await _answer_attempt(logging_obj, _answer_with_usage("completed", 25))
+    await asyncio.sleep(0)
+    await GLOBAL_LOGGING_WORKER.flush()
+    rows: Final[list[SpendLogsPayload]] = []
+
+    async def write_spend(**values: object) -> bool:
+        rows.append(
+            get_logging_payload(values["kwargs"], values["completion_response"], datetime.now(), datetime.now())
+        )
+        return True
+
+    logger: Final = ProxyDBLogger(spend_writer=lambda: SimpleNamespace(update_database=write_spend))
+    with patch.object(logger, "_PROXY_track_cost_callback", AsyncMock()):
+        await logger.async_log_success_event(logging_obj.model_call_details, answer, datetime.now(), datetime.now())
+
+    assert [(row["status"], row["total_tokens"]) for row in rows] == [("failure", 15), ("failure", 15)]
+    assert len({row["request_id"] for row in rows}) == 2
+    assert logging_obj.model_call_details["standard_logging_object"]["total_tokens"] == 25

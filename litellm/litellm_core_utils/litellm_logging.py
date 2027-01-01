@@ -12,6 +12,7 @@ import sys
 import time
 import traceback
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime as dt_object
 from functools import lru_cache
 from types import MappingProxyType, TracebackType
@@ -549,6 +550,26 @@ def mask_api_base_credentials(api_base: str) -> str:
         return api_base
     key_end: Final = api_base.find("key=") + 4
     return api_base[:key_end] + "*" * 5 + api_base[-4:]
+
+
+FAILED_ATTEMPTS_SPEND_KEY: Final = "failed_attempts_spend"
+
+
+@dataclass(frozen=True, slots=True)
+class FailedAttemptSpend:
+    usage: object
+    response_cost: float
+    deployment_id: str | None
+    exception: Exception | None
+
+
+def failed_attempts_spend(model_call_details: Mapping[str, object]) -> tuple[FailedAttemptSpend, ...]:
+    """The usage each earlier attempt of the request was billed for before it failed and the router moved on."""
+    carried: Final = model_call_details.get(FAILED_ATTEMPTS_SPEND_KEY)
+    if not isinstance(carried, tuple):
+        return ()
+    attempts: Final = cast("tuple[object, ...]", carried)  # cast-ok: written by carry_failed_attempt_spend
+    return tuple(attempt for attempt in attempts if isinstance(attempt, FailedAttemptSpend))
 
 
 def _timestamp_seconds(moment: object) -> float | None:
@@ -2250,6 +2271,26 @@ class Logging(LiteLLMLoggingBaseClass):
         """Stash what an interrupted stream already consumed so the failure log bills it instead of zero."""
         self.model_call_details["combined_usage_object"] = usage
         self.model_call_details["response_cost"] = response_cost
+
+    def carry_failed_attempt_spend(self) -> None:
+        """A retry or fallback reuses the request's Logging object. The usage the failed attempt recorded
+        moves to ``failed_attempts_spend`` so it keeps its own spend row and does not reach this attempt's logs."""
+        usage: Final[object] = self.model_call_details.pop("combined_usage_object", None)
+        if usage is None:
+            return
+        cost: Final[object] = self.model_call_details.pop("response_cost", None)
+        if not isinstance(usage, Usage):
+            return
+        exception: Final = self.model_call_details.get("exception")
+        self.model_call_details[FAILED_ATTEMPTS_SPEND_KEY] = (
+            *failed_attempts_spend(self.model_call_details),
+            FailedAttemptSpend(
+                usage=usage,
+                response_cost=float(cost) if isinstance(cost, (int, float)) else 0.0,
+                deployment_id=self.get_router_model_id(),
+                exception=exception if isinstance(exception, Exception) else None,
+            ),
+        )
 
     def record_assembled_response_for_failure(self, assembled: ModelResponse) -> None:
         """Bill a fully streamed response on the failure log when a post-call hook rejects it."""

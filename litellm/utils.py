@@ -918,6 +918,11 @@ class _LoggingClassGetter(Protocol):
     def __call__(self) -> type[LiteLLMLoggingObject]: ...
 
 
+def _logging_class() -> type[LiteLLMLoggingObject]:
+    get_logging_class: Final[_LoggingClassGetter] = litellm_utils.get_litellm_logging_class
+    return get_logging_class()
+
+
 class _ResponseMetadataUpdater(Protocol):
     def __call__(
         self,
@@ -1734,6 +1739,8 @@ def client(original_function):
                 logging_obj, kwargs = function_setup(
                     call_type, rules_obj, start_time, *args, is_async_call=False, **kwargs
                 )
+            elif isinstance(logging_obj, _logging_class()):
+                logging_obj.carry_failed_attempt_spend()
 
             # Type assertion: logging_obj is guaranteed to be non-None after function_setup
             assert logging_obj is not None, "logging_obj should not be None after function_setup"
@@ -2009,6 +2016,8 @@ def client(original_function):
         try:
             if logging_obj is None:
                 logging_obj, kwargs = function_setup(call_type, rules_obj, start_time, *args, **kwargs)
+            elif isinstance(logging_obj, _logging_class()):
+                logging_obj.carry_failed_attempt_spend()
 
             # Type assertion: logging_obj is guaranteed to be non-None after function_setup
             assert logging_obj is not None, "logging_obj should not be None after function_setup"
