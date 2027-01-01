@@ -650,6 +650,12 @@ def _request_logging(kwargs: Mapping[str, object]) -> LiteLLMLogging | None:
     return logging_obj if isinstance(logging_obj, LiteLLMLogging) else None
 
 
+def _defer_failure_logging_to_request_end(kwargs: Mapping[str, object]) -> None:
+    logging_obj: Final = _request_logging(kwargs)
+    if logging_obj is not None:
+        logging_obj.defer_failure_logging_to_request_end()
+
+
 def _forward_error_frame_failure(
     logging_obj: LiteLLMLogging | None, error_event: tuple[str, str, int], model_group: str
 ) -> None:
@@ -3081,7 +3087,7 @@ class Router:
         self,
         model_response: CustomStreamWrapper,
         messages: list[dict[str, str]],
-        initial_kwargs: dict,
+        initial_kwargs: dict[str, Any],
         deployment_slot: contextlib.AsyncExitStack | None = None,
     ) -> CustomStreamWrapper:
         """
@@ -3133,6 +3139,7 @@ class Router:
                 )
 
         async def stream_with_fallbacks():
+            _defer_failure_logging_to_request_end(initial_kwargs)
             fallback_response = None  # Track for cleanup in finally
             try:
                 async for item in model_response:
@@ -3589,6 +3596,7 @@ class Router:
                 await self._async_generator.aclose()
 
         async def stream_with_fallbacks():
+            _defer_failure_logging_to_request_end(initial_kwargs)
             held_lifecycle_events: tuple[object, ...] = ()  # rebind-ok: flushed at first output, dropped on fallback
             try:
                 async for item in cast(  # cast-ok: response iterators are async streams

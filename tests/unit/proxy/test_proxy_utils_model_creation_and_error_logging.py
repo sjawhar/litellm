@@ -3278,6 +3278,59 @@ def _responses_text_then_failed_stream(text: str, message: str) -> httpx.Respons
     )
 
 
+def _sse_data(*events: dict[str, object]) -> bytes:
+    import json
+
+    return "".join(f"data: {json.dumps(event)}\n\n" for event in events).encode()
+
+
+def _chat_chunk(delta: dict[str, object], finish_reason: str | None = None) -> dict[str, object]:
+    return {
+        "id": "chatcmpl-fixture",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "gpt-4.1",
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+    }
+
+
+def _dropped_chat_stream(content: str) -> httpx.Response:
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        stream=_StreamDroppedAfter(_sse_data(_chat_chunk({"role": "assistant", "content": content}))),
+    )
+
+
+def _stream_dropped_before_content(path: str) -> httpx.Response:
+    if path == "/v1/responses":
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, stream=_StreamDroppedAfter(_sse_data(_RESPONSE_CREATED))
+        )
+    return _dropped_chat_stream("")
+
+
+def _completed_stream(path: str, text: str) -> httpx.Response:
+    if path == "/v1/responses":
+        item: Final = {
+            "id": "msg_fixture",
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": text, "annotations": []}],
+        }
+        usage: Final = {"input_tokens": 12, "output_tokens": 3, "total_tokens": 15}
+        return _responses_stream("completed", output=[item], usage=usage)
+    chat_usage: Final = {"prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15}
+    usage_chunk: Final = {**_chat_chunk({}), "choices": [], "usage": chat_usage}
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        content=_sse_data(_chat_chunk({"role": "assistant", "content": text}), _chat_chunk({}, "stop"), usage_chunk)
+        + b"data: [DONE]\n\n",
+    )
+
+
 class TestOneFailureEventPerProxyRequest:
     class _Capture(CustomLogger):
         def __init__(self) -> None:
@@ -3302,6 +3355,7 @@ class TestOneFailureEventPerProxyRequest:
         deployments,
         path="/v1/chat/completions",
         extra_callbacks: tuple[object, ...] = (),
+        stream: bool = False,
         **router_settings,
     ):
         import json
@@ -3340,7 +3394,11 @@ class TestOneFailureEventPerProxyRequest:
         monkeypatch.setattr(proxy_server, "master_key", "sk-fixture-master")
         model = deployments[0]["model_name"]
         body = {
-            "/v1/chat/completions": {"model": model, "messages": [{"role": "user", "content": "hi"}]},
+            "/v1/chat/completions": {
+                "model": model,
+                "messages": [{"role": "user", "content": "hi"}],
+                **({"stream": True} if stream else {}),
+            },
             "/v1/responses": {"model": model, "input": "hi", "stream": True},
             "/v1/messages": {
                 "model": model,
@@ -3717,3 +3775,71 @@ class TestOneFailureEventPerProxyRequest:
 
         (row,) = run.rows
         assert (self._failed_attempts_the_router_heard(run), run.events.failures) == (2, [row])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/responses"])
+    async def test_a_stream_that_drops_before_content_and_recovers_on_fallback_logs_only_its_success(
+        self, monkeypatch, path
+    ):
+        run = await self._run(
+            monkeypatch,
+            [_stream_dropped_before_content(path), _completed_stream(path, "recovered reply")],
+            [_deployment("fixture-a", "dep-a"), _deployment("fixture-b", "dep-b")],
+            path=path,
+            stream=True,
+            fallbacks=[{"fixture-a": ["fixture-b"]}],
+            num_retries=0,
+            allowed_fails=10,
+        )
+
+        assert "recovered reply" in run.reply.text
+        assert (run.events.failures, run.events.successes) == ([], 1)
+        assert self._failed_attempts_the_router_heard(run) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/responses"])
+    @pytest.mark.parametrize(
+        ("deployments", "router_settings", "attempts"),
+        [
+            ([_deployment("fixture-a", "dep-a1"), _deployment("fixture-a", "dep-a2")], {"num_retries": 1}, 1),
+            (
+                [_deployment("fixture-a", "dep-a"), _deployment("fixture-b", "dep-b")],
+                {"num_retries": 0, "fallbacks": [{"fixture-a": ["fixture-b"]}]},
+                2,
+            ),
+        ],
+        ids=["no fallback", "a fallback that fails"],
+    )
+    async def test_a_stream_that_drops_before_content_and_is_not_recovered_logs_one_failure_billing_its_row(
+        self, monkeypatch, path, deployments, router_settings, attempts
+    ):
+        run = await self._run(
+            monkeypatch,
+            [_stream_dropped_before_content(path), _provider_error(400, "fallback error")],
+            deployments,
+            path=path,
+            stream=True,
+            disable_cooldowns=True,
+            **router_settings,
+        )
+
+        assert len(run.hosts) == attempts
+        (failure,) = run.events.failures
+        assert (failure in run.rows, run.events.successes) == (True, 0)
+
+    @pytest.mark.asyncio
+    async def test_a_chat_stream_that_drops_after_content_logs_one_failure_billing_its_row(self, monkeypatch):
+        run = await self._run(
+            monkeypatch,
+            [_dropped_chat_stream("partial reply"), _completed_stream("/v1/chat/completions", "recovered reply")],
+            [_deployment("fixture-a", "dep-a"), _deployment("fixture-b", "dep-b")],
+            stream=True,
+            fallbacks=[{"fixture-a": ["fixture-b"]}],
+            num_retries=0,
+            disable_cooldowns=True,
+        )
+
+        assert "partial reply" in run.reply.text
+        (failure,) = run.events.failures
+        assert (run.rows, run.events.successes) == ([failure], 0)
+        assert failure[2] > 0
