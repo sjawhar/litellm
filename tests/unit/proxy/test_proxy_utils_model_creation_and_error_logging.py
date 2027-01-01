@@ -3278,6 +3278,7 @@ class TestOneFailureEventPerProxyRequest:
         def __init__(self) -> None:
             super().__init__()
             self.failures: list[tuple[object, object, object, object]] = []
+            self.failure_costs: list[object] = []
             self.successes = 0
 
         async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
@@ -3289,6 +3290,7 @@ class TestOneFailureEventPerProxyRequest:
             self.failures.append(
                 (error["error_class"], error["error_message"], payload["total_tokens"], payload["response_cost"])
             )
+            self.failure_costs.append(kwargs.get("response_cost"))
 
     async def _run(self, monkeypatch, provider_answers, deployments, path="/v1/chat/completions", **router_settings):
         import json
@@ -3412,6 +3414,26 @@ class TestOneFailureEventPerProxyRequest:
         (row,) = run.rows
         assert row[3] > 0
         assert run.events.failures == [row]
+
+    @pytest.mark.asyncio
+    async def test_a_billed_timeout_on_a_model_without_a_price_logs_its_usage_at_an_unknown_cost(self, monkeypatch):
+        priced = _deployment("fixture-group", "dep-1")
+        unpriced_params = {
+            key: value for key, value in priced["litellm_params"].items() if not key.endswith("_cost_per_token")
+        }
+        run = await self._run(
+            monkeypatch,
+            httpx.ReadTimeout("provider read timed out"),
+            [{**priced, "litellm_params": {**unpriced_params, "model": "openai/model-without-a-price"}}],
+            num_retries=0,
+            disable_cooldowns=True,
+        )
+
+        (row,) = run.rows
+        assert row[3] is None
+        assert [failure[2] for failure in run.events.failures] == [row[2]]
+        assert row[2] > 0
+        assert run.events.failure_costs == [None]
 
     @pytest.mark.asyncio
     async def test_a_failed_attempt_still_cools_down_its_deployment(self, monkeypatch):

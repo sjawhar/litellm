@@ -2407,7 +2407,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self._attempt_failures_logged = (*self._attempt_failures_logged, (event_type, exception))
 
     async def log_request_failure(
-        self, exception: Exception, traceback_exception: str, billed: tuple[Usage, float] | None
+        self, exception: Exception, traceback_exception: str, billed: tuple[Usage, float | None] | None
     ) -> None:
         """The request's one failure event: the exception the request failed with, and the usage and cost its
         spend row bills, rebuilt over whatever the first failed attempt logged."""

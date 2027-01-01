@@ -1501,10 +1501,12 @@ def _failure_fields_to_lift(request_data: Mapping[str, object], provider_billed:
     return MappingProxyType({**_lifted, "response_cost": None} if _unpriced else _lifted)
 
 
-def _billed_usage(request_data: Mapping[str, object]) -> tuple[Usage, float] | None:
+def _billed_usage(request_data: Mapping[str, object]) -> tuple[Usage, float | None] | None:
     usage: Final = request_data.get("combined_usage_object")
+    if not isinstance(usage, Usage):
+        return None
     cost: Final = request_data.get("response_cost")
-    return (usage, float(cost)) if isinstance(usage, Usage) and isinstance(cost, (int, float)) else None
+    return usage, float(cost) if isinstance(cost, (int, float)) else None
 
 
 def _request_failure_traceback(exception: Exception, traceback_str: str | None) -> str:
