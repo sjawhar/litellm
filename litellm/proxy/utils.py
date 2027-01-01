@@ -1118,13 +1118,10 @@ def _attempt_identity(record: Mapping[str, object]) -> tuple[str | None, int | N
 def _timed_out_earlier_records(
     litellm_params: Mapping[str, object] | None, final_identity: tuple[str | None, int | None]
 ) -> tuple[Mapping[str, object], ...]:
-    """The ``Timeout`` breadcrumbs for calls other than the final attempt, one per provider call."""
-    by_identity: Final = {
-        _attempt_identity(record): record
-        for record in _retry_attempt_records(litellm_params)
-        if record.get("exception_type") == litellm.Timeout.__name__
-    }
-    return tuple(record for identity, record in by_identity.items() if identity != final_identity)
+    """The read-timeout breadcrumbs for calls other than the final attempt, one per provider call."""
+    return tuple(
+        record for record in _read_timeout_records(litellm_params) if _attempt_identity(record) != final_identity
+    )
 
 
 def _record_pricing(
@@ -1188,18 +1185,35 @@ def _billed_earlier_attempts(
     ``RetryAttemptRecord`` per failed attempt in ``metadata.previous_models``, the final attempt
     included, which the failure row itself bills. The final attempt is the record with the
     request's own deployment and retry count (``attempted_retries`` restarts at 0 after a fallback
-    hop, so the count alone cannot tell the groups apart). An earlier attempt that ended in a
-    ``Timeout`` had the same prompt accepted by its deployment, so it is billed like the final
-    attempt, at that deployment's input rate (else the cost map's rate for the record's own
+    hop, so the count alone cannot tell the groups apart). An earlier attempt the router saw time
+    out reading the answer had the same prompt accepted by its deployment, so it is billed like the
+    final attempt, at that deployment's input rate (else the cost map's rate for the record's own
     ``base_model`` or model, which a fallback hop can make a different model than the final one).
-    Only the exception class survives on the record, so an earlier connect timeout is billed too;
-    any other failure class is not."""
-    final_attempt: Final = _retry_metadata_bucket(litellm_params).get("attempted_retries")
-    final_identity: Final = (deployment_id, final_attempt if isinstance(final_attempt, int) else None)
+    A connect timeout never reached the provider and any other failure class is not billed."""
+    final_identity: Final = _final_attempt_identity(litellm_params, deployment_id)
     return tuple(
         _billed_earlier_attempt(model_call_details, record, index, estimated_usage, base_model)
         for index, record in enumerate(_timed_out_earlier_records(litellm_params, final_identity))
     )
+
+
+def _final_attempt_identity(
+    litellm_params: Mapping[str, object] | None, deployment_id: str | None
+) -> tuple[str | None, int | None]:
+    final_attempt: Final = _retry_metadata_bucket(litellm_params).get("attempted_retries")
+    return deployment_id, final_attempt if isinstance(final_attempt, int) else None
+
+
+def _final_attempt_billed(
+    litellm_params: Mapping[str, object] | None, final_identity: tuple[str | None, int | None], provider_billed: bool
+) -> bool:
+    """Whether the provider billed the attempt the request ended on. After a retry the raised error's chain
+    reaches only the first attempt's transport error, so the router's record of the final attempt decides."""
+    final_record: Final = next(
+        (record for record in _retry_attempt_records(litellm_params) if _attempt_identity(record) == final_identity),
+        None,
+    )
+    return provider_billed if final_record is None else final_record.get("read_timeout") is True
 
 
 _NO_REQUEST_BODY: Final[Mapping[str, object]] = MappingProxyType({})
@@ -1435,7 +1449,10 @@ def _failure_fields_to_lift(request_data: Mapping[str, object], provider_billed:
     _base_model: Final = get_base_model_from_metadata(model_call_details=_model_call_details)
     _deployment_id: Final = _logging_obj.get_router_model_id() if isinstance(_logging_obj, Logging) else None
     _success_already_logged: Final = isinstance(_logging_obj, Logging) and _logging_obj.async_success_log_enqueued
-    _billed: Final = provider_billed and not _success_already_logged
+    _final_identity: Final = _final_attempt_identity(_litellm_params, _deployment_id)
+    _billed: Final = (
+        _final_attempt_billed(_litellm_params, _final_identity, provider_billed) and not _success_already_logged
+    )
     _usage_to_lift: Final = _failure_usage_to_lift(
         model_call_details=_model_call_details,
         request_body=request_data,
@@ -1446,7 +1463,10 @@ def _failure_fields_to_lift(request_data: Mapping[str, object], provider_billed:
     )
     _prompt_estimate: Final = (
         _estimated_prompt_usage(_model_call_details, request_data)
-        if _billed and _first_handoff is not None and not _model_call_details.get("failed_attempts_usage")
+        if _timed_out_earlier_records(_litellm_params, _final_identity)
+        and not _success_already_logged
+        and _first_handoff is not None
+        and not _model_call_details.get("failed_attempts_usage")
         else None
     )
     _earlier_attempts: Final = (

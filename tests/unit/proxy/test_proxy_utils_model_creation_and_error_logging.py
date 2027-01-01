@@ -2303,10 +2303,25 @@ def test_every_earlier_timed_out_attempt_is_billed_at_its_own_deployment_rate(mo
             "metadata": {
                 "attempted_retries": 3,
                 "previous_models": (
-                    {"deployment_id": "dep-lit145-a", "exception_type": "Timeout", "attempted_retries": 0},
+                    {
+                        "deployment_id": "dep-lit145-a",
+                        "exception_type": "Timeout",
+                        "read_timeout": True,
+                        "attempted_retries": 0,
+                    },
                     {"deployment_id": "dep-lit145-b", "exception_type": "RateLimitError", "attempted_retries": 1},
-                    {"deployment_id": "dep-lit145-b", "exception_type": "Timeout", "attempted_retries": 2},
-                    {"deployment_id": "dep-lit145-a", "exception_type": "Timeout", "attempted_retries": 3},
+                    {
+                        "deployment_id": "dep-lit145-b",
+                        "exception_type": "Timeout",
+                        "read_timeout": True,
+                        "attempted_retries": 2,
+                    },
+                    {
+                        "deployment_id": "dep-lit145-a",
+                        "exception_type": "Timeout",
+                        "read_timeout": True,
+                        "attempted_retries": 3,
+                    },
                 ),
             }
         },
@@ -2352,6 +2367,7 @@ def test_an_earlier_attempt_on_another_model_is_priced_at_that_models_rate_not_t
                         "model": "openai/lit145-first-model",
                         "base_model": None,
                         "exception_type": "Timeout",
+                        "read_timeout": True,
                         "attempted_retries": 0,
                     },
                     {
@@ -2359,6 +2375,7 @@ def test_an_earlier_attempt_on_another_model_is_priced_at_that_models_rate_not_t
                         "model": "azure/lit145-first-deployment",
                         "base_model": "azure/lit145-first-model",
                         "exception_type": "Timeout",
+                        "read_timeout": True,
                         "attempted_retries": 1,
                     },
                     {
@@ -2366,6 +2383,7 @@ def test_an_earlier_attempt_on_another_model_is_priced_at_that_models_rate_not_t
                         "model": "openai/lit145-final-model",
                         "base_model": None,
                         "exception_type": "Timeout",
+                        "read_timeout": True,
                         "attempted_retries": 0,
                     },
                     {
@@ -2373,6 +2391,7 @@ def test_an_earlier_attempt_on_another_model_is_priced_at_that_models_rate_not_t
                         "model": "openai/lit145-final-model",
                         "base_model": None,
                         "exception_type": "Timeout",
+                        "read_timeout": True,
                         "attempted_retries": 1,
                     },
                 ),
@@ -2404,7 +2423,12 @@ def test_earlier_attempts_are_priced_from_the_prompt_estimate_not_the_final_stre
                 "attempted_retries": 1,
                 "model_info": {"id": "dep-lit145-final"},
                 "previous_models": (
-                    {"deployment_id": "dep-lit145-final", "exception_type": "Timeout", "attempted_retries": 0},
+                    {
+                        "deployment_id": "dep-lit145-final",
+                        "exception_type": "Timeout",
+                        "read_timeout": True,
+                        "attempted_retries": 0,
+                    },
                 ),
             }
         ),
@@ -2439,11 +2463,36 @@ def test_a_timed_out_attempt_from_the_group_a_fallback_left_is_still_billed():
                 "attempted_retries": 1,
                 "model_info": {"id": "dep-lit145-b"},
                 "previous_models": (
-                    {"deployment_id": "dep-lit145-a", "exception_type": "Timeout", "attempted_retries": 0},
-                    {"deployment_id": "dep-lit145-a", "exception_type": "Timeout", "attempted_retries": 1},
-                    {"deployment_id": "dep-lit145-a", "exception_type": "Timeout", "attempted_retries": 1},
-                    {"deployment_id": "dep-lit145-b", "exception_type": "Timeout", "attempted_retries": 0},
-                    {"deployment_id": "dep-lit145-b", "exception_type": "Timeout", "attempted_retries": 1},
+                    {
+                        "deployment_id": "dep-lit145-a",
+                        "exception_type": "Timeout",
+                        "read_timeout": True,
+                        "attempted_retries": 0,
+                    },
+                    {
+                        "deployment_id": "dep-lit145-a",
+                        "exception_type": "Timeout",
+                        "read_timeout": True,
+                        "attempted_retries": 1,
+                    },
+                    {
+                        "deployment_id": "dep-lit145-a",
+                        "exception_type": "Timeout",
+                        "read_timeout": True,
+                        "attempted_retries": 1,
+                    },
+                    {
+                        "deployment_id": "dep-lit145-b",
+                        "exception_type": "Timeout",
+                        "read_timeout": True,
+                        "attempted_retries": 0,
+                    },
+                    {
+                        "deployment_id": "dep-lit145-b",
+                        "exception_type": "Timeout",
+                        "read_timeout": True,
+                        "attempted_retries": 1,
+                    },
                 ),
             }
         },

@@ -3291,7 +3291,12 @@ async def test_an_estimated_earlier_timeout_keeps_its_timeout_when_the_request_e
 
     usage: Final = litellm.Usage(prompt_tokens=24, completion_tokens=0, total_tokens=24)
     timeout: Final = litellm.Timeout("Request timed out.", model="gpt-4.1", llm_provider="openai")
-    record: Final = {"deployment_id": "dep-a", "exception_type": "Timeout", "exception_string": str(timeout)}
+    record: Final = {
+        "deployment_id": "dep-a",
+        "exception_type": "Timeout",
+        "exception_string": str(timeout),
+        "read_timeout": True,
+    }
     attempts: Final = _billed_earlier_attempts(
         model_call_details={"model": "gpt-4.1", "custom_llm_provider": "openai"},
         litellm_params={
@@ -3496,6 +3501,131 @@ async def test_a_retry_that_never_connected_is_not_billed_when_a_fallback_answer
     )
 
     assert _request_ids(rows) == [_RETRIED_CALL_ID, *_attempt_rows(1)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+async def test_a_failed_request_bills_each_attempt_that_timed_out_reading_and_no_attempt_that_never_connected():
+    """A connect timeout never reached the provider and a read timeout did, whichever of the two attempts of a
+    failed request each one ended."""
+    earlier_attempt: Final = f"{_RETRIED_CALL_ID}-attempt-0"
+    connect_then_read: Final = dict(
+        await _spend_rows(
+            _retrying_router(1),
+            (httpx.ConnectTimeout("the first attempt never connected"), httpx.ReadTimeout("the retry timed out")),
+        )
+    )
+    read_then_connect: Final = dict(
+        await _spend_rows(
+            _retrying_router(1),
+            (httpx.ReadTimeout("the first attempt timed out"), httpx.ConnectTimeout("the retry never connected")),
+        )
+    )
+
+    assert sorted(connect_then_read) == [_RETRIED_CALL_ID]
+    assert connect_then_read[_RETRIED_CALL_ID] > 0
+    assert sorted(read_then_connect) == [_RETRIED_CALL_ID, earlier_attempt]
+    assert read_then_connect[_RETRIED_CALL_ID] == 0
+    assert read_then_connect[earlier_attempt] == pytest.approx(connect_then_read[_RETRIED_CALL_ID])
+
+
+def _failed_responses_answer(error_code: str) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "resp_failed",
+            "object": "response",
+            "created_at": 1,
+            "model": "gpt-4.1",
+            "status": "failed",
+            "error": {"code": error_code, "message": "the provider failed"},
+            "output": [],
+            "usage": {"input_tokens": 11, "output_tokens": 4, "total_tokens": 15},
+            "parallel_tool_calls": True,
+            "tool_choice": "auto",
+            "tools": [],
+        },
+    )
+
+
+async def _failed_responses_request_rows(
+    num_retries: int, provider_replies: tuple[httpx.Response | httpx.TimeoutException, ...]
+) -> tuple[tuple[str, int | None], ...]:
+    """The ``(request id, total tokens)`` of every spend row a proxy Responses request writes when the router
+    retries it ``num_retries`` times, the provider gives ``provider_replies`` in order and the request fails."""
+    import respx
+
+    from litellm.proxy.utils import _provider_billed_the_failure
+
+    router: Final = _retrying_router(num_retries)
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="retried",
+        messages="ping",
+        stream=False,
+        call_type="aresponses",
+        start_time=datetime.now(),
+        litellm_call_id=_RETRIED_CALL_ID,
+        function_id=_RETRIED_CALL_ID,
+    )
+    with respx.mock(assert_all_called=True) as provider:
+        provider.post(f"{_RETRIED_API_BASE}/responses").mock(side_effect=provider_replies)
+        with pytest.raises(litellm.Timeout) as failure:
+            await router.aresponses(
+                model="retried", input="ping", litellm_call_id=_RETRIED_CALL_ID, litellm_logging_obj=logging_obj
+            )
+    request_data: Final = {
+        "model": "retried",
+        "input": "ping",
+        "litellm_call_id": _RETRIED_CALL_ID,
+        "litellm_logging_obj": logging_obj,
+    }
+    lifted: Final = _failure_fields_to_lift(request_data, provider_billed=_provider_billed_the_failure(failure.value))
+    update_database: Final = AsyncMock(return_value=True)
+    logger: Final = ProxyDBLogger(spend_writer=lambda: SimpleNamespace(update_database=update_database))
+    await logger.async_post_call_failure_hook(
+        request_data={**request_data, **lifted, "metadata": {}},
+        original_exception=failure.value,
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", user_id="u1"),
+    )
+    rows: Final = tuple(call.kwargs["kwargs"] for call in update_database.await_args_list)
+    usages: Final = tuple(row.get("combined_usage_object") for row in rows)
+    return tuple(
+        (row["litellm_call_id"], usage.total_tokens if isinstance(usage, Usage) else None)
+        for row, usage in zip(rows, usages, strict=True)
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+async def test_a_failed_answer_mapped_to_a_timeout_is_billed_once_from_its_own_usage():
+    """A failed Responses answer whose error maps to litellm.Timeout already bills the usage the provider
+    reported under its own row, so the failure path must not also bill it from a prompt estimate."""
+    rows: Final = await _failed_responses_request_rows(
+        1, (_failed_responses_answer("vector_store_timeout"), httpx.ReadTimeout("the retry timed out"))
+    )
+
+    assert [request_id for request_id, _ in rows] == [_RETRIED_CALL_ID, f"{_RETRIED_CALL_ID}-attempt-0"]
+    assert rows[1][1] == 15
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+async def test_an_earlier_read_timeout_is_billed_next_to_another_attempts_reported_usage():
+    rows: Final = await _failed_responses_request_rows(
+        2,
+        (
+            httpx.ReadTimeout("the first attempt timed out"),
+            _failed_responses_answer("server_error"),
+            httpx.ReadTimeout("the last attempt timed out"),
+        ),
+    )
+
+    assert [request_id for request_id, _ in rows] == [
+        _RETRIED_CALL_ID,
+        f"{_RETRIED_CALL_ID}-attempt-0",
+        f"{_RETRIED_CALL_ID}-attempt-1",
+    ]
+    assert rows[2][1] == 15
 
 
 @pytest.mark.asyncio
