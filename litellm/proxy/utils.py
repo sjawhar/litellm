@@ -1033,6 +1033,18 @@ def _sent_request_input(model_call_details: Mapping[str, object], request_body: 
     return model_call_details.get("messages")
 
 
+def _logged_success_lift(model_call_details: Mapping[str, object]) -> tuple[Usage, float] | None:
+    """A failure raised after the request logged its success lifts the usage the provider reported on that success,
+    at no cost since the success row billed it, and never an estimate. None while the logging worker has not built
+    that success's payload."""
+    payload: Final = _MAPPING.validate_python(model_call_details.get("standard_logging_object") or {})
+    if payload.get("status") != "success":
+        return None
+    metadata: Final = _MAPPING.validate_python(payload.get("metadata") or {})
+    usage_object: Final = _MAPPING.validate_python(metadata.get("usage_object") or {})
+    return (Usage.model_validate(usage_object), 0.0) if usage_object else None
+
+
 @dataclass(frozen=True)
 class BilledFailedAttempt:
     """An earlier retry attempt the provider also billed, written as its own spend row."""
@@ -1387,13 +1399,17 @@ def _failure_fields_to_lift(request_data: Mapping[str, object], provider_billed:
     _deployment_id: Final = _logging_obj.get_router_model_id() if isinstance(_logging_obj, Logging) else None
     _success_already_logged: Final = isinstance(_logging_obj, Logging) and _logging_obj.async_success_log_enqueued
     _billed: Final = provider_billed and not _success_already_logged
-    _usage_to_lift: Final = _failure_usage_to_lift(
-        model_call_details=_model_call_details,
-        request_body=request_data,
-        dispatched=_first_handoff is not None,
-        provider_billed=_billed,
-        deployment_id=_deployment_id,
-        base_model=_base_model,
+    _usage_to_lift: Final = (
+        _logged_success_lift(_model_call_details)
+        if _success_already_logged
+        else _failure_usage_to_lift(
+            model_call_details=_model_call_details,
+            request_body=request_data,
+            dispatched=_first_handoff is not None,
+            provider_billed=_billed,
+            deployment_id=_deployment_id,
+            base_model=_base_model,
+        )
     )
     _prompt_estimate: Final = (
         _estimated_prompt_usage(_model_call_details, request_data)

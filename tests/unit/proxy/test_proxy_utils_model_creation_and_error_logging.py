@@ -1288,9 +1288,26 @@ class TestPostCallFailureHookEstimatesDispatchedInputTokens:
         assert estimated.prompt_tokens == expected
 
 
+class _KeepsTheLastMessage(CustomLogger):
+    async def async_logging_hook(self, kwargs, result, call_type):
+        return {**kwargs, "messages": kwargs["messages"][-1:]}, result
+
+
+class _SeesTheFailureUsage(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.usage: tuple[object, ...] = ()
+
+    async def async_post_call_failure_hook(
+        self, request_data, original_exception, user_api_key_dict, traceback_str=None
+    ):
+        self.usage = (*self.usage, request_data.get("combined_usage_object"))
+
+
 class TestFailureRowCountsWhatTheProviderSaw:
-    """A request that fails at the provider after LiteLLM sent it bills an estimate of the messages LiteLLM sent,
-    whatever message redaction left in the logged messages."""
+    """A request can fail in the proxy after its provider answered, or at the provider after LiteLLM sent it.
+    Its failure row counts the usage the provider reported, else an estimate of the messages LiteLLM sent,
+    whatever a logging hook or message redaction left in the logged messages."""
 
     _SENT: Final = (
         {"role": "system", "content": "fixture system prompt " * 20},
@@ -1299,7 +1316,7 @@ class TestFailureRowCountsWhatTheProviderSaw:
         {"role": "user", "content": "fixture second question"},
     )
 
-    def _sent_call(self, call_id: str, redacted: bool = False):
+    def _sent_call(self, call_id: str, hooks: tuple[CustomLogger, ...] = (), redacted: bool = False):
         from litellm.litellm_core_utils.litellm_logging import Logging
 
         logging_obj: Final = Logging(
@@ -1310,6 +1327,7 @@ class TestFailureRowCountsWhatTheProviderSaw:
             start_time=real_datetime.datetime.now(),
             litellm_call_id=call_id,
             function_id="fn",
+            dynamic_async_success_callbacks=list(hooks),
         )
         logging_obj.update_environment_variables(
             model="gpt-3.5-turbo",
@@ -1325,7 +1343,23 @@ class TestFailureRowCountsWhatTheProviderSaw:
         logging_obj.pre_call(input=logging_obj.messages, api_key="")
         return logging_obj
 
-    async def _failure_row(self, logging_obj, failure: Exception):
+    async def _answer(self, logging_obj, usage, enqueued: bool = True) -> None:
+        from litellm.types.utils import Choices, Message, ModelResponse
+
+        if enqueued:
+            assert logging_obj.claim_async_success_log()
+            logging_obj.mark_async_success_log_enqueued()
+        await logging_obj.async_success_handler(
+            result=ModelResponse(
+                model="gpt-3.5-turbo",
+                choices=[Choices(message=Message(role="assistant", content="fixture answer"))],
+                usage=usage,
+            ),
+            start_time=real_datetime.datetime.now(),
+            end_time=real_datetime.datetime.now(),
+        )
+
+    async def _failure_row(self, logging_obj, failure: Exception, *loggers: CustomLogger):
         from types import SimpleNamespace
 
         from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
@@ -1336,7 +1370,7 @@ class TestFailureRowCountsWhatTheProviderSaw:
         spend_writer: Final = SimpleNamespace(update_database=AsyncMock())
         try:
             with (
-                patch.object(litellm, "callbacks", [ProxyDBLogger(spend_writer=lambda: spend_writer)]),
+                patch.object(litellm, "callbacks", [ProxyDBLogger(spend_writer=lambda: spend_writer), *loggers]),
                 patch.object(proxy_logging_obj, "update_request_status", new=AsyncMock()),
             ):
                 await proxy_logging_obj.post_call_failure_hook(
@@ -1357,6 +1391,29 @@ class TestFailureRowCountsWhatTheProviderSaw:
         return (row["prompt_tokens"], row["completion_tokens"], row["total_tokens"]), db_call["response_cost"]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("hooks", [(), (_KeepsTheLastMessage(),)], ids=["no-logging-hook", "hook-edits-messages"])
+    async def test_a_failure_after_the_provider_answered_counts_the_usage_it_reported(self, hooks):
+        from litellm.types.utils import Usage
+
+        reported: Final = Usage(prompt_tokens=12, completion_tokens=3, total_tokens=15)
+        logging_obj: Final = self._sent_call("answered-then-failed", hooks)
+        await self._answer(logging_obj, reported)
+        failure_hook: Final = _SeesTheFailureUsage()
+
+        tokens, cost = await self._failure_row(
+            logging_obj, RuntimeError("the proxy failed after the answer"), failure_hook
+        )
+
+        expected: Final = (reported.prompt_tokens, reported.completion_tokens, reported.total_tokens)
+        assert tokens == expected
+        assert cost == 0.0
+        assert [
+            (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens)
+            for usage in failure_hook.usage
+            if isinstance(usage, Usage)
+        ] == [expected]
+
+    @pytest.mark.asyncio
     async def test_a_provider_failure_with_message_logging_off_estimates_the_messages_it_sent(self):
         import traceback
 
@@ -1374,6 +1431,25 @@ class TestFailureRowCountsWhatTheProviderSaw:
         logged: Final = await provider_failure_row(redacted=False)
         assert logged[0] > 100
         assert await provider_failure_row(redacted=True) == logged
+
+    @pytest.mark.asyncio
+    async def test_a_client_disconnect_before_the_success_log_ran_still_prices_the_prompt(self):
+        """With a post_call guardrail registered the success log is parked, so a 499 raised before it runs leaves
+        no success row even when a payload was already built, and the failure row keeps the priced estimate."""
+        from litellm.constants import LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED
+        from litellm.types.utils import Usage
+
+        logging_obj: Final = self._sent_call("parked-then-disconnected")
+        await self._answer(logging_obj, Usage(prompt_tokens=12, completion_tokens=3, total_tokens=15), enqueued=False)
+
+        _tokens, cost = await self._failure_row(
+            logging_obj,
+            HTTPException(
+                status_code=LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED, detail="Client disconnected the request"
+            ),
+        )
+
+        assert cost > 0.0
 
 
 from typing import cast
