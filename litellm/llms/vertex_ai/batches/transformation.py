@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from typing import Any, Final, Protocol
 from urllib.parse import unquote
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import TypeAdapter
 
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
@@ -71,18 +71,13 @@ class NativeVertexBatchRowStats:
 def _native_vertex_row_usage(
     response_body: Mapping[str, object],
     calculate_usage: Callable[[GenerateContentResponseBody], Usage],
-) -> Usage | None:
-    if "usageMetadata" not in response_body:
-        if not is_vertex_embedding_batch_output_response(response_body):
-            return None
-        prompt_tokens: Final = vertex_embedding_prompt_token_count(response_body)
-        return Usage(prompt_tokens=prompt_tokens, completion_tokens=0, total_tokens=prompt_tokens)
-    try:
-        completion_response: Final = _NATIVE_VERTEX_RESPONSE.validate_python(response_body)
-    except ValidationError as e:
-        verbose_logger.debug("vertex_ai batch row response is not a GenerateContentResponse: %s", str(e))
-        return None
-    return calculate_usage(completion_response)
+) -> Usage:
+    if "usageMetadata" in response_body:
+        return calculate_usage(_NATIVE_VERTEX_RESPONSE.validate_python(response_body))
+    if not is_vertex_embedding_batch_output_response(response_body):
+        raise ValueError("the response has no usageMetadata")
+    prompt_tokens: Final = vertex_embedding_prompt_token_count(response_body)
+    return Usage(prompt_tokens=prompt_tokens, completion_tokens=0, total_tokens=prompt_tokens)
 
 
 def native_vertex_batch_row_stats(
@@ -100,20 +95,35 @@ def native_vertex_batch_row_stats(
     generateContent object or a `{"request": ..., "response": {"embedding": {...}, "usageMetadata": {...}}}`
     embedding object (an embedding row without `usageMetadata` is billed from its documented `tokenCount`).
     `model_name` (the deployment model) prices the row unless it is a wildcard, else its own `modelVersion`
-    does, else the wildcard name so explicit deployment prices still apply; a row without a response, a
-    generateContent row without `response.usageMetadata`, and a row whose response fails validation are
-    None (failed).
+    does, else the wildcard name so explicit deployment prices still apply. A row without a response, or with
+    an error `status` and a response whose usage cannot be read, is None (failed). Any other row whose usage
+    cannot be read was served, so it counts as successful with no usage and an unknown cost, which leaves the
+    batch's cost unknown instead of dropping out of the total.
     """
     response_body: Final = row.get("response")
     if not isinstance(response_body, dict):
         return None
-    usage: Final = _native_vertex_row_usage(response_body, calculate_usage)
-    if usage is None:
-        return None
-    total_tokens: Final = usage.total_tokens or (usage.prompt_tokens + usage.completion_tokens)
     model_version: Final = response_body.get("modelVersion")
     deployment_model: Final = model_name if model_name and "*" not in model_name else None
     model: Final = deployment_model or (model_version if isinstance(model_version, str) else model_name)
+    try:
+        usage: Final = _native_vertex_row_usage(response_body, calculate_usage)
+    except Exception as e:  # noqa: BLE001  # a served row with unreadable usage must leave the batch cost unknown
+        if row.get("status"):
+            return None
+        verbose_logger.warning(
+            "vertex_ai batch output row usage could not be read, so the batch's cost is unknown. model=%s error=%s",
+            model,
+            str(e),
+        )
+        return NativeVertexBatchRowStats(
+            usage=Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0),
+            total_tokens=0,
+            model=model,
+            prompt_cost=None,
+            completion_cost=None,
+        )
+    total_tokens: Final = usage.total_tokens or (usage.prompt_tokens + usage.completion_tokens)
     if model is None:
         verbose_logger.warning(
             "vertex_ai batch output row could not be costed, so the batch's cost is unknown: "

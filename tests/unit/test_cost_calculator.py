@@ -3537,6 +3537,60 @@ def test_batch_cost_calculator_prices_image_completion_tokens_at_image_batch_rat
     assert costs[1] == pytest.approx(expected_completion_cost)
 
 
+@pytest.mark.parametrize(
+    ("completion_tokens", "model_info", "expected_completion_cost"),
+    (
+        (120, {"output_cost_per_token_batches": 2e-6}, 120 * 2e-6),
+        (80, {"output_cost_per_image_token_batches": 5e-5}, 80 * 5e-5),
+        (80, {"output_cost_per_image_token": 1e-4}, 80 * 1e-4 / 2),
+    ),
+    ids=[
+        "image-tokens-inherit-the-text-rate",
+        "image-only-output-needs-no-text-rate",
+        "image-only-output-at-half-the-standard-image-rate",
+    ],
+)
+def test_batch_cost_calculator_prices_image_completion_tokens_with_one_applicable_output_rate(
+    completion_tokens: int, model_info: ModelInfo, expected_completion_cost: float
+) -> None:
+    usage: Final = Usage(
+        prompt_tokens=0,
+        completion_tokens=completion_tokens,
+        total_tokens=completion_tokens,
+        completion_tokens_details=CompletionTokensDetailsWrapper(image_tokens=80),
+    )
+
+    _, completion_cost = batch_cost_calculator(
+        usage=usage, model="model-without-a-price", custom_llm_provider="vertex_ai", model_info=model_info
+    )
+
+    assert completion_cost == pytest.approx(expected_completion_cost)
+
+
+@pytest.mark.parametrize(
+    ("completion_tokens", "model_info"),
+    (
+        (120, {"output_cost_per_image_token_batches": 5e-5}),
+        (80, {"input_cost_per_token_batches": 1e-6}),
+    ),
+    ids=["text-tokens-with-only-an-image-rate", "image-tokens-with-no-output-rate"],
+)
+def test_batch_cost_calculator_raises_for_output_tokens_without_an_applicable_rate(
+    completion_tokens: int, model_info: ModelInfo
+) -> None:
+    usage: Final = Usage(
+        prompt_tokens=0,
+        completion_tokens=completion_tokens,
+        total_tokens=completion_tokens,
+        completion_tokens_details=CompletionTokensDetailsWrapper(image_tokens=80),
+    )
+
+    with pytest.raises(ValueError, match="no output price"):
+        batch_cost_calculator(
+            usage=usage, model="model-without-a-price", custom_llm_provider="vertex_ai", model_info=model_info
+        )
+
+
 def test_batch_cost_calculator_merges_image_only_deployment_rate_with_global_pricing(
     _local_model_cost_map: None,
 ) -> None:

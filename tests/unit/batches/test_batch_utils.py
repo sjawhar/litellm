@@ -2385,11 +2385,11 @@ def test_native_vertex_rows_are_priced_by_model_version_without_a_model_name(mon
     assert result.usage.total_tokens == 557 + 336 + 336
 
 
-def test_native_vertex_rows_without_usage_metadata_count_as_failed(monkeypatch):
+def test_native_vertex_rows_with_an_error_status_count_as_failed(monkeypatch):
     _capture_cost_calls(monkeypatch)
     rows = [
         {"request": {"contents": []}, "status": "Error: bad request", "processed_time": "t"},
-        {"request": {"contents": []}, "response": {"candidates": []}},
+        {"request": {"contents": []}, "status": "Error: internal", "response": {"candidates": []}},
         _native_vertex_row(GROUNDED_USAGE_METADATA, grounded=True),
     ]
 
@@ -2448,7 +2448,7 @@ def test_native_vertex_rows_are_priced_by_the_deployment_model_over_model_versio
     assert result.models == ["gemini-2.5-flash"]
 
 
-def test_native_vertex_rows_that_fail_response_validation_count_as_failed(monkeypatch):
+def test_native_vertex_rows_that_fail_response_validation_leave_the_cost_unknown(monkeypatch):
     calls = _capture_cost_calls(monkeypatch)
     rows = [
         {"request": {"contents": []}, "response": {"candidates": "nope", "usageMetadata": GROUNDED_USAGE_METADATA}},
@@ -2457,7 +2457,9 @@ def test_native_vertex_rows_that_fail_response_validation_count_as_failed(monkey
 
     result = bu.calculate_vertex_ai_batch_cost_and_usage(rows, "gemini-2.5-flash")
 
-    assert (result.successful_requests, result.failed_requests) == (1, 1)
+    assert (result.successful_requests, result.failed_requests) == (2, 0)
+    assert (result.cost, result.prompt_cost, result.completion_cost) == (None, None, None)
+    assert result.models == ["gemini-2.5-flash"]
     assert result.usage.total_tokens == 557
     assert len(calls) == 1
 
@@ -2635,6 +2637,81 @@ def test_a_batch_with_a_successful_line_whose_usage_cannot_be_read_has_an_unknow
     assert with_unreadable.usage.total_tokens == priced_alone.usage.total_tokens == 15
 
 
+_BATCH_RATES: Final = MappingProxyType({"input_cost_per_token_batches": 1e-6, "output_cost_per_token_batches": 2e-6})
+
+
+def _aggregate_line_priced_with(model_name: str, model_info: ModelInfo) -> bu.BatchCostUsageResult:
+    return bu._aggregate_batch_cost_usage_models(
+        entries=[_BEDROCK_PRICED_LINE], custom_llm_provider="bedrock", model_name=model_name, model_info=model_info
+    )
+
+
+@pytest.mark.parametrize(
+    "model_info",
+    [
+        {"input_cost_per_token_batches": 1e-6},
+        {"output_cost_per_token_batches": 2e-6},
+        {"input_cost_per_token": 2e-6},
+        {"output_cost_per_token": 4e-6},
+        {},
+    ],
+    ids=[
+        "batch-input-rate-only",
+        "batch-output-rate-only",
+        "standard-input-rate-only",
+        "standard-output-rate-only",
+        "empty-map-after-a-failed-lookup",
+    ],
+)
+def test_a_line_with_tokens_in_a_direction_that_has_no_rate_has_an_unknown_cost(model_info: ModelInfo):
+    result: Final = _aggregate_line_priced_with("model-without-a-price", model_info)
+
+    assert (result.cost, result.prompt_cost, result.completion_cost) == (None, None, None)
+    assert (result.successful_requests, result.failed_requests) == (1, 0)
+    assert result.usage.total_tokens == 15
+
+
+@pytest.mark.parametrize(
+    ("model_info", "prompt_cost", "completion_cost"),
+    [
+        ({"input_cost_per_token_batches": 0.0, "output_cost_per_token_batches": 0.0}, 0.0, 0.0),
+        ({"input_cost_per_token": 0.0, "output_cost_per_token": 0.0}, 0.0, 0.0),
+        ({"input_cost_per_token": 2e-6, "output_cost_per_token": 4e-6}, 10 * 1e-6, 5 * 2e-6),
+        ({"input_cost_per_token_batches": 1e-6, "output_cost_per_token": 4e-6}, 10 * 1e-6, 5 * 2e-6),
+    ],
+    ids=[
+        "explicit-zero-batch-rates",
+        "explicit-zero-standard-rates",
+        "standard-rates-at-half",
+        "batch-input-rate-with-standard-output-rate-at-half",
+    ],
+)
+def test_a_line_with_a_rate_for_every_used_direction_is_priced(
+    model_info: ModelInfo, prompt_cost: float, completion_cost: float
+):
+    result: Final = _aggregate_line_priced_with("model-without-a-price", model_info)
+
+    assert result.prompt_cost == pytest.approx(prompt_cost)
+    assert result.completion_cost == pytest.approx(completion_cost)
+    assert result.cost == pytest.approx(prompt_cost + completion_cost)
+
+
+def test_an_empty_deployment_map_inherits_the_cost_map_rates():
+    litellm.register_model(
+        {"model-with-a-batch-price": {"litellm_provider": "bedrock", "mode": "chat", **_BATCH_RATES}}
+    )
+
+    inherited: Final = _aggregate_line_priced_with("model-with-a-batch-price", {})
+    explicit: Final = _aggregate_line_priced_with("model-with-a-batch-price", {**_BATCH_RATES})
+
+    assert inherited.cost is not None and inherited.cost > 0.0
+    assert (inherited.cost, inherited.prompt_cost, inherited.completion_cost) == (
+        explicit.cost,
+        explicit.prompt_cost,
+        explicit.completion_cost,
+    )
+
+
 @pytest.mark.parametrize(
     "unpriced_row",
     [
@@ -2651,6 +2728,41 @@ def test_a_native_vertex_batch_with_a_row_litellm_cannot_price_has_an_unknown_co
     assert (result.cost, result.prompt_cost, result.completion_cost) == (None, None, None)
     assert (result.successful_requests, result.failed_requests) == (2, 0)
     assert result.usage.total_tokens == 2 * 336
+
+
+@pytest.mark.parametrize(
+    "unreadable_response",
+    [
+        {"candidates": "nope", "usageMetadata": UNGROUNDED_USAGE_METADATA},
+        {"candidates": [], "usageMetadata": {"promptTokenCount": "twenty"}},
+        {"candidates": [], "usageMetadata": "unreadable"},
+        {"candidates": []},
+    ],
+    ids=[
+        "response-that-fails-validation",
+        "usage-metadata-that-fails-validation",
+        "usage-metadata-that-is-not-an-object",
+        "response-without-usage-metadata",
+    ],
+)
+def test_a_native_vertex_batch_with_a_served_row_whose_usage_cannot_be_read_has_an_unknown_cost(
+    unreadable_response: dict,
+):
+    priced_row: Final = _native_vertex_row(UNGROUNDED_USAGE_METADATA, grounded=False, model_version="gemini-2.5-flash")
+    failed_rows: Final = (
+        {"request": {"contents": []}, "status": "Bad Request: invalid role", "processed_time": "t"},
+        {"request": {"contents": []}, "status": "Internal error", "response": unreadable_response},
+    )
+    served_row: Final = {"request": {"contents": []}, "status": "", "response": unreadable_response}
+
+    priced_with_failures: Final = bu.calculate_vertex_ai_batch_cost_and_usage([priced_row, *failed_rows])
+    with_served: Final = bu.calculate_vertex_ai_batch_cost_and_usage([priced_row, *failed_rows, served_row])
+
+    assert priced_with_failures.cost is not None and priced_with_failures.cost > 0.0
+    assert (priced_with_failures.successful_requests, priced_with_failures.failed_requests) == (1, 2)
+    assert (with_served.cost, with_served.prompt_cost, with_served.completion_cost) == (None, None, None)
+    assert (with_served.successful_requests, with_served.failed_requests) == (2, 2)
+    assert with_served.usage.total_tokens == priced_with_failures.usage.total_tokens == 336
 
 
 @pytest.mark.asyncio
@@ -2713,7 +2825,7 @@ async def test_flag_sends_every_vertex_row_down_the_native_path_when_a_model_is_
     )
 
     assert calls == []
-    assert (result.successful_requests, result.failed_requests) == (0, 1)
+    assert (result.successful_requests, result.failed_requests, result.cost) == (1, 0, None)
 
 
 @pytest.fixture()

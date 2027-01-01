@@ -426,7 +426,8 @@ def calculate_vertex_ai_batch_cost_and_usage(
     `{"request": ..., "response": {"candidates": [...], "usageMetadata": {...}, "modelVersion": ...}}`
     generateContent row or `{"request": ..., "response": {"embedding": {...}, "usageMetadata": {...}}}`
     embedding row per line. `model_name` (the deployment model) prices every row, else each row's own
-    `modelVersion` does; a row without a usable response counts as failed.
+    `modelVersion` does. A row without a response, or with an error status and an unreadable response,
+    counts as failed. A served row whose usage cannot be read counts as successful and leaves the cost unknown.
     """
     from litellm.cost_calculator import batch_cost_calculator
     from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
@@ -442,12 +443,12 @@ def calculate_vertex_ai_batch_cost_and_usage(
         )
         for row in vertex_ai_batch_responses
     )
-    priced: Final = tuple(stats for stats in row_stats if stats is not None)
-    total_prompt_cost: Final = _known_total(stats.prompt_cost for stats in priced)
-    total_completion_cost: Final = _known_total(stats.completion_cost for stats in priced)
-    prompt_tokens: Final = sum(stats.usage.prompt_tokens for stats in priced)
-    completion_tokens: Final = sum(stats.usage.completion_tokens for stats in priced)
-    total_tokens: Final = sum(stats.total_tokens for stats in priced)
+    served: Final = tuple(stats for stats in row_stats if stats is not None)
+    total_prompt_cost: Final = _known_total(stats.prompt_cost for stats in served)
+    total_completion_cost: Final = _known_total(stats.completion_cost for stats in served)
+    prompt_tokens: Final = sum(stats.usage.prompt_tokens for stats in served)
+    completion_tokens: Final = sum(stats.usage.completion_tokens for stats in served)
+    total_tokens: Final = sum(stats.total_tokens for stats in served)
     total_cost: Final = _known_total((total_prompt_cost, total_completion_cost))
     verbose_logger.info(
         "vertex_ai batch cost: cost=%s, prompt=%d, completion=%d, total=%d, successful=%d, failed=%d",
@@ -455,8 +456,8 @@ def calculate_vertex_ai_batch_cost_and_usage(
         prompt_tokens,
         completion_tokens,
         total_tokens,
-        len(priced),
-        len(row_stats) - len(priced),
+        len(served),
+        len(row_stats) - len(served),
     )
 
     return BatchCostUsageResult(
@@ -469,10 +470,10 @@ def calculate_vertex_ai_batch_cost_and_usage(
         models=(
             [model_name]
             if model_name
-            else list(dict.fromkeys(stats.model for stats in priced if stats.model is not None))
+            else list(dict.fromkeys(stats.model for stats in served if stats.model is not None))
         ),
-        successful_requests=len(priced),
-        failed_requests=len(row_stats) - len(priced),
+        successful_requests=len(served),
+        failed_requests=len(row_stats) - len(served),
         prompt_cost=total_prompt_cost,
         completion_cost=total_completion_cost,
     )

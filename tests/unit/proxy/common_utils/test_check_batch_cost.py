@@ -3609,6 +3609,94 @@ class TestMultiPodBatchCostClaim:
         assert journal == ["fetch", "bill", "finalize"]
         logging_obj.async_success_handler.assert_awaited_once()
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("status", "created_at"),
+        (
+            ("in_progress", datetime(9999, 1, 1, tzinfo=timezone.utc)),
+            ("complete", datetime(2000, 1, 1, tzinfo=timezone.utc)),
+        ),
+        ids=["unfinished-row", "row-the-staleness-sweep-never-retires"],
+    )
+    async def test_a_batch_litellm_cannot_price_is_fetched_and_recorded_once_with_an_unknown_cost(
+        self, status: str, created_at: datetime
+    ) -> None:
+        import base64
+
+        import httpx
+        import litellm
+        import respx
+
+        from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+        from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
+        from litellm.types.utils import SpecialEnums
+
+        class AccountingDependency:
+            def __init__(self) -> None:
+                self.db_spend_update_writer: Final = MagicMock()
+                self.db_spend_update_writer.update_database = AsyncMock(return_value=True)
+                self.failed_tracking_alert = AsyncMock()
+                self.slack_alerting_instance = MagicMock()
+                self.slack_alerting_instance.customer_spend_alert = AsyncMock()
+
+        dependency: Final = AccountingDependency()
+        content: Final = json.dumps(
+            {
+                "response": {
+                    "status_code": 200,
+                    "body": {
+                        "model": "batch-unpriced-model",
+                        "usage": {"prompt_tokens": 100, "completion_tokens": 0, "total_tokens": 100},
+                    },
+                },
+                "error": None,
+            }
+        ).encode()
+        row: Final = _FakeManagedObjectRow()
+        row.status = status
+        row.created_at = created_at
+        row.unified_object_id = (
+            base64.urlsafe_b64encode(
+                SpecialEnums.LITELLM_MANAGED_BATCH_COMPLETE_STR.value.format("model-123", "batch-456").encode()
+            )
+            .decode()
+            .rstrip("=")
+        )
+        router: Final = self._router()
+        router.get_deployment.return_value = Deployment(
+            model_name="batch-alias",
+            litellm_params=LiteLLM_Params(model="openai/batch-unpriced-model"),
+            model_info=ModelInfo(id="model-123"),
+        )
+        litellm.logging_callback_manager.add_litellm_async_success_callback(ProxyDBLogger(spend_event_producer=None))
+        worker: Final = self._instance(self._prisma(row, []), router)
+        with respx.mock, patch("litellm.proxy.proxy_server.proxy_logging_obj", dependency):
+            download: Final = respx.get(f"https://api.openai.com/v1/files/{_CLAIM_OUTPUT_FILE_ID}/content").mock(
+                return_value=httpx.Response(200, content=content)
+            )
+            await worker.check_batch_cost()
+            await worker.check_batch_cost()
+            litellm.register_model(
+                {
+                    "batch-unpriced-model": {
+                        "litellm_provider": "openai",
+                        "mode": "chat",
+                        "input_cost_per_token_batches": 0.000002,
+                        "output_cost_per_token_batches": 0.000006,
+                    }
+                }
+            )
+            await worker.check_batch_cost()
+
+        record: Final = dependency.db_spend_update_writer.update_database.call_args.kwargs["kwargs"][
+            "standard_logging_object"
+        ]
+        assert download.call_count == 1
+        assert (row.batch_processed, row.status) == (True, "complete")
+        dependency.db_spend_update_writer.update_database.assert_awaited_once()
+        assert record["hidden_params"]["response_cost"] is None
+        assert record["prompt_tokens"] == 100
+
 
 @pytest.mark.asyncio
 async def test_old_completed_batch_remains_available_for_costing() -> None:
