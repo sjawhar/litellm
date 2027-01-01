@@ -1907,6 +1907,28 @@ def test_a_redacted_standard_logging_payload_shares_only_the_value_deepcopy_refu
     assert SECRET in str(payload)
 
 
+@pytest.mark.parametrize("path", ["opted_out_logger", "callback_result"])
+def test_redaction_never_writes_into_an_item_the_copy_fallback_shares(path: str) -> None:
+    """An output item that holds a value deepcopy refuses is copied around that value, so redaction masks the copy
+    and leaves the caller's item as it was."""
+    item: Final = SimpleNamespace(type="mcp_call", id="mcp_1", output=SECRET, opaque=threading.Lock())
+    usage: Final = {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5}
+    reply: Final = {"id": "resp_1", "output": [item], "usage": usage}
+
+    logged: Final = (
+        redact_streaming_responses_for_custom_logger(
+            {"stream": True, "complete_response": reply}, CustomLogger(message_logging=False)
+        )["complete_response"]
+        if path == "opted_out_logger"
+        else perform_redaction({}, reply)
+    )
+
+    assert (item.output, reply["output"][0] is item, reply["usage"]) == (SECRET, True, usage)
+    assert logged["output"][0] is not item
+    assert SECRET not in repr(logged)
+    assert logged["usage"] == usage
+
+
 _OUTPUT_ITEMS_WITHOUT_A_RENDERING: Final = (
     {
         "type": "mcp_call",

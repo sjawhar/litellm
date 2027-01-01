@@ -103,7 +103,7 @@ def _children(node: object) -> tuple[object, ...]:
         return tuple(chain.from_iterable(_OBJECT_DICT.validate_python(node).items()))
     if isinstance(node, (list, tuple)):
         return _RESPONSE_ITEMS.validate_python(node)
-    return ()
+    return tuple(vars(node).values()) if hasattr(node, "__dict__") else ()
 
 
 def _is_copyable(leaf: object) -> bool:
