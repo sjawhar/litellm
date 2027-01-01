@@ -6,6 +6,7 @@ import io
 import json
 import logging
 import os
+import struct
 import urllib.parse
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -34,6 +35,7 @@ from litellm.litellm_core_utils.get_litellm_params import stored_control_options
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.prompt_templates.factory import anthropic_messages_pt
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
+from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.types.litellm_params import ControlOptions
 from litellm.types.llms.openai import AllMessageValues, HttpxBinaryResponseContent
 from litellm.types.prompts.init_prompts import PromptSpec
@@ -438,6 +440,134 @@ def test_embedding_keeps_an_internal_prefixed_kwarg_out_of_the_provider_request(
     sent: Final = json.loads(respx_mock.calls[0].request.content)
     assert "_litellm_undeclared_sentinel" not in sent, sent
     assert sent["model"] == "text-embedding-3-small"
+
+
+GOOGLE_EMBEDDING_VECTORS: Final = ((0.5, -1.25, 3.0), (0.25, 2.0, -0.75))
+VERTEX_MODEL_URL: Final = (
+    r"https://us-central1-aiplatform\.googleapis\.com/v1/projects/test-project/locations/us-central1/"
+    r"publishers/google/models/"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class GoogleEmbeddingRoute:
+    model: str
+    url: str
+    answer: Mapping[str, object]
+    vectors: tuple[tuple[float, ...], ...]
+    credentials: Mapping[str, str]
+
+
+VERTEX_CREDENTIALS: Final = {"vertex_project": "test-project", "vertex_location": "us-central1"}
+GOOGLE_EMBEDDING_ROUTES: Final = (
+    GoogleEmbeddingRoute(
+        model="vertex_ai/text-embedding-005",
+        url=rf"{VERTEX_MODEL_URL}text-embedding-005:predict",
+        answer={
+            "predictions": [
+                {"embeddings": {"values": list(vector), "statistics": {"token_count": 1}}}
+                for vector in GOOGLE_EMBEDDING_VECTORS
+            ]
+        },
+        vectors=GOOGLE_EMBEDDING_VECTORS,
+        credentials=VERTEX_CREDENTIALS,
+    ),
+    GoogleEmbeddingRoute(
+        model="vertex_ai/multimodalembedding@001",
+        url=rf"{VERTEX_MODEL_URL}multimodalembedding@001:predict",
+        answer={"predictions": [{"textEmbedding": list(vector)} for vector in GOOGLE_EMBEDDING_VECTORS]},
+        vectors=GOOGLE_EMBEDDING_VECTORS,
+        credentials=VERTEX_CREDENTIALS,
+    ),
+    GoogleEmbeddingRoute(
+        model="vertex_ai/gemini-embedding-2",
+        url=rf"{VERTEX_MODEL_URL}gemini-embedding-2:embedContent",
+        answer={"embedding": {"values": list(GOOGLE_EMBEDDING_VECTORS[0])}},
+        vectors=GOOGLE_EMBEDDING_VECTORS[:1],
+        credentials=VERTEX_CREDENTIALS,
+    ),
+    GoogleEmbeddingRoute(
+        model="gemini/gemini-embedding-2",
+        url=r"https://generativelanguage\.googleapis\.com/v1beta/models/gemini-embedding-2:batchEmbedContents",
+        answer={"embeddings": [{"values": list(vector)} for vector in GOOGLE_EMBEDDING_VECTORS]},
+        vectors=GOOGLE_EMBEDDING_VECTORS,
+        credentials={"api_key": "test-key"},
+    ),
+)
+
+
+def _google_embedding_input(route: GoogleEmbeddingRoute) -> list[str]:
+    return [f"text {index}" for index in range(len(route.vectors))]
+
+
+def _float32_vector(encoded: str) -> tuple[float, ...]:
+    raw: Final = base64.b64decode(encoded)
+    return struct.unpack(f"<{len(raw) // 4}f", raw)
+
+
+@pytest.fixture
+def vertex_access_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    def access_token(self: VertexBase, credentials: object, project_id: str | None, _retry_reauth: bool = False):
+        return "test-token", "test-project"
+
+    async def access_token_async(self: VertexBase, credentials: object, project_id: str | None):
+        return "test-token", "test-project"
+
+    monkeypatch.setattr(VertexBase, "get_access_token", access_token)
+    monkeypatch.setattr(VertexBase, "get_access_token_async", access_token_async)
+
+
+@pytest.mark.parametrize("route", GOOGLE_EMBEDDING_ROUTES, ids=lambda route: route.model)
+@pytest.mark.parametrize("drop_params", [False, True])
+@pytest.mark.usefixtures("vertex_access_token")
+def test_google_embeddings_answer_base64_float32_vectors_when_asked(
+    respx_mock: respx.MockRouter, route: GoogleEmbeddingRoute, drop_params: bool
+) -> None:
+    provider_route: Final = respx_mock.post(url__regex=route.url).respond(json=dict(route.answer))
+
+    response: Final = litellm.embedding(
+        model=route.model,
+        input=_google_embedding_input(route),
+        encoding_format="base64",
+        drop_params=drop_params,
+        **route.credentials,
+    )
+
+    assert [_float32_vector(row["embedding"]) for row in response.data] == list(route.vectors)
+    assert "encoding_format" not in provider_route.calls.last.request.content.decode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", GOOGLE_EMBEDDING_ROUTES, ids=lambda route: route.model)
+@pytest.mark.usefixtures("vertex_access_token")
+async def test_google_aembeddings_answer_base64_float32_vectors_when_asked(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, route: GoogleEmbeddingRoute
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    provider_route: Final = respx_mock.post(url__regex=route.url).respond(json=dict(route.answer))
+
+    response: Final = await litellm.aembedding(
+        model=route.model, input=_google_embedding_input(route), encoding_format="base64", **route.credentials
+    )
+
+    assert [_float32_vector(row["embedding"]) for row in response.data] == list(route.vectors)
+    assert "encoding_format" not in provider_route.calls.last.request.content.decode()
+
+
+@pytest.mark.parametrize("route", GOOGLE_EMBEDDING_ROUTES, ids=lambda route: route.model)
+@pytest.mark.parametrize("encoding_format", ["float", None])
+@pytest.mark.usefixtures("vertex_access_token")
+def test_google_embeddings_answer_float_vectors_for_float_or_no_encoding_format(
+    respx_mock: respx.MockRouter, route: GoogleEmbeddingRoute, encoding_format: str | None
+) -> None:
+    provider_route: Final = respx_mock.post(url__regex=route.url).respond(json=dict(route.answer))
+
+    response: Final = litellm.embedding(
+        model=route.model, input=_google_embedding_input(route), encoding_format=encoding_format, **route.credentials
+    )
+
+    assert [tuple(row["embedding"]) for row in response.data] == list(route.vectors)
+    assert "encoding_format" not in provider_route.calls.last.request.content.decode()
 
 
 def test_custom_provider_with_extra_headers():
