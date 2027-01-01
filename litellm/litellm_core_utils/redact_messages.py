@@ -80,6 +80,7 @@ DEEPCOPY_REFUSALS: Final = (
     NotImplementedError,
 )
 _COPIED_LEVELS: Final = 64
+_REDACTED_FIELDS: Final = ("choices", "output", "instructions")
 _OBJECT_DICT: Final = TypeAdapter(dict[object, object])
 _RESPONSE_ITEMS: Final = TypeAdapter(tuple[object, ...])
 _Copied: Final = TypeVar("_Copied")
@@ -126,15 +127,38 @@ def _next_copy_walk(walk: _CopyWalk, _: object) -> _CopyWalk:
     return _CopyWalk(frontier=fresh, seen=walk.seen | frozenset(id(child) for child in fresh))
 
 
-def _fallback_copy_memo(value: object) -> Iterator[tuple[int, object]]:
+def _copy_levels(value: object) -> tuple[_CopyWalk, ...]:
     walks: Final = accumulate(
         repeat(None), _next_copy_walk, initial=_CopyWalk(frontier=(value,), seen=frozenset({id(value)}))
     )
-    levels: Final = tuple(islice(takewhile(lambda walk: bool(walk.frontier), walks), _COPIED_LEVELS + 1))
+    return tuple(islice(takewhile(lambda walk: bool(walk.frontier), walks), _COPIED_LEVELS + 1))
+
+
+def _subtree(root: object) -> Iterator[object]:
+    return chain.from_iterable(walk.frontier for walk in _copy_levels(root))
+
+
+def _present_fields(node: object, names: tuple[str, ...]) -> tuple[object, ...]:
+    return tuple(value for name in names if (value := stream_item_field(node, name)) is not None)
+
+
+def _redacted_nodes(value: object) -> frozenset[int]:
+    responses: Final = (value, *_present_fields(value, ("response",)))
+    hidden_params: Final = chain.from_iterable(_present_fields(response, ("_hidden_params",)) for response in responses)
+    redacted_fields: Final = chain.from_iterable(_present_fields(response, _REDACTED_FIELDS) for response in responses)
+    subtrees: Final = chain.from_iterable(_subtree(root) for root in redacted_fields)
+    return frozenset(id(node) for node in chain(responses, hidden_params, subtrees))
+
+
+def _fallback_copy_memo(value: object) -> Iterator[tuple[int, object]]:
+    levels: Final = _copy_levels(value)
+    redacted: Final = _redacted_nodes(value)
     copied: Final = chain.from_iterable(walk.frontier for walk in levels[:_COPIED_LEVELS])
-    uncopyable: Final = (node for node in copied if not _children(node) and not _is_copyable(node))
+    shared: Final = (
+        node for node in copied if (not _children(node) or id(node) not in redacted) and not _is_copyable(node)
+    )
     too_deep: Final = chain.from_iterable(walk.frontier for walk in levels[_COPIED_LEVELS:])
-    return ((id(node), node) for node in chain(uncopyable, too_deep))
+    return ((id(node), node) for node in chain(shared, too_deep))
 
 
 def redacted_response_copy(response: object) -> object:

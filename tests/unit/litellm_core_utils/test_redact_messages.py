@@ -7,12 +7,14 @@ but litellm_params["litellm_metadata"] is None.
 
 import asyncio
 import importlib
+import io
 import json
 import os
 import pickle
 import sys
 import threading
 from collections.abc import AsyncIterator, Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial, reduce
@@ -32,6 +34,7 @@ from litellm.constants import LOGGING_WORKER_MAX_TIME_PER_COROUTINE, REDACTED_BY
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.redact_messages import (
+    DEEPCOPY_REFUSALS,
     perform_redaction,
     redact_streaming_responses_for_custom_logger,
     redacted_response_copy,
@@ -1927,6 +1930,110 @@ def test_redaction_never_writes_into_an_item_the_copy_fallback_shares(path: str)
     assert logged["output"][0] is not item
     assert SECRET not in repr(logged)
     assert logged["usage"] == usage
+
+
+def _redacted_on(path: str, reply: object) -> object:
+    match path:
+        case "opted_out_logger":
+            return redact_streaming_responses_for_custom_logger(
+                {"stream": True, "complete_response": reply}, CustomLogger(message_logging=False)
+            )["complete_response"]
+        case "callback_result":
+            return perform_redaction({}, reply)
+        case _:
+            return redacted_standard_logging_payload({"response": reply})["response"]
+
+
+class _SdkObject:
+    def __init__(self, **fields: object) -> None:
+        vars(self).update(fields)
+
+
+class _SdkObjectThatRefusesCopy(_SdkObject):
+    def __deepcopy__(self, memo: dict[int, object]) -> "_SdkObjectThatRefusesCopy":
+        raise TypeError("this object cannot be copied")
+
+
+class _HiddenParamsThatRefuseCopy(dict[str, object]):
+    def __deepcopy__(self, memo: dict[int, object]) -> "_HiddenParamsThatRefuseCopy":
+        raise TypeError("this object cannot be copied")
+
+
+def _text_stream(**fields: object) -> io.TextIOWrapper:
+    stream: Final = io.TextIOWrapper(io.BytesIO())
+    vars(stream).update(fields)
+    return stream
+
+
+@pytest.mark.parametrize(
+    "build_opaque",
+    [
+        pytest.param(_text_stream, id="stream"),
+        pytest.param(partial(_text_stream, flag=True), id="stream_with_an_attribute"),
+        pytest.param(partial(_SdkObjectThatRefusesCopy, flag=True), id="object_that_refuses_copy"),
+    ],
+)
+@pytest.mark.parametrize("path", ["opted_out_logger", "callback_result", "payload"])
+def test_redaction_copies_the_output_beside_a_value_deepcopy_refuses(
+    path: str, build_opaque: Callable[[], object]
+) -> None:
+    opaque: Final = build_opaque()
+    fields_before: Final = dict(vars(opaque))
+    item: Final = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": SECRET}]}
+    usage: Final = {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5}
+    reply: Final = {"id": "resp_1", "output": [item], "usage": usage, "opaque": opaque}
+
+    logged: Final = _redacted_on(path, reply)
+
+    assert isinstance(logged, dict)
+    assert (item["content"][0]["text"], reply["opaque"] is opaque, vars(opaque)) == (SECRET, True, fields_before)
+    assert SECRET not in repr(logged["output"])
+    assert logged["usage"] == usage
+
+
+def _reply_holding(place: str, held: object) -> object:
+    match place:
+        case "output":
+            return {"id": "resp_1", "output": [{"type": "mcp_call", "id": "mcp_1", "output": held}]}
+        case "instructions":
+            return {"id": "resp_1", "output": [], "instructions": held}
+        case _:
+            message: Final = litellm.Message(role="assistant", content=None)
+            message.tool_calls = [held]
+            return ModelResponse(id="chat_1", choices=[litellm.Choices(index=0, message=message)])
+
+
+@pytest.mark.parametrize(
+    ("place", "held"),
+    [
+        pytest.param("output", _SdkObjectThatRefusesCopy(text=SECRET), id="output_value"),
+        pytest.param("instructions", _SdkObjectThatRefusesCopy(text=SECRET), id="instructions"),
+        pytest.param(
+            "tool_call",
+            _SdkObjectThatRefusesCopy(id="call_1", type="function", function=SimpleNamespace(arguments=SECRET)),
+            id="tool_call",
+        ),
+    ],
+)
+@pytest.mark.parametrize("path", ["opted_out_logger", "callback_result", "payload"])
+def test_redaction_never_shares_a_value_it_masks(path: str, place: str, held: object) -> None:
+    held_before: Final = repr(vars(held))
+
+    with suppress(*DEEPCOPY_REFUSALS):
+        _redacted_on(path, _reply_holding(place, held))
+
+    assert repr(vars(held)) == held_before
+
+
+@pytest.mark.parametrize("path", ["opted_out_logger", "callback_result", "payload"])
+def test_redaction_never_shares_the_hidden_params_it_edits(path: str) -> None:
+    hidden: Final = _HiddenParamsThatRefuseCopy(vertex_ai_grounding_metadata=[SECRET])
+    reply: Final = {"id": "resp_1", "output": [], "_hidden_params": hidden}
+
+    with suppress(*DEEPCOPY_REFUSALS):
+        _redacted_on(path, reply)
+
+    assert dict(hidden) == {"vertex_ai_grounding_metadata": [SECRET]}
 
 
 _OUTPUT_ITEMS_WITHOUT_A_RENDERING: Final = (
