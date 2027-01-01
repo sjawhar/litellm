@@ -267,3 +267,59 @@ async def test_vertex_chunks_answered_before_a_failed_chunk_are_billed_on_the_fa
             break
         await asyncio.sleep(0.05)
     assert spend.billed[0] == (250, pytest.approx(250 * 0.001))
+
+
+VECTOR_BY_TEXT: Final = {"a": [1.0, 0.0, 0.0], "b": [0.0, 2.0, 0.0], "c": [0.0, 0.0, 3.0]}
+
+
+def _summed_vector(parts: list[dict[str, str]]) -> list[float]:
+    vectors: Final = [VECTOR_BY_TEXT[part["text"]] for part in parts]
+    return [sum(column) for column in zip(*vectors)] if vectors else [0.0, 0.0, 0.0]
+
+
+def _one_embedding_per_content(request: httpx.Request) -> httpx.Response:
+    body: Final = json.loads(request.content)
+    if str(request.url).endswith(":embedContent"):
+        return httpx.Response(200, json={"embedding": {"values": _summed_vector(body["content"]["parts"])}})
+    return httpx.Response(
+        200, json={"embeddings": [{"values": _summed_vector(item["content"]["parts"])} for item in body["requests"]]}
+    )
+
+
+def _contents_in(body: dict) -> list[list[dict[str, str]]]:
+    if "content" in body:
+        return [body["content"]["parts"]]
+    return [item["content"]["parts"] for item in body["requests"]]
+
+
+def _sent_endpoints_and_contents(calls: respx.models.CallList) -> tuple[list[str], list[list[dict[str, str]]]]:
+    endpoints: Final = [str(call.request.url).rsplit(":", 1)[1] for call in calls]
+    contents: Final = list(
+        itertools.chain.from_iterable(_contents_in(json.loads(call.request.content)) for call in calls)
+    )
+    return endpoints, contents
+
+
+@pytest.mark.usefixtures("error_test_vertex_credentials")
+@pytest.mark.parametrize("texts", [["a", "b", "c"], ["a"]], ids=["three-inputs", "one-input"])
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+@pytest.mark.asyncio
+async def test_vertex_gemini_embedding_2_list_input_gets_one_vector_per_input(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync_mode: bool, texts: list[str]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    respx_mock.post(VERTEX_EMBED_CONTENT_URL).mock(side_effect=_one_embedding_per_content)
+    respx_mock.post(VERTEX_BATCH_EMBED_CONTENTS_URL).mock(side_effect=_one_embedding_per_content)
+
+    response: Final = await _embed("vertex_ai/gemini-embedding-2", sync_mode, texts)
+
+    endpoints, contents = _sent_endpoints_and_contents(respx_mock.calls)
+    assert {
+        "vectors": [(row["index"], row["embedding"]) for row in response.data],
+        "sent_contents": contents,
+    } == {
+        "vectors": [(index, VECTOR_BY_TEXT[text]) for index, text in enumerate(texts)],
+        "sent_contents": [[{"text": text}] for text in texts],
+    }, f"endpoints={endpoints}"
+    assert endpoints in (["embedContent"] * len(texts), ["batchEmbedContents"])
