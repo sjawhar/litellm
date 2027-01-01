@@ -2,7 +2,7 @@ import base64
 import itertools
 import json
 import os
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final, Optional
 
@@ -31,11 +31,11 @@ LANGFUSE_CLOUD_EU_ENDPOINT: Final = "https://cloud.langfuse.com/api/public/otel"
 LANGFUSE_CLOUD_US_ENDPOINT: Final = "https://us.cloud.langfuse.com/api/public/otel"
 LANGFUSE_INGESTION_VERSION_HEADER: Final = "x-langfuse-ingestion-version"
 LANGFUSE_INGESTION_VERSION: Final = "4"
-_ITEM_STUB_FIELDS: Final = ("type", "id", "status")
+_ITEM_STUB_FIELDS: Final = ("type", "id")
 
 
-def _item_stub(item: object) -> dict[str, object]:
-    return {name: value for name in _ITEM_STUB_FIELDS if (value := stream_item_field(item, name)) is not None}
+def _item_stub(item: object) -> Mapping[str, str]:
+    return {name: value for name in _ITEM_STUB_FIELDS if isinstance(value := stream_item_field(item, name), str)}
 
 
 def _responses_output_entries(item: object) -> tuple[object, ...]:
@@ -78,8 +78,11 @@ def _responses_output_entries(item: object) -> tuple[object, ...]:
 
 
 def _responses_output_data(output: Sequence[object]) -> tuple[object, ...]:
-    rendered: Final = tuple(itertools.chain.from_iterable(map(_responses_output_entries, output)))
-    return rendered or tuple(stub for stub in map(_item_stub, output) if stub)
+    return tuple(itertools.chain.from_iterable(map(_responses_output_entries, output)))
+
+
+def _output_item_stubs(output: Sequence[object]) -> tuple[Mapping[str, str], ...]:
+    return tuple(stub for stub in map(_item_stub, output) if stub)
 
 
 class LangfuseOtelLogger(OpenTelemetry):
@@ -186,55 +189,47 @@ class LangfuseOtelLogger(OpenTelemetry):
         if not response_obj or not hasattr(response_obj, "get"):
             return
 
-        choices: Final = response_obj.get("choices", [])
-        if choices:
-            first_choice: Final = choices[0]
-            message: Final = first_choice.get("message", {})
-            tool_calls: Final = message.get("tool_calls")
-            if tool_calls:
-                transformed_tool_calls: Final = []
-                for tool_call in tool_calls:
-                    function = tool_call.get("function", {})
-                    arguments_str = function.get("arguments", "{}")
-                    try:
-                        arguments_obj = json.loads(arguments_str) if isinstance(arguments_str, str) else arguments_str
-                    except json.JSONDecodeError:
-                        arguments_obj = {}
-                    langfuse_tool_call = {
-                        "id": response_obj.get("id", ""),
-                        "name": function.get("name", ""),
-                        "call_id": tool_call.get("id", ""),
-                        "type": "function_call",
-                        "arguments": arguments_obj,
-                    }
-                    transformed_tool_calls.append(langfuse_tool_call)
-                safe_set_attribute(
-                    span,
-                    LangfuseSpanAttributes.OBSERVATION_OUTPUT.value,
-                    safe_dumps(transformed_tool_calls),
-                )
-            else:
-                output_data: Final = {}
-                if message.get("role"):
-                    output_data["role"] = message.get("role")
-                if message.get("content") is not None:
-                    output_data["content"] = message.get("content")
-                if output_data:
-                    safe_set_attribute(
-                        span,
-                        LangfuseSpanAttributes.OBSERVATION_OUTPUT.value,
-                        safe_dumps(output_data),
-                    )
-
         output: Final = stream_item_items(response_obj, "output")
-        if output:
-            output_items_data: Final = _responses_output_data(output)
-            if output_items_data:
-                safe_set_attribute(
-                    span,
-                    LangfuseSpanAttributes.OBSERVATION_OUTPUT.value,
-                    safe_dumps(output_items_data),
-                )
+        output_items_data: Final = _responses_output_data(output)
+        if output_items_data:
+            safe_set_attribute(span, LangfuseSpanAttributes.OBSERVATION_OUTPUT.value, safe_dumps(output_items_data))
+            return
+
+        choices: Final = response_obj.get("choices", [])
+        message: Final = choices[0].get("message", {}) if choices else {}
+        tool_calls: Final = message.get("tool_calls")
+        if tool_calls:
+            transformed_tool_calls: Final = []
+            for tool_call in tool_calls:
+                function = tool_call.get("function", {})
+                arguments_str = function.get("arguments", "{}")
+                try:
+                    arguments_obj = json.loads(arguments_str) if isinstance(arguments_str, str) else arguments_str
+                except json.JSONDecodeError:
+                    arguments_obj = {}
+                langfuse_tool_call = {
+                    "id": response_obj.get("id", ""),
+                    "name": function.get("name", ""),
+                    "call_id": tool_call.get("id", ""),
+                    "type": "function_call",
+                    "arguments": arguments_obj,
+                }
+                transformed_tool_calls.append(langfuse_tool_call)
+            safe_set_attribute(
+                span,
+                LangfuseSpanAttributes.OBSERVATION_OUTPUT.value,
+                safe_dumps(transformed_tool_calls),
+            )
+            return
+
+        output_data: Final = {}
+        if message.get("role"):
+            output_data["role"] = message.get("role")
+        if message.get("content") is not None:
+            output_data["content"] = message.get("content")
+        observed: Final = output_data or _output_item_stubs(output)
+        if observed:
+            safe_set_attribute(span, LangfuseSpanAttributes.OBSERVATION_OUTPUT.value, safe_dumps(observed))
 
     @staticmethod
     def _set_langfuse_specific_attributes(span: Span, kwargs, response_obj):

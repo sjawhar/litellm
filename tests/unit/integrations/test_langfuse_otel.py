@@ -1103,7 +1103,7 @@ class TestLangfuseOtelResponsesAPI:
         assert [entry.get("type", entry.get("role")) for entry in json.loads(logged)] == expected_entries
 
     def test_redacted_items_without_a_rendering_log_no_prompt_derived_field(self):
-        """Stubs carry only type, id and status, so fields the redactor leaves in place never reach the trace."""
+        """Stubs carry only a string type and id, so fields the redactor leaves in place never reach the trace."""
         from openai.types.responses import ResponseCodeInterpreterToolCall, ResponseFunctionWebSearch
         from openai.types.responses.response_function_web_search import ActionSearch
         from openai.types.responses.response_output_item import McpCall
@@ -1135,6 +1135,49 @@ class TestLangfuseOtelResponsesAPI:
             ],
             ["code_interpreter_call", "web_search_call", "mcp_call"],
         )
+
+    def test_a_chat_reply_is_logged_over_stubs_of_items_without_a_rendering(self):
+        """A reply with a chat choice and only unrendered output items logs the chat reply, not the item stubs."""
+        chat_choice: Final = {"message": {"role": "assistant", "content": "visible chat reply"}}
+        compaction: Final = {"type": "compaction", "id": "cmp_1", "encrypted_content": "opaque"}
+        rendered: Final = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "item"}]}
+
+        assert json.loads(self._logged_output({"choices": [chat_choice], "output": [compaction]})) == {
+            "role": "assistant",
+            "content": "visible chat reply",
+        }
+        assert json.loads(self._logged_output({"choices": [chat_choice], "output": [compaction, rendered]})) == [
+            {"role": "assistant", "content": "item"}
+        ]
+        assert json.loads(self._logged_output({"choices": [{"message": {}}], "output": [compaction]})) == [
+            {"type": "compaction", "id": "cmp_1"}
+        ]
+
+    def test_an_item_stub_keeps_only_a_string_type_and_id(self):
+        """A status or id that is not a string, such as an object left after redaction, never reaches the trace."""
+        logged: Final = self._logged_output(
+            {
+                "output": [
+                    {"type": "compaction", "id": "cmp_1", "status": {"debug": self._SECRET}},
+                    {"type": "image_generation_call", "id": {"debug": self._SECRET}, "status": "completed"},
+                ]
+            }
+        )
+
+        assert json.loads(logged) == [{"type": "compaction", "id": "cmp_1"}, {"type": "image_generation_call"}]
+
+    def test_a_reply_without_choices_or_output_items_logs_no_output(self):
+        """A reply with no chat choice and no output item sets no observation output, not even null."""
+        from litellm.types.integrations.langfuse_otel import LangfuseSpanAttributes
+
+        span: Final = MagicMock()
+        LangfuseOtelLogger._set_observation_output(
+            span=span, response_obj={"id": "resp_1", "choices": [], "output": []}
+        )
+
+        assert LangfuseSpanAttributes.OBSERVATION_OUTPUT.value not in {
+            call.args[0] for call in span.set_attribute.call_args_list
+        }
 
     def test_redacted_rendered_items_log_no_prompt_derived_field(self):
         """Rendered fields of typed and dict items, and typed parts inside dict items, are all redacted."""
