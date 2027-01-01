@@ -1195,6 +1195,28 @@ class TestGetRouterDeploymentModelInfo:
         finally:
             litellm.model_cost.pop(deployment_id, None)
 
+    def test_a_declared_batch_rate_still_inherits_the_published_standard_rate(self) -> None:
+        from litellm.litellm_core_utils.litellm_logging import deployment_pricing_model_info
+
+        model = "ft:gpt-3.5-turbo"
+        published = litellm.get_model_info(model=model)
+        assert published["input_cost_per_token"] is not None
+        deployment_id = "deploy-batch-input-only-1"
+        litellm.model_cost[deployment_id] = {
+            "id": deployment_id,
+            "input_cost_per_token_batches": 1e-07,
+            "litellm_provider": "openai",
+            "mode": "chat",
+        }
+        try:
+            info = deployment_pricing_model_info(model_id=deployment_id, deployment_model=model)
+            assert info is not None
+            assert info["input_cost_per_token"] == published["input_cost_per_token"]
+            assert info["input_cost_per_token_batches"] == 1e-07
+            assert info["output_cost_per_token"] == published["output_cost_per_token"]
+        finally:
+            litellm.model_cost.pop(deployment_id, None)
+
     def test_keeps_declared_rates_when_no_model_is_resolvable(self, logging_obj) -> None:
         """With no model to look a published entry up by, the declared rates stand alone."""
         deployment_id = "deploy-no-model-at-all-1"

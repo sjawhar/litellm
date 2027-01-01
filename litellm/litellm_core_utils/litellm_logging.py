@@ -421,7 +421,7 @@ _NO_CARRIED_RATES: Final[Mapping[str, object]] = MappingProxyType({})
 
 
 def _published_direction(
-    published: ModelInfo, registered: Mapping[str, object], flat_key: str, prefixes: tuple[str, ...]
+    published: Mapping[str, object], registered: Mapping[str, object], flat_key: str, prefixes: tuple[str, ...]
 ) -> Mapping[str, object]:
     return MappingProxyType(
         {
@@ -429,6 +429,33 @@ def _published_direction(
             for key, value in published.items()
             if registered.get(key) is None
             and (key == flat_key or (key.startswith(prefixes) and key.endswith(_BATCH_PRICING_KEY_SUFFIX)))
+        }
+    )
+
+
+def _direction_rates(
+    published: Mapping[str, object], registered: Mapping[str, object], flat_key: str, prefixes: tuple[str, ...]
+) -> Mapping[str, object]:
+    if registered.get(flat_key) is not None:
+        return _NO_CARRIED_RATES
+    if registered.get(f"{flat_key}{_BATCH_PRICING_KEY_SUFFIX}") is None:
+        return _published_direction(published, registered, flat_key, prefixes)
+    standard_rate: Final = published.get(flat_key)
+    return _NO_CARRIED_RATES if standard_rate is None else MappingProxyType({flat_key: standard_rate})
+
+
+def inherited_direction_rates(
+    published: Mapping[str, object], registered: Mapping[str, object]
+) -> Mapping[str, object]:
+    """The published rates a deployment's partial pricing leaves to its model, per token direction.
+
+    A declared flat standard rate takes the whole direction, so no published rate can displace it. A declared flat
+    batch rate takes the batch side and inherits only the published standard rate, so ordinary calls still bill.
+    A direction the deployment is silent on inherits the standard rate and every published batch rate."""
+    return MappingProxyType(
+        {
+            **_direction_rates(published, registered, "input_cost_per_token", _INPUT_PRICING_KEY_PREFIXES),
+            **_direction_rates(published, registered, "output_cost_per_token", _OUTPUT_PRICING_KEY_PREFIXES),
         }
     )
 
@@ -444,13 +471,13 @@ def deployment_pricing_model_info(model_id: str | None, deployment_model: str | 
     may declare only one side of its pricing, so the side it leaves out keeps
     the model's published standard rate and every published batch rate for
     that direction (flat, long-context tier, cached, cache write) instead of
-    billing as zero. Ownership is per token direction: declaring the flat
-    standard or flat batch rate for a direction takes that whole direction, so
-    a published batch rate can never displace a standard rate the deployment
-    configured itself. A tier-only override keeps every published rate it left
-    out. OCR per-page rates count as declared pricing too; they pass through as
-    registered and ``ocr_batch_cost`` layers the published rate under each
-    per-page family the deployment leaves out.
+    billing as zero. Ownership is per token direction, as
+    ``inherited_direction_rates`` describes: a declared standard rate takes the
+    whole direction, and a declared batch rate takes only the batch side. A
+    tier-only override keeps every published rate it left out. OCR per-page
+    rates count as declared pricing too; they pass through as registered and
+    ``ocr_batch_cost`` layers the published rate under each per-page family
+    the deployment leaves out.
     """
     if model_id is None:
         return None
@@ -464,27 +491,9 @@ def deployment_pricing_model_info(model_id: str | None, deployment_model: str | 
     published: Final = _published_pricing(deployment_model)
     if published is None:
         return merged
-    declares_input: Final = (
-        registered.get("input_cost_per_token") is not None or registered.get("input_cost_per_token_batches") is not None
-    )
-    declares_output: Final = (
-        registered.get("output_cost_per_token") is not None
-        or registered.get("output_cost_per_token_batches") is not None
-    )
-    carried_input: Final = (
-        _NO_CARRIED_RATES
-        if declares_input
-        else _published_direction(published, registered, "input_cost_per_token", _INPUT_PRICING_KEY_PREFIXES)
-    )
-    carried_output: Final = (
-        _NO_CARRIED_RATES
-        if declares_output
-        else _published_direction(published, registered, "output_cost_per_token", _OUTPUT_PRICING_KEY_PREFIXES)
-    )
     priced: Final[ModelInfo] = {  # pyright: ignore[reportAssignmentType]  # carried keys are ModelInfo rates
         **merged,
-        **carried_input,
-        **carried_output,
+        **inherited_direction_rates(published, registered),
     }
     return priced
 

@@ -99,6 +99,7 @@ from litellm.litellm_core_utils.hidden_params import (
     set_hidden_params,
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+from litellm.litellm_core_utils.litellm_logging import inherited_direction_rates
 from litellm.litellm_core_utils.llm_cost_calc.utils import SERVICE_TIER_COST_KEY_SUFFIXES
 from litellm.litellm_core_utils.ptu_pricing import (
     PTU_COST_ATTRIBUTION_ENV_VAR,
@@ -510,6 +511,12 @@ _RESOLVED_RETRY_POLICY_ADAPTER: Final = TypeAdapter(RetryPolicy | None)
 _ROUTING_KWARGS_ADAPTER: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(Mapping[str, object] | None)
 _FALLBACK_HOP_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 _DEPLOYMENT_SELECTED_EVENT: Final = "litellm.request.deployment_selected"
+_DEPLOYMENT_TOKEN_RATE_FIELDS: Final = (
+    "input_cost_per_token",
+    "output_cost_per_token",
+    "input_cost_per_token_batches",
+    "output_cost_per_token_batches",
+)
 
 
 def _is_fallback_hop(request_kwargs: Mapping[str, object]) -> bool:
@@ -9315,6 +9322,28 @@ class Router:
             model_info[field] = copy.deepcopy(backend_value)
 
     @staticmethod
+    def _inherit_builtin_direction_rates(
+        model_info: dict[str, object],  # mutable-ok: deployment cost-map entry filled in place
+        backend_model: str,
+        custom_llm_provider: str | None,
+    ) -> None:
+        """Fill the token rates a partly priced deployment leaves out from the backend model's built-in cost map
+        entry, per token direction (``inherited_direction_rates``), so the rates it does not declare bill at the
+        published price instead of 0. A deployment that declares no token rate is left alone. The raw
+        ``litellm.model_cost`` entry is the source, since ``get_model_info`` synthesizes zero rates a backend does not
+        publish and storing those would mark the deployment priced free."""
+        if all(model_info.get(field) is None for field in _DEPLOYMENT_TOKEN_RATE_FIELDS):
+            return
+        try:
+            backend_info: Final = litellm.get_model_info(model=backend_model, custom_llm_provider=custom_llm_provider)
+        except Exception:  # noqa: BLE001  # get_model_info raises plain Exception for an unmapped backend model
+            return
+        backend_entry: Final = _MODEL_INFO_ADAPTER.validate_python(
+            litellm.model_cost.get(backend_info.get("key") or "", {})
+        )
+        model_info.update(inherited_direction_rates(backend_entry, model_info))
+
+    @staticmethod
     def _inherit_builtin_tiered_output_rate(
         model_info: dict, backend_model: str, custom_llm_provider: str | None
     ) -> None:
@@ -10448,6 +10477,11 @@ class Router:
                     {key: value for key, value in priced_info.items() if is_server_derived_pricing_key(key)}
                 )
         Router._inherit_builtin_base_rates_for_off_peak(
+            model_info=model_info,
+            backend_model=backend_model,
+            custom_llm_provider=deployment.litellm_params.custom_llm_provider,
+        )
+        Router._inherit_builtin_direction_rates(
             model_info=model_info,
             backend_model=backend_model,
             custom_llm_provider=deployment.litellm_params.custom_llm_provider,

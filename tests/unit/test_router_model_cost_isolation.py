@@ -1015,6 +1015,91 @@ def test_partial_custom_pricing_inherits_builtin_cache_pricing():
         _restore_model_cost_entries(model_keys)
 
 
+_PARTLY_PRICED_BACKEND: Final = "openai/gpt-4o-mini"
+
+
+@pytest.mark.parametrize(
+    ("declared", "billed_input_rate"),
+    (
+        ({"input_cost_per_token_batches": 1e-07}, "published"),
+        ({"output_cost_per_token_batches": 2e-07}, "published"),
+        ({"input_cost_per_token": 1e-06}, 1e-06),
+    ),
+    ids=("batch-input-only", "batch-output-only", "standard-input-only"),
+)
+def test_a_partly_priced_deployment_bills_the_rates_it_leaves_out_at_the_published_price(
+    declared: dict[str, float], billed_input_rate: float | str
+) -> None:
+    deploy_id: Final = f"partly-priced-{next(iter(declared))}"
+    published: Final = litellm.get_model_info(model=_PARTLY_PRICED_BACKEND)
+    assert published["input_cost_per_token"] and published["output_cost_per_token"]
+    input_rate: Final = published["input_cost_per_token"] if billed_input_rate == "published" else billed_input_rate
+    model_keys: Final = {
+        deploy_id: litellm.model_cost.get(deploy_id),
+        _PARTLY_PRICED_BACKEND: copy.deepcopy(litellm.model_cost.get(_PARTLY_PRICED_BACKEND)),
+    }
+    try:
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": deploy_id,
+                    "litellm_params": {"model": _PARTLY_PRICED_BACKEND, "api_key": "fake-key", **declared},
+                    "model_info": {"id": deploy_id},
+                }
+            ]
+        )
+        response: Final = router.completion(
+            model=deploy_id,
+            messages=[{"role": "user", "content": "partly priced"}],
+            mock_response=litellm.ModelResponse(
+                model="gpt-4o-mini", usage=litellm.Usage(prompt_tokens=1000, completion_tokens=100, total_tokens=1100)
+            ),
+        )
+
+        assert response._hidden_params["response_cost"] == pytest.approx(
+            1000 * input_rate + 100 * published["output_cost_per_token"]
+        )
+    finally:
+        _restore_model_cost_entries(model_keys)
+
+
+def test_registration_fills_only_the_rates_a_partly_priced_deployment_leaves_out() -> None:
+    published: Final = litellm.get_model_info(model=_PARTLY_PRICED_BACKEND)
+    assert published["input_cost_per_token_batches"] is not None
+    model_keys: Final = {
+        "batch-side-owner": litellm.model_cost.get("batch-side-owner"),
+        "direction-owner": litellm.model_cost.get("direction-owner"),
+        "catalog-follower": litellm.model_cost.get("catalog-follower"),
+        _PARTLY_PRICED_BACKEND: copy.deepcopy(litellm.model_cost.get(_PARTLY_PRICED_BACKEND)),
+    }
+    try:
+        Router(
+            model_list=[
+                {
+                    "model_name": deploy_id,
+                    "litellm_params": {"model": _PARTLY_PRICED_BACKEND, "api_key": "fake-key", **declared},
+                    "model_info": {"id": deploy_id},
+                }
+                for deploy_id, declared in (
+                    ("batch-side-owner", {"input_cost_per_token_batches": 1e-07}),
+                    ("direction-owner", {"input_cost_per_token": 1e-06}),
+                    ("catalog-follower", {}),
+                )
+            ]
+        )
+
+        batch_side_owner: Final = litellm.model_cost["batch-side-owner"]
+        assert batch_side_owner["input_cost_per_token_batches"] == 1e-07
+        assert batch_side_owner["input_cost_per_token"] == published["input_cost_per_token"]
+        assert batch_side_owner["output_cost_per_token_batches"] == published["output_cost_per_token_batches"]
+        assert litellm.model_cost["direction-owner"].get("input_cost_per_token_batches") is None
+        catalog_follower: Final = litellm.model_cost["catalog-follower"]
+        assert catalog_follower.get("input_cost_per_token") is None
+        assert catalog_follower.get("output_cost_per_token") is None
+    finally:
+        _restore_model_cost_entries(model_keys)
+
+
 def test_partial_pricing_does_not_overwrite_explicit_cache_fields():
     """When the user explicitly sets cache_*_input_token_cost on a deployment,
     those values must not be replaced by the built-in fallback.
