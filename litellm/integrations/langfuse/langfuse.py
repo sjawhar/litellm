@@ -30,9 +30,10 @@ from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
 )
 from litellm.litellm_core_utils.redact_messages import redact_user_api_key_info
 from litellm.llms.custom_httpx.http_handler import get_httpx_client
+from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.secret_managers.main import str_to_bool
 from litellm.types.integrations.langfuse import *
-from litellm.types.llms.openai import HttpxBinaryResponseContent, ResponsesAPIResponse
+from litellm.types.llms.openai import HttpxBinaryResponseContent, ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.utils import (
     EmbeddingResponse,
     ImageResponse,
@@ -107,6 +108,13 @@ class _UsageObject(Protocol):
     """Token-count surface the Langfuse logger reads off a response usage payload."""
 
     def get(self, key: Literal["cache_creation_input_tokens", "cache_read_input_tokens"], /) -> int | None: ...
+
+
+def _chat_usage(raw_usage: _UsageObject | None) -> _UsageObject | None:
+    """A native /v1/responses usage as chat usage, so prompt and completion counts are read off one shape."""
+    if isinstance(raw_usage, ResponseAPIUsage):
+        return ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(raw_usage)
+    return raw_usage
 
 
 def _extract_cache_read_input_tokens(usage_obj) -> int:
@@ -791,7 +799,7 @@ class LangFuseLogger:
             if response_obj is not None:
                 if hasattr(response_obj, "id") and response_obj.get("id", None) is not None:
                     generation_id = _logging_id(start_time, response_obj)
-                _usage_obj: Final[_UsageObject | None] = getattr(response_obj, "usage", None)
+                _usage_obj: Final[_UsageObject | None] = _chat_usage(getattr(response_obj, "usage", None))
 
                 if _usage_obj:
                     # Safely get usage values, defaulting None to 0 for Langfuse compatibility.
@@ -808,8 +816,9 @@ class LangFuseLogger:
                         "completion_tokens": completion_tokens,
                         "total_cost": cost,
                     }
-                    # According to langfuse documentation: "the input value must be reduced by the number of cache_read_input_tokens"
-                    input_tokens: Final = prompt_tokens - cache_read_input_tokens
+                    # Langfuse adds the cache buckets to input, so input holds only the prompt tokens neither read from
+                    # nor written to the cache
+                    input_tokens: Final = max(prompt_tokens - cache_read_input_tokens - cache_creation_input_tokens, 0)
                     usage_details = LangfuseUsageDetails(
                         input=input_tokens,
                         output=completion_tokens,

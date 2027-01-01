@@ -16,6 +16,7 @@ from litellm.cost.shared.cache_tokens import (
     reported_cache_read_tokens,
     reported_cache_write_tokens,
     reported_token_count,
+    usage_object_from_metadata,
 )
 from litellm.integrations.otel.model.metadata import RequestContext, RequestIdentity, allowlisted_metadata
 from litellm.integrations.otel.model.semconv import (
@@ -125,8 +126,7 @@ class LLMUsage:
     @classmethod
     def from_standard_logging_payload(cls, payload: StandardLoggingPayload) -> LLMUsage:
         # Cache token counts only exist on the raw provider usage object under metadata
-        metadata: Final[Mapping[str, object]] = payload.get("metadata") or {}
-        raw_usage: Final = metadata.get("usage_object")
+        raw_usage: Final = usage_object_from_metadata(payload.get("metadata"))
         usage_object: Final[Mapping[str, object]] = raw_usage if isinstance(raw_usage, Mapping) else {}
         raw_completion_details: Final = usage_object.get("completion_tokens_details")
         completion_details: Final[Mapping[str, object]] = (
