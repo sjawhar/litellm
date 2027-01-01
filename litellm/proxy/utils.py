@@ -1241,12 +1241,24 @@ def earlier_read_timeouts(model_call_details: Mapping[str, object]) -> tuple[Bil
 
 
 def _deployment_priced_input_cost(
-    model: str, custom_llm_provider: str | None, prompt_tokens: int, deployment_pricing: ModelInfo
+    deployment_id: str | None,
+    model: str,
+    custom_llm_provider: str | None,
+    prompt_tokens: int,
+    deployment_pricing: ModelInfo,
 ) -> float | None:
     """Input price for the estimated prompt at the deployment's registered rates, read through
     ``deployment_pricing_model_info`` and priced by ``generic_cost_per_token`` the way the success
     path prices them, so a long-context tier the deployment declares (``input_cost_per_token_above_200k_tokens``)
-    is honoured instead of flattened to the standard rate. None when the registered entry cannot be priced."""
+    is honoured instead of flattened to the standard rate. None when the registered entry cannot be priced or
+    gives no input price of its own and inherits none."""
+    if not _deployment_input_price_known(deployment_id, model, custom_llm_provider, deployment_pricing):
+        verbose_proxy_logger.warning(
+            "failure spend estimate: deployment %s of %s has no input price, the billed row stays unpriced",
+            deployment_id,
+            model,
+        )
+        return None
     usage: Final = Usage(prompt_tokens=prompt_tokens, completion_tokens=0, total_tokens=prompt_tokens)
     try:
         prompt_cost, _ = generic_cost_per_token(
@@ -1276,6 +1288,24 @@ def _priced_input_cost(pricing_model: str, custom_llm_provider: str | None, prom
     return estimated_input_cost
 
 
+def _deployment_input_price_known(
+    deployment_id: str | None, model: str, custom_llm_provider: str | None, deployment_pricing: ModelInfo
+) -> bool:
+    """``get_model_info`` fills an absent input price with 0, so a zero input rate on the merged deployment pricing
+    counts only when the deployment registered one or the model's published entry carries one."""
+    registered: Final = litellm.model_cost.get(deployment_id) if deployment_id is not None else None
+    if isinstance(registered, dict) and registered.get("input_cost_per_token") is not None:
+        return True
+    published: Final = tuple(
+        entry
+        for entry in (litellm.model_cost.get(key) for key in (model, f"{custom_llm_provider}/{model}"))
+        if isinstance(entry, dict)
+    )
+    return any(entry.get("input_cost_per_token") is not None for entry in published) or bool(
+        deployment_pricing.get("input_cost_per_token")
+    )
+
+
 def _estimated_input_cost(
     model_call_details: Mapping[str, object],
     prompt_tokens: int,
@@ -1292,7 +1322,9 @@ def _estimated_input_cost(
     custom_llm_provider: Final = str(model_call_details.get("custom_llm_provider") or "") or None
     deployment_pricing: Final = deployment_pricing_model_info(model_id=deployment_id, deployment_model=model)
     if deployment_pricing is not None:
-        return _deployment_priced_input_cost(model, custom_llm_provider, prompt_tokens, deployment_pricing)
+        return _deployment_priced_input_cost(
+            deployment_id, model, custom_llm_provider, prompt_tokens, deployment_pricing
+        )
     pricing_models_to_try: Final = pricing_models(base_model, model)
     candidate_costs: Final = (
         _priced_input_cost(pricing_model, custom_llm_provider, prompt_tokens) for pricing_model in pricing_models_to_try
