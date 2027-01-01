@@ -2919,3 +2919,60 @@ def test_streamed_messages_end_turn_logs_no_stop_details(mock_logging_obj):
     assert logged.choices[0].finish_reason == "stop"
     provider_fields: Final = logged.choices[0].message.provider_specific_fields or {}
     assert "stop_details" not in provider_fields
+
+
+@pytest.mark.parametrize(
+    "assembly_failure",
+    [pytest.param(None, id="assembly-returns-none"), pytest.param(RuntimeError("boom"), id="assembly-raises")],
+)
+@pytest.mark.parametrize(
+    "stop_reason,stop_details,native_fields",
+    [
+        pytest.param(
+            "refusal",
+            ANTHROPIC_DOCS_REFUSAL_MESSAGE["stop_details"],
+            {"stop_reason": "refusal", "stop_details": ANTHROPIC_DOCS_REFUSAL_MESSAGE["stop_details"]},
+            id="refusal-with-details",
+        ),
+        pytest.param("refusal", None, {"stop_reason": "refusal"}, id="refusal-without-details"),
+        pytest.param("content_filtered", None, {}, id="content-filtered"),
+        pytest.param("end_turn", None, {}, id="end-turn"),
+    ],
+)
+def test_usage_only_fallback_logs_the_stop_fields_full_assembly_logs(
+    mock_logging_obj, assembly_failure, stop_reason, stop_details, native_fields
+):
+    mock_logging_obj.litellm_params = {}
+    mock_logging_obj.model_call_details["litellm_params"] = {}
+    chunks: Final = _anthropic_sse_stream(stop_reason, stop_details)
+    assembled: Final = AnthropicPassthroughLoggingHandler.build_complete_streaming_response(
+        all_chunks=chunks, litellm_logging_obj=mock_logging_obj, model="claude-sonnet-5-5"
+    )
+    with patch.object(
+        AnthropicPassthroughLoggingHandler,
+        "build_complete_streaming_response",
+        return_value=None,
+        side_effect=assembly_failure,
+    ):
+        logged: Final = AnthropicPassthroughLoggingHandler.handle_logging_anthropic_collected_chunks(
+            litellm_logging_obj=mock_logging_obj,
+            passthrough_success_handler_obj=MagicMock(),
+            url_route="/v1/messages",
+            request_body={"model": "claude-sonnet-5-5", "stream": True},
+            endpoint_type="messages",
+            start_time=datetime.now(),
+            all_chunks=chunks,
+            end_time=datetime.now(),
+        )["result"]
+
+    logged_choice: Final = logged.choices[0]
+    assembled_choice: Final = assembled.choices[0]
+    assert (logged_choice.message.provider_specific_fields or {}) == native_fields
+    assert (assembled_choice.message.provider_specific_fields or {}) == native_fields
+    assert logged_choice.finish_reason == assembled_choice.finish_reason
+    assert logged_choice.message.content == ""
+    assert (logged.usage.prompt_tokens, logged.usage.completion_tokens) == (
+        assembled.usage.prompt_tokens,
+        assembled.usage.completion_tokens,
+    )
+    assert logged.usage.prompt_tokens == ANTHROPIC_DOCS_REFUSAL_MESSAGE["usage"]["input_tokens"]

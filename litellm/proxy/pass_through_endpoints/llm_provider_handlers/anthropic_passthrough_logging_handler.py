@@ -21,6 +21,11 @@ from litellm.llms.anthropic.chat.handler import (
     ModelResponseIterator as AnthropicModelResponseIterator,
 )
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+from litellm.llms.anthropic.common_utils import (
+    REFUSAL_STOP_FIELDS,
+    RefusalStopFields,
+    refusal_provider_specific_fields,
+)
 from litellm.proxy._types import PassThroughEndpointLoggingTypedDict
 from litellm.proxy.auth.auth_utils import get_end_user_id_from_request_body
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.batch_attribution import (
@@ -803,7 +808,7 @@ class AnthropicPassthroughLoggingHandler:
         tool_search_requests: int | None = None
         inference_geo: str | None = None
         speed_from_stream: str | None = None
-        stop_reason: str | None = None
+        stop_delta: RefusalStopFields = {}
         found_usage = False
         resolved_model = model
         for _chunk_str in all_chunks:
@@ -832,9 +837,9 @@ class AnthropicPassthroughLoggingHandler:
                         output_tokens = usage.get("output_tokens")
                     found_usage = True
                 elif event_type == "message_delta":
-                    _delta_stop = (data.get("delta") or {}).get("stop_reason")
-                    if _delta_stop:
-                        stop_reason = _delta_stop
+                    _delta = REFUSAL_STOP_FIELDS.validate_python(data.get("delta"))
+                    if _delta.get("stop_reason"):
+                        stop_delta = _delta
                     usage = data.get("usage") or {}
                     if usage.get("output_tokens") is not None:
                         output_tokens = usage.get("output_tokens")
@@ -886,13 +891,15 @@ class AnthropicPassthroughLoggingHandler:
         usage_obj: Final = AnthropicConfig().calculate_usage(
             usage_object=usage_object, reasoning_content=None, speed=speed
         )
+        stop_reason: Final = stop_delta.get("stop_reason")
+        stop_fields: Final = refusal_provider_specific_fields(stop_delta)
         return ModelResponse(
             model=resolved_model,
             choices=[
                 Choices(
-                    finish_reason=(map_finish_reason(stop_reason) if stop_reason else "stop"),
+                    finish_reason=(map_finish_reason(stop_reason) if isinstance(stop_reason, str) else "stop"),
                     index=0,
-                    message=Message(role="assistant", content=""),
+                    message=Message(role="assistant", content="", provider_specific_fields=dict(stop_fields) or None),
                 )
             ],
             usage=usage_obj,
