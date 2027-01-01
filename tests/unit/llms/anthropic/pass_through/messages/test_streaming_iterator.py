@@ -845,6 +845,104 @@ async def test_async_sse_wrapper_bills_partial_when_detached_drains_disabled(mon
     assert len(streaming_iterator_module._DETACHED_STREAM_DRAINS) == 0
 
 
+_OVERLOADED_BEFORE_CONTENT_EVENTS = (
+    {"type": "message_start", "message": {"id": "msg_1", "usage": {"input_tokens": 100, "output_tokens": 1}}},
+    {"type": "error", "error": {"type": "overloaded_error", "message": "overloaded"}},
+)
+
+
+async def _events_then_end_on(events, provider_ends: asyncio.Event):
+    for event in events:
+        yield event
+    await provider_ends.wait()
+
+
+async def _read_error_frame_then_close(iterator, pump_drained_first: bool, closing) -> None:
+    """Read an attempt's stream up to its error frame and close it inside ``closing``, with the provider stream
+    ending before the close or only after it, then let the pump finish."""
+    provider_ends = asyncio.Event()
+    if pump_drained_first:
+        provider_ends.set()
+    gen = iterator.async_sse_wrapper(_events_then_end_on(_OVERLOADED_BEFORE_CONTENT_EVENTS, provider_ends))
+    await gen.__anext__()
+    await gen.__anext__()
+    for _ in range(50):
+        await asyncio.sleep(0)
+    with closing:
+        await gen.aclose()
+    provider_ends.set()
+    for _ in range(50):
+        await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pump_drained_first", [False, True])
+async def test_a_stream_closed_to_replace_its_attempt_leaves_its_usage_and_failure_to_the_replacement(
+    pump_drained_first,
+):
+    """A router that reads an error frame before content closes the attempt to replace it. The attempt bills
+    nothing of its own, whether its pump drained the provider stream before the close or after it, and the
+    replacement carries its usage and the router's failure onto the attempt's own spend row."""
+    from litellm.litellm_core_utils.litellm_logging import failed_attempts_spend
+
+    logging_obj = _make_logging_obj(f"replaced_attempt_{pump_drained_first}")
+    iterator = _RecordingLoggingIterator(litellm_logging_obj=logging_obj, request_body={})
+    failure = RuntimeError("the router replaced this attempt")
+
+    replacing = logging_obj.closing_replaced_stream_attempt(failure)
+    await _read_error_frame_then_close(iterator, pump_drained_first, replacing)
+    logging_obj.carry_failed_attempt_spend()
+
+    [carried] = failed_attempts_spend(logging_obj.model_call_details)
+    assert (iterator.logging_call_count, carried.usage.prompt_tokens, carried.usage.completion_tokens) == (0, 100, 1)
+    assert carried.exception is failure
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pump_drained_first", [False, True])
+async def test_a_stream_closed_after_its_error_frame_by_anything_but_a_replacement_bills_itself(pump_drained_first):
+    import contextlib
+
+    logging_obj = _make_logging_obj(f"reader_left_{pump_drained_first}")
+    iterator = _RecordingLoggingIterator(litellm_logging_obj=logging_obj, request_body={})
+
+    await _read_error_frame_then_close(iterator, pump_drained_first, contextlib.nullcontext())
+
+    assert iterator.logging_call_count == 1
+    assert is_provider_error_chunk(iterator.logged_chunks[-1])
+    assert "combined_usage_object" not in logging_obj.model_call_details
+
+
+@pytest.mark.asyncio
+async def test_an_incomplete_stream_whose_reader_leaves_before_the_pump_stores_it_bills_it_once(monkeypatch):
+    """With a full relay queue the pump waits to hand over its incomplete-stream error frame. The reader can take
+    that frame and leave before the pump resumes and stores the stream's chunks, so the pump's own exit bills them."""
+    monkeypatch.setattr(streaming_iterator_module, "ANTHROPIC_MESSAGES_STREAM_RELAY_QUEUE_MAXSIZE", 1)
+    resume = asyncio.Event()
+
+    class _HeldAfterTheIncompleteStreamError(_RecordingLoggingIterator):
+        @staticmethod
+        async def _enqueue_for_client(queue, client_detached, item):
+            delivered = await BaseAnthropicMessagesStreamingIterator._enqueue_for_client(queue, client_detached, item)
+            if item == _incomplete_stream_error_sse_event():
+                await resume.wait()
+            return delivered
+
+    iterator = _HeldAfterTheIncompleteStreamError(
+        litellm_logging_obj=_make_logging_obj("incomplete_stream_reader_leaves_first"), request_body={}
+    )
+    events = _OVERLOADED_BEFORE_CONTENT_EVENTS[:1]
+    wrapped = iterator.async_sse_wrapper(_stream_of(events))
+    received = [await wrapped.__anext__() for _ in range(len(events) + 1)]
+    await wrapped.aclose()
+    resume.set()
+    for _ in range(50):
+        await asyncio.sleep(0)
+
+    assert received[-1] == _incomplete_stream_error_sse_event()
+    assert (iterator.logging_call_count, iterator.logged_chunks) == (1, received[:-1])
+
+
 class _SuccessRecorder(CustomLogger):
     def __init__(self):
         super().__init__()

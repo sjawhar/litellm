@@ -405,9 +405,12 @@ class BaseAnthropicMessagesStreamingIterator:
         request_body: dict,
     ):
         self.litellm_logging_obj = litellm_logging_obj
-        self.request_body = request_body
+        self.request_body: dict[str, object] = request_body  # mutable-ok: the pass-through logging helpers take a dict
         self.start_time = datetime.now()
         self.completion_start_time: datetime | None = None
+        self._stream_end_after_error_frame: tuple[bytes, ...] | None = None
+        self._collected_chunks: Sequence[bytes] = ()
+        self._replaced_by_another_attempt: bool = False
 
     async def _handle_streaming_logging(self, collected_chunks: list[bytes], *, stream_teardown: bool = False):
         """Handle the logging after all chunks have been collected."""
@@ -529,14 +532,42 @@ class BaseAnthropicMessagesStreamingIterator:
                 item = await queue.get()
                 if item is None:
                     reached_end = True
+                    await self._log_stream_end_after_error_frame(stream_teardown=False)
                     break
                 if isinstance(item, BaseException):
                     raise item
                 yield item
         finally:
             client_detached.set()
-            if not reached_end:
+            if self.litellm_logging_obj.is_closing_replaced_stream_attempt() is True:
+                self._leave_usage_to_replacement()
+            elif not reached_end:
+                await self._log_stream_end_after_error_frame(stream_teardown=True)
                 self._dispatch_pending_deferred_logging()
+
+    async def _log_stream_end_after_error_frame(self, *, stream_teardown: bool) -> None:
+        """Bill a drained stream whose reader got an error frame once that reader is done with the stream, since a
+        router that reads the frame may still replace the attempt with a retry or a fallback."""
+        chunks: Final = self._stream_end_after_error_frame
+        if chunks is None:
+            return
+        self._stream_end_after_error_frame = None
+        await self._bill_collected_chunks(list(chunks), stream_teardown=stream_teardown)
+
+    def _leave_usage_to_replacement(self) -> None:
+        """The router closed this attempt to replace it. Its usage so far is recorded for the replacement to carry
+        onto the attempt's own spend row, and the attempt bills nothing of its own, now or when the pump ends."""
+        from litellm.proxy.pass_through_endpoints.llm_provider_handlers.anthropic_passthrough_logging_handler import (
+            AnthropicPassthroughLoggingHandler,
+        )
+
+        self._replaced_by_another_attempt = True
+        self._stream_end_after_error_frame = None
+        AnthropicPassthroughLoggingHandler.record_partial_usage_for_failure(
+            litellm_logging_obj=self.litellm_logging_obj,
+            request_body=self.request_body or {},
+            all_chunks=tuple(self._collected_chunks),
+        )
 
     def _dispatch_pending_deferred_logging(self) -> None:
         """Fire deferred billing that a torn-down response would otherwise drop.
@@ -563,6 +594,8 @@ class BaseAnthropicMessagesStreamingIterator:
     ) -> None:
         from litellm._logging import verbose_proxy_logger
 
+        if self._replaced_by_another_attempt:
+            return
         try:
             await self._handle_streaming_logging(collected_chunks, stream_teardown=stream_teardown)
         except Exception as exc:  # noqa: BLE001  # billing is best-effort; never crash the pump
@@ -635,18 +668,23 @@ class BaseAnthropicMessagesStreamingIterator:
         sentinel is enqueued: the relay can only tear down after consuming the
         sentinel, so its teardown can never outrun the park and get mistaken
         for a client disconnect, and a sentinel the client never consumes falls
-        back to dispatching the parked billing here.
+        back to dispatching the parked billing here. A stream that ends in an
+        error frame is logged by ``_log_stream_end_after_error_frame`` instead,
+        once its reader has seen that frame.
         """
         from litellm._logging import verbose_proxy_logger
 
         collected_chunks: Final[list[bytes]] = []  # mutable-ok: SSE billing buffer appended to across the drain
+        self._collected_chunks = collected_chunks
         saw_terminal_event = False  # rebind-ok: accumulates across the upstream loop
+        saw_error_frame = False  # rebind-ok: accumulates across the upstream loop
         draining_detached = False  # rebind-ok: set once this pump claims a detached-drain slot
         try:
             async for chunk in completion_stream:
                 if self.completion_start_time is None:
                     self.completion_start_time = datetime.now()
                 saw_terminal_event = saw_terminal_event or _is_terminal_stream_chunk(chunk)
+                saw_error_frame = saw_error_frame or is_provider_error_chunk(chunk)
                 encoded_chunk = self._convert_chunk_to_sse_format(chunk)
                 collected_chunks.append(encoded_chunk)
                 if not client_detached.is_set():
@@ -676,8 +714,12 @@ class BaseAnthropicMessagesStreamingIterator:
         ):
             await self._bill_collected_chunks(collected_chunks, stream_teardown=True)
             return
-        await self._bill_collected_chunks(collected_chunks, stream_teardown=False)
+        if saw_error_frame or not saw_terminal_event:
+            self._stream_end_after_error_frame = tuple(collected_chunks)
+        else:
+            await self._bill_collected_chunks(collected_chunks, stream_teardown=False)
         if not await self._enqueue_for_client(queue, client_detached, None):
+            await self._log_stream_end_after_error_frame(stream_teardown=True)
             self._dispatch_pending_deferred_logging()
 
     async def _handle_pump_upstream_error(

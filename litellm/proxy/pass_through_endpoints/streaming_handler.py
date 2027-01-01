@@ -136,6 +136,28 @@ class PassThroughStreamingHandler:
         )
 
     @staticmethod
+    def _left_usage_to_replacement(
+        litellm_logging_obj: LiteLLMLoggingObj,
+        endpoint_type: EndpointType,
+        request_body: dict[str, object],  # mutable-ok: passed on to _record_partial_usage_for_failure
+        raw_bytes: Sequence[bytes],
+        status_code: int,
+        stream_context: PassThroughStreamContext,
+    ) -> bool:
+        """Whether the router closed this stream to replace its attempt. Its usage so far is then recorded for the
+        replacement to carry onto the attempt's own spend row, in place of this stream's own log."""
+        if litellm_logging_obj.is_closing_replaced_stream_attempt() is not True or status_code >= 400:
+            return False
+        PassThroughStreamingHandler._record_partial_usage_for_failure(
+            litellm_logging_obj=litellm_logging_obj,
+            endpoint_type=endpoint_type,
+            request_body=request_body,
+            raw_bytes=raw_bytes,
+            stream_context=stream_context,
+        )
+        return True
+
+    @staticmethod
     async def chunk_processor(
         response: httpx.Response,
         request_body: dict | None,
@@ -265,7 +287,22 @@ class PassThroughStreamingHandler:
             # the caller before this generator starts (see
             # _log_passthrough_upstream_failure); logging them again here as
             # a success would double-log the same request.
-            if not logging_scheduled and raw_bytes and response.status_code < 400:
+            left_to_replacement: Final = (
+                not logging_scheduled
+                and PassThroughStreamingHandler._left_usage_to_replacement(
+                    litellm_logging_obj=litellm_logging_obj,
+                    endpoint_type=endpoint_type,
+                    request_body=resolved_request_body,
+                    raw_bytes=raw_bytes,
+                    status_code=response.status_code,
+                    stream_context=PassThroughStreamContext(
+                        passthrough_success_handler_obj=passthrough_success_handler_obj,
+                        url_route=url_route,
+                        start_time=start_time,
+                    ),
+                )
+            )
+            if not (logging_scheduled or left_to_replacement) and raw_bytes and response.status_code < 400:
                 logging_scheduled = True
                 try:
                     GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(async_coroutine=_build_logging_coroutine())

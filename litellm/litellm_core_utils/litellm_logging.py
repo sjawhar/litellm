@@ -1,6 +1,7 @@
 # What is this?
 ## Common Utility file for Logging handler
 # Logging function -> log the exact model details + what's being sent | Non-Blocking
+import contextlib
 import copy
 import datetime
 import functools
@@ -11,7 +12,7 @@ import subprocess
 import sys
 import time
 import traceback
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime as dt_object
 from functools import lru_cache
@@ -783,6 +784,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self._async_success_scheduled: bool = False
         self._async_success_enqueued: bool = False
         self._attempt_failure: Exception | None = None
+        self._closing_replaced_stream_attempt: bool = False
         self.on_detached_stream_failure: Callable[[Exception], Awaitable[None]] | None = None
         self.shadow_eval_request_snapshot: GuardrailRequestSnapshot | None = None
 
@@ -2291,6 +2293,21 @@ class Logging(LiteLLMLoggingBaseClass):
                 exception=self._attempt_failure,
             ),
         )
+
+    @contextlib.contextmanager
+    def closing_replaced_stream_attempt(self, failure: Exception) -> Generator[None, None, None]:
+        """The window in which the router closes the stream of an attempt a retry or a fallback replaced. The stream
+        records its usage instead of logging it, so the replacement carries that usage and this failure onto the
+        attempt's own spend row."""
+        self._attempt_failure = failure
+        self._closing_replaced_stream_attempt = True
+        try:
+            yield
+        finally:
+            self._closing_replaced_stream_attempt = False
+
+    def is_closing_replaced_stream_attempt(self) -> bool:
+        return self._closing_replaced_stream_attempt
 
     def record_assembled_response_for_failure(self, assembled: ModelResponse) -> None:
         """Bill a fully streamed response on the failure log when a post-call hook rejects it."""
