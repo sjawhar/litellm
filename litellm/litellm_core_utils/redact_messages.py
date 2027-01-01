@@ -14,6 +14,7 @@ import pickle
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
 from itertools import accumulate, chain, islice, repeat, takewhile
+from types import MemberDescriptorType
 from typing import TYPE_CHECKING, Any, Final, TypeVar
 
 from pydantic import BaseModel, TypeAdapter
@@ -104,7 +105,20 @@ def _children(node: object) -> tuple[object, ...]:
         return tuple(chain.from_iterable(_OBJECT_DICT.validate_python(node).items()))
     if isinstance(node, (list, tuple)):
         return _RESPONSE_ITEMS.validate_python(node)
-    return tuple(vars(node).values()) if hasattr(node, "__dict__") else ()
+    return tuple(vars(node).values()) if hasattr(node, "__dict__") else _slot_values(node)
+
+
+def _slot_names(node: object) -> tuple[str, ...]:
+    attributes: Final = chain.from_iterable(vars(owner).items() for owner in type(node).__mro__)
+    return tuple(name for name, attribute in attributes if isinstance(attribute, MemberDescriptorType))
+
+
+def _slot_values(node: object) -> tuple[object, ...]:
+    return tuple(getattr(node, name) for name in _slot_names(node) if hasattr(node, name))
+
+
+def _takes_writes(node: object) -> bool:
+    return isinstance(node, dict) or bool(_children(node)) or hasattr(node, "__dict__") or bool(_slot_names(node))
 
 
 def _is_copyable(leaf: object) -> bool:
@@ -155,7 +169,7 @@ def _fallback_copy_memo(value: object) -> Iterator[tuple[int, object]]:
     redacted: Final = _redacted_nodes(value)
     copied: Final = chain.from_iterable(walk.frontier for walk in levels[:_COPIED_LEVELS])
     shared: Final = (
-        node for node in copied if (not _children(node) or id(node) not in redacted) and not _is_copyable(node)
+        node for node in copied if (id(node) not in redacted or not _takes_writes(node)) and not _is_copyable(node)
     )
     too_deep: Final = chain.from_iterable(walk.frontier for walk in levels[_COPIED_LEVELS:])
     return ((id(node), node) for node in chain(shared, too_deep))

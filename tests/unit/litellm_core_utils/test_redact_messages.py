@@ -33,6 +33,7 @@ import litellm
 from litellm.constants import LOGGING_WORKER_MAX_TIME_PER_COROUTINE, REDACTED_BY_LITELLM
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.llms.base_llm.guardrail_translation.utils import stream_item_field, stream_item_items
 from litellm.litellm_core_utils.redact_messages import (
     DEEPCOPY_REFUSALS,
     perform_redaction,
@@ -2034,6 +2035,103 @@ def test_redaction_never_shares_the_hidden_params_it_edits(path: str) -> None:
         _redacted_on(path, reply)
 
     assert dict(hidden) == {"vertex_ai_grounding_metadata": [SECRET]}
+
+
+class _FunctionThatRefusesCopy:
+    __slots__ = ()
+
+    def __deepcopy__(self, memo: dict[int, object]) -> NoReturn:
+        raise TypeError("this function cannot be copied")
+
+
+class _FunctionInASlot(_FunctionThatRefusesCopy):
+    __slots__ = "arguments"
+
+    def __init__(self) -> None:
+        self.arguments: str = SECRET
+
+
+class _FunctionInAnInheritedSlot(_FunctionInASlot):
+    __slots__ = ()
+
+
+class _FunctionWithClassArguments(_FunctionThatRefusesCopy):
+    arguments: str = SECRET
+
+
+class _FunctionOverAnUnsetSlot(_FunctionThatRefusesCopy):
+    __slots__ = {"_arguments": "set only once a caller assigns the arguments"}
+
+    @property
+    def arguments(self) -> str:
+        return SECRET if not hasattr(self, "_arguments") else self._arguments
+
+    @arguments.setter
+    def arguments(self, value: str) -> None:
+        self._arguments: str = value
+
+
+class _EmptyFunctionDictThatRefusesCopy(dict[str, object]):
+    __slots__ = ()
+
+    def __deepcopy__(self, memo: dict[int, object]) -> NoReturn:
+        raise TypeError("this function cannot be copied")
+
+
+def _typed_chat_reply_calling(function: object) -> dict[str, object]:
+    message: Final = litellm.Message(role="assistant", content=None)
+    message.tool_calls = [_SdkObject(id="call_1", type="function", function=function)]
+    return {"id": "chat_1", "choices": [litellm.Choices(index=0, message=message)]}
+
+
+def _dict_chat_reply_calling(function: object) -> dict[str, object]:
+    call: Final = {"id": "call_1", "type": "function", "function": function}
+    return {"id": "chat_1", "choices": [{"index": 0, "message": {"role": "assistant", "tool_calls": [call]}}]}
+
+
+@pytest.mark.parametrize(
+    ("function", "reply_calling", "arguments"),
+    [
+        pytest.param(_FunctionInASlot, _typed_chat_reply_calling, SECRET, id="slot"),
+        pytest.param(_FunctionInAnInheritedSlot, _typed_chat_reply_calling, SECRET, id="inherited_slot"),
+        pytest.param(_FunctionWithClassArguments, _typed_chat_reply_calling, SECRET, id="class_attribute"),
+        pytest.param(_FunctionOverAnUnsetSlot, _typed_chat_reply_calling, SECRET, id="property_over_an_unset_slot"),
+        pytest.param(_EmptyFunctionDictThatRefusesCopy, _dict_chat_reply_calling, None, id="empty_dict"),
+    ],
+)
+@pytest.mark.parametrize("path", ["opted_out_logger", "callback_result", "payload"])
+def test_redaction_never_writes_into_a_tool_call_function_it_cannot_copy(
+    path: str,
+    function: Callable[[], object],
+    reply_calling: Callable[[object], dict[str, object]],
+    arguments: str | None,
+) -> None:
+    held: Final = function()
+
+    with suppress(*DEEPCOPY_REFUSALS):
+        _redacted_on(path, reply_calling(held))
+
+    assert stream_item_field(held, "arguments") == arguments
+
+
+class _SlottedFunction:
+    __slots__ = ("arguments", "opaque", "name")
+
+    def __init__(self) -> None:
+        self.arguments: str = SECRET
+        self.opaque: object = threading.Lock()
+
+
+@pytest.mark.parametrize("path", ["opted_out_logger", "callback_result", "payload"])
+def test_redaction_copies_a_slotted_tool_call_function_around_a_value_deepcopy_refuses(path: str) -> None:
+    held: Final = _SlottedFunction()
+
+    logged: Final = _redacted_on(path, _typed_chat_reply_calling(held))
+
+    logged_message: Final = stream_item_field(stream_item_items(logged, "choices")[0], "message")
+    logged_function: Final = stream_item_field(stream_item_items(logged_message, "tool_calls")[0], "function")
+    assert logged_function is not held
+    assert (stream_item_field(logged_function, "arguments"), held.arguments) == (REDACTED_BY_LITELLM, SECRET)
 
 
 _OUTPUT_ITEMS_WITHOUT_A_RENDERING: Final = (
