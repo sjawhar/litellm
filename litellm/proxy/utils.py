@@ -1002,6 +1002,9 @@ def _failure_usage_to_lift(
     )
 
 
+_MAPPING: Final = TypeAdapter(Mapping[str, object])
+
+
 def _estimated_prompt_usage(
     model_call_details: Mapping[str, object], request_body: Mapping[str, object]
 ) -> Usage | None:
@@ -1011,17 +1014,23 @@ def _estimated_prompt_usage(
     if str(model_call_details.get("call_type")) not in _INPUT_ESTIMABLE_CALL_TYPES:
         return None
     optional_params: Final = model_call_details.get("optional_params")
-    dispatched_system: Final = (
-        (optional_params.get("system") or optional_params.get("instructions"))
-        if isinstance(optional_params, dict)
-        else None
-    )
+    dispatched_params: Final = _MAPPING.validate_python(optional_params if isinstance(optional_params, dict) else {})
+    dispatched_system: Final = dispatched_params.get("system") or dispatched_params.get("instructions")
     system_input: Final = dispatched_system or request_body.get("system") or request_body.get("instructions")
     return _estimate_dispatched_failure_usage(
         model=str(model_call_details.get("model") or ""),
-        request_input=model_call_details.get("messages"),
+        request_input=_sent_request_input(model_call_details, request_body),
         system_input=system_input,
     )
+
+
+def _sent_request_input(model_call_details: Mapping[str, object], request_body: Mapping[str, object]) -> object:
+    """The logged messages are not always the ones LiteLLM sent: a logging hook can return edited ones and
+    ``turn_off_message_logging`` redacts them, while the logging object keeps the messages it sent."""
+    logging_obj: Final = request_body.get("litellm_logging_obj")
+    if isinstance(logging_obj, Logging) and logging_obj.messages is not None:
+        return logging_obj.messages
+    return model_call_details.get("messages")
 
 
 @dataclass(frozen=True)

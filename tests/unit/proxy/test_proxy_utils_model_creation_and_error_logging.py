@@ -1288,6 +1288,94 @@ class TestPostCallFailureHookEstimatesDispatchedInputTokens:
         assert estimated.prompt_tokens == expected
 
 
+class TestFailureRowCountsWhatTheProviderSaw:
+    """A request that fails at the provider after LiteLLM sent it bills an estimate of the messages LiteLLM sent,
+    whatever message redaction left in the logged messages."""
+
+    _SENT: Final = (
+        {"role": "system", "content": "fixture system prompt " * 20},
+        {"role": "user", "content": "fixture first question " * 20},
+        {"role": "assistant", "content": "fixture first answer " * 20},
+        {"role": "user", "content": "fixture second question"},
+    )
+
+    def _sent_call(self, call_id: str, redacted: bool = False):
+        from litellm.litellm_core_utils.litellm_logging import Logging
+
+        logging_obj: Final = Logging(
+            model="gpt-3.5-turbo",
+            messages=[dict(message) for message in self._SENT],
+            stream=False,
+            call_type="acompletion",
+            start_time=real_datetime.datetime.now(),
+            litellm_call_id=call_id,
+            function_id="fn",
+        )
+        logging_obj.update_environment_variables(
+            model="gpt-3.5-turbo",
+            user="",
+            optional_params={},
+            litellm_params={
+                "metadata": {
+                    "user_api_key_hash": "hashed",
+                    "headers": {"x-litellm-enable-message-redaction": "true"} if redacted else {},
+                }
+            },
+        )
+        logging_obj.pre_call(input=logging_obj.messages, api_key="")
+        return logging_obj
+
+    async def _failure_row(self, logging_obj, failure: Exception):
+        from types import SimpleNamespace
+
+        from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+        from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+
+        proxy_logging_obj: Final = ProxyLogging(user_api_key_cache=DualCache())
+        proxy_logging_obj.alert_types = []
+        spend_writer: Final = SimpleNamespace(update_database=AsyncMock())
+        try:
+            with (
+                patch.object(litellm, "callbacks", [ProxyDBLogger(spend_writer=lambda: spend_writer)]),
+                patch.object(proxy_logging_obj, "update_request_status", new=AsyncMock()),
+            ):
+                await proxy_logging_obj.post_call_failure_hook(
+                    request_data={"litellm_logging_obj": logging_obj, "metadata": {}},
+                    original_exception=failure,
+                    user_api_key_dict=UserAPIKeyAuth(),
+                )
+        finally:
+            ProxyLogging._callback_capabilities_cache.clear()
+
+        db_call: Final = spend_writer.update_database.call_args.kwargs
+        row: Final = get_logging_payload(
+            kwargs=db_call["kwargs"],
+            response_obj=db_call["completion_response"],
+            start_time=db_call["start_time"],
+            end_time=db_call["end_time"],
+        )
+        return (row["prompt_tokens"], row["completion_tokens"], row["total_tokens"]), db_call["response_cost"]
+
+    @pytest.mark.asyncio
+    async def test_a_provider_failure_with_message_logging_off_estimates_the_messages_it_sent(self):
+        import traceback
+
+        async def provider_failure_row(redacted: bool) -> tuple[object, ...]:
+            logging_obj: Final = self._sent_call("provider-failed", redacted=redacted)
+            failure: Final = litellm.APIError(
+                status_code=500, message="provider failed", llm_provider="openai", model="gpt-3.5-turbo"
+            )
+            logging_obj.failure_handler(
+                failure, traceback.format_exc(), real_datetime.datetime.now(), real_datetime.datetime.now()
+            )
+            tokens, _cost = await self._failure_row(logging_obj, failure)
+            return tokens
+
+        logged: Final = await provider_failure_row(redacted=False)
+        assert logged[0] > 100
+        assert await provider_failure_row(redacted=True) == logged
+
+
 from typing import cast
 
 import litellm
