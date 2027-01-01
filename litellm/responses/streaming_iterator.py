@@ -351,7 +351,7 @@ def record_failed_response_usage(response: ResponsesAPIResponse, logging_obj: Li
     except (TypeError, ValueError) as usage_error:
         verbose_logger.debug("could not record usage for a failed response: %s", usage_error)
         return
-    response_cost: Final = logging_obj.response_cost_calculator(result=response) or 0.0
+    response_cost: Final = logging_obj.response_cost_calculator(result=response)
     logging_obj.record_partial_usage_for_failure(chat_usage, response_cost)
 
 

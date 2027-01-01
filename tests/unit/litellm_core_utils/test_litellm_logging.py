@@ -41,6 +41,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.litellm_core_utils.litellm_logging import (
     Logging,
     StandardLoggingPayloadSetup,
+    failed_attempts_spend,
     _extract_response_obj_and_hidden_params,
     _get_status_fields,
     get_standard_logging_object_payload,
@@ -11852,3 +11853,25 @@ def test_a_failure_payload_rebuilt_for_a_later_attempt_keeps_the_error_its_failu
     assert rebuilt["error_str"] == logged["error_str"]
     assert rebuilt["error_information"] == logged["error_information"]
     assert rebuilt["error_information"]["error_class"] == "InternalServerError"
+
+
+@pytest.mark.parametrize("recorded_cost", [0.0042, 0.0, None], ids=["priced", "free", "unpriced"])
+def test_an_earlier_attempt_is_carried_at_its_recorded_cost_priced_free_or_unpriced(recorded_cost: float | None):
+    logging_obj: Final = LitellmLogging(
+        model="model-without-a-price",
+        messages=[{"role": "user", "content": "Hey"}],
+        stream=True,
+        call_type="completion",
+        start_time=time.time(),
+        litellm_call_id="carried-unpriced",
+        function_id="1245",
+    )
+    logging_obj.record_partial_usage_for_failure(
+        Usage(prompt_tokens=30, completion_tokens=1, total_tokens=31), recorded_cost
+    )
+
+    logging_obj.carry_failed_attempt_spend()
+
+    carried: Final = failed_attempts_spend(logging_obj.model_call_details)
+    assert [attempt.usage for attempt in carried] == [Usage(prompt_tokens=30, completion_tokens=1, total_tokens=31)]
+    assert [attempt.response_cost for attempt in carried] == [recorded_cost]

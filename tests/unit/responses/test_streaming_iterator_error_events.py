@@ -20,8 +20,10 @@ Pydantic ValidationError (previously typed as Optional[str]).
 """
 
 import json
+import time
 from functools import partial
 from importlib import import_module
+from typing import Final
 from unittest.mock import Mock, patch
 
 import pytest
@@ -37,11 +39,13 @@ from litellm.responses.streaming_iterator import (
     ResponsesAPIStreamingIterator,
     SyncResponsesAPIStreamingIterator,
     _status_code_for_error_fields,
+    raise_for_failed_response,
 )
 from litellm.types.llms.openai import (
     ErrorEvent,
     ErrorEventError,
     ResponseAPIUsage,
+    ResponsesAPIResponse,
     ResponsesAPIStreamEvents,
 )
 
@@ -606,3 +610,34 @@ def test_maybe_raise_for_error_event_maps_vector_store_timeout_to_retriable_504(
     with pytest.raises(MidStreamFallbackError) as exc_info:
         iterator._maybe_raise_for_error_event(chunk)
     assert exc_info.value.status_code == 504
+
+
+def test_a_failed_response_on_a_model_without_a_price_is_billed_unpriced_not_free():
+    unpriced_model: Final = "model-without-a-price"
+    logging_obj: Final = LiteLLMLoggingObj(
+        model=unpriced_model,
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="responses",
+        start_time=time.time(),
+        litellm_call_id="failed-response-unpriced",
+        function_id="failed-response-unpriced",
+    )
+    logging_obj.optional_params = {}
+    failed: Final = ResponsesAPIResponse(
+        id="resp_failed_unpriced",
+        created_at=int(time.time()),
+        model=unpriced_model,
+        object="response",
+        status="failed",
+        output=[],
+        error={"code": "server_error", "message": "boom"},
+        usage=ResponseAPIUsage(input_tokens=10, output_tokens=5, total_tokens=15),
+    )
+    assert unpriced_model not in litellm.model_cost
+
+    with pytest.raises(litellm.InternalServerError):
+        raise_for_failed_response(failed, unpriced_model, "openai", logging_obj)
+
+    assert logging_obj.model_call_details["combined_usage_object"].total_tokens == 15
+    assert logging_obj.model_call_details["response_cost"] is None

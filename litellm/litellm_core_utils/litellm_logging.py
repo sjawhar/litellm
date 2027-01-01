@@ -563,7 +563,7 @@ FAILED_ATTEMPTS_SPEND_KEY: Final = "failed_attempts_spend"
 @dataclass(frozen=True, slots=True)
 class FailedAttemptSpend:
     usage: object
-    response_cost: float
+    response_cost: float | None
     deployment_id: str | None
     exception: Exception | None
 
@@ -2352,7 +2352,7 @@ class Logging(LiteLLMLoggingBaseClass):
             *failed_attempts_spend(self.model_call_details),
             FailedAttemptSpend(
                 usage=usage,
-                response_cost=float(cost) if isinstance(cost, (int, float)) else 0.0,
+                response_cost=float(cost) if isinstance(cost, (int, float)) else None,
                 deployment_id=self.get_router_model_id(),
                 exception=self._attempt_failure,
             ),
