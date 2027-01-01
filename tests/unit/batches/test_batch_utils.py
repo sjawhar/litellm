@@ -3420,7 +3420,7 @@ async def test_a_batch_priced_for_a_deployment_registered_outside_the_router_inh
         persist_across_reloads=False,
     )
     litellm.register_model(
-        {"dep-registered-outside-the-router": {"input_cost_per_token_batches": 1e-06, "litellm_provider": "openai"}},
+        {"dep-registered-outside-the-router": {"input_cost_per_token_batches": 1.5e-06, "litellm_provider": "openai"}},
         persist_across_reloads=False,
     )
     batch: Final = LiteLLMBatch(
@@ -3454,7 +3454,7 @@ async def test_a_batch_priced_for_a_deployment_registered_outside_the_router_inh
     finally:
         _invalidate_model_cost_lowercase_map()
 
-    declared_batch_input_cost: Final = 10 * 1e-06
+    declared_batch_input_cost: Final = 10 * 1.5e-06
     published_output_cost_at_the_batch_discount: Final = 5 * 4e-06 / 2
     assert batch._hidden_params["response_cost"] == pytest.approx(
         declared_batch_input_cost + published_output_cost_at_the_batch_discount
