@@ -659,34 +659,40 @@ def _anthropic_sse(event: str, payload: dict) -> bytes:
     return f"event: {event}\ndata: {json.dumps(payload)}\n\n".encode()
 
 
+_MID_STREAM_FRAMES = (
+    _anthropic_sse(
+        "message_start",
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-5",
+                "content": [],
+                "stop_reason": None,
+                "usage": {"input_tokens": 52, "output_tokens": 1},
+            },
+        },
+    ),
+    _anthropic_sse(
+        "content_block_start",
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+    ),
+    _anthropic_sse(
+        "content_block_delta",
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "partial"}},
+    ),
+)
+
+
 def _anthropic_stream_that_times_out_mid_stream():
     mock = MagicMock(spec=httpx.Response)
     mock.status_code = 200
 
     async def _aiter_bytes():
-        yield _anthropic_sse(
-            "message_start",
-            {
-                "type": "message_start",
-                "message": {
-                    "id": "msg_1",
-                    "type": "message",
-                    "role": "assistant",
-                    "model": "claude-sonnet-5",
-                    "content": [],
-                    "stop_reason": None,
-                    "usage": {"input_tokens": 52, "output_tokens": 1},
-                },
-            },
-        )
-        yield _anthropic_sse(
-            "content_block_start",
-            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
-        )
-        yield _anthropic_sse(
-            "content_block_delta",
-            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "partial"}},
-        )
+        for frame in _MID_STREAM_FRAMES:
+            yield frame
         raise httpx.ReadTimeout("Timeout on reading data from socket")
 
     mock.aiter_bytes = _aiter_bytes
@@ -747,6 +753,504 @@ async def test_chunk_processor_logs_failure_not_success_on_mid_stream_exception(
     assert failure_payload["prompt_tokens"] == 52
     assert failure_payload["response_cost"] > 0
     assert isinstance(recorder.failure_kwargs[0]["exception"], httpx.ReadTimeout)
+
+
+def _recorded_logging_obj(call_id):
+    recorder = _EventRecorder()
+    logging_obj = LiteLLMLoggingObj(
+        model="claude-sonnet-5",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime.now(),
+        litellm_call_id=call_id,
+        function_id=call_id,
+        dynamic_async_success_callbacks=[recorder],
+        dynamic_async_failure_callbacks=[recorder],
+    )
+    return logging_obj, recorder
+
+
+async def _failure_rows(recorder):
+    for _ in range(300):
+        if recorder.failure_kwargs:
+            break
+        await asyncio.sleep(0.01)
+    payloads = [kwargs["standard_logging_object"] for kwargs in recorder.failure_kwargs]
+    fields = ("status", "prompt_tokens", "completion_tokens", "total_tokens", "response_cost")
+    return [(*(payload[field] for field in fields), payload["metadata"]["usage_source"]) for payload in payloads]
+
+
+@pytest.mark.asyncio
+async def test_failure_logging_called_with_v1_106_3_arguments_writes_the_relay_paths_row():
+    """A caller written for v1.106.3 hands schedule_stream_failure_logging the bytes it relayed and no word on whether
+    they reached the client. Its stream still writes one failure row, the same row the proxy's own relay path writes
+    when the same bytes reach the client and the upstream then breaks"""
+    request_body = {"model": "claude-sonnet-5", "stream": True}
+    relayed_obj, relayed_recorder = _recorded_logging_obj("relay-path")
+    with pytest.raises(httpx.ReadTimeout):
+        async for _ in PassThroughStreamingHandler.chunk_processor(
+            response=_anthropic_stream_that_times_out_mid_stream(),
+            request_body=request_body,
+            litellm_logging_obj=relayed_obj,
+            endpoint_type=EndpointType.ANTHROPIC,
+            start_time=datetime.now(),
+            passthrough_success_handler_obj=MagicMock(),
+            url_route="/v1/messages",
+        ):
+            pass
+    caller_obj, caller_recorder = _recorded_logging_obj("v1-106-3-caller")
+
+    await PassThroughStreamingHandler.schedule_stream_failure_logging(
+        litellm_logging_obj=caller_obj,
+        endpoint_type=EndpointType.ANTHROPIC,
+        request_body=request_body,
+        raw_bytes=list(_MID_STREAM_FRAMES),
+        exception=httpx.RemoteProtocolError("peer closed connection without sending complete message body"),
+    )
+
+    caller_rows = await _failure_rows(caller_recorder)
+    assert caller_rows == await _failure_rows(relayed_recorder)
+    assert [(row[0], row[1]) for row in caller_rows] == [("failure", 52)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("lifetime", "rate_field"),
+    [
+        pytest.param("ephemeral_5m_input_tokens", "cache_creation_input_token_cost", id="five-minute"),
+        pytest.param("ephemeral_1h_input_tokens", "cache_creation_input_token_cost_above_1hr", id="one-hour"),
+    ],
+)
+async def test_failure_logging_bills_the_nested_cache_writes_message_start_reported(lifetime: str, rate_field: str):
+    """
+    A Messages stream that relayed a reply and then failed, after a message_start reporting no input and only 779 cache
+    writes in its nested breakdown, writes a failure row that bills the 779 once at their own rate, its counted prompt
+    floored at them, since the provider charged them
+    """
+    start = _message_start({"input_tokens": None, "output_tokens": None, "cache_creation": {lifetime: 779}})
+
+    rows = await _cut_messages_rows((start, *_text_block("Once upon a time")))
+
+    reply = litellm.token_counter(model=_CUT_MODEL, text="Once upon a time", count_response_tokens=True)
+    rates = litellm.model_cost[_CUT_MODEL]
+    assert [row[:4] for row in rows] == [("failure", 779, reply, 779 + reply)]
+    assert rows[0][4] == pytest.approx(779 * rates[rate_field] + reply * rates["output_cost_per_token"])
+
+
+_CUT_MODEL = "claude-sonnet-5"
+
+
+def _message_start(usage: dict | None) -> bytes:
+    message = {"id": "msg_cut", "type": "message", "role": "assistant", "model": _CUT_MODEL, "content": []}
+    return _anthropic_sse("message_start", {"type": "message_start", "message": {**message, "usage": usage}})
+
+
+def _block(index: int, block: dict, *deltas: dict) -> tuple[bytes, ...]:
+    """A content block's start and the deltas it relayed, with no content_block_stop: the stream is cut inside it"""
+    start = _anthropic_sse(
+        "content_block_start", {"type": "content_block_start", "index": index, "content_block": block}
+    )
+    return (
+        start,
+        *(
+            _anthropic_sse("content_block_delta", {"type": "content_block_delta", "index": index, "delta": delta})
+            for delta in deltas
+        ),
+    )
+
+
+def _text_block(text: str, index: int = 0) -> tuple[bytes, ...]:
+    return _block(index, {"type": "text", "text": ""}, {"type": "text_delta", "text": text})
+
+
+def _message_delta(output_tokens: int) -> bytes:
+    return _anthropic_sse(
+        "message_delta",
+        {"type": "message_delta", "delta": {"stop_reason": None}, "usage": {"output_tokens": output_tokens}},
+    )
+
+
+async def _cut_messages_recorder(frames: tuple[bytes, ...]) -> _EventRecorder:
+    """The recorder of a /v1/messages stream that relayed `frames` to the client and then broke"""
+    logging_obj, recorder = _recorded_logging_obj("cut-messages")
+    await PassThroughStreamingHandler.schedule_stream_failure_logging(
+        litellm_logging_obj=logging_obj,
+        endpoint_type=EndpointType.ANTHROPIC,
+        request_body={"model": _CUT_MODEL, "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+        raw_bytes=list(frames),
+        exception=httpx.RemoteProtocolError("peer closed connection without sending complete message body"),
+    )
+    return recorder
+
+
+async def _cut_messages_rows(frames: tuple[bytes, ...]) -> list:
+    """The failure rows of a /v1/messages stream that relayed `frames` to the client and then broke"""
+    return await _failure_rows(await _cut_messages_recorder(frames))
+
+
+def _relayed_output_count(frames: tuple[bytes, ...]) -> int:
+    """
+    Every output token the frames relay, as the ruled formula counts it on the pass-through's own assembly: v1.106.3's
+    interrupted-stream count of the text and each tool call's JSON, plus the relayed thinking counted on its own
+    """
+    from litellm.litellm_core_utils.prompt_templates.common_utils import get_content_from_model_response
+    from litellm.proxy.pass_through_endpoints.llm_provider_handlers.anthropic_passthrough_logging_handler import (
+        AnthropicPassthroughLoggingHandler,
+    )
+
+    logging_obj, _ = _recorded_logging_obj("assembly")
+    assembled = AnthropicPassthroughLoggingHandler.build_complete_streaming_response(
+        all_chunks=list(frames), litellm_logging_obj=logging_obj, model=_CUT_MODEL
+    )
+    assert isinstance(assembled, litellm.ModelResponse)
+    thinking = assembled.choices[0].message.reasoning_content or ""
+    output = get_content_from_model_response(assembled)
+    assert thinking and output
+    return sum(
+        litellm.token_counter(model=_CUT_MODEL, text=text, count_response_tokens=True) for text in (output, thinking)
+    )
+
+
+_THINKING_TEXT_AND_TOOL = (
+    *_block(0, {"type": "thinking", "thinking": ""}, {"type": "thinking_delta", "thinking": "The user wants weather"}),
+    *_text_block("Let me look that up for you.", index=1),
+    *_block(
+        2,
+        {"type": "tool_use", "id": "toolu_cut", "name": "get_weather", "input": {}},
+        {"type": "input_json_delta", "partial_json": '{"city": "Par'},
+    ),
+)
+
+
+@pytest.mark.asyncio
+async def test_failure_logging_bills_every_output_token_a_cut_relayed():
+    """
+    A Messages stream cut inside a tool call, after it relayed a thinking block and text, and before any message_delta,
+    bills every output token it relayed, the thinking, the text and the tool call's input, by the ruled formula on the
+    pass-through's own assembly, not the text alone
+    """
+    frames = (_message_start({"input_tokens": 52, "output_tokens": 1}), *_THINKING_TEXT_AND_TOOL)
+
+    rows = await _cut_messages_rows(frames)
+
+    output = _relayed_output_count(frames)
+    text_only = litellm.token_counter(model=_CUT_MODEL, text="Let me look that up for you.", count_response_tokens=True)
+    rates = litellm.model_cost[_CUT_MODEL]
+    assert output > text_only
+    assert [row[:4] for row in rows] == [("failure", 52, output, 52 + output)]
+    assert rows[0][4] == pytest.approx(52 * rates["input_cost_per_token"] + output * rates["output_cost_per_token"])
+    assert rows[0][5] == "estimated"
+
+
+@pytest.mark.asyncio
+async def test_failure_logging_keeps_the_input_a_message_start_reported_beside_nested_cache_writes():
+    """
+    A cut whose message_start reported its input beside nested cache writes stores the prompt as v1.106.3 reads it,
+    input_tokens with no writes added, so the field means the same on every route, and still bills the writes once at
+    their rate
+    """
+    start = _message_start(
+        {
+            "input_tokens": 572,
+            "output_tokens": 0,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": None,
+            "cache_creation": {"ephemeral_5m_input_tokens": 1985, "ephemeral_1h_input_tokens": 0},
+        }
+    )
+    frames = (start, *_THINKING_TEXT_AND_TOOL)
+
+    rows = await _cut_messages_rows(frames)
+
+    output = _relayed_output_count(frames)
+    rates = litellm.model_cost[_CUT_MODEL]
+    assert [row[:4] for row in rows] == [("failure", 572, output, 572 + output)]
+    assert rows[0][4] == pytest.approx(
+        572 * rates["input_cost_per_token"]
+        + 1985 * rates["cache_creation_input_token_cost"]
+        + output * rates["output_cost_per_token"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_failure_logging_bills_the_highest_output_a_message_delta_reported():
+    """A cut whose message_delta events reported 1110 and then 0 bills 1110: a later lower count withdraws nothing"""
+    frames = (
+        _message_start({"input_tokens": 52, "output_tokens": 1}),
+        *_text_block("Hi"),
+        _message_delta(1110),
+        _message_delta(0),
+    )
+
+    rows = await _cut_messages_rows(frames)
+
+    rates = litellm.model_cost[_CUT_MODEL]
+    assert [row[:4] for row in rows] == [("failure", 52, 1110, 1162)]
+    assert rows[0][4] == pytest.approx(52 * rates["input_cost_per_token"] + 1110 * rates["output_cost_per_token"])
+    assert rows[0][5] == "provider"
+
+
+@pytest.mark.asyncio
+async def test_failure_logging_counts_a_text_only_cut_from_its_text():
+    """A cut that relayed only text counts its output from that text, as before"""
+    rows = await _cut_messages_rows((_message_start({"input_tokens": 52, "output_tokens": 1}), *_text_block("partial")))
+
+    reply = litellm.token_counter(model=_CUT_MODEL, text="partial", count_response_tokens=True)
+    assert [(*row[:4], row[5]) for row in rows] == [("failure", 52, reply, 52 + reply, "estimated")]
+
+
+@pytest.mark.asyncio
+async def test_failure_logging_counts_the_relayed_content_in_event_order_where_the_assembly_reads_none():
+    """
+    A served cut whose message_start carried no usage leaves the pass-through's assembly nothing to read, so its output
+    is counted over the relayed thinking, text and tool input strings in the order they arrived
+    """
+    rows = await _cut_messages_rows((_message_start(None), *_THINKING_TEXT_AND_TOOL))
+
+    relayed = "The user wants weather" + "Let me look that up for you." + '{"city": "Par'
+    output = litellm.token_counter(model=_CUT_MODEL, text=relayed, count_response_tokens=True)
+    assert [row[2] for row in rows] == [output]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("start_usage", "tail", "row"),
+    [
+        pytest.param(
+            {"input_tokens": 10, "output_tokens": 1},
+            _block(0, {"type": "text", "text": ""}),
+            (10, 1, 11),
+            id="empty-block-start",
+        ),
+        pytest.param(
+            {"input_tokens": 3291, "output_tokens": 3},
+            _block(0, {"type": "text", "text": ""}, {"type": "compaction_delta", "content": None}),
+            (3291, 3, 3294),
+            id="delta-without-content",
+        ),
+        pytest.param(
+            {"input_tokens": None, "output_tokens": None, "cache_creation": {"ephemeral_5m_input_tokens": 779}},
+            (),
+            (0, 0, 0),
+            id="nested-writes-only",
+        ),
+    ],
+)
+async def test_failure_logging_keeps_v1_106_3s_row_for_a_cut_that_served_nothing(
+    start_usage: dict, tail: tuple[bytes, ...], row: tuple[int, int, int]
+):
+    """
+    A cut whose client got no content_block_delta carrying content served no answer, so its row is the one v1.106.3
+    writes, message_start's placeholder output kept and no prompt counted or floored at the writes, whose cost the
+    reading still bills
+    """
+    frames = (_message_start(start_usage), *tail)
+
+    rows = await _cut_messages_rows(frames)
+
+    rates = litellm.model_cost[_CUT_MODEL]
+    writes = 779 if "cache_creation" in start_usage else 0
+    assert [row_[1:4] for row_ in rows] == [row]
+    assert rows[0][4] == pytest.approx(
+        row[0] * rates["input_cost_per_token"]
+        + row[1] * rates["output_cost_per_token"]
+        + writes * rates["cache_creation_input_token_cost"]
+    )
+
+
+def _usage_details(usage_object: dict) -> tuple[object, ...]:
+    """The cache counts and the cached, cache-write and reasoning details a row's usage object holds"""
+    prompt = usage_object.get("prompt_tokens_details") or {}
+    completion = usage_object.get("completion_tokens_details") or {}
+    return (
+        usage_object.get("cache_read_input_tokens"),
+        usage_object.get("cache_creation_input_tokens"),
+        prompt.get("cached_tokens"),
+        prompt.get("cache_write_tokens"),
+        completion.get("reasoning_tokens"),
+    )
+
+
+_PASS_THROUGH_MODEL = "claude-haiku-4-5"
+
+
+async def _pass_through_cut_payload(frames: tuple[bytes, ...]) -> tuple[list, dict]:
+    """
+    The failure rows of a /v1/messages pass-through stream to an Anthropic deployment that relayed `frames` to the
+    client and then broke, its logging object holding the provider and the empty optional params the pass-through
+    route gives it, and the failure payload the proxy's failure row reads from that logging object once failure
+    logging is done
+    """
+    recorder = _EventRecorder()
+    logging_obj = LiteLLMLoggingObj(
+        model=_PASS_THROUGH_MODEL,
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="pass_through_endpoint",
+        start_time=datetime.now(),
+        litellm_call_id="pass-through-cut",
+        function_id="pass-through-cut",
+        dynamic_async_success_callbacks=[recorder],
+        dynamic_async_failure_callbacks=[recorder],
+    )
+    logging_obj.model_call_details["custom_llm_provider"] = "anthropic"
+    logging_obj.optional_params = {}
+    await PassThroughStreamingHandler.schedule_stream_failure_logging(
+        litellm_logging_obj=logging_obj,
+        endpoint_type=EndpointType.ANTHROPIC,
+        request_body={"model": _PASS_THROUGH_MODEL, "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+        raw_bytes=list(frames),
+        exception=httpx.RemoteProtocolError("peer closed connection without sending complete message body"),
+    )
+    rows = await _failure_rows(recorder)
+    return rows, logging_obj.model_call_details["standard_logging_object"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("start_usage", "breakdown"),
+    [
+        pytest.param(None, False, id="usage-null"),
+        pytest.param(
+            {"input_tokens": None, "output_tokens": 0, "cache_read_input_tokens": None},
+            True,
+            id="usage-reports-no-count",
+        ),
+    ],
+)
+async def test_failure_logging_keeps_v1_106_3s_usage_object_for_a_cut_that_served_nothing(
+    start_usage: dict | None, breakdown: bool
+):
+    """
+    A cut that served no answer writes v1.106.3's row, usage object included: the cache counts and the cached,
+    cache-write and reasoning details v1.106.3 read, 0 each where no event reported one, and the cost breakdown of the
+    response it costed. A message_start whose usage is null fails v1.106.3's assembly, so v1.106.3 costs the usage-only
+    reading it falls back to, which records no breakdown; one it assembles records the zero breakdown of its cost
+    """
+    rows, payload = await _pass_through_cut_payload(
+        (_message_start(start_usage), *_block(0, {"type": "text", "text": ""}))
+    )
+
+    assert [row[1:4] for row in rows] == [(0, 0, 0)]
+    assert _usage_details(payload["metadata"]["usage_object"]) == (0, 0, 0, 0, 0)
+    assert (payload.get("cost_breakdown") is not None) == breakdown
+
+
+def _anthropic_stream_that_fails_before_relaying(received_before_failing: bytes):
+    mock = MagicMock(spec=httpx.Response)
+    mock.status_code = 200
+
+    async def _aiter_bytes():
+        if received_before_failing:
+            yield received_before_failing
+        raise httpx.ReadTimeout("Timeout on reading data from socket")
+
+    mock.aiter_bytes = _aiter_bytes
+    return mock
+
+
+_HALF_A_MESSAGE_START = _anthropic_sse(
+    "message_start",
+    {
+        "type": "message_start",
+        "message": {"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-sonnet-5", "content": []},
+    },
+)[:40]
+
+
+async def _failure_payloads_after_an_unrelayed_stream(received_before_failing: bytes):
+    """The chunks the client received and the failure payloads logged for an Anthropic stream that fails"""
+    recorder = _EventRecorder()
+    logging_obj = LiteLLMLoggingObj(
+        model="claude-sonnet-5",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime.now(),
+        litellm_call_id="test-unserved-stream",
+        function_id="test-unserved-stream",
+        dynamic_async_success_callbacks=[recorder],
+        dynamic_async_failure_callbacks=[recorder],
+    )
+    received = []
+
+    async def _consume_stream():
+        async for chunk in PassThroughStreamingHandler.chunk_processor(
+            response=_anthropic_stream_that_fails_before_relaying(received_before_failing),
+            request_body={"model": "claude-sonnet-5", "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+            litellm_logging_obj=logging_obj,
+            endpoint_type=EndpointType.ANTHROPIC,
+            start_time=datetime.now(),
+            passthrough_success_handler_obj=MagicMock(),
+            url_route="/v1/messages",
+        ):
+            received.append(chunk)
+
+    with pytest.raises(httpx.ReadTimeout):
+        await _consume_stream()
+
+    for _ in range(300):
+        if recorder.failure_kwargs:
+            break
+        await asyncio.sleep(0.01)
+    return received, [kwargs["standard_logging_object"] for kwargs in recorder.failure_kwargs]
+
+
+@pytest.mark.parametrize(
+    ("received_before_failing", "cost_injection"),
+    [(b"", False), (_HALF_A_MESSAGE_START, True)],
+    ids=["no-bytes", "message-start-received-not-relayed"],
+)
+@pytest.mark.asyncio
+async def test_chunk_processor_failing_before_it_relayed_a_byte_writes_no_counted_usage(
+    monkeypatch, received_before_failing, cost_injection
+):
+    """A stream that fails before any byte reached the client served no answer, so its failure row is the one
+    v1.106.3 writes: no prompt counted and no cost, whether nothing arrived or a message_start frame arrived but,
+    still incomplete under cost injection, was never relayed."""
+    monkeypatch.setattr(litellm, "include_cost_in_streaming_usage", cost_injection)
+
+    received, payloads = await _failure_payloads_after_an_unrelayed_stream(received_before_failing)
+
+    assert received == []
+    assert len(payloads) == 1
+    assert (payloads[0]["prompt_tokens"], payloads[0]["total_tokens"], payloads[0]["response_cost"]) == (0, 0, 0)
+
+
+@pytest.mark.asyncio
+async def test_chunk_processor_failing_on_an_unrelayed_message_start_says_no_count_was_reported(monkeypatch):
+    """A stream whose half-received message_start never reached the client served no answer: its row is v1.106.3's,
+    0/0/0 at no cost, and since no event reported a count and LiteLLM counted none, it says `none`"""
+    monkeypatch.setattr(litellm, "include_cost_in_streaming_usage", True)
+
+    received, payloads = await _failure_payloads_after_an_unrelayed_stream(_HALF_A_MESSAGE_START)
+
+    assert received == []
+    rows = [(payload["prompt_tokens"], payload["completion_tokens"], payload["response_cost"]) for payload in payloads]
+    assert rows == [(0, 0, 0)]
+    assert payloads[0]["metadata"]["usage_source"] == "none", payloads[0]["metadata"]
+
+
+@pytest.mark.asyncio
+async def test_chunk_processor_failing_after_it_relayed_no_content_counts_no_prompt():
+    """
+    A stream that relayed its message_start and an empty text block to the client and then failed served no answer.
+    With no input reported and only nested cache writes, its row is v1.106.3's: no prompt counted from the request or
+    floored at the writes, as a served cut's would be, and the writes billed at their own rate
+    """
+    start = _message_start(
+        {"input_tokens": None, "output_tokens": None, "cache_creation": {"ephemeral_5m_input_tokens": 779}}
+    )
+    frames = start + b"".join(_block(0, {"type": "text", "text": ""}))
+
+    received, payloads = await _failure_payloads_after_an_unrelayed_stream(frames)
+
+    assert b"".join(received) == frames
+    rows = [(payload["prompt_tokens"], payload["completion_tokens"], payload["total_tokens"]) for payload in payloads]
+    assert rows == [(0, 0, 0)]
+    rates = litellm.model_cost[_CUT_MODEL]
+    assert payloads[0]["response_cost"] == pytest.approx(779 * rates["cache_creation_input_token_cost"])
 
 
 def _google_sse(prompt_tokens: int, completion_tokens: int, text: str) -> bytes:

@@ -760,7 +760,7 @@ def _get_batch_job_usage_from_response_body(
     if custom_llm_provider == "xai":
         from litellm.llms.xai.chat.transformation import XAIChatConfig
 
-        XAIChatConfig.fold_reasoning_tokens_into_completion(usage)
+        return XAIChatConfig.folded_reasoning_usage(usage)
     return usage
 
 

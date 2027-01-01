@@ -45,6 +45,7 @@ from litellm.types.responses.main import (
     build_web_search_call,
 )
 from litellm.types.utils import (
+    USAGE_COUNTS,
     Delta,
     GenericStreamingChunk,
     LlmProviders,
@@ -52,7 +53,9 @@ from litellm.types.utils import (
     ModelResponseStream,
     StreamingChoices,
     Usage,
+    UsageCount,
     generate_id,
+    reports_a_usage_count,
 )
 
 from ...base import BaseLLM
@@ -558,6 +561,8 @@ class ModelResponseIterator:
         self.json_mode = json_mode
         self.speed = speed
         self._cumulative_usage: Mapping[str, object] = MappingProxyType({})
+        self._message_delta_arrived = False
+        self._a_count_reported = False
         # rewritten-name -> caller's original. Built per-request from the
         # forward map in AnthropicConfig._build_request_tool_name_maps; only
         # contains entries we actually rewrote, so a tool legitimately named
@@ -635,15 +640,46 @@ class ModelResponseIterator:
     def _handle_usage(self, anthropic_usage_chunk: Mapping[str, object]) -> Usage:
         # message_delta usage is cumulative but may omit fields reported at message_start.
         self._cumulative_usage = MappingProxyType({**self._cumulative_usage, **anthropic_usage_chunk})
+        reported_fields: Final = (
+            anthropic_usage_chunk
+            if self._message_delta_arrived
+            else {field: value for field, value in anthropic_usage_chunk.items() if field != "output_tokens"}
+        )
+        self._a_count_reported = self._a_count_reported or reports_a_usage_count(reported_fields)
         reasoning_content: Final = "".join(self.reasoning_content_chunks) if self.reasoning_content_chunks else None
         usage: Final = AnthropicConfig().calculate_usage(
             usage_object=self._cumulative_usage,
             reasoning_content=reasoning_content,
             speed=self.speed,
         )
-        if usage.speed is not None:
-            self.speed = usage.speed
-        return usage
+        reported_speed: Final = self._cumulative_usage.get("speed")
+        if isinstance(reported_speed, str):
+            self.speed = reported_speed
+        unreported: Final = self._unreported_counts()
+        if unreported == frozenset(USAGE_COUNTS):
+            return Usage(speed=self.speed).with_reading(usage.with_unreported(unreported).as_reporting_no_count())
+        return usage.with_unreported(unreported) if unreported else usage
+
+    def _unreported_counts(self) -> frozenset[UsageCount]:
+        """
+        The counts no event reported: every count of a stream whose events reported none, message_start's output
+        placeholder aside, and, until message_delta arrives, the output, whose message_start value is a placeholder, and
+        an input message_start left out. v1.106.3's prompt is input_tokens plus the two flat cache counts, so any of
+        them states the input; a cache count of 0 adds nothing to it, as an absent one does, and the nested
+        cache_creation breakdown is no part of it. A stream cut there counts what no event reported; message_delta's
+        usage is the stream's own.
+        """
+        if not self._a_count_reported:
+            return frozenset(USAGE_COUNTS)
+        if self._message_delta_arrived:
+            return frozenset()
+        reported: Final = self._cumulative_usage
+        input_reported: Final = (
+            reported.get("input_tokens") is not None
+            or bool(reported.get("cache_read_input_tokens"))
+            or bool(reported.get("cache_creation_input_tokens"))
+        )
+        return frozenset(("completion_tokens",) if input_reported else ("completion_tokens", "prompt_tokens"))
 
     def _content_block_delta_helper(
         self, chunk: dict
@@ -998,8 +1034,9 @@ class ModelResponseIterator:
                 start_message: Final = message_start_block["message"]
                 if "model" in start_message:
                     self.served_model = start_message["model"]
-                if "usage" in message_start_block["message"]:
-                    usage = self._handle_usage(anthropic_usage_chunk=message_start_block["message"]["usage"])
+                start_usage: Final = start_message.get("usage")
+                if start_usage is not None:
+                    usage = self._handle_usage(anthropic_usage_chunk=start_usage)
             elif type_chunk == "error":
                 """
                 {"type":"error","error":{"details":null,"type":"api_error","message":"Internal server error"}      }
@@ -1099,9 +1136,9 @@ class ModelResponseIterator:
         # (matches OpenAI behavior and non-streaming Anthropic implementation)
         if self.converted_response_format_tool:
             finish_reason = "stop"
-        usage: Final = (
-            self._handle_usage(anthropic_usage_chunk=message_delta["usage"]) if "usage" in message_delta else None
-        )
+        delta_usage: Final = message_delta.get("usage")
+        self._message_delta_arrived = True
+        usage: Final = None if delta_usage is None else self._handle_usage(anthropic_usage_chunk=delta_usage)
         container: Final = message_delta["delta"].get("container")
         return finish_reason, usage, container
 

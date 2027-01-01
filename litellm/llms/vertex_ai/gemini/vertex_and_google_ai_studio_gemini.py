@@ -77,6 +77,7 @@ from litellm.types.utils import (
     PromptTokensDetailsWrapper,
     TopLogprob,
     Usage,
+    reports_a_usage_count,
 )
 from litellm.utils import (
     CustomStreamWrapper,
@@ -1797,8 +1798,10 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
     def _calculate_usage(
         completion_response: GenerateContentResponseBody | BidiGenerateContentServerMessage,
     ) -> Usage:
-        if completion_response is not None and "usageMetadata" not in completion_response:
-            raise ValueError(f"usageMetadata not found in completion_response. Got={completion_response}")
+        response_fields: Final = cast("Mapping[str, object]", completion_response)  # cast-ok: a JSON response body
+        reported_metadata: Final = response_fields.get("usageMetadata")
+        if not reports_a_usage_count(reported_metadata) or not isinstance(reported_metadata, Mapping):
+            return Usage()
         cached_tokens: int | None = None
         # Separate variables for prompt tokens by modality
         prompt_audio_tokens: int | None = None
@@ -1809,7 +1812,10 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         reasoning_tokens: int | None = None
         response_tokens: int | None = None
         response_tokens_details: CompletionTokensDetailsWrapper | None = None
-        usage_metadata: Final = completion_response["usageMetadata"]
+        metadata_fields: Final = cast("Mapping[str, object]", reported_metadata)  # cast-ok: a JSON object
+        usage_metadata: Final = cast(  # cast-ok: usageMetadata without its nulls, which report nothing
+            UsageMetadata, {field: count for field, count in metadata_fields.items() if count is not None}
+        )
 
         def _get_token_count(detail: Mapping[str, object]) -> int:
             raw_token_count: Final = detail.get("tokenCount", detail.get("token_count", 0))
@@ -1954,14 +1960,22 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
             else (tool_use_prompt_tokens or 0)
         )
 
-        completion_tokens = response_tokens or completion_response["usageMetadata"].get("candidatesTokenCount", 0)
-        if not VertexGeminiConfig.is_candidate_token_count_inclusive(usage_metadata) and reasoning_tokens:
-            completion_tokens = reasoning_tokens + completion_tokens
+        candidates_or_response_tokens: Final = response_tokens or usage_metadata.get("candidatesTokenCount")
+        completion_tokens: Final = (
+            reasoning_tokens + (candidates_or_response_tokens or 0)
+            if not VertexGeminiConfig.is_candidate_token_count_inclusive(usage_metadata) and reasoning_tokens
+            else candidates_or_response_tokens
+        )
+        reported_prompt_tokens: Final = usage_metadata.get("promptTokenCount")
         ## GET USAGE ##
         usage: Final = Usage(
-            prompt_tokens=usage_metadata.get("promptTokenCount", 0) + billable_tool_use_prompt_tokens,
+            prompt_tokens=(
+                None
+                if reported_prompt_tokens is None and not billable_tool_use_prompt_tokens
+                else (reported_prompt_tokens or 0) + billable_tool_use_prompt_tokens
+            ),
             completion_tokens=completion_tokens,
-            total_tokens=usage_metadata.get("totalTokenCount", 0),
+            total_tokens=usage_metadata.get("totalTokenCount"),
             prompt_tokens_details=prompt_tokens_details,
             cache_read_input_tokens=cached_tokens,
             reasoning_tokens=reasoning_tokens,
@@ -2613,7 +2627,8 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
             )
 
             ## ADD TRAFFIC TYPE ##
-            traffic_type: Final = completion_response.get("usageMetadata", {}).get("trafficType")
+            response_metadata: Final = completion_response.get("usageMetadata")
+            traffic_type: Final = response_metadata.get("trafficType") if response_metadata else None
             if traffic_type:
                 model_response.hidden_params.setdefault("provider_specific_fields", {})["traffic_type"] = traffic_type
 
@@ -3355,7 +3370,8 @@ class ModelResponseIterator:
         model_response: "ModelResponseStream",
         grounding_metadata: list[dict],
     ) -> Usage | None:
-        if "usageMetadata" not in processed_chunk:
+        chunk_metadata: Final = processed_chunk.get("usageMetadata")
+        if not chunk_metadata:
             return None
 
         usage: Final = VertexGeminiConfig.calculate_usage(
@@ -3364,7 +3380,7 @@ class ModelResponseIterator:
 
         VertexGeminiConfig.set_grounding_usage_counters(usage, grounding_metadata)
 
-        traffic_type: Final = processed_chunk.get("usageMetadata", {}).get("trafficType")
+        traffic_type: Final = chunk_metadata.get("trafficType")
         if traffic_type:
             model_response.hidden_params.setdefault("provider_specific_fields", {})["traffic_type"] = traffic_type
 

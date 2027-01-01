@@ -12,6 +12,7 @@ class UsagePerChunk(TypedDict):
     web_search_requests: int | None
     google_maps_grounding_requests: ReadOnly[int | None]
     completion_tokens_details: CompletionTokensDetails | None
+    reported_completion_details: ReadOnly[CompletionTokensDetails | None]
     prompt_tokens_details: PromptTokensDetailsWrapper | None
     cost: float | None
     inference_geo: str | None

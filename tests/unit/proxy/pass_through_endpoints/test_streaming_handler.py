@@ -235,3 +235,30 @@ async def test_failed_anthropic_stream_records_partial_usage_off_the_event_loop(
     partial_usage = logging_obj.record_partial_usage_for_failure.call_args.kwargs["usage"]
     assert partial_usage.completion_tokens > 100_000
     assert_loop_stayed_free(took, lags)
+
+
+def test_failed_anthropic_stream_split_across_transport_reads_bills_the_input_message_start_reported():
+    """Transport reads split SSE events anywhere, and the failure row still bills the input message_start reported"""
+    model = "claude-haiku-4-5"
+    stream = b"".join(_interrupted_anthropic_stream(model, "a partial reply relayed before the upstream broke"))
+    reads = [stream[start : start + 7] for start in range(0, len(stream), 7)]
+    logging_obj = LiteLLMLoggingObj(
+        model=model,
+        messages=[{"role": "user", "content": "hello"}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime.now(),
+        litellm_call_id="test-split-transport-reads",
+        function_id="test-split-transport-reads",
+    )
+
+    PassThroughStreamingHandler._record_partial_usage_for_failure(
+        litellm_logging_obj=logging_obj,
+        endpoint_type=EndpointType.ANTHROPIC,
+        request_body={"model": model, "stream": True, "messages": [{"role": "user", "content": "hello"}]},
+        raw_bytes=reads,
+        relayed_to_client=True,
+        stream_context=None,
+    )
+
+    assert logging_obj.model_call_details["combined_usage_object"].prompt_tokens == 29

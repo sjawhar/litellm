@@ -1,8 +1,19 @@
+import ast
 import json
-from typing import Final, Protocol, cast
+import pathlib
+from collections.abc import Iterator, Mapping
+from importlib import import_module
+from inspect import getmembers
+from itertools import chain
+from pkgutil import walk_packages
+from types import MappingProxyType
+from typing import Final, Protocol, TypeGuard, cast, get_args
 
 import pytest
+from pydantic import BaseModel, TypeAdapter
+from typing_extensions import get_type_hints, is_typeddict
 
+import litellm
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR
 from litellm.types.agents import (
     AgentCreateResponse,
@@ -19,17 +30,27 @@ from litellm.types.interactions.generated import (
     InteractionsAPIResponse,
     InteractionsAPIStreamingResponse,
 )
+from litellm.types.llms.anthropic import AnthropicOutputTokensDetails, AnthropicResponseUsageBlock, UsageDelta
+from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicUsage
+from litellm.types.llms.openai import ResponseAPIUsage
+from litellm.types.llms.vertex_ai import UsageMetadata
+from litellm.types.llms.xai import XAIUsage
 from litellm.types.responses.main import DeleteResponseResult
 from litellm.types.utils import (
+    USAGE_COUNT_FIELDS,
+    USAGE_NON_COUNT_FIELDS,
     EmbeddingResponse,
     HiddenParams,
     ImageObject,
     ImageResponse,
     ModelResponse,
     ModelResponseStream,
+    PromptTokensDetails,
     TextCompletionResponse,
+    Usage,
     all_litellm_params,
     is_decisions_model_mode,
+    reports_a_usage_count,
     text_tokens_without_nested_reasoning,
 )
 
@@ -967,3 +988,621 @@ def test_text_tokens_without_nested_reasoning_clamps(
         )
         == expected_text_tokens
     )
+
+
+@pytest.mark.parametrize(
+    ("fields", "reports", "source"),
+    (
+        pytest.param({}, False, "none", id="no_field"),
+        pytest.param({"cost": 0.123}, False, "none", id="price_only"),
+        pytest.param({"cost": 0}, False, "none", id="whole_price_only"),
+        pytest.param({"cost_in_usd_ticks": 37756000}, False, "none", id="price_in_ticks_only"),
+        pytest.param({"input_tokens": 0}, True, "provider", id="explicit_zero"),
+        pytest.param({"input_tokens": 0, "cost": 0.123}, True, "provider", id="explicit_zero_beside_a_price"),
+        pytest.param({"prompt_tokens_details": {"cached_tokens": 0}}, True, "provider", id="count_in_details"),
+        pytest.param({"server_tool_use": {"web_search_requests": 3}}, True, "provider", id="server_tool_count_only"),
+        pytest.param(
+            {"cost_in_usd_ticks": 37756000, "server_tool_use": {"web_search_requests": 0}},
+            True,
+            "provider",
+            id="server_tool_count_beside_a_price_in_ticks",
+        ),
+        pytest.param({"server_tool_use": {"web_search_requests": None}}, False, "none", id="server_tool_nulls_only"),
+        pytest.param(
+            {"promptTokensDetails": [{"modality": "TEXT", "token_count": 0}]},
+            True,
+            "provider",
+            id="snake_case_gemini_detail_count_only",
+        ),
+        pytest.param(
+            {"server_tool_use": {"web_fetch_requests": 3}}, True, "provider", id="anthropic_web_fetch_count_only"
+        ),
+        pytest.param({"num_sources_used": 2}, True, "provider", id="xai_sources_count_only"),
+        pytest.param({"num_server_side_tools_used": 2}, True, "provider", id="xai_server_side_tools_count_only"),
+        pytest.param({"citation_tokens": 5}, True, "provider", id="perplexity_citation_count_only"),
+        pytest.param({"num_search_queries": 1}, True, "provider", id="perplexity_search_query_count_only"),
+        pytest.param({"search_queries": 1}, True, "provider", id="perplexity_search_queries_count_only"),
+    ),
+)
+def test_a_usage_reports_a_count_where_a_count_field_holds_a_whole_number(
+    fields: Mapping[str, object], reports: bool, source: str
+) -> None:
+    """
+    A count is a whole number in a count field at any depth, a server tool count as much as a token count. A price is
+    none, as a fraction or as a whole number of ticks
+    """
+    assert reports_a_usage_count(MappingProxyType(fields)) is reports
+    assert Usage(**fields).usage_source == source
+
+
+_USAGE_SHAPES: Final = (
+    Usage,
+    ResponseAPIUsage,
+    AnthropicUsage,
+    UsageDelta,
+    AnthropicResponseUsageBlock,
+    AnthropicOutputTokensDetails,
+    UsageMetadata,
+    XAIUsage,
+)
+"""The shapes of the usage objects LiteLLM reads a count from, each with every model and TypedDict it nests"""
+
+_SENT_FIELDS: Final = TypeAdapter(Mapping[str, object])
+_SENT_ITEMS: Final = TypeAdapter(tuple[object, ...])
+
+_PARSER_READ_USAGES: Final[Mapping[str, Mapping[str, object]]] = MappingProxyType(
+    {
+        "gemini-usage-metadata-with-a-snake-case-detail": {
+            "promptTokenCount": 5,
+            "promptTokensDetails": [{"modality": "TEXT", "token_count": 5}],
+        },
+        "vertex-agent-engine-usage-metadata": {
+            "prompt_token_count": 100,
+            "candidates_token_count": 50,
+            "total_token_count": 150,
+        },
+        "deepseek-usage-with-cache-hits": {
+            "prompt_tokens": 10,
+            "completion_tokens": 5,
+            "total_tokens": 15,
+            "prompt_cache_hit_tokens": 4,
+        },
+    }
+)
+"""
+Usages carrying the count keys LiteLLM's parsers read beyond the typed usage shapes: the Gemini parsers read a detail's
+`token_count` beside `tokenCount`, the Vertex Agent Engine parser reads snake_case usage metadata, and Usage reads
+DeepSeek's cache hits
+"""
+
+
+def _field_annotations(shape: type) -> Mapping[str, object]:
+    if issubclass(shape, BaseModel):
+        return MappingProxyType({field: info.annotation for field, info in shape.model_fields.items()})
+    return MappingProxyType(get_type_hints(shape))
+
+
+def _named_types(annotation: object) -> tuple[object, ...]:
+    """The types an annotation names, through its unions, containers and qualifiers"""
+    arguments: Final = get_args(annotation)
+    return tuple(chain.from_iterable(map(_named_types, arguments))) if arguments else (annotation,)
+
+
+def _is_shape(kind: object) -> TypeGuard[type]:
+    return is_typeddict(kind) or (isinstance(kind, type) and issubclass(kind, BaseModel))
+
+
+def _numeric_fields(shape: type) -> frozenset[str]:
+    """Every field of `shape`, and of each shape it nests, whose annotation admits an int or a float"""
+    named: Final = MappingProxyType(
+        {field: _named_types(annotation) for field, annotation in _field_annotations(shape).items()}
+    )
+    numeric: Final = frozenset(field for field, kinds in named.items() if int in kinds or float in kinds)
+    nested: Final = frozenset(filter(_is_shape, chain.from_iterable(named.values())))
+    return numeric.union(*map(_numeric_fields, nested))
+
+
+def _numeric_keys(usage: object) -> frozenset[str]:
+    """Every key of a usage as a provider sent it, at any depth of its mappings and lists, that holds a number"""
+    if isinstance(usage, Mapping):
+        fields: Final = _SENT_FIELDS.validate_python(usage)
+        numeric: Final = frozenset(
+            key for key, value in fields.items() if isinstance(value, int | float) and not isinstance(value, bool)
+        )
+        return numeric.union(*map(_numeric_keys, fields.values()))
+    if isinstance(usage, list | tuple):
+        return frozenset[str]().union(*map(_numeric_keys, _SENT_ITEMS.validate_python(usage)))
+    return frozenset()
+
+
+def _sdk_usage_types() -> frozenset[type]:
+    """
+    Every pydantic usage type the installed Anthropic and OpenAI SDKs declare: each class in their types packages whose
+    name says Usage, found by importing every module there
+    """
+    import anthropic.types
+    import openai.types
+
+    packages: Final = (anthropic.types, openai.types)
+    module_infos: Final = chain.from_iterable(
+        walk_packages(package.__path__, f"{package.__name__}.") for package in packages
+    )
+    modules: Final = (*packages, *(import_module(info.name) for info in module_infos))
+    members: Final = chain.from_iterable(getmembers(module, _is_sdk_usage_type) for module in modules)
+    return frozenset(member for _, member in members)
+
+
+def _is_sdk_usage_type(member: object) -> TypeGuard[type]:
+    return isinstance(member, type) and issubclass(member, BaseModel) and "Usage" in member.__name__
+
+
+def _usage_owner(node: ast.AST) -> bool:
+    """Whether an expression names a usage object: its name, its attribute or the key it reads says usage"""
+    match node:
+        case ast.Name(id=name):
+            return "usage" in name.lower()
+        case ast.Attribute(attr=attr):
+            return "usage" in attr.lower()
+        case ast.Subscript(slice=ast.Constant(value=str() as key)):
+            return "usage" in key.lower()
+        case ast.Call(func=ast.Attribute(attr="get"), args=[ast.Constant(value=str() as key), *_]):
+            return "usage" in key.lower()
+        case _:
+            return False
+
+
+def _constant_key(node: ast.AST) -> str | None:
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
+
+
+def _callee_name(func: ast.AST) -> str:
+    match func:
+        case ast.Name(id=name):
+            return name
+        case ast.Attribute(attr=attr):
+            return attr
+        case _:
+            return ""
+
+
+def _usage_keys_at(node: ast.AST, called: frozenset[int]) -> tuple[str, ...]:
+    """
+    The usage keys one node reads, writes or builds: a get, item, membership, getattr or setattr on a usage object,
+    an attribute read on one, a keyword of a call to a usage type, or a key of a mapping sent as a usage
+    """
+    match node:
+        case ast.Call(func=ast.Attribute(attr="get" | "pop" | "setdefault", value=owner), args=[first, *_]) if (
+            _usage_owner(owner)
+        ):
+            return tuple(filter(None, (_constant_key(first),)))
+        case ast.Call(func=ast.Name(id="getattr" | "setattr" | "hasattr"), args=[owner, first, *_]) if _usage_owner(
+            owner
+        ):
+            return tuple(filter(None, (_constant_key(first),)))
+        case ast.Call(func=func, keywords=keywords) if "Usage" in _callee_name(func):
+            return tuple(keyword.arg for keyword in keywords if keyword.arg is not None)
+        case ast.Subscript(value=owner, slice=first) if _usage_owner(owner):
+            return tuple(filter(None, (_constant_key(first),)))
+        case ast.Compare(left=first, ops=[ast.In() | ast.NotIn()], comparators=[owner]) if _usage_owner(owner):
+            return tuple(filter(None, (_constant_key(first),)))
+        case ast.Attribute(value=owner, attr=attr) if id(node) not in called and _usage_owner(owner):
+            return (attr,)
+        case ast.Dict(keys=dict_keys, values=values):
+            pairs: Final = zip(dict_keys, values, strict=True)
+            return tuple(chain.from_iterable(_literal_keys(value) for key, value in pairs if _names_a_usage(key)))
+        case _:
+            return ()
+
+
+def _names_a_usage(key: ast.AST | None) -> bool:
+    return key is not None and "usage" in (_constant_key(key) or "").lower()
+
+
+def _literal_keys(value: ast.AST) -> tuple[str, ...]:
+    return tuple(filter(None, map(_constant_key, value.keys))) if isinstance(value, ast.Dict) else ()
+
+
+def _usage_keys_in(tree: ast.AST) -> Iterator[str]:
+    called: Final = frozenset(id(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call))
+    return chain.from_iterable(_usage_keys_at(node, called) for node in ast.walk(tree))
+
+
+def _parser_usage_keys() -> frozenset[str]:
+    """Every key the provider parsers under litellm/llms read from, write to or build a usage object with"""
+    parsers: Final = sorted((pathlib.Path(litellm.__file__).parent / "llms").rglob("*.py"))
+    trees: Final = (ast.parse(path.read_text(), filename=str(path)) for path in parsers)
+    return frozenset(chain.from_iterable(map(_usage_keys_in, trees)))
+
+
+_PASS_THROUGH_USAGE_SCHEMAS: Final[Mapping[str, tuple[str, str, frozenset[str]]]] = MappingProxyType(
+    {
+        "xai": (
+            "https://api.x.ai/api-docs/openapi.json",
+            "2026-12-20",
+            frozenset(
+                {
+                    "prompt_tokens",
+                    "completion_tokens",
+                    "total_tokens",
+                    "input_tokens",
+                    "output_tokens",
+                    "cost_in_usd_ticks",
+                    "cost_in_nano_usd",
+                    "num_sources_used",
+                    "num_server_side_tools_used",
+                    "prompt_tokens_details",
+                    "completion_tokens_details",
+                    "input_tokens_details",
+                    "output_tokens_details",
+                    "context_details",
+                    "server_side_tool_usage_details",
+                    "accepted_prediction_tokens",
+                    "audio_tokens",
+                    "reasoning_tokens",
+                    "rejected_prediction_tokens",
+                    "cached_tokens",
+                    "image_tokens",
+                    "text_tokens",
+                    "code_interpreter_calls",
+                    "document_search_calls",
+                    "file_search_calls",
+                    "image_generation_calls",
+                    "mcp_calls",
+                    "web_search_calls",
+                    "x_posts_fetched",
+                    "x_search_calls",
+                    "x_users_fetched",
+                }
+            ),
+        ),
+        "deepseek": (
+            "https://api-docs.deepseek.com/api/create-chat-completion/",
+            "2026-12-20",
+            frozenset(
+                {
+                    "prompt_tokens",
+                    "completion_tokens",
+                    "total_tokens",
+                    "prompt_tokens_details",
+                    "completion_tokens_details",
+                    "cached_tokens",
+                    "prompt_cache_hit_tokens",
+                    "prompt_cache_miss_tokens",
+                    "reasoning_tokens",
+                    "safety_tokens",
+                    "server_tool_use",
+                    "tool_search",
+                    "tool_fetch",
+                    "tool_image_search",
+                }
+            ),
+        ),
+        "perplexity": (
+            "https://docs.perplexity.ai/openapi.json",
+            "2026-12-20",
+            frozenset(
+                {
+                    "prompt_tokens",
+                    "completion_tokens",
+                    "total_tokens",
+                    "citation_tokens",
+                    "num_search_queries",
+                    "reasoning_tokens",
+                    "search_context_size",
+                    "cost",
+                }
+            ),
+        ),
+    }
+)
+"""
+The usage fields of the pass-through providers whose parsers hand the provider's usage to Usage without reading its
+keys, so no scan of LiteLLM's own code can find them. Each holds the provider's published schema, its URL and the day
+it was read: xAI's Usage and ModelUsage with their detail schemas, DeepSeek's chat completion usage, and Perplexity's
+UsageInfo
+"""
+
+
+def _pass_through_schema_fields() -> frozenset[str]:
+    return frozenset[str]().union(*(fields for _, _, fields in _PASS_THROUGH_USAGE_SCHEMAS.values()))
+
+
+def _wire_name(attribute: str) -> str:
+    """The key a provider sends for an SDK attribute: google-genai names it in snake_case and sends it in camelCase"""
+    head, *rest = attribute.split("_")
+    return head + "".join(word.capitalize() for word in rest)
+
+
+def _google_usage_fields() -> frozenset[str]:
+    """
+    Every numeric field of the installed google-genai SDK's usage types, under the wire names LiteLLM's Gemini and
+    Vertex parsers read
+    """
+    from google.genai import types as google_types
+
+    usage_types: Final = frozenset(member for _, member in getmembers(google_types, _is_sdk_usage_type))
+    declared: Final = frozenset[str]().union(*map(_numeric_fields, usage_types))
+    return frozenset(_wire_name(field) for field in declared if not field.startswith("_"))
+
+
+def _found_usage_fields() -> Mapping[str, frozenset[str]]:
+    """Every usage field, by where it was found: outside LiteLLM first, then LiteLLM's own shapes and parsers"""
+    return MappingProxyType(
+        {
+            "installed SDK usage types": frozenset[str]().union(*map(_numeric_fields, _sdk_usage_types())),
+            "installed google-genai usage types": _google_usage_fields(),
+            "published pass-through schemas": _pass_through_schema_fields(),
+            "provider parsers": _parser_usage_keys(),
+            "LiteLLM usage shapes": frozenset[str]().union(*map(_numeric_fields, _USAGE_SHAPES)),
+            "usages the parsers read": frozenset[str]().union(
+                *map(_numeric_keys, _PARSER_READ_USAGES.values()),
+                *map(_numeric_keys, _SERVER_TOOL_ONLY_USAGES.values()),
+            ),
+        }
+    )
+
+
+def _classification_gaps(
+    found: Mapping[str, frozenset[str]], counts: frozenset[str], non_counts: frozenset[str]
+) -> Mapping[str, frozenset[str]]:
+    everything: Final = frozenset[str]().union(*found.values())
+    classified: Final = counts | non_counts
+    return MappingProxyType(
+        {
+            "unclassified": everything - classified,
+            "classified but found nowhere": classified - everything,
+            "both a count and not": counts & non_counts,
+        }
+    )
+
+
+def test_every_usage_field_found_outside_the_table_is_classified() -> None:
+    """
+    Every numeric field of the installed SDKs' usage types, every field of the pass-through providers' published
+    schemas, every key a provider parser reads or keeps on a usage, and every numeric field of LiteLLM's usage shapes
+    is a count or not, and the table lists nothing found nowhere. A source that finds nothing is a failure, not a pass
+    """
+    found: Final = _found_usage_fields()
+    gaps: Final = _classification_gaps(found, USAGE_COUNT_FIELDS, USAGE_NON_COUNT_FIELDS)
+
+    assert [source for source, fields in found.items() if not fields] == []
+    assert {kind: sorted(fields) for kind, fields in gaps.items() if fields} == {}
+
+
+def test_the_completeness_check_reports_a_count_left_out_of_the_table() -> None:
+    """
+    With web_fetch_requests, a count the installed Anthropic SDK declares, taken out of the table, the check reports
+    exactly that field unclassified, so a count left out of the table cannot pass unseen
+    """
+    found: Final = _found_usage_fields()
+    gaps: Final = _classification_gaps(found, USAGE_COUNT_FIELDS - {"web_fetch_requests"}, USAGE_NON_COUNT_FIELDS)
+
+    assert "web_fetch_requests" in found["installed SDK usage types"]
+    assert gaps["unclassified"] == {"web_fetch_requests"}
+
+
+def test_the_completeness_check_reports_a_pass_through_count_no_other_source_knows() -> None:
+    """
+    A count only a pass-through provider's schema lists, with its own entry in the table and in LiteLLM's types taken
+    away, is still reported: xAI's num_sources_used is the field whose omission round 3 shipped
+    """
+    found: Final = MappingProxyType(
+        {
+            source: fields - {"num_sources_used"} if source != "published pass-through schemas" else fields
+            for source, fields in _found_usage_fields().items()
+        }
+    )
+    gaps: Final = _classification_gaps(found, USAGE_COUNT_FIELDS - {"num_sources_used"}, USAGE_NON_COUNT_FIELDS)
+
+    assert found["published pass-through schemas"] & {"num_sources_used"} == {"num_sources_used"}
+    assert gaps["unclassified"] == {"num_sources_used"}
+
+
+def test_the_completeness_check_fails_when_the_pass_through_source_finds_nothing() -> None:
+    """A source that enumerates nothing is a failure, not a pass, so an emptied fixture source cannot read as clean"""
+    found: Final = MappingProxyType(
+        {
+            source: frozenset[str]() if source == "published pass-through schemas" else fields
+            for source, fields in _found_usage_fields().items()
+        }
+    )
+
+    assert [source for source, fields in found.items() if not fields] == ["published pass-through schemas"]
+
+
+@pytest.mark.parametrize("field", sorted(USAGE_NON_COUNT_FIELDS))
+def test_a_count_nested_under_a_field_that_holds_no_count_is_still_a_count(field: str) -> None:
+    """The predicate walks every mapping and list, so a field that holds no count of its own never hides one"""
+    assert reports_a_usage_count(MappingProxyType({field: {"input_tokens": 0}}))
+    assert reports_a_usage_count(MappingProxyType({field: [{"input_tokens": 0}]}))
+
+
+_SERVER_TOOL_ONLY_USAGES: Final[Mapping[str, Mapping[str, object]]] = MappingProxyType(
+    {
+        "anthropic-stream-web-search-beside-a-null-cache-split": {
+            "cache_creation": None,
+            "server_tool_use": {"web_search_requests": 2},
+        },
+        "anthropic-stream-web-search-only": {"server_tool_use": {"web_search_requests": 3}},
+        "anthropic-stream-web-search-and-zero-tool-search-beside-null-cache-counts": {
+            "cache_creation_input_tokens": None,
+            "cache_read_input_tokens": None,
+            "server_tool_use": {"web_search_requests": 4, "tool_search_requests": 0},
+        },
+        "anthropic-stream-tool-search-beside-null-web-search-and-cache-counts": {
+            "cache_creation_input_tokens": None,
+            "cache_read_input_tokens": None,
+            "server_tool_use": {"web_search_requests": None, "tool_search_requests": 4},
+        },
+        "chat-stream-web-search-beside-a-null-prompt": {
+            "prompt_tokens": None,
+            "server_tool_use": {"web_search_requests": 1, "tool_search_requests": None},
+        },
+        "anthropic-whole-zero-web-search-and-tool-search-beside-a-null-output": {
+            "output_tokens": None,
+            "cache_creation_input_tokens": None,
+            "cache_creation": None,
+            "server_tool_use": {"web_search_requests": 0, "tool_search_requests": 3},
+        },
+        "chat-whole-tool-search-beside-null-token-counts": {
+            "prompt_tokens": None,
+            "completion_tokens": None,
+            "total_tokens": None,
+            "completion_tokens_details": None,
+            "server_tool_use": {"web_search_requests": None, "tool_search_requests": 3},
+        },
+        "chat-whole-zero-web-search-beside-empty-prompt-details": {
+            "prompt_tokens_details": {},
+            "completion_tokens_details": None,
+            "server_tool_use": {"web_search_requests": 0},
+        },
+        "chat-whole-tool-search-beside-a-null-reasoning-count": {
+            "prompt_tokens_details": None,
+            "completion_tokens_details": {"reasoning_tokens": None},
+            "server_tool_use": {"web_search_requests": None, "tool_search_requests": 2},
+        },
+        "chat-whole-web-search-beside-null-prompt-total-and-cached": {
+            "prompt_tokens": None,
+            "total_tokens": None,
+            "prompt_tokens_details": {"cached_tokens": None},
+            "server_tool_use": {"web_search_requests": 3, "tool_search_requests": None},
+        },
+        "chat-whole-tool-search-beside-a-null-total": {
+            "total_tokens": None,
+            "prompt_tokens_details": {},
+            "server_tool_use": {"web_search_requests": None, "tool_search_requests": 3},
+        },
+        "chat-whole-web-and-tool-search-beside-null-sides-and-cached": {
+            "prompt_tokens": None,
+            "completion_tokens": None,
+            "prompt_tokens_details": {"cached_tokens": None},
+            "server_tool_use": {"web_search_requests": 1, "tool_search_requests": 1},
+        },
+        "chat-whole-web-and-tool-search-beside-null-completion-and-total": {
+            "completion_tokens": None,
+            "total_tokens": None,
+            "prompt_tokens_details": {},
+            "server_tool_use": {"web_search_requests": 3, "tool_search_requests": 4},
+        },
+        "chat-whole-web-and-tool-search-beside-null-sides": {
+            "prompt_tokens": None,
+            "completion_tokens": None,
+            "completion_tokens_details": None,
+            "server_tool_use": {"web_search_requests": 4, "tool_search_requests": 2},
+        },
+        "anthropic-cut-stream-web-and-tool-search-beside-a-null-cache-write": {
+            "cache_creation_input_tokens": None,
+            "cache_creation": None,
+            "server_tool_use": {"web_search_requests": 1, "tool_search_requests": 1},
+        },
+        "messages-stream-web-search-only": {"server_tool_use": {"web_search_requests": 5}},
+        "messages-whole-web-and-tool-search-beside-a-null-output": {
+            "output_tokens": None,
+            "cache_creation_input_tokens": None,
+            "server_tool_use": {"web_search_requests": 3, "tool_search_requests": 1},
+        },
+        "responses-anthropic-stream-web-and-tool-search-beside-a-null-cache-split": {
+            "cache_creation": None,
+            "server_tool_use": {"web_search_requests": 1, "tool_search_requests": 2},
+        },
+        "responses-anthropic-stream-web-and-tool-search-beside-a-null-input": {
+            "input_tokens": None,
+            "cache_creation": None,
+            "server_tool_use": {"web_search_requests": 4, "tool_search_requests": 3},
+        },
+        "responses-anthropic-stream-web-search-beside-null-input-and-cache-counts": {
+            "input_tokens": None,
+            "cache_creation_input_tokens": None,
+            "cache_read_input_tokens": None,
+            "server_tool_use": {"web_search_requests": 5},
+        },
+        "responses-anthropic-stream-tool-search-beside-a-null-5m-cache-write": {
+            "cache_read_input_tokens": None,
+            "cache_creation": {"ephemeral_5m_input_tokens": None},
+            "server_tool_use": {"tool_search_requests": 1},
+        },
+        "responses-anthropic-stream-tool-search-beside-null-input-and-1h-cache-write": {
+            "input_tokens": None,
+            "cache_creation": {"ephemeral_1h_input_tokens": None},
+            "server_tool_use": {"tool_search_requests": 1},
+        },
+        "responses-anthropic-stream-zero-web-search-beside-a-null-input": {
+            "input_tokens": None,
+            "cache_read_input_tokens": None,
+            "cache_creation": None,
+            "server_tool_use": {"web_search_requests": 0, "tool_search_requests": None},
+        },
+        "text-stream-web-and-tool-search-beside-a-null-completion": {
+            "completion_tokens": None,
+            "completion_tokens_details": None,
+            "server_tool_use": {"web_search_requests": 3, "tool_search_requests": 3},
+        },
+        "text-whole-zero-web-search-and-tool-search-beside-null-details": {
+            "prompt_tokens_details": None,
+            "completion_tokens_details": None,
+            "server_tool_use": {"web_search_requests": 0, "tool_search_requests": 2},
+        },
+    }
+)
+"""
+Usages whose only count is a server tool count, every token count null or left out, on each route and mode that
+carries one, as LiteLLM reads each for the report decision: the first delivered usage carrying a count, a
+message_start without its output cursor
+"""
+
+
+@pytest.mark.parametrize("case_id", list(_SERVER_TOOL_ONLY_USAGES), ids=list(_SERVER_TOOL_ONLY_USAGES))
+def test_a_usage_counting_only_its_server_tool_calls_is_the_providers_report(case_id: str) -> None:
+    """
+    A usage whose only count is a server tool count, every token count null or left out, is the provider's report,
+    and without its server tool counts it reports none
+    """
+    reported: Final = _SERVER_TOOL_ONLY_USAGES[case_id]
+    without_tool_counts: Final = {field: value for field, value in reported.items() if field != "server_tool_use"}
+
+    assert reports_a_usage_count(reported) is True
+    assert reports_a_usage_count(without_tool_counts) is False
+
+
+def test_a_usage_count_nested_in_read_only_mappings_is_reported() -> None:
+    nested: Final = MappingProxyType({"cache_creation": MappingProxyType({"ephemeral_5m_input_tokens": 5})})
+
+    assert reports_a_usage_count(nested) is True
+    assert reports_a_usage_count(MappingProxyType({"promptTokensDetails": ({"tokenCount": 0},)})) is True
+
+
+def test_a_count_a_copy_sets_is_reported() -> None:
+    """A count set through model_copy is the provider's report, as one assigned to the usage is"""
+    copied: Final = Usage().model_copy(update={"prompt_tokens": 7})
+
+    assert copied.prompt_tokens == 7
+    assert not copied.is_unreported("prompt_tokens")
+    assert copied.usage_source == "provider"
+
+
+@pytest.mark.parametrize("response_type", (ModelResponse, ModelResponseStream), ids=("response", "stream-chunk"))
+def test_a_response_holds_a_usage_as_v1_106_3_reads_it_and_keeps_where_its_counts_came_from(
+    response_type: type[ModelResponse] | type[ModelResponseStream],
+) -> None:
+    """
+    A response reads a Usage's fields as v1.106.3 does, so prompt details OpenAI's type gave it answer every detail
+    field LiteLLM reads, and it keeps which counts the provider left out
+    """
+    usage: Final = Usage(completion_tokens=10, total_tokens=10)
+    usage.prompt_tokens_details = PromptTokensDetails(cached_tokens=3)
+
+    held: Final = response_type(usage=usage).usage
+
+    assert isinstance(held, Usage)
+    assert held.prompt_tokens_details is not None
+    assert (held.prompt_tokens_details.cached_tokens, held.prompt_tokens_details.image_tokens) == (3, None)
+    assert (held.is_unreported("prompt_tokens"), held.is_unreported("completion_tokens")) == (True, False)
+
+
+def test_a_usage_equals_one_built_from_the_same_counts_whichever_the_provider_left_out() -> None:
+    """Which counts the provider left out is no part of a usage's value: equal counts make equal usages"""
+    without_prompt: Final = Usage(completion_tokens=10, total_tokens=10)
+
+    assert without_prompt.is_unreported("prompt_tokens")
+    assert without_prompt == Usage(prompt_tokens=0, completion_tokens=10, total_tokens=10)
+    assert without_prompt != Usage(prompt_tokens=1, completion_tokens=10, total_tokens=11)

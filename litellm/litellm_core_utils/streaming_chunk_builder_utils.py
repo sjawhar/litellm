@@ -1,6 +1,7 @@
 import base64
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from functools import reduce
 from itertools import groupby
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, TypeAlias, TypedDict, Union, cast
@@ -32,8 +33,10 @@ from litellm.types.utils import (
     ModelResponseStream,
     PromptTokensDetailsWrapper,
     ServerToolUse,
+    StreamEnd,
     StreamingChoices,
     Usage,
+    UsageCount,
 )
 from litellm.utils import print_verbose, token_counter
 
@@ -201,6 +204,96 @@ def attach_cache_creation_token_details(
     if existing is not None:
         return prompt_tokens_details
     return prompt_tokens_details.model_copy(update={"cache_creation_token_details": cache_creation_token_details})
+
+
+def _detail_count(details: PromptTokensDetailsWrapper, field: str) -> int | None:
+    """A count the details hold, None where it is absent: the wrapper deletes a write alias whose value is null"""
+    value: Final[object] = getattr(details, field, None)
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _cache_write_lifetimes(details: PromptTokensDetailsWrapper) -> CacheCreationTokenDetails | None:
+    lifetimes: Final[object] = getattr(details, "cache_creation_token_details", None)
+    return lifetimes if isinstance(lifetimes, CacheCreationTokenDetails) else None
+
+
+def _aggregate_cache_writes(details: PromptTokensDetailsWrapper) -> int | None:
+    written: Final = _detail_count(details, "cache_write_tokens")
+    return written if written is not None else _detail_count(details, "cache_creation_tokens")
+
+
+def _reported_cache_writes(details: PromptTokensDetailsWrapper | None) -> int:
+    """
+    The cache writes reported details state: the larger of their aggregate count and the sum of their 5m and 1h
+    breakdown, since the aggregate holds the breakdown and Anthropic's transformation can state an aggregate of 0
+    beside a breakdown it read from the nested cache_creation object
+    """
+    if details is None:
+        return 0
+    lifetimes: Final = _cache_write_lifetimes(details)
+    five_minute: Final = 0 if lifetimes is None else lifetimes.ephemeral_5m_input_tokens or 0
+    one_hour: Final = 0 if lifetimes is None else lifetimes.ephemeral_1h_input_tokens or 0
+    return max(_aggregate_cache_writes(details) or 0, five_minute + one_hour)
+
+
+def _cache_writes_of(
+    details: PromptTokensDetailsWrapper | None, stated_writes: int
+) -> PromptTokensDetailsWrapper | None:
+    """
+    The cache-write part of reported prompt details, kept for a prompt LiteLLM counts: the provider meters the writes
+    at their own rate, where a cached read is part of the request counted. The writes are the larger of what the
+    details state and `stated_writes`, a write count the usage stated beside them, since two write fields that disagree
+    take the larger. The aggregate is stated even where the event sent only the 5m and 1h breakdown, so the prompt
+    floored at the writes holds no uncached text beside them
+    """
+    writes: Final = max(_reported_cache_writes(details), stated_writes)
+    lifetimes: Final = None if details is None else _cache_write_lifetimes(details)
+    if not writes and lifetimes is None:
+        return None
+    return PromptTokensDetailsWrapper(cache_write_tokens=writes or None, cache_creation_token_details=lifetimes)
+
+
+def _kept_completion_details(
+    current: CompletionTokensDetails | None, incoming: CompletionTokensDetails | None
+) -> CompletionTokensDetails | None:
+    """A cut keeps a completion detail an earlier chunk reported where a later one sends it as null or leaves it out"""
+    if current is None or incoming is None:
+        return current if incoming is None else incoming
+    return incoming.model_copy(
+        update={**current.model_dump(exclude_none=True), **incoming.model_dump(exclude_none=True)}
+    )
+
+
+def _larger_count(first: int | None, second: int | None) -> int | None:
+    return None if first is None and second is None else max(first or 0, second or 0)
+
+
+_SEPARATELY_PRICED_OUTPUTS: Final = ("audio_tokens", "image_tokens", "video_tokens")
+
+
+def _counted_completion(
+    relayed_text: int, billed_reasoning: int | None, reported: CompletionTokensDetails | None
+) -> tuple[int, CompletionTokensDetailsWrapper | None]:
+    """
+    A completion LiteLLM counts, and its breakdown, from one set of counts: the text the larger of the relayed and the
+    reported text, the reasoning billed, and each separately priced output an event reported, which the relayed text
+    does not hold. No breakdown where no event reported one
+    """
+    if reported is None:
+        return relayed_text + (billed_reasoning or 0), None
+    text: Final = max(relayed_text, getattr(reported, "text_tokens", None) or 0)
+    reasoning: Final = billed_reasoning or 0
+    outputs: Final = MappingProxyType(
+        {field: count for field in _SEPARATELY_PRICED_OUTPUTS if (count := getattr(reported, field, None))}
+    )
+    breakdown: Final = CompletionTokensDetailsWrapper(
+        accepted_prediction_tokens=reported.accepted_prediction_tokens,
+        rejected_prediction_tokens=reported.rejected_prediction_tokens,
+        text_tokens=text,
+        reasoning_tokens=reasoning,
+        **outputs,
+    )
+    return text + reasoning + sum(outputs.values()), breakdown
 
 
 def apply_grounding_request_counts(
@@ -779,9 +872,24 @@ class ChunkProcessor:
             id=id,
         )
 
-    def _usage_chunk_calculation_helper(self, usage_chunk: Usage) -> "_UsageSummary":
-        prompt_tokens = 0
-        completion_tokens = 0
+    @staticmethod
+    def _reports_count(usage_chunk: Usage, count: UsageCount, stream_end: StreamEnd) -> bool:
+        """
+        A usage that reports no count anywhere is no usage, whatever the stream's end. A stream that ended keeps the 0
+        a usage holds for a count it left out, and a usage that reports counts only outside the two sides (a cached or
+        reasoning detail, a cache or server tool count) keeps the 0 it holds for each side. A cut stream, before or
+        after output reached the client, keeps each count an event reported and counts a side no event reported, a
+        count its parser marked as a placeholder among them.
+        """
+        if stream_end == "unserved":
+            return True
+        if usage_chunk.usage_source == "none":
+            return False
+        return stream_end == "ended" or not usage_chunk.is_unreported(count)
+
+    def _usage_chunk_calculation_helper(self, usage_chunk: Usage, stream_end: StreamEnd) -> "_UsageSummary":
+        prompt_tokens: int | None = None
+        completion_tokens: int | None = None
         ## anthropic prompt caching information ##
         cache_creation_input_tokens: int | None = None
         cache_read_input_tokens: int | None = None
@@ -789,9 +897,9 @@ class ChunkProcessor:
         prompt_tokens_details: PromptTokensDetailsWrapper | None = None
         cost: float | None = None
 
-        if "prompt_tokens" in usage_chunk:
+        if self._reports_count(usage_chunk, "prompt_tokens", stream_end):
             prompt_tokens = usage_chunk.get("prompt_tokens", 0) or 0
-        if "completion_tokens" in usage_chunk:
+        if self._reports_count(usage_chunk, "completion_tokens", stream_end):
             completion_tokens = usage_chunk.get("completion_tokens", 0) or 0
         if "cache_creation_input_tokens" in usage_chunk:
             cache_creation_input_tokens = usage_chunk.get("cache_creation_input_tokens")
@@ -799,7 +907,8 @@ class ChunkProcessor:
             cache_read_input_tokens = usage_chunk.get("cache_read_input_tokens")
         if "cost" in usage_chunk:
             cost = usage_chunk.get("cost")
-        if hasattr(usage_chunk, "completion_tokens_details"):
+        placeholder_completion: Final = completion_tokens is None and bool(usage_chunk.get("completion_tokens"))
+        if hasattr(usage_chunk, "completion_tokens_details") and not placeholder_completion:
             if isinstance(usage_chunk.completion_tokens_details, dict):
                 completion_tokens_details = CompletionTokensDetails(**usage_chunk.completion_tokens_details)
             elif isinstance(usage_chunk.completion_tokens_details, CompletionTokensDetails):
@@ -854,9 +963,31 @@ class ChunkProcessor:
             return usage_chunk
         return Usage(**usage_chunk.model_dump())
 
+    @staticmethod
+    def _billed_usage_chunk(
+        chunk: "_UsageBearingChunk | ModelResponse | ModelResponseStream", stream_end: StreamEnd
+    ) -> Usage | None:
+        """A chunk's usage, or, on a stream that served no answer, what LiteLLM read from its event, as v1.106.3"""
+        usage_chunk: Final = ChunkProcessor._extract_usage_chunk(chunk)
+        return usage_chunk.as_read() if usage_chunk is not None and stream_end == "unserved" else usage_chunk
+
+    @staticmethod
+    def _next_prompt_details(
+        current: PromptTokensDetailsWrapper | None,
+        incoming: PromptTokensDetailsWrapper | None,
+        stream_end: StreamEnd,
+    ) -> PromptTokensDetailsWrapper | None:
+        """A cut stream keeps a detail an earlier chunk reported where a later chunk leaves it out"""
+        if stream_end == "cut" and incoming is not None and current is not None:
+            return incoming.model_copy(
+                update={**current.model_dump(exclude_none=True), **incoming.model_dump(exclude_none=True)}
+            )
+        return incoming or current
+
     def _calculate_usage_per_chunk(
         self,
         chunks: Sequence["_UsageBearingChunk | ModelResponse"],
+        stream_end: StreamEnd = "ended",
     ) -> "UsagePerChunk":
         from litellm.types.litellm_core_utils.streaming_chunk_builder_utils import (
             UsagePerChunk,
@@ -895,66 +1026,79 @@ class ChunkProcessor:
         cache_creation_token_details: CacheCreationTokenDetails | None = None
         cost: float | None = None
 
-        for chunk in chunks:
-            usage_chunk = self._extract_usage_chunk(chunk)
-
-            if usage_chunk is not None:
-                usage_chunk_dict = self._usage_chunk_calculation_helper(usage_chunk)
-                if usage_chunk_dict["prompt_tokens"] is not None and (
-                    usage_chunk_dict["prompt_tokens"] > 0 or prompt_tokens is None
-                ):
-                    prompt_tokens = usage_chunk_dict["prompt_tokens"]
-                if usage_chunk_dict["completion_tokens"] is not None and (
-                    usage_chunk_dict["completion_tokens"] > 0 or completion_tokens is None
-                ):
-                    completion_tokens = usage_chunk_dict["completion_tokens"]
-                if usage_chunk_dict["completion_tokens"] is not None and usage_chunk_dict["completion_tokens"] > 0:
-                    completion_usage_updates += 1
-                if usage_chunk_dict["cache_creation_input_tokens"] is not None and (
-                    _reports_prompt_side_usage(usage_chunk_dict) or cache_creation_input_tokens is None
-                ):
-                    cache_creation_input_tokens = usage_chunk_dict["cache_creation_input_tokens"]
-                if usage_chunk_dict["cache_read_input_tokens"] is not None and (
-                    _reports_prompt_side_usage(usage_chunk_dict) or cache_read_input_tokens is None
-                ):
-                    cache_read_input_tokens = usage_chunk_dict["cache_read_input_tokens"]
-                if usage_chunk_dict["completion_tokens_details"] is not None:
-                    completion_tokens_details = usage_chunk_dict["completion_tokens_details"]
-                if hasattr(usage_chunk, "server_tool_use") and usage_chunk.server_tool_use is not None:
-                    # Coerce dict to ServerToolUse so downstream cost-calc code
-                    # (which accesses .web_search_requests as an attribute)
-                    # doesn't raise AttributeError. Some providers / streaming
-                    # paths leave server_tool_use as a plain dict on the chunk.
-                    if isinstance(usage_chunk.server_tool_use, dict):
-                        server_tool_use = ServerToolUse(**usage_chunk.server_tool_use)
-                    elif isinstance(usage_chunk.server_tool_use, ServerToolUse):
-                        server_tool_use = usage_chunk.server_tool_use
-                    else:
-                        server_tool_use = ServerToolUse.model_validate(usage_chunk.server_tool_use)
-                if usage_chunk_dict["prompt_tokens_details"] is not None:
-                    chunk_web_search_requests: int | None = getattr(
-                        usage_chunk_dict["prompt_tokens_details"],
-                        "web_search_requests",
-                        None,
-                    )
-                    if chunk_web_search_requests is not None:
-                        web_search_requests = chunk_web_search_requests
-                    chunk_google_maps_grounding_requests: int | None = getattr(
-                        usage_chunk_dict["prompt_tokens_details"],
-                        "google_maps_grounding_requests",
-                        None,
-                    )
-                    if chunk_google_maps_grounding_requests is not None:
-                        google_maps_grounding_requests = chunk_google_maps_grounding_requests
-
-                prompt_tokens_details = usage_chunk_dict["prompt_tokens_details"] or prompt_tokens_details
-
-                cache_creation_token_details = capture_cache_creation_token_details(
-                    prompt_tokens_details, cache_creation_token_details
+        usage_chunks: Final = tuple(
+            usage_chunk
+            for usage_chunk in (self._billed_usage_chunk(chunk, stream_end) for chunk in chunks)
+            if usage_chunk is not None
+        )
+        usage_summaries: Final = tuple(
+            (usage_chunk, self._usage_chunk_calculation_helper(usage_chunk, stream_end)) for usage_chunk in usage_chunks
+        )
+        for usage_chunk, usage_chunk_dict in usage_summaries:
+            if usage_chunk_dict["prompt_tokens"] is not None and (
+                usage_chunk_dict["prompt_tokens"] > 0 or prompt_tokens is None
+            ):
+                prompt_tokens = usage_chunk_dict["prompt_tokens"]
+            if usage_chunk_dict["completion_tokens"] is not None and (
+                usage_chunk_dict["completion_tokens"] > 0 or completion_tokens is None
+            ):
+                completion_tokens = usage_chunk_dict["completion_tokens"]
+            if usage_chunk_dict["completion_tokens"] is not None and usage_chunk_dict["completion_tokens"] > 0:
+                completion_usage_updates += 1
+            if usage_chunk_dict["cache_creation_input_tokens"] is not None and (
+                _reports_prompt_side_usage(usage_chunk_dict) or cache_creation_input_tokens is None
+            ):
+                cache_creation_input_tokens = usage_chunk_dict["cache_creation_input_tokens"]
+            if usage_chunk_dict["cache_read_input_tokens"] is not None and (
+                _reports_prompt_side_usage(usage_chunk_dict) or cache_read_input_tokens is None
+            ):
+                cache_read_input_tokens = usage_chunk_dict["cache_read_input_tokens"]
+            if usage_chunk_dict["completion_tokens_details"] is not None:
+                completion_tokens_details = usage_chunk_dict["completion_tokens_details"]
+            if hasattr(usage_chunk, "server_tool_use") and usage_chunk.server_tool_use is not None:
+                # Coerce dict to ServerToolUse so downstream cost-calc code
+                # (which accesses .web_search_requests as an attribute)
+                # doesn't raise AttributeError. Some providers / streaming
+                # paths leave server_tool_use as a plain dict on the chunk.
+                if isinstance(usage_chunk.server_tool_use, dict):
+                    server_tool_use = ServerToolUse(**usage_chunk.server_tool_use)
+                elif isinstance(usage_chunk.server_tool_use, ServerToolUse):
+                    server_tool_use = usage_chunk.server_tool_use
+                else:
+                    server_tool_use = ServerToolUse.model_validate(usage_chunk.server_tool_use)
+            if usage_chunk_dict["prompt_tokens_details"] is not None:
+                chunk_web_search_requests: int | None = getattr(
+                    usage_chunk_dict["prompt_tokens_details"],
+                    "web_search_requests",
+                    None,
                 )
+                if chunk_web_search_requests is not None:
+                    web_search_requests = chunk_web_search_requests
+                chunk_google_maps_grounding_requests: int | None = getattr(
+                    usage_chunk_dict["prompt_tokens_details"],
+                    "google_maps_grounding_requests",
+                    None,
+                )
+                if chunk_google_maps_grounding_requests is not None:
+                    google_maps_grounding_requests = chunk_google_maps_grounding_requests
 
-                if usage_chunk_dict["cost"] is not None:
-                    cost = usage_chunk_dict["cost"]
+            prompt_tokens_details = self._next_prompt_details(
+                prompt_tokens_details, usage_chunk_dict["prompt_tokens_details"], stream_end
+            )
+
+            cache_creation_token_details = capture_cache_creation_token_details(
+                prompt_tokens_details, cache_creation_token_details
+            )
+
+            if usage_chunk_dict["cost"] is not None:
+                cost = usage_chunk_dict["cost"]
+
+        kept_completion_details: Final = reduce(
+            _kept_completion_details, (summary["completion_tokens_details"] for _, summary in usage_summaries), None
+        )
+        stated_writes: Final = next(
+            (writes for writes in map(Usage.detail_cache_writes, reversed(usage_chunks)) if writes is not None), 0
+        )
 
         prompt_tokens_details = attach_cache_creation_token_details(prompt_tokens_details, cache_creation_token_details)
 
@@ -964,17 +1108,29 @@ class ChunkProcessor:
             completion_usage_updates=completion_usage_updates,
         )
         cursor_was_reset: Final = recovered_completion_tokens != completion_tokens
+        # A prompt no event reported is counted from the whole request, its cached part included, so a cached read
+        # reported beside the missing input is already in that count and is not billed again at its own rate. The cache
+        # writes it reported are metered at their own rate, so they stay, and the count is floored at them.
+        counts_the_prompt: Final = stream_end == "cut" and prompt_tokens is None
+        counts_the_completion: Final = stream_end == "cut" and recovered_completion_tokens is None
 
         return UsagePerChunk(
             prompt_tokens=prompt_tokens,
             completion_tokens=recovered_completion_tokens,
-            cache_creation_input_tokens=cache_creation_input_tokens,
-            cache_read_input_tokens=cache_read_input_tokens,
+            cache_creation_input_tokens=None if counts_the_prompt else cache_creation_input_tokens,
+            cache_read_input_tokens=None if counts_the_prompt else cache_read_input_tokens,
             server_tool_use=server_tool_use,
             web_search_requests=web_search_requests,
             google_maps_grounding_requests=google_maps_grounding_requests,
-            completion_tokens_details=None if cursor_was_reset else completion_tokens_details,
-            prompt_tokens_details=prompt_tokens_details,
+            completion_tokens_details=None if cursor_was_reset or counts_the_completion else completion_tokens_details,
+            reported_completion_details=(
+                kept_completion_details if counts_the_completion and not cursor_was_reset else None
+            ),
+            prompt_tokens_details=(
+                _cache_writes_of(prompt_tokens_details, max(cache_creation_input_tokens or 0, stated_writes))
+                if counts_the_prompt
+                else prompt_tokens_details
+            ),
             cost=cost,
             inference_geo=self._last_provider_pricing_field(chunks, "inference_geo"),
             speed=self._last_provider_pricing_field(chunks, "speed"),
@@ -1069,6 +1225,7 @@ class ChunkProcessor:
         messages: Sequence | None = None,
         reasoning_tokens: int | None = None,
         count_prompt_tokens: Callable[[], int] | None = None,
+        stream_end: StreamEnd = "ended",
     ) -> Usage:
         """
         Calculate usage for the given chunks.
@@ -1076,7 +1233,7 @@ class ChunkProcessor:
         returned_usage = Usage()
         # # Update usage information if needed
 
-        calculated_usage_per_chunk: Final = self._calculate_usage_per_chunk(chunks=chunks)
+        calculated_usage_per_chunk: Final = self._calculate_usage_per_chunk(chunks=chunks, stream_end=stream_end)
         prompt_tokens: Final = calculated_usage_per_chunk["prompt_tokens"]
         completion_tokens: Final = calculated_usage_per_chunk["completion_tokens"]
         ## anthropic prompt caching information ##
@@ -1091,28 +1248,36 @@ class ChunkProcessor:
         ]
         prompt_tokens_details: PromptTokensDetailsWrapper | None = calculated_usage_per_chunk["prompt_tokens_details"]
         cost: Final[float | None] = calculated_usage_per_chunk["cost"]
+        reported_details: Final = calculated_usage_per_chunk["reported_completion_details"]
+        # A counted completion holds the reasoning the stream relayed or the reasoning an event reported, the larger,
+        # and its breakdown is built from that same count
+        billed_reasoning_tokens: Final = _larger_count(
+            reasoning_tokens, getattr(reported_details, "reasoning_tokens", None)
+        )
+        counted_prompt_floor: Final = _reported_cache_writes(prompt_tokens_details) if stream_end == "cut" else 0
 
         try:
             returned_usage.prompt_tokens = (
                 prompt_tokens
                 if prompt_tokens is not None
-                else (count_prompt_tokens() if count_prompt_tokens else token_counter(model=model, messages=messages))
+                else max(
+                    count_prompt_tokens() if count_prompt_tokens else token_counter(model=model, messages=messages),
+                    counted_prompt_floor,
+                )
             )
         except Exception:  # don't allow this failing to block a complete streaming response from being returned
             print_verbose("token_counter failed, assuming prompt tokens is 0")
             returned_usage.prompt_tokens = 0
-        returned_usage.completion_tokens = (
-            completion_tokens
+        counted_completion, counted_breakdown = (
+            (completion_tokens, None)
             if completion_tokens is not None
-            else (
-                token_counter(
-                    model=model,
-                    text=completion_output,
-                    count_response_tokens=True,  # count_response_tokens is a Flag to tell token counter this is a response, No need to add extra tokens we do for input messages
-                )
-                + (reasoning_tokens or 0)
+            else _counted_completion(
+                token_counter(model=model, text=completion_output, count_response_tokens=True),
+                billed_reasoning_tokens,
+                reported_details,
             )
         )
+        returned_usage.completion_tokens = counted_completion
         returned_usage.total_tokens = returned_usage.prompt_tokens + returned_usage.completion_tokens
 
         if cache_creation_input_tokens is not None:
@@ -1125,13 +1290,14 @@ class ChunkProcessor:
         if cache_read_input_tokens is not None:
             returned_usage._cache_read_input_tokens = cache_read_input_tokens
             setattr(returned_usage, "cache_read_input_tokens", cache_read_input_tokens)  # for anthropic
-        if completion_tokens_details is not None:
-            if isinstance(completion_tokens_details, CompletionTokensDetails):
+        billed_details: Final = counted_breakdown or completion_tokens_details
+        if billed_details is not None:
+            if isinstance(billed_details, CompletionTokensDetails):
                 returned_usage.completion_tokens_details = CompletionTokensDetailsWrapper.model_validate(
-                    completion_tokens_details.model_dump()
+                    billed_details.model_dump()
                 )
             else:
-                returned_usage.completion_tokens_details = completion_tokens_details
+                returned_usage.completion_tokens_details = billed_details
 
         if reasoning_tokens is not None:
             capped_reasoning_tokens: Final = min(max(0, reasoning_tokens), returned_usage.completion_tokens)
@@ -1174,9 +1340,33 @@ class ChunkProcessor:
             if value is not None
         }
 
-        returned_usage = Usage(**returned_usage.model_dump(), **provider_pricing_fields)
+        billed_usage: Final = Usage(**returned_usage.model_dump(), **provider_pricing_fields)
+        counted_a_side: Final = self._counted_a_side(prompt_tokens, completion_tokens, stream_end, completion_output)
+        return self._labelled_usage(billed_usage, chunks, counted_a_side)
 
-        return returned_usage
+    @staticmethod
+    def _counted_a_side(
+        prompt_tokens: int | None, completion_tokens: int | None, stream_end: StreamEnd, completion_output: str
+    ) -> bool:
+        """
+        Whether LiteLLM counted a side no usage reported. An unserved stream relayed no reply, so a completion counted
+        from its empty output is no count of LiteLLM's
+        """
+        if prompt_tokens is None:
+            return True
+        return completion_tokens is None and (stream_end != "unserved" or bool(completion_output))
+
+    def _labelled_usage(
+        self, billed_usage: Usage, chunks: Sequence["_UsageBearingChunk | ModelResponse"], counted_a_side: bool
+    ) -> Usage:
+        """The usage labelled `estimated` where LiteLLM counted a side, `none` where every event it read reported no
+        count, and as it stands otherwise"""
+        if counted_a_side:
+            return billed_usage.as_estimate()
+        read_usages: Final = (usage for usage in map(self._extract_usage_chunk, chunks) if usage is not None)
+        if all(usage.usage_source == "none" for usage in read_usages):
+            return billed_usage.as_reporting_no_count()
+        return billed_usage
 
 
 def concatenate_base64_list(base64_strings: list[str]) -> str:

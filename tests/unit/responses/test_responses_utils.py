@@ -890,3 +890,15 @@ class TestResponsesInputToChatMessages:
         assert ResponsesAPIRequestUtils.responses_input_to_chat_messages(
             [reasoning_item, user_message, "stray"]
         ) == [user_message]
+
+
+def test_responses_usage_dict_holding_a_detail_model_keeps_its_counts():
+    """A Responses usage dict whose detail is a typed model, not JSON, still reports its counts"""
+    from litellm.types.llms.openai import InputTokensDetails
+
+    usage = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(
+        {"input_tokens": 5, "output_tokens": 3, "input_tokens_details": InputTokensDetails(cached_tokens=1)}
+    )
+
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (5, 3, 8)
+    assert usage.usage_source == "provider"

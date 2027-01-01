@@ -249,6 +249,21 @@ def _billed_failed_attempts(request_data: Mapping[str, object]) -> tuple[BilledF
     return tuple(attempt for attempt in lifted if isinstance(attempt, BilledFailedAttempt))
 
 
+def _with_own_request_id(request_data: Mapping[str, object]) -> Mapping[str, object]:
+    """
+    The request with its standard logging object under the request's own call id. The logging object every attempt
+    shares may hold an earlier attempt's success payload, keyed by that attempt's response id, and request_id is the
+    spend log's primary key, so a failure row must not take it
+    """
+    payload: Final = request_data.get("standard_logging_object")
+    params: Final = cast("Mapping[str, object]", request_data.get("litellm_params") or {})  # cast-ok: request dict
+    call_id: Final = request_data.get("litellm_call_id") or params.get("litellm_call_id")
+    if not isinstance(payload, dict) or not isinstance(call_id, str) or not call_id:
+        return request_data
+    fields: Final = cast("Mapping[str, object]", payload)  # cast-ok: StandardLoggingPayload dict
+    return {**request_data, "standard_logging_object": {**fields, "id": call_id}}
+
+
 def _failure_spend_rows(
     request_data: Mapping[str, object],
     final_cost: float | None,
@@ -257,15 +272,16 @@ def _failure_spend_rows(
 ) -> tuple[_FailureSpendRow, ...]:
     """Every spend row a failure writes: the final attempt under the request id with the request's
     error, then every earlier attempt the provider also billed under its own row and its own error."""
-    final_row: Final[Mapping[str, object]] = (
+    snapshot_request: Final[Mapping[str, object]] = (
         request_data
         if late_guardrails_snapshot is None
         else {**request_data, "standard_logging_object": late_guardrails_snapshot}
     )
+    final_row: Final = _with_own_request_id(snapshot_request)
     return (
         _FailureSpendRow(response_cost=final_cost, kwargs=final_row, failure=final_failure),
         *(
-            _earlier_attempt_row(request_data, attempt, position)
+            _earlier_attempt_row(_with_own_request_id(request_data), attempt, position)
             for position, attempt in enumerate(_billed_failed_attempts(request_data))
         ),
     )

@@ -145,6 +145,7 @@ from litellm.types.utils import (
     CustomPricingLiteLLMParams,
     ModelResponseStream,
     RawRequestTypedDict,
+    StreamEnd,
     StreamingChoices,
     is_decisions_model_mode,
 )
@@ -182,7 +183,7 @@ from litellm.utils import (
     read_config_args,
     should_run_mock_completion,
     supports_httpx_timeout,
-    token_counter,
+    token_counter,  # noqa: F401, RUF100  # pyright: ignore[reportUnusedImport]  # re-exported by litellm/__init__.py
     validate_and_fix_openai_messages,
     validate_and_fix_openai_tools,
     validate_and_fix_thinking_param,
@@ -8925,24 +8926,17 @@ def stream_chunk_builder_text_completion(chunks: list, messages: Sequence | None
     # Combine the "content" strings into a single string || combine the 'function' strings into a single string
     combined_content: Final = "".join(content_list)
 
-    try:
-        prompt_tokens = token_counter(model=model, messages=messages)
-    except Exception:  # don't allow this failing to block a complete streaming response from being returned
-        print_verbose("token_counter failed, assuming prompt tokens is 0")
-        prompt_tokens = 0
-    completion_tokens: Final = token_counter(
-        model=model,
-        text=combined_content,
-        count_response_tokens=True,  # count_response_tokens is a Flag to tell token counter this is a response, No need to add extra tokens we do for input messages
+    processor: Final = ChunkProcessor(chunks, messages)
+    usage: Final[Usage] = processor.calculate_usage(  # pyright: ignore[reportUnknownMemberType]  # untyped chunks
+        chunks=chunks, model=model, completion_output=combined_content, messages=messages
     )
-
-    response: Final = {
-        "id": id,
-        "object": object,
-        "created": created,
-        "model": model,
-        "system_fingerprint": system_fingerprint,
-        "choices": [
+    return TextCompletionResponse(
+        id=id,
+        object=object,
+        created=created,
+        model=model,
+        system_fingerprint=system_fingerprint,
+        choices=[
             {
                 "text": combined_content,
                 "index": 0,
@@ -8950,13 +8944,8 @@ def stream_chunk_builder_text_completion(chunks: list, messages: Sequence | None
                 "finish_reason": finish_reason,
             }
         ],
-        "usage": {
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "total_tokens": prompt_tokens + completion_tokens,
-        },
-    }
-    return TextCompletionResponse(**response)
+        usage=usage,
+    )
 
 
 _CALCULATOR_PRICED_REPORTED_COST_PROVIDERS: Final = frozenset({LlmProviders.XAI.value})
@@ -9060,6 +9049,7 @@ def stream_chunk_builder(
     end_time=None,
     logging_obj: Optional["Logging"] = None,
     count_prompt_tokens: Callable[[], int] | None = None,
+    stream_end: StreamEnd = "ended",
 ) -> ModelResponse | TextCompletionResponse | None:
     try:
         if chunks is None:
@@ -9114,6 +9104,7 @@ def stream_chunk_builder(
                 messages=messages,
                 reasoning_tokens=0,
                 count_prompt_tokens=count_prompt_tokens,
+                stream_end=stream_end,
             )
             setattr(response, "usage", usage)
 
@@ -9291,6 +9282,7 @@ def stream_chunk_builder(
             messages=messages,
             reasoning_tokens=reasoning_tokens,
             count_prompt_tokens=count_prompt_tokens,
+            stream_end=stream_end,
         )
 
         setattr(response, "usage", usage)

@@ -27,8 +27,49 @@ from litellm.types.utils import (
     PromptTokensDetailsWrapper,
     SpecialEnums,
     Usage,
+    reports_a_usage_count,
     text_tokens_without_nested_reasoning,
 )
+
+_CHAT_USAGE_SIDES: Final = ("prompt_tokens", "completion_tokens")
+_RESPONSES_USAGE_SIDES: Final = ("input_tokens", "output_tokens")
+
+
+def without_nulls(value: object) -> object:
+    """A usage object without its nulls at any depth: a null reports nothing, so its field keeps its default"""
+    if not isinstance(value, Mapping):
+        return value
+    fields: Final = cast("Mapping[object, object]", value)  # cast-ok: a usage object is any JSON object
+    return {key: without_nulls(item) for key, item in fields.items() if item is not None}
+
+
+def _reported_fields(usage: Mapping[str, object]) -> Mapping[str, object]:
+    return {field: without_nulls(value) for field, value in usage.items() if value is not None}
+
+
+def _reported_sides(usage: Mapping[str, object]) -> frozenset[str]:
+    """The sides a Responses usage counted: a side it left out or sent as null is unreported"""
+    return frozenset(side for side in _RESPONSES_USAGE_SIDES if isinstance(usage.get(side), int))
+
+
+def complete_responses_usage_fields(usage: Mapping[str, object]) -> Mapping[str, object]:
+    """
+    A Responses usage as its complete twin, the fields ResponseAPIUsage validates: every null dropped, so its field
+    keeps its default, a side left out 0, and a total left out the sum of the sides
+    """
+    reported: Final = _reported_fields(usage)
+    input_tokens: Final = reported.get("input_tokens")
+    output_tokens: Final = reported.get("output_tokens")
+    sent_total: Final = reported.get("total_tokens")
+    sides: Final = tuple(side for side in (input_tokens, output_tokens) if isinstance(side, int))
+    return {
+        "input_tokens_details": reported.get("input_token_details"),
+        "output_tokens_details": reported.get("output_token_details"),
+        **reported,
+        "input_tokens": input_tokens if isinstance(input_tokens, int) else 0,
+        "output_tokens": output_tokens if isinstance(output_tokens, int) else 0,
+        "total_tokens": sent_total if isinstance(sent_total, int) else sum(sides),
+    }
 
 
 def _apply_nested_drop_params(params: dict[str, object], additional_drop_params: list[str] | None) -> dict[str, object]:
@@ -1169,12 +1210,15 @@ class ResponsesAPIRequestUtils:
 class ResponseAPILoggingUtils:
     @staticmethod
     def is_response_api_usage(usage: Mapping[str, object] | ResponseAPIUsage) -> bool:
-        """returns True if usage is from OpenAI Response API"""
+        """
+        Whether the usage counts a side in the Responses API's keys and carries none of Chat Completions': a null side
+        reports nothing, so it reads as absent
+        """
         if isinstance(usage, ResponseAPIUsage):
             return True
-        if "input_tokens" in usage and "output_tokens" in usage:
-            return True
-        return False
+        return any(usage.get(side) is not None for side in _RESPONSES_USAGE_SIDES) and not any(
+            side in usage for side in _CHAT_USAGE_SIDES
+        )
 
     _is_response_api_usage = is_response_api_usage
 
@@ -1194,31 +1238,25 @@ class ResponseAPILoggingUtils:
         provider cost calculators can read them after normalization.
         """
         if usage_input is None:
-            return Usage(
-                prompt_tokens=0,
-                completion_tokens=0,
-                total_tokens=0,
-            )
+            return Usage()
         if isinstance(usage_input, Usage):
             return usage_input
-        if isinstance(usage_input, dict) and not ResponseAPILoggingUtils.is_response_api_usage(usage_input):
+        if isinstance(usage_input, Mapping) and not ResponseAPILoggingUtils.is_response_api_usage(usage_input):
             return Usage(**usage_input)
-        response_api_usage: ResponseAPIUsage
-        if isinstance(usage_input, dict):
-            usage_input = dict(usage_input)  # shallow copy; avoid mutating caller
-            # Realtime *_token_details → *_tokens_details when unset.
-            if usage_input.get("input_tokens_details") is None and "input_token_details" in usage_input:
-                usage_input["input_tokens_details"] = usage_input["input_token_details"]
-            if usage_input.get("output_tokens_details") is None and "output_token_details" in usage_input:
-                usage_input["output_tokens_details"] = usage_input["output_token_details"]
-            if usage_input.get("total_tokens") is None:
-                input_tokens: Final = usage_input.get("input_tokens")
-                output_tokens: Final = usage_input.get("output_tokens")
-                if isinstance(input_tokens, int) and isinstance(output_tokens, int):
-                    usage_input["total_tokens"] = input_tokens + output_tokens
-            response_api_usage = ResponseAPIUsage(**usage_input)
-        else:
-            response_api_usage = usage_input
+        if isinstance(usage_input, Mapping) and not reports_a_usage_count(usage_input):
+            return Usage()
+        response_api_usage: Final[ResponseAPIUsage] = (
+            usage_input
+            if isinstance(usage_input, ResponseAPIUsage)
+            else ResponseAPIUsage.model_validate(complete_responses_usage_fields(usage_input))
+        )
+        reported_sides: Final[frozenset[str]] = (
+            frozenset(_RESPONSES_USAGE_SIDES)
+            if isinstance(usage_input, ResponseAPIUsage)
+            else _reported_sides(usage_input)
+        )
+        input_reported: Final = "input_tokens" in reported_sides
+        output_reported: Final = "output_tokens" in reported_sides
         prompt_tokens: Final[int] = response_api_usage.input_tokens or 0
         completion_tokens: Final[int] = response_api_usage.output_tokens or 0
         prompt_tokens_details: PromptTokensDetailsWrapper | None = None
@@ -1279,8 +1317,8 @@ class ResponseAPILoggingUtils:
             )
         }
         chat_usage: Final = Usage(
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
+            prompt_tokens=prompt_tokens if input_reported else None,
+            completion_tokens=completion_tokens if output_reported else None,
             total_tokens=prompt_tokens + completion_tokens,
             prompt_tokens_details=prompt_tokens_details,
             completion_tokens_details=completion_tokens_details,

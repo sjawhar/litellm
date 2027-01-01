@@ -20,6 +20,7 @@ Pydantic ValidationError (previously typed as Optional[str]).
 """
 
 import json
+from functools import partial
 from importlib import import_module
 from unittest.mock import Mock, patch
 
@@ -48,6 +49,10 @@ from litellm.types.llms.openai import (
 def _make_iterator() -> BaseResponsesAPIStreamingIterator:
     mock_logging_obj = Mock(spec=LiteLLMLoggingObj)
     mock_logging_obj.model_call_details = {"litellm_params": {}}
+    # the recorder is the code under test here, so it runs for real against this object's model_call_details
+    mock_logging_obj.record_partial_usage_for_failure = partial(
+        LiteLLMLoggingObj.record_partial_usage_for_failure, mock_logging_obj
+    )
     mock_config = Mock(spec=BaseResponsesAPIConfig)
     mock_response = Mock()
     mock_response.headers = {}
@@ -479,6 +484,22 @@ def test_handle_logging_failed_response_without_usage_skips_recording():
         iterator._handle_logging_failed_response()
     assert "combined_usage_object" not in iterator.logging_obj.model_call_details
     iterator.logging_obj.response_cost_calculator.assert_not_called()
+
+
+def test_handle_logging_failed_response_that_cannot_be_priced_records_usage_at_an_unknown_cost():
+    iterator = _make_iterator()
+    iterator.completed_response = _make_failed_chunk(
+        {"type": "server_error", "code": "server_error", "message": "boom"},
+        usage=ResponseAPIUsage(input_tokens=10, output_tokens=5, total_tokens=15),
+    )
+    iterator.logging_obj.response_cost_calculator.return_value = None
+    with (
+        patch.object(import_module("litellm.responses.streaming_iterator"), "run_async_function"),
+        patch.object(import_module("litellm.responses.streaming_iterator"), "executor"),
+    ):
+        iterator._handle_logging_failed_response()
+    assert iterator.logging_obj.model_call_details["combined_usage_object"].total_tokens == 15
+    assert iterator.logging_obj.model_call_details["response_cost"] is None
 
 
 def test_sync_iterator_raises_mid_stream_fallback_on_rate_limit_error_event():

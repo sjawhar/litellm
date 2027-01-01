@@ -2,9 +2,11 @@ from collections.abc import Iterator, MutableMapping
 from typing import Final, Protocol, cast
 
 from litellm.types.llms.base import HiddenParams
+from litellm.types.utils import Usage, UsageSource
 
 _HIDDEN_PARAMS_ATTR: Final = "_hidden_params"
 HIDDEN_PARAMS_ATTR: Final = _HIDDEN_PARAMS_ATTR
+USAGE_SOURCE_HIDDEN_PARAM: Final = "usage_source"
 
 
 class _SupportsItemAssignment(Protocol):
@@ -112,3 +114,14 @@ def get_or_create_hidden_params(obj: object) -> MutableMapping[str, object]:
     if hidden_params_mapping is not None:
         return hidden_params_mapping
     raise TypeError(f"unsupported hidden params storage: {type(hidden_params).__name__}")
+
+
+def response_usage_source(response: object) -> UsageSource | None:
+    """
+    Where a response's usage came from: `estimated` where LiteLLM counted usage into a response that holds no Usage of
+    its own and marked it so, else its Usage's own source, else None
+    """
+    if (get_hidden_params(response) or {}).get(USAGE_SOURCE_HIDDEN_PARAM) == "estimated":
+        return "estimated"
+    usage: Final[object] = getattr(response, "usage", None)
+    return usage.usage_source if isinstance(usage, Usage) else None

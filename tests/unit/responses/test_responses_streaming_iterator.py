@@ -238,6 +238,37 @@ def test_partial_response_on_disconnect_bills_the_relayed_text_at_the_served_ser
 
 
 @pytest.mark.parametrize(
+    ("reported", "output"),
+    [({"input_tokens": 1234, "output_tokens": 1, "total_tokens": 1235}, 1), ({"input_tokens": 1234}, None)],
+    ids=["full", "input_only"],
+)
+def test_partial_response_on_disconnect_bills_the_input_an_event_reported(
+    reported: Mapping[str, object], output: int | None
+):
+    """
+    A client that went away after an event reported the input is billed that input, beside the output that event
+    reported, else the text relayed counted
+    """
+    in_progress: Final = {
+        "type": "response.in_progress",
+        "sequence_number": 1,
+        "response": {**_CREATED_RESPONSE_WITH_PRIORITY_TIER, "usage": reported},
+    }
+    iterator: Final = _live_iterator(_make_logging_obj())
+    for event in (_CREATED_WITH_PRIORITY_TIER, in_progress, _text_delta("Once upon a time", 2)):
+        iterator._process_chunk(json.dumps(event))
+
+    incomplete_event: Final = iterator.partial_response_on_disconnect()
+
+    assert incomplete_event is not None
+    usage: Final = incomplete_event.response.usage
+    counted: Final = litellm.token_counter(model="gpt-5.4-nano", text="Once upon a time")
+    assert usage.input_tokens == 1234
+    assert usage.output_tokens == (counted if output is None else output)
+    assert usage.total_tokens == usage.input_tokens + usage.output_tokens
+
+
+@pytest.mark.parametrize(
     "events",
     [
         (),
@@ -256,3 +287,69 @@ async def test_partial_response_on_disconnect_is_none_when_there_is_nothing_to_b
 
     assert iterator.partial_response_on_disconnect() is None
     await iterator._await_pending_logging()
+
+
+@pytest.mark.asyncio
+async def test_stream_that_fails_before_response_created_reached_the_caller_records_no_usage():
+    """
+    A native Responses stream whose provider connection breaks before response.created reached the caller served no
+    answer, so the caller got an error and the row is the one v1.106.3 writes: no usage recovered for it, so no
+    prompt counted and no relayed text billed
+    """
+    from litellm.exceptions import MidStreamFallbackError
+
+    async def body_that_breaks():
+        raise httpx.ReadError("the upstream closed the connection")
+        yield b""
+
+    logging_obj: Final = _make_logging_obj()
+    iterator: Final = ResponsesAPIStreamingIterator(
+        response=httpx.Response(200, content=body_that_breaks()),
+        model="gpt-5.4-nano",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=logging_obj,
+        request_data={"model": "gpt-5.4-nano", "input": "tell me a story"},
+        custom_llm_provider="openai",
+    )
+
+    with pytest.raises(MidStreamFallbackError):
+        await iterator.__anext__()
+
+    assert "combined_usage_object" not in logging_obj.model_call_details
+
+
+@pytest.mark.parametrize(("model", "priced"), [("gpt-5.4-nano", True), ("model-without-a-price", False)])
+def test_stream_cut_after_relaying_text_bills_the_relayed_usage_at_its_price_or_unpriced(model: str, priced: bool):
+    logging_obj: Final = LitellmLogging(
+        model=model,
+        messages=[{"role": "user", "content": "tell me a story"}],
+        stream=True,
+        call_type="aresponses",
+        start_time=time.time(),
+        litellm_call_id="relayed-usage-on-failure",
+        function_id="relayed-usage-on-failure",
+    )
+    logging_obj.model_call_details["litellm_params"] = {"aresponses": True}
+    logging_obj.model_call_details["custom_llm_provider"] = "openai"
+    logging_obj.optional_params = {}
+    created: Final = {
+        "type": "response.created",
+        "sequence_number": 0,
+        "response": {**_CREATED_RESPONSE_WITH_PRIORITY_TIER, "model": model},
+    }
+    iterator: Final = ResponsesAPIStreamingIterator(
+        response=httpx.Response(200),
+        model=model,
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=logging_obj,
+        request_data={"model": model, "input": "tell me a story"},
+        custom_llm_provider="openai",
+    )
+    for event in (created, _text_delta("Once upon a time ", 1), _text_delta("a fox slept.", 2)):
+        iterator._process_chunk(json.dumps(event))
+
+    iterator._record_relayed_usage_for_failure()
+
+    assert logging_obj.model_call_details["combined_usage_object"].completion_tokens > 0
+    cost: Final = logging_obj.model_call_details["response_cost"]
+    assert (cost > 0) if priced else (cost is None)
