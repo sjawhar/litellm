@@ -1067,6 +1067,17 @@ class TestOpenTelemetrySemconvStability(unittest.TestCase):
         self.assertEqual(keys.get("gen_ai.usage.cache_creation.input_tokens"), 12)
         self.assertEqual(keys.get("gen_ai.usage.cache_read.input_tokens"), 34)
 
+    def test_semconv_cache_token_attributes_read_counts_nested_in_prompt_token_details(self):
+        h = self._make(env="gen_ai_latest_experimental")
+        span = MagicMock()
+        std_log = {
+            "metadata": {"usage_object": {"prompt_tokens_details": {"cached_tokens": 34, "cache_write_tokens": 12}}}
+        }
+        h._set_semconv_cache_token_attributes(span, std_log)
+        keys = {c.args[0]: c.args[1] for c in span.set_attribute.call_args_list if c.args}
+        self.assertEqual(keys.get("gen_ai.usage.cache_creation.input_tokens"), 12)
+        self.assertEqual(keys.get("gen_ai.usage.cache_read.input_tokens"), 34)
+
     def test_semconv_cache_token_attributes_handles_none_metadata(self):
         # standard_logging_payload["metadata"] = None should not crash.
         h = self._make(env="gen_ai_latest_experimental")

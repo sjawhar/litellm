@@ -314,6 +314,49 @@ class TestLangfuseUsageDetails(unittest.TestCase):
 
             mock_add_prompt_params.assert_called_once()
 
+    def test_log_langfuse_v2_logs_cache_counts_a_responses_usage_reported(self):
+        from litellm.responses.utils import ResponseAPILoggingUtils
+        from litellm.types.llms.openai import ResponseAPIUsage
+
+        self.use_real_langfuse_client()
+        response_obj = litellm.ModelResponse(
+            usage=ResponseAPILoggingUtils._transform_response_api_usage_to_chat_usage(
+                ResponseAPIUsage(
+                    input_tokens=40,
+                    output_tokens=2,
+                    total_tokens=42,
+                    input_tokens_details={"cached_tokens": 3, "cache_write_tokens": 7},
+                )
+            )
+        )
+        kwargs = {
+            "model": "gpt-4-cache-usage",
+            "messages": [{"role": "user", "content": "Test"}],
+            "litellm_params": {"metadata": {}},
+            "optional_params": {},
+            "litellm_call_id": "test-call-id-cache-usage",
+            "standard_logging_object": self._build_standard_logging_payload(),
+            "response_cost": 0.0,
+        }
+        fixed_time = datetime.datetime(2024, 1, 1, 12, 0, 0)
+        self.logger._log_langfuse_v2(
+            user_id="test-user",
+            metadata={},
+            litellm_params=kwargs["litellm_params"],
+            output={"role": "assistant", "content": "Response"},
+            start_time=fixed_time,
+            end_time=fixed_time + datetime.timedelta(seconds=1),
+            kwargs=kwargs,
+            optional_params=kwargs["optional_params"],
+            input={"messages": kwargs["messages"]},
+            response_obj=response_obj,
+            level="DEFAULT",
+            litellm_call_id=kwargs["litellm_call_id"],
+        )
+        usage_details = json.loads(self.exported_generation().attributes["langfuse.observation.usage_details"])
+        assert (usage_details["cache_read_input_tokens"], usage_details["cache_creation_input_tokens"]) == (3, 7)
+        assert usage_details["input"] == 37
+
     def _build_standard_logging_payload(self, trace_id: Optional[str] = None):
         payload = {
             "id": "payload-id",

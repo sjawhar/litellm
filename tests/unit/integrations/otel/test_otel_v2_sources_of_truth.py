@@ -550,6 +550,14 @@ def test_llm_call_adapter_normalizes_nested_cache_tokens():
         ({"prompt_tokens_details": {"cache_write_tokens": 7}}, None, 7),
         ({"prompt_tokens_details": {"cache_creation_tokens": 13}}, None, 13),
         ({"prompt_tokens_details": {"cache_creation_input_tokens": 17}}, None, 17),
+        (
+            {
+                "prompt_tokens_details": {"audio_tokens": 2},
+                "input_tokens_details": {"cached_tokens": 3, "cache_write_tokens": 7},
+            },
+            3,
+            7,
+        ),
     )
     for usage_object, expected_read, expected_creation in cases:
         case_payload = _sample_payload(metadata={"usage_object": usage_object})
@@ -588,11 +596,12 @@ def test_llm_call_adapter_ignores_invalid_cache_values_before_valid_fallbacks():
     assert data.usage.cache_creation_input_tokens == 7
 
 
-def test_llm_call_adapter_ignores_non_finite_cache_values():
+@pytest.mark.parametrize("non_finite", [float("nan"), float("inf")], ids=["nan", "inf"])
+def test_llm_call_adapter_ignores_non_finite_cache_values(non_finite: float):
     payload = _sample_payload(
         metadata={
             "usage_object": {
-                "prompt_tokens_details": {"cached_tokens": float("nan")},
+                "prompt_tokens_details": {"cached_tokens": non_finite},
             }
         }
     )

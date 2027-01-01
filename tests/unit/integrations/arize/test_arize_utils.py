@@ -17,6 +17,7 @@ from litellm.integrations._types.open_inference import (
 from litellm.integrations.arize._utils import _coerce_response_obj_for_attrs, _parse_passthrough_response
 from litellm.integrations.arize.arize import ArizeLogger
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.types.llms.openai import InputTokensDetails, ResponseAPIUsage
 from litellm.types.utils import Choices, StandardCallbackDynamicParams
 
 
@@ -578,9 +579,9 @@ def test_arize_emits_cache_tokens_from_responses_usage(cached_tokens, cache_writ
                 "cache_read_input_tokens": 6,
                 "cache_creation_input_tokens": 5,
             },
-            1,
-            2,
-            id="details_win_over_larger_top_level_counts",
+            6,
+            5,
+            id="top_level_wins_when_positive_counts_disagree",
         ),
         pytest.param(
             {
@@ -588,9 +589,9 @@ def test_arize_emits_cache_tokens_from_responses_usage(cached_tokens, cache_writ
                 "cache_read_input_tokens": 6,
                 "cache_creation_input_tokens": 5,
             },
-            0,
-            0,
-            id="explicit_zero_in_details_wins",
+            6,
+            5,
+            id="a_positive_count_wins_over_a_zero_alias",
         ),
         pytest.param(
             {"prompt_tokens_details": {"cache_write_tokens": 5}, "cache_creation_input_tokens": 0},
@@ -617,10 +618,36 @@ def test_arize_emits_cache_tokens_from_responses_usage(cached_tokens, cache_writ
             4,
             id="invalid_counts_are_skipped",
         ),
+        pytest.param(
+            {
+                "prompt_tokens_details": {"audio_tokens": 2},
+                "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 7},
+            },
+            0,
+            7,
+            id="input_details_beside_prompt_details_without_cache_counts",
+        ),
+        pytest.param(
+            {"prompt_tokens_details": {"cache_creation_input_tokens": 7}},
+            None,
+            7,
+            id="nested_cache_creation_input_tokens_alias",
+        ),
+        pytest.param(
+            ResponseAPIUsage(
+                input_tokens=40,
+                output_tokens=2,
+                total_tokens=42,
+                input_tokens_details=InputTokensDetails(cached_tokens=0, cache_creation_tokens=7),
+            ),
+            0,
+            7,
+            id="alias_held_as_a_pydantic_extra",
+        ),
     ],
 )
 def test_arize_cache_counts_take_the_first_valid_alias(usage, expected_read, expected_write):
-    """prompt_tokens_details is where LiteLLM normalizes cache counts, so it is read first and top-level aliases after."""
+    """Each count is the first positive one across the top-level alias and the prompt and input token details."""
     from unittest.mock import MagicMock
 
     from litellm.integrations.arize._utils import _set_usage_outputs

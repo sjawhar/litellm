@@ -19,6 +19,10 @@ from litellm.types.utils import CallTypes, StandardLoggingMCPToolCall, StandardL
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span
+from litellm.cost.shared.cache_tokens import (
+    reported_cache_read_tokens,
+    reported_cache_write_tokens,
+)
 from litellm.integrations._types.open_inference import (
     AudioAttributes,
     EmbeddingAttributes,
@@ -252,13 +256,6 @@ def _safe_get(obj, key, default=None):
     return getattr(obj, key, default)
 
 
-def _token_count(*counts: object) -> int | None:
-    return next(
-        (count for count in counts if isinstance(count, int) and not isinstance(count, bool) and count >= 0),
-        None,
-    )
-
-
 def _set_usage_outputs(span: "Span", response_obj, span_attrs):
     usage: Final = response_obj and response_obj.get("usage")
     if not usage:
@@ -285,21 +282,14 @@ def _set_usage_outputs(span: "Span", response_obj, span_attrs):
             reasoning_tokens,
         )
 
-    prompt_token_details: Final = _safe_get(usage, "prompt_tokens_details") or _safe_get(usage, "input_tokens_details")
-    cache_read: Final = _token_count(
-        _safe_get(prompt_token_details, "cached_tokens"), _safe_get(usage, "cache_read_input_tokens")
-    )
+    cache_read: Final = reported_cache_read_tokens(usage)
     if cache_read is not None:
         safe_set_attribute(
             span,
             span_attrs.LLM_TOKEN_COUNT_PROMPT_DETAILS_CACHE_READ,
             cache_read,
         )
-    cache_write: Final = _token_count(
-        _safe_get(prompt_token_details, "cache_write_tokens"),
-        _safe_get(prompt_token_details, "cache_creation_tokens"),
-        _safe_get(usage, "cache_creation_input_tokens"),
-    )
+    cache_write: Final = reported_cache_write_tokens(usage)
     if cache_write is not None:
         safe_set_attribute(
             span,
@@ -307,6 +297,7 @@ def _set_usage_outputs(span: "Span", response_obj, span_attrs):
             cache_write,
         )
 
+    prompt_token_details: Final = _safe_get(usage, "prompt_tokens_details") or _safe_get(usage, "input_tokens_details")
     audio_prompt_tokens: Final = _safe_get(prompt_token_details, "audio_tokens")
     if audio_prompt_tokens:
         safe_set_attribute(
