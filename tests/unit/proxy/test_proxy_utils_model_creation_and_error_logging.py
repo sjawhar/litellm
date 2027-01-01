@@ -3290,7 +3290,7 @@ class TestOneFailureEventPerProxyRequest:
             self.failures.append(
                 (error["error_class"], error["error_message"], payload["total_tokens"], payload["response_cost"])
             )
-            self.failure_costs.append(kwargs.get("response_cost"))
+            self.failure_costs.append(kwargs.get("response_cost", "response_cost missing"))
 
     async def _run(self, monkeypatch, provider_answers, deployments, path="/v1/chat/completions", **router_settings):
         import json
