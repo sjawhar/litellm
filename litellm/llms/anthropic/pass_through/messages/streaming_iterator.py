@@ -729,7 +729,8 @@ class BaseAnthropicMessagesStreamingIterator:
         collected_chunks: Sequence[bytes],
         exc: Exception,
     ) -> None:
-        """Log the request as failed with its partial usage, then make sure the proxy's failure hook runs once.
+        """Log the request as failed with its partial usage, then make sure the proxy's failure hook runs once. An
+        attempt a router already replaced does neither, since the replacement carries its usage and its failure.
 
         A still-connected client gets the original exception through the queue,
         the relay re-raises it, and the proxy's own failure handling records the
@@ -739,6 +740,8 @@ class BaseAnthropicMessagesStreamingIterator:
         """
         from litellm.proxy.pass_through_endpoints.streaming_handler import PassThroughStreamingHandler
 
+        if self._replaced_by_another_attempt:
+            return
         await PassThroughStreamingHandler.schedule_stream_failure_logging(
             litellm_logging_obj=self.litellm_logging_obj,
             endpoint_type=EndpointType.ANTHROPIC,
@@ -750,6 +753,8 @@ class BaseAnthropicMessagesStreamingIterator:
             await client_detached.wait()
             if not _exception_left_unconsumed(queue, exc):
                 return
+        if self._replaced_by_another_attempt:
+            return
         await self._fire_detached_failure_hook(exc)
 
     async def _fire_detached_failure_hook(self, exc: Exception) -> None:

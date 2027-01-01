@@ -1075,6 +1075,25 @@ class TestGetRouterModelId:
         assert obj.get_router_model_id() is None
 
 
+class TestAStreamFailureAfterTheRouterStopsReading:
+    """A pass-through stream can fail after the client left and the router stopped reading it. No router decision
+    comes for that failure, so its stream logs it at once instead of leaving it parked."""
+
+    def test_a_stream_failure_after_the_router_window_closes_is_not_parked(self, logging_obj: LitellmLogging) -> None:
+        from litellm.litellm_core_utils.litellm_logging import ParkedStreamFailure
+
+        with logging_obj.router_settles_stream_failures():
+            assert logging_obj.park_stream_failure(
+                ParkedStreamFailure(record_usage=MagicMock(), log_failure=MagicMock())
+            )
+
+        log_failure: Final = MagicMock()
+        assert not logging_obj.park_stream_failure(
+            ParkedStreamFailure(record_usage=MagicMock(), log_failure=log_failure)
+        )
+        log_failure.assert_not_called()
+
+
 class TestGetRouterDeploymentModelInfo:
     """Pricing a deployment registered under its own model_info.id."""
 

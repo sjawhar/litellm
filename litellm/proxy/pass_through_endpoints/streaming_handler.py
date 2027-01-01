@@ -1,3 +1,4 @@
+import functools
 import traceback
 from collections.abc import Coroutine, Sequence
 from dataclasses import dataclass
@@ -11,6 +12,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.core_helpers import bind_budget_reservation_to_callbacks
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.litellm_logging import ParkedStreamFailure
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy._types import PassThroughEndpointLoggingResultValues
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
@@ -78,17 +80,34 @@ class PassThroughStreamingHandler:
         # the tinyfish poller writes the one authoritative row; a failure row here would collide on its request_id
         if endpoint_type == EndpointType.TINYFISH and sse_poller_spawned(litellm_logging_obj):
             return
-        await asyncify(PassThroughStreamingHandler._record_partial_usage_for_failure)(
+        record_usage: Final = functools.partial(
+            PassThroughStreamingHandler._record_partial_usage_for_failure,
             litellm_logging_obj=litellm_logging_obj,
             endpoint_type=endpoint_type,
             request_body=request_body,
             raw_bytes=raw_bytes,
             stream_context=stream_context,
         )
+        log_failure: Final = functools.partial(
+            PassThroughStreamingHandler._enqueue_failure_dispatch,
+            litellm_logging_obj,
+            exception,
+            traceback.format_exc(),
+        )
+        parked: Final = ParkedStreamFailure(record_usage=record_usage, log_failure=log_failure)
+        if litellm_logging_obj.park_stream_failure(parked) is True:
+            return
+        await asyncify(record_usage)()
+        log_failure()
+
+    @staticmethod
+    def _enqueue_failure_dispatch(
+        litellm_logging_obj: LiteLLMLoggingObj, exception: Exception, traceback_text: str
+    ) -> None:
         try:
             GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
                 async_coroutine=litellm_logging_obj.dispatch_failure_handlers(
-                    exception, traceback.format_exc(), prefer_async_handlers=True
+                    exception, traceback_text, prefer_async_handlers=True
                 )
             )
         except Exception as e:
