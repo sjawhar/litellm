@@ -184,7 +184,7 @@ def _failed_attempt_row(row: Mapping[str, object], failure: Exception | None) ->
 
 @dataclass(frozen=True, slots=True)
 class _FailureSpendRow:
-    response_cost: float
+    response_cost: float | None
     kwargs: Mapping[str, object]
     failure: Exception | None
 
@@ -250,7 +250,10 @@ def _billed_failed_attempts(request_data: Mapping[str, object]) -> tuple[BilledF
 
 
 def _failure_spend_rows(
-    request_data: Mapping[str, object], final_cost: float, final_failure: Exception, late_guardrails_snapshot: object
+    request_data: Mapping[str, object],
+    final_cost: float | None,
+    final_failure: Exception,
+    late_guardrails_snapshot: object,
 ) -> tuple[_FailureSpendRow, ...]:
     """Every spend row a failure writes: the final attempt under the request id with the request's
     error, then every earlier attempt the provider also billed under its own row and its own error."""
@@ -450,13 +453,17 @@ class _ProxyDBLogger(CustomLogger):
         # recovered cost onto request_data (the usage rides along in
         # ``combined_usage_object`` for the token columns), so attribute the
         # real partial spend to this failure row instead of zero.
+        unpriced: Final = "response_cost" in request_data and request_data["response_cost"] is None
         recovered_stream_cost: Final = (
             max(float(request_data.get("response_cost") or 0.0), 0.0)
             if isinstance(request_data.get("combined_usage_object"), litellm.Usage)
             else 0.0
         )
-        recovered_response_cost: Final = recovered_stream_cost + guardrail_information_cost(
-            existing_metadata.get("standard_logging_guardrail_information")
+        recovered_response_cost: Final = (
+            None
+            if unpriced
+            else recovered_stream_cost
+            + guardrail_information_cost(existing_metadata.get("standard_logging_guardrail_information"))
         )
 
         await self._write_failure_spend_rows(

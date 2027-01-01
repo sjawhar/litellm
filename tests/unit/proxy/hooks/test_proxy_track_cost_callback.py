@@ -3498,6 +3498,40 @@ async def test_a_retry_that_never_connected_is_not_billed_when_a_fallback_answer
     assert _request_ids(rows) == [_RETRIED_CALL_ID, *_attempt_rows(1)]
 
 
+def _unpriced_router() -> litellm.Router:
+    litellm_params: Final = {
+        "model": "openai/model-without-a-price",
+        "api_key": "fake",
+        "api_base": _RETRIED_API_BASE,
+        "max_retries": 0,
+    }
+    unpriced: Final = {**_deployment("retried", "dep-unpriced"), "litellm_params": litellm_params}
+    return litellm.Router(model_list=[unpriced], num_retries=1, retry_after=0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+async def test_a_billed_failure_on_a_model_without_a_price_is_written_unpriced_not_free():
+    """The provider billed both read-timed-out attempts of a request whose model has no price, so neither
+    row may read as a free call."""
+    rows: Final = await _spend_rows(
+        _unpriced_router(),
+        (httpx.ReadTimeout("the first attempt timed out"), httpx.ReadTimeout("the retry timed out")),
+    )
+
+    assert rows == ((_RETRIED_CALL_ID, None), (f"{_RETRIED_CALL_ID}-attempt-0", None))
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+async def test_an_earlier_timed_out_attempt_on_a_model_without_a_price_is_written_unpriced_when_the_retry_answers():
+    rows: Final = await _spend_rows(
+        _unpriced_router(), (httpx.ReadTimeout("the first attempt timed out"), _chat_answer())
+    )
+
+    assert dict(rows)[f"{_RETRIED_CALL_ID}-attempt-0"] is None
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("httpx_transport")
 @pytest.mark.parametrize("num_retries", [0, 1])

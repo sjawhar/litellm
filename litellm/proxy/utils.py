@@ -276,6 +276,7 @@ from litellm.types.proxy.policy_engine.pipeline_types import PipelineExecutionRe
 from litellm.types.utils import LLMResponseTypes, LoggedLiteLLMParams
 from litellm.utils import (
     add_custom_logger_callback_to_specific_event,
+    cost_map_omits_token_price,
     get_base_model_from_metadata,
 )
 
@@ -1037,7 +1038,7 @@ class BilledFailedAttempt:
     attempted_retries: int
     deployment_id: str | None
     usage: Usage
-    response_cost: float
+    response_cost: float | None
     exception: Exception | None = None
 
 
@@ -1241,11 +1242,11 @@ def earlier_read_timeouts(model_call_details: Mapping[str, object]) -> tuple[Bil
 
 def _deployment_priced_input_cost(
     model: str, custom_llm_provider: str | None, prompt_tokens: int, deployment_pricing: ModelInfo
-) -> float:
+) -> float | None:
     """Input price for the estimated prompt at the deployment's registered rates, read through
     ``deployment_pricing_model_info`` and priced by ``generic_cost_per_token`` the way the success
     path prices them, so a long-context tier the deployment declares (``input_cost_per_token_above_200k_tokens``)
-    is honoured instead of flattened to the standard rate. An entry it cannot price keeps the row at $0."""
+    is honoured instead of flattened to the standard rate. None when the registered entry cannot be priced."""
     usage: Final = Usage(prompt_tokens=prompt_tokens, completion_tokens=0, total_tokens=prompt_tokens)
     try:
         prompt_cost, _ = generic_cost_per_token(
@@ -1254,13 +1255,15 @@ def _deployment_priced_input_cost(
             custom_llm_provider=custom_llm_provider or str(deployment_pricing.get("litellm_provider") or ""),
             model_info=deployment_pricing,
         )
-    except Exception as exc:  # noqa: BLE001  # a malformed registered entry must not drop the failure row
-        verbose_proxy_logger.debug("failure spend estimate: could not price deployment of %s: %s", model, exc)
-        return 0.0
+    except Exception as exc:  # noqa: BLE001  # a malformed registered entry leaves the billed row unpriced, not dropped
+        verbose_proxy_logger.warning("failure spend estimate: could not price deployment of %s: %s", model, exc)
+        return None
     return prompt_cost
 
 
 def _priced_input_cost(pricing_model: str, custom_llm_provider: str | None, prompt_tokens: int) -> float | None:
+    if cost_map_omits_token_price(pricing_model, f"{custom_llm_provider}/{pricing_model}"):
+        return None
     try:
         estimated_input_cost, _ = litellm.cost_per_token(
             model=pricing_model,
@@ -1278,13 +1281,13 @@ def _estimated_input_cost(
     prompt_tokens: int,
     deployment_id: str | None,
     base_model: str | None,
-) -> float:
+) -> float | None:
     """Input price for the estimated prompt: the deployment's registered rates when it has any (the id
     is ``Logging.get_router_model_id()``, never the flattened ``model_call_details`` copy a request body
     key can overwrite), else the cost map's rate for ``base_model``, else the deployment model, the same
     candidate order ``completion_cost`` walks (an Azure deployment name is not in the cost map, its
     ``base_model`` is; a ``base_model`` the cost map does not know falls through to the deployment
-    model). A model no candidate can price keeps the row at $0 rather than dropping the failure row."""
+    model). None when nothing can price it, so the billed row is written unpriced instead of free."""
     model: Final = str(model_call_details.get("model") or "")
     custom_llm_provider: Final = str(model_call_details.get("custom_llm_provider") or "") or None
     deployment_pricing: Final = deployment_pricing_model_info(model_id=deployment_id, deployment_model=model)
@@ -1294,7 +1297,10 @@ def _estimated_input_cost(
     candidate_costs: Final = (
         _priced_input_cost(pricing_model, custom_llm_provider, prompt_tokens) for pricing_model in pricing_models_to_try
     )
-    return next((cost for cost in candidate_costs if cost is not None), 0.0)
+    priced: Final = next((cost for cost in candidate_costs if cost is not None), None)
+    if priced is None:
+        verbose_proxy_logger.warning("failure spend estimate: no price for %s, the billed row stays unpriced", model)
+    return priced
 
 
 _EMPTY_LIFT: Final = MappingProxyType({})
@@ -1459,11 +1465,13 @@ def _failure_fields_to_lift(request_data: Mapping[str, object], provider_billed:
         ("first_api_call_start_time", _first_handoff),
         ("call_type", _model_call_details.get("call_type")),
         ("combined_usage_object", None if _usage_to_lift is None else _usage_to_lift[0]),
-        ("response_cost", None if _usage_to_lift is None else (_usage_to_lift[1] or 0.0)),
+        ("response_cost", None if _usage_to_lift is None else _usage_to_lift[1]),
         ("standard_logging_object", _model_call_details.get("standard_logging_object")),
         ("billed_failed_attempts", (*_earlier_attempts, *carried_billed_attempts(_model_call_details)) or None),
     )
-    return MappingProxyType({key: value for key, value in _entries if value is not None})
+    _lifted: Final = {key: value for key, value in _entries if value is not None}
+    _unpriced: Final = _usage_to_lift is not None and _usage_to_lift[1] is None
+    return MappingProxyType({**_lifted, "response_cost": None} if _unpriced else _lifted)
 
 
 @dataclass(frozen=True)
