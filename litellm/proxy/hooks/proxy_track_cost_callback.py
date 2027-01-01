@@ -155,17 +155,24 @@ def _str_keyed_fields(value: object) -> Mapping[str, object]:
     return value if _is_str_keyed_mapping(value) else {}
 
 
+def _spend_log_error_information(
+    failure: Exception | None, traceback_str: str | None = None
+) -> StandardLoggingPayloadErrorInformation | None:
+    """The error information a spend row stores for ``failure``: sanitized, and without the traceback key
+    when the operator suppresses spend-log tracebacks (the UI renders the metadata verbatim)."""
+    error_information: Final = StandardLoggingPayloadSetup.get_error_information(
+        original_exception=failure, traceback_str=traceback_str
+    )
+    if should_suppress_spend_log_tracebacks():
+        error_information.pop("traceback", None)
+    return sanitize_error_information_for_spend_logs(error_information, original_exception=failure)
+
+
 def _failed_attempt_row(row: Mapping[str, object], failure: Exception | None) -> Mapping[str, object]:
-    """The row kwargs of an earlier attempt of a request that answered in the end, marked failed with its own error."""
+    """The row kwargs of an earlier billed attempt, marked failed with its own error."""
     litellm_params: Final = _str_keyed_fields(row.get("litellm_params"))
     failure_fields: Final = MappingProxyType(
-        {
-            "status": "failure",
-            "error_information": sanitize_error_information_for_spend_logs(
-                StandardLoggingPayloadSetup.get_error_information(original_exception=failure),
-                original_exception=failure,
-            ),
-        }
+        {"status": "failure", "error_information": _spend_log_error_information(failure)}
     )
     buckets: Final = {
         bucket: {**_str_keyed_fields(litellm_params.get(bucket)), **failure_fields}
@@ -173,6 +180,23 @@ def _failed_attempt_row(row: Mapping[str, object], failure: Exception | None) ->
         if bucket == "metadata" or isinstance(litellm_params.get(bucket), dict)
     }
     return {**row, "litellm_params": {**litellm_params, **buckets}}
+
+
+@dataclass(frozen=True, slots=True)
+class _FailureSpendRow:
+    response_cost: float
+    kwargs: Mapping[str, object]
+    failure: Exception | None
+
+
+def _earlier_attempt_row(
+    row_source: Mapping[str, object], attempt: BilledFailedAttempt, position: int
+) -> _FailureSpendRow:
+    return _FailureSpendRow(
+        response_cost=attempt.response_cost,
+        kwargs=_failed_attempt_row(_attempt_spend_row_kwargs(row_source, attempt, position), attempt.exception),
+        failure=attempt.exception,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -226,19 +250,19 @@ def _billed_failed_attempts(request_data: Mapping[str, object]) -> tuple[BilledF
 
 
 def _failure_spend_rows(
-    request_data: Mapping[str, object], final_cost: float, late_guardrails_snapshot: object
-) -> tuple[tuple[float, Mapping[str, object]], ...]:
-    """One ``(response_cost, kwargs)`` per spend row a failure writes: the final attempt under the
-    request id, then every earlier attempt the provider also billed under its own row."""
+    request_data: Mapping[str, object], final_cost: float, final_failure: Exception, late_guardrails_snapshot: object
+) -> tuple[_FailureSpendRow, ...]:
+    """Every spend row a failure writes: the final attempt under the request id with the request's
+    error, then every earlier attempt the provider also billed under its own row and its own error."""
     final_row: Final[Mapping[str, object]] = (
         request_data
         if late_guardrails_snapshot is None
         else {**request_data, "standard_logging_object": late_guardrails_snapshot}
     )
     return (
-        (final_cost, final_row),
+        _FailureSpendRow(response_cost=final_cost, kwargs=final_row, failure=final_failure),
         *(
-            (attempt.response_cost, _attempt_spend_row_kwargs(request_data, attempt, position))
+            _earlier_attempt_row(request_data, attempt, position)
             for position, attempt in enumerate(_billed_failed_attempts(request_data))
         ),
     )
@@ -360,25 +384,7 @@ class _ProxyDBLogger(CustomLogger):
         )
         _metadata["user_api_key"] = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict)
         _metadata["status"] = "failure"
-        _error_information = StandardLoggingPayloadSetup.get_error_information(
-            original_exception=original_exception,
-            traceback_str=traceback_str,
-        )
-        if should_suppress_spend_log_tracebacks():
-            # Drop the traceback key entirely so the per-row Metadata pane in
-            # the UI (which renders the JSON blob verbatim) doesn't show a
-            # noisy ``"traceback": ""`` line. Downstream consumers all use
-            # ``.get("traceback")`` / truthy checks, and the TypedDict marks
-            # the field as optional, so omitting is type-safe.
-            _error_information.pop("traceback", None)
-        # Strip echoed request input + apply DB-size cap before storing in
-        # the spend-log metadata column (LIT-2992). Result is never None
-        # here because the input above is constructed non-None.
-        _error_information = cast(
-            StandardLoggingPayloadErrorInformation,
-            sanitize_error_information_for_spend_logs(_error_information, original_exception=original_exception),
-        )
-        _metadata["error_information"] = _error_information
+        _metadata["error_information"] = _spend_log_error_information(original_exception, traceback_str)
 
         _metadata = await ProxyDBLogger._enrich_failure_metadata_unless_db_stalled(  # rebind-ok: pre-existing rebinding on a rename-only line
             metadata=_metadata, original_exception=original_exception
@@ -455,11 +461,11 @@ class _ProxyDBLogger(CustomLogger):
 
         await self._write_failure_spend_rows(
             owner=_key_owner(user_api_key_dict),
-            original_exception=original_exception,
             start_time=actual_start_time,
             spend_rows=_failure_spend_rows(
                 cast("Mapping[str, object]", request_data),  # cast-ok: request dict, copied per row below
                 recovered_response_cost,
+                original_exception,
                 None,
             ),
         )
@@ -469,37 +475,27 @@ class _ProxyDBLogger(CustomLogger):
         attempts: Final = carried_billed_attempts(kwargs)
         if not attempts:
             return
-        owner: Final = _logged_owner(kwargs)
-        for position, attempt in enumerate(attempts):
-            await self._write_failure_spend_rows(
-                owner=owner,
-                original_exception=attempt.exception,
-                start_time=start_time,
-                spend_rows=(
-                    (
-                        attempt.response_cost,
-                        _failed_attempt_row(_attempt_spend_row_kwargs(kwargs, attempt, position), attempt.exception),
-                    ),
-                ),
-            )
+        await self._write_failure_spend_rows(
+            owner=_logged_owner(kwargs),
+            start_time=start_time,
+            spend_rows=tuple(
+                _earlier_attempt_row(kwargs, attempt, position) for position, attempt in enumerate(attempts)
+            ),
+        )
 
     async def _write_failure_spend_rows(
-        self,
-        owner: _SpendOwner,
-        original_exception: Exception | None,
-        start_time: datetime,
-        spend_rows: Sequence[tuple[float, Mapping[str, object]]],
+        self, owner: _SpendOwner, start_time: datetime, spend_rows: Sequence[_FailureSpendRow]
     ) -> None:
-        """One spend row (and one key/team/user spend deduction) per ``(response_cost, kwargs)`` pair."""
-        for row_cost, row_kwargs in spend_rows:
+        """One spend row (and one key/team/user spend deduction) per billed attempt, each with its own error."""
+        for row in spend_rows:
             await self._spend_writer().update_database(
                 token=owner.token,
-                response_cost=row_cost,
+                response_cost=row.response_cost,
                 user_id=owner.user_id,
                 end_user_id=owner.end_user_id,
                 team_id=owner.team_id,
-                kwargs=dict(row_kwargs),
-                completion_response=original_exception,
+                kwargs=dict(row.kwargs),
+                completion_response=row.failure,
                 start_time=start_time,
                 end_time=datetime.now(),
                 org_id=owner.org_id,

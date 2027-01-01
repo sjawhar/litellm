@@ -13,6 +13,7 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy._types import SpendLogsPayload, UserAPIKeyAuth
@@ -28,7 +29,7 @@ from litellm.proxy.hooks.proxy_track_cost_callback import (
     run_spend_event,
 )
 from litellm.proxy.route_llm_request import ProxyModelNotFoundError
-from litellm.proxy.utils import ProxyUpdateSpend
+from litellm.proxy.utils import ProxyUpdateSpend, _failure_fields_to_lift
 from litellm.proxy.spend_tracking.spend_event import SpendEventDecodeError, build_spend_event, decode_spend_event
 from litellm.proxy.spend_tracking.spend_event_producer import SpendEventProducer, UnixAddress
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
@@ -3141,7 +3142,7 @@ async def test_batch_accounting_does_not_retry_after_settling_a_budget_reservati
     assert outcome.retryable_failure is False
 
 
-def _answer_with_usage(status: str, total_tokens: int) -> httpx.Response:
+def _answer_with_usage(status: str, total_tokens: int, error_code: str = "server_error") -> httpx.Response:
     return httpx.Response(
         200,
         json={
@@ -3150,7 +3151,9 @@ def _answer_with_usage(status: str, total_tokens: int) -> httpx.Response:
             "created_at": 1,
             "model": "gpt-4o-mini",
             "status": status,
-            "error": {"code": "server_error", "message": "the provider failed"} if status == "failed" else None,
+            "error": {"code": error_code, "message": f"the provider failed with {error_code}"}
+            if status == "failed"
+            else None,
             "output": [],
             "usage": {"input_tokens": total_tokens - 4, "output_tokens": 4, "total_tokens": total_tokens},
             "parallel_tool_calls": True,
@@ -3179,9 +3182,11 @@ async def test_a_request_answered_after_failed_attempts_keeps_a_spend_row_for_ev
         litellm_call_id="billed-attempts",
         function_id="billed-attempts",
     )
-    for _ in range(2):
-        with pytest.raises(litellm.InternalServerError):
-            await _answer_attempt(logging_obj, _answer_with_usage("failed", 15))
+    raised: Final[list[Exception]] = []
+    for error_code in ("server_error", "rate_limit_exceeded"):
+        with pytest.raises(Exception) as failure:
+            await _answer_attempt(logging_obj, _answer_with_usage("failed", 15, error_code))
+        raised.append(failure.value)
     answer: Final = await _answer_attempt(logging_obj, _answer_with_usage("completed", 25))
     await asyncio.sleep(0)
     await GLOBAL_LOGGING_WORKER.flush()
@@ -3199,4 +3204,128 @@ async def test_a_request_answered_after_failed_attempts_keeps_a_spend_row_for_ev
 
     assert [(row["status"], row["total_tokens"]) for row in rows] == [("failure", 15), ("failure", 15)]
     assert len({row["request_id"] for row in rows}) == 2
+    assert [_error_information(row)["error_code"] for row in rows] == [
+        StandardLoggingPayloadSetup.get_error_information(failure)["error_code"] for failure in raised
+    ]
     assert logging_obj.model_call_details["standard_logging_object"]["total_tokens"] == 25
+
+
+def _error_information(row: SpendLogsPayload) -> dict[str, object]:
+    metadata: Final = json.loads(row["metadata"]) if isinstance(row["metadata"], str) else row["metadata"]
+    return metadata["error_information"]
+
+
+async def _fail_every_attempt(
+    attempts: tuple[tuple[str, int], ...],
+) -> tuple[list[Exception], list[tuple[dict[str, object], str, int, float]]]:
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="gpt-4o-mini",
+        messages=[],
+        stream=False,
+        call_type="aresponses",
+        start_time=datetime.now(),
+        litellm_call_id="failed-attempts",
+        function_id="failed-attempts",
+    )
+    raised: Final[list[Exception]] = []
+    for error_code, total_tokens in attempts:
+        with pytest.raises(Exception) as failure:
+            await _answer_attempt(logging_obj, _answer_with_usage("failed", total_tokens, error_code))
+        raised.append(failure.value)
+    request_data: Final = {"litellm_call_id": "failed-attempts", "litellm_logging_obj": logging_obj, "metadata": {}}
+    request_data.update(_failure_fields_to_lift(request_data))
+    rows: Final[list[tuple[dict[str, object], str, int, float]]] = []
+
+    async def write_spend(**values: object) -> bool:
+        row: Final = get_logging_payload(
+            values["kwargs"], values["completion_response"], datetime.now(), datetime.now()
+        )
+        rows.append((_error_information(row), row["request_id"], row["total_tokens"], values["response_cost"]))
+        return True
+
+    await ProxyDBLogger(spend_writer=lambda: SimpleNamespace(update_database=write_spend)).async_post_call_failure_hook(
+        request_data=request_data, original_exception=raised[-1], user_api_key_dict=UserAPIKeyAuth(api_key="sk-key")
+    )
+    return raised, rows
+
+
+@pytest.mark.asyncio
+async def test_a_request_whose_every_attempt_failed_writes_each_billed_attempt_with_its_own_error():
+    raised, rows = await _fail_every_attempt(
+        (("server_error", 15), ("rate_limit_exceeded", 17), ("invalid_prompt", 19))
+    )
+
+    codes: Final = [StandardLoggingPayloadSetup.get_error_information(failure)["error_code"] for failure in raised]
+    assert len(set(codes)) == 3
+    assert [(info["error_code"], tokens) for info, _, tokens, _ in rows] == [
+        (codes[2], 19),
+        (codes[0], 15),
+        (codes[1], 17),
+    ]
+    assert len({request_id for _, request_id, _, _ in rows}) == 3
+    costs: Final = [cost for _, _, _, cost in rows]
+    assert 0 < costs[1] < costs[2] < costs[0]
+
+
+@pytest.mark.asyncio
+async def test_no_billed_attempt_row_keeps_a_traceback_when_spend_log_tracebacks_are_suppressed(monkeypatch):
+    monkeypatch.setenv("LITELLM_SUPPRESS_SPEND_LOG_TRACEBACKS", "true")
+    original_level: Final = verbose_proxy_logger.level
+    verbose_proxy_logger.setLevel(logging.INFO)
+    try:
+        _, rows = await _fail_every_attempt((("server_error", 15), ("invalid_prompt", 19)))
+    finally:
+        verbose_proxy_logger.setLevel(original_level)
+
+    assert len(rows) == 2
+    assert [info.get("traceback") for info, _, _, _ in rows] == [None, None]
+    assert all("traceback" not in info for info, _, _, _ in rows)
+
+
+@pytest.mark.asyncio
+async def test_an_estimated_earlier_timeout_keeps_its_timeout_when_the_request_ends_in_another_failure():
+    from fastapi import HTTPException
+
+    from litellm.constants import LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED
+    from litellm.proxy.utils import _billed_earlier_attempts
+
+    usage: Final = litellm.Usage(prompt_tokens=24, completion_tokens=0, total_tokens=24)
+    timeout: Final = litellm.Timeout("Request timed out.", model="gpt-4.1", llm_provider="openai")
+    record: Final = {"deployment_id": "dep-a", "exception_type": "Timeout", "exception_string": str(timeout)}
+    attempts: Final = _billed_earlier_attempts(
+        model_call_details={"model": "gpt-4.1", "custom_llm_provider": "openai"},
+        litellm_params={
+            "metadata": {
+                "attempted_retries": 1,
+                "previous_models": ({**record, "attempted_retries": 0}, {**record, "attempted_retries": 1}),
+            }
+        },
+        estimated_usage=usage,
+        base_model=None,
+        deployment_id="dep-a",
+    )
+    final_failure: Final = HTTPException(status_code=LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED, detail="client left")
+    rows: Final[list[dict[str, object]]] = []
+
+    async def write_spend(**values: object) -> bool:
+        rows.append(values["kwargs"]["litellm_params"]["metadata"]["error_information"])
+        return True
+
+    await ProxyDBLogger(spend_writer=lambda: SimpleNamespace(update_database=write_spend)).async_post_call_failure_hook(
+        request_data={
+            "model": "gpt-4.1",
+            "litellm_call_id": "call-1",
+            "metadata": {},
+            "combined_usage_object": usage,
+            "response_cost": 0.5,
+            "billed_failed_attempts": attempts,
+        },
+        original_exception=final_failure,
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-key"),
+    )
+
+    expected: Final = [StandardLoggingPayloadSetup.get_error_information(e) for e in (final_failure, timeout)]
+    assert expected[0]["error_code"] != expected[1]["error_code"]
+    assert [(row["error_code"], row["error_class"], row["error_message"]) for row in rows] == [
+        (info["error_code"], info["error_class"], info["error_message"]) for info in expected
+    ]

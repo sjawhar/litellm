@@ -782,6 +782,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.enqueue_deferred_logging: Callable[[], None] | None = None
         self._async_success_scheduled: bool = False
         self._async_success_enqueued: bool = False
+        self._attempt_failure: Exception | None = None
         self.on_detached_stream_failure: Callable[[Exception], Awaitable[None]] | None = None
         self.shadow_eval_request_snapshot: GuardrailRequestSnapshot | None = None
 
@@ -2281,14 +2282,13 @@ class Logging(LiteLLMLoggingBaseClass):
         cost: Final[object] = self.model_call_details.pop("response_cost", None)
         if not isinstance(usage, Usage):
             return
-        exception: Final = self.model_call_details.get("exception")
         self.model_call_details[FAILED_ATTEMPTS_SPEND_KEY] = (
             *failed_attempts_spend(self.model_call_details),
             FailedAttemptSpend(
                 usage=usage,
                 response_cost=float(cost) if isinstance(cost, (int, float)) else 0.0,
                 deployment_id=self.get_router_model_id(),
-                exception=exception if isinstance(exception, Exception) else None,
+                exception=self._attempt_failure,
             ),
         )
 
@@ -3813,6 +3813,7 @@ class Logging(LiteLLMLoggingBaseClass):
     ) -> None:
         """Restores trace_id/session_id contextvars once this attempt's own failure
         logging (including any nested calls its callbacks trigger) is fully done."""
+        self._attempt_failure = exception
         try:
             return self._failure_handler_body(
                 exception=exception,
@@ -4007,6 +4008,7 @@ class Logging(LiteLLMLoggingBaseClass):
     ) -> None:
         """Restores trace_id/session_id contextvars once this attempt's own failure
         logging (including any nested calls its callbacks trigger) is fully done."""
+        self._attempt_failure = exception
         try:
             return await self._async_failure_handler_body(
                 exception=exception,
