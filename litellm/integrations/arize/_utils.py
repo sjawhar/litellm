@@ -1,5 +1,6 @@
 import json
 from collections.abc import Mapping
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final
 
 from pydantic import ConfigDict, TypeAdapter
@@ -199,14 +200,37 @@ def _set_embedding_outputs(span: "Span", response_obj, embedding_attrs, span_att
 
 
 def responses_message_text(item: object) -> str:
-    texts: Final = (stream_item_field(part, "text") for part in stream_item_items(item, "content"))
+    parts: Final = (
+        part for part in stream_item_items(item, "content") if stream_item_field(part, "type") == "output_text"
+    )
+    texts: Final = (stream_item_field(part, "text") for part in parts)
     return "".join(text for text in texts if isinstance(text, str))
+
+
+_RESPONSES_TOOL_CALL_ARGUMENT_FIELDS: Final[Mapping[str, str]] = MappingProxyType(
+    {"function_call": "arguments", "custom_tool_call": "input"}
+)
 
 
 def _set_structured_outputs(span: "Span", response_obj, msg_attrs, span_attrs):
     output_items: Final = stream_item_items(response_obj, "output")
     for i, item in enumerate(output_items):
         _set_structured_output_item(span, f"{span_attrs.LLM_OUTPUT_MESSAGES}.{i}", item, msg_attrs, span_attrs)
+    tool_calls: Final = tuple(call for call in map(_responses_tool_call, output_items) if call is not None)
+    if tool_calls and all(stream_item_field(item, "type") != "message" for item in output_items):
+        safe_set_attribute(span, span_attrs.OUTPUT_VALUE, _summarize_tool_calls_for_output(tool_calls))
+
+
+def _responses_tool_call(item: object) -> Mapping[str, object] | None:
+    item_type: Final = stream_item_field(item, "type")
+    field: Final = _RESPONSES_TOOL_CALL_ARGUMENT_FIELDS.get(item_type) if isinstance(item_type, str) else None
+    if field is None:
+        return None
+    return {
+        "id": stream_item_field(item, "call_id"),
+        "type": "function",
+        "function": {"name": stream_item_field(item, "name"), "arguments": stream_item_field(item, field)},
+    }
 
 
 def _set_structured_output_item(
@@ -227,7 +251,10 @@ def _set_structured_output_item(
             safe_set_attribute(span, f"{prefix}.{msg_attrs.MESSAGE_CONTENT}", message_content)
             safe_set_attribute(span, f"{prefix}.{msg_attrs.MESSAGE_ROLE}", message_role)
         case _:
-            return
+            tool_call: Final = _responses_tool_call(item)
+            if tool_call is not None:
+                safe_set_attribute(span, f"{prefix}.{msg_attrs.MESSAGE_ROLE}", "assistant")
+                _emit_message_tool_calls(span, prefix, {"tool_calls": [tool_call]})
 
 
 def _safe_get(obj, key, default=None):

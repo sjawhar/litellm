@@ -1688,3 +1688,65 @@ def test_parse_passthrough_response_reads_only_json_objects_from_text(
     raw: object, coerced: object, kwargs: dict[str, object], expected: dict[str, object] | None
 ):
     assert _parse_passthrough_response(raw, coerced, kwargs) == expected
+
+
+@pytest.mark.parametrize("as_dict", [False, True], ids=["typed", "dict"])
+def test_arize_renders_responses_tool_calls(as_dict):
+    """Function and custom tool calls in Responses output render as tool calls, and fill the Output pane."""
+    from unittest.mock import MagicMock
+
+    from openai.types.responses import ResponseCustomToolCall, ResponseFunctionToolCall
+
+    from litellm.integrations.arize._utils import _set_structured_outputs
+
+    items = [
+        ResponseFunctionToolCall(type="function_call", name="search", call_id="call_1", arguments='{"q": "x"}'),
+        ResponseCustomToolCall(type="custom_tool_call", name="apply_patch", call_id="call_2", input="*** Begin Patch"),
+    ]
+    span = MagicMock()
+    _set_structured_outputs(
+        span, {"output": [item.model_dump() for item in items] if as_dict else items}, MessageAttributes, SpanAttributes
+    )
+    attrs = _collect_calls(span)
+
+    for index, (name, call_id, arguments) in enumerate(
+        [("search", "call_1", '{"q": "x"}'), ("apply_patch", "call_2", "*** Begin Patch")]
+    ):
+        prefix = f"{SpanAttributes.LLM_OUTPUT_MESSAGES}.{index}"
+        tool_call = f"{prefix}.{MessageAttributes.MESSAGE_TOOL_CALLS}.0"
+        assert attrs[f"{prefix}.{MessageAttributes.MESSAGE_ROLE}"] == "assistant"
+        assert attrs[f"{tool_call}.{ToolCallAttributes.TOOL_CALL_ID}"] == call_id
+        assert attrs[f"{tool_call}.{ToolCallAttributes.TOOL_CALL_FUNCTION_NAME}"] == name
+        assert attrs[f"{tool_call}.{ToolCallAttributes.TOOL_CALL_FUNCTION_ARGUMENTS_JSON}"] == arguments
+    assert json.loads(attrs[SpanAttributes.OUTPUT_VALUE])["tool_calls"][1]["function"]["name"] == "apply_patch"
+
+
+def test_arize_responses_message_keeps_the_output_pane_beside_a_tool_call():
+    from unittest.mock import MagicMock
+
+    from litellm.integrations.arize._utils import _set_structured_outputs
+
+    output = [
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "done"}]},
+        {"type": "function_call", "name": "search", "call_id": "call_1", "arguments": "{}"},
+    ]
+    span = MagicMock()
+    _set_structured_outputs(span, {"output": output}, MessageAttributes, SpanAttributes)
+
+    assert _collect_calls(span)[SpanAttributes.OUTPUT_VALUE] == "done"
+
+
+def test_arize_responses_message_shows_only_its_output_text_parts() -> None:
+    from unittest.mock import MagicMock
+
+    from litellm.integrations.arize._utils import _set_structured_outputs
+
+    content = [
+        {"type": "output_text", "text": "visible", "annotations": []},
+        {"type": "future_internal", "text": "not-for-the-output-pane"},
+    ]
+    span = MagicMock()
+    output = [{"type": "message", "role": "assistant", "content": content}]
+    _set_structured_outputs(span, {"output": output}, MessageAttributes, SpanAttributes)
+
+    assert _collect_calls(span)[SpanAttributes.OUTPUT_VALUE] == "visible"

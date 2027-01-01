@@ -810,7 +810,39 @@ def _output_choices(response: Mapping[str, object]) -> tuple[Mapping[str, object
         or _search_choices(response)
         or _image_choices(response)
         or _binary_choices(response)
+        or _responses_item_stub_choices(response)
     )
+
+
+_ITEM_STUB_FIELDS: Final = ("type", "id")
+_UNSTUBBED_ITEM_TYPES: Final = frozenset({"reasoning"})
+
+
+def _item_stub(item: Mapping[str, object]) -> Mapping[str, str]:
+    return {name: value for name in _ITEM_STUB_FIELDS if isinstance(value := item.get(name), str)}
+
+
+def _responses_item_stub_choices(response: Mapping[str, object]) -> tuple[_Choice, ...]:
+    """A Responses output with no text or tool call, such as a lone compaction item, names its items other than
+    reasoning and never logs their content."""
+    items: Final = tuple(
+        item for item in _dicts(response.get("output")) if item.get("type") not in _UNSTUBBED_ITEM_TYPES
+    )
+    stubs: Final = tuple(stub for item in items if (stub := _item_stub(item)))
+    return (_text_choice(json.dumps(stubs)),) if stubs else ()
+
+
+def _reply_mapping(response: object) -> Mapping[str, object] | None:
+    dump: Final = getattr(response, "model_dump", None)
+    return as_str_mapping(dump(mode="json", fallback=str) if callable(dump) else response)
+
+
+def responses_output_choices(response: object) -> tuple[Mapping[str, object], ...]:
+    """A Responses reply's output as chat-shaped choices, for an exporter that renders only chat choices."""
+    mapping: Final = _reply_mapping(response)
+    if mapping is None:
+        return ()
+    return _responses_choices(mapping) or _responses_item_stub_choices(mapping)
 
 
 def _text_choice(content: str, finish_reason: str | None = None) -> _Choice:
