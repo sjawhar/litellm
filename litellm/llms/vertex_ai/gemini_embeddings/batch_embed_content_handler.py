@@ -3,6 +3,7 @@ Google AI Studio /batchEmbedContents Embeddings Endpoint
 """
 
 import json
+from collections.abc import Coroutine
 from typing import TYPE_CHECKING, Final, Literal
 
 import httpx
@@ -139,7 +140,7 @@ class GoogleBatchEmbeddings(VertexLLM):
         client=None,
         extra_headers: dict | None = None,
         drop_params: bool = False,
-    ) -> EmbeddingResponse:
+    ) -> EmbeddingResponse | Coroutine[object, object, EmbeddingResponse]:
         _auth_header, vertex_project = self._ensure_access_token(
             credentials=vertex_credentials,
             project_id=vertex_project,

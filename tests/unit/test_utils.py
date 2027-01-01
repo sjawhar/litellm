@@ -4026,7 +4026,12 @@ class TestVertexEmbeddingEncodingFormat:
             drop_params=drop_params,
         )
 
-        assert optional_params == {"outputDimensionality": 256}
+        expected: Final = (
+            {"outputDimensionality": 256, "encoding_format": "base64"}
+            if encoding_format == "base64"
+            else {"outputDimensionality": 256}
+        )
+        assert optional_params == expected
 
     @pytest.mark.parametrize("provider", GOOGLE_EMBEDDING_PROVIDERS)
     @pytest.mark.parametrize("encoding_format", UNSERVABLE_GOOGLE_ENCODING_FORMATS)

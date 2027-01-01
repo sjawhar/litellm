@@ -119,7 +119,7 @@ from litellm.llms.base_llm.base_model_iterator import (
     convert_model_response_to_streaming,
 )
 from litellm.llms.base_llm.chat.transformation import with_attribution_headers
-from litellm.llms.base_llm.embedding.transformation import with_base64_embeddings
+from litellm.llms.base_llm.embedding.transformation import with_base64_embedding_result
 from litellm.llms.bedrock.common_utils import (
     BedrockModelInfo,
     bedrock_route_for_request,
@@ -6297,23 +6297,6 @@ async def aembedding(*args, **kwargs) -> EmbeddingResponse:
         )
 
 
-async def _with_base64_embeddings_once_resolved(
-    pending: Coroutine[object, object, EmbeddingResponse],
-) -> EmbeddingResponse:
-    return with_base64_embeddings(await pending)
-
-
-def _in_encoding_format(
-    response: EmbeddingResponse | Coroutine[object, object, EmbeddingResponse],
-    encoding_format: str | None,
-) -> EmbeddingResponse | Coroutine[object, object, EmbeddingResponse]:
-    if encoding_format != "base64":
-        return response
-    if isinstance(response, EmbeddingResponse):
-        return with_base64_embeddings(response)
-    return _with_base64_embeddings_once_resolved(response)
-
-
 # fmt: off
 
 # Overload for when aembedding=True (returns coroutine)
@@ -6512,6 +6495,13 @@ def embedding(
 
     if mock_response is not None:
         return mock_embedding(model=model, mock_response=mock_response)
+    google_base64: Final = (  # pyright: ignore[reportUnknownVariableType]  # the legacy params getter is untyped
+        azure is not True
+        and custom_llm_provider in ("gemini", "vertex_ai")
+        and optional_params.get("encoding_format") == "base64"  # pyright: ignore[reportUnknownMemberType]  # legacy params
+    )
+    if google_base64:
+        optional_params.pop("encoding_format")  # pyright: ignore[reportUnknownMemberType]  # legacy params
     try:
         response: EmbeddingResponse | Coroutine[object, object, EmbeddingResponse] | None = None
 
@@ -6884,27 +6874,24 @@ def embedding(
 
             api_base = api_base or litellm.api_base or get_secret_str("GEMINI_API_BASE")
 
-            response = _in_encoding_format(
-                google_batch_embeddings.batch_embeddings(
-                    model=model,
-                    input=input,
-                    encoding=_get_encoding(),
-                    logging_obj=logging,
-                    optional_params=optional_params,
-                    model_response=EmbeddingResponse(),
-                    vertex_project=None,
-                    vertex_location=None,
-                    vertex_credentials=None,
-                    aembedding=aembedding,
-                    print_verbose=print_verbose,
-                    custom_llm_provider="gemini",
-                    api_key=gemini_api_key,
-                    api_base=api_base,
-                    client=client,
-                    extra_headers=headers,
-                    drop_params=drop_unsupported_params,
-                ),
-                encoding_format,
+            response = google_batch_embeddings.batch_embeddings(
+                model=model,
+                input=input,
+                encoding=_get_encoding(),
+                logging_obj=logging,
+                optional_params=optional_params,
+                model_response=EmbeddingResponse(),
+                vertex_project=None,
+                vertex_location=None,
+                vertex_credentials=None,
+                aembedding=aembedding,
+                print_verbose=print_verbose,
+                custom_llm_provider="gemini",
+                api_key=gemini_api_key,
+                api_base=api_base,
+                client=client,
+                extra_headers=headers,
+                drop_params=drop_unsupported_params,
             )
 
         elif custom_llm_provider == "vertex_ai":
@@ -6940,75 +6927,66 @@ def embedding(
                 uses_embed_content = False
 
             if uses_embed_content:
-                response = _in_encoding_format(
-                    google_batch_embeddings.batch_embeddings(
-                        model=model,
-                        input=input,
-                        encoding=_get_encoding(),
-                        logging_obj=logging,
-                        optional_params=optional_params,
-                        model_response=EmbeddingResponse(),
-                        vertex_project=vertex_ai_project,
-                        vertex_location=vertex_ai_location,
-                        vertex_credentials=vertex_credentials,
-                        aembedding=aembedding,
-                        print_verbose=print_verbose,
-                        custom_llm_provider="vertex_ai",
-                        api_key=None,
-                        api_base=api_base,
-                        client=client,
-                        extra_headers=headers,
-                        drop_params=drop_unsupported_params,
-                    ),
-                    encoding_format,
+                response = google_batch_embeddings.batch_embeddings(
+                    model=model,
+                    input=input,
+                    encoding=_get_encoding(),
+                    logging_obj=logging,
+                    optional_params=optional_params,
+                    model_response=EmbeddingResponse(),
+                    vertex_project=vertex_ai_project,
+                    vertex_location=vertex_ai_location,
+                    vertex_credentials=vertex_credentials,
+                    aembedding=aembedding,
+                    print_verbose=print_verbose,
+                    custom_llm_provider="vertex_ai",
+                    api_key=None,
+                    api_base=api_base,
+                    client=client,
+                    extra_headers=headers,
+                    drop_params=drop_unsupported_params,
                 )
             elif (
                 "image" in optional_params
                 or "video" in optional_params
                 or model in vertex_multimodal_embedding.SUPPORTED_MULTIMODAL_EMBEDDING_MODELS
             ):
-                response = _in_encoding_format(
-                    vertex_multimodal_embedding.multimodal_embedding(
-                        model=model,
-                        input=input,
-                        encoding=_get_encoding(),
-                        logging_obj=logging,
-                        optional_params=optional_params,
-                        litellm_params=litellm_params_dict,
-                        model_response=EmbeddingResponse(),
-                        vertex_project=vertex_ai_project,
-                        vertex_location=vertex_ai_location,
-                        vertex_credentials=vertex_credentials,
-                        aembedding=aembedding,
-                        print_verbose=print_verbose,
-                        custom_llm_provider="vertex_ai",
-                        client=client,
-                        api_base=api_base,
-                    ),
-                    encoding_format,
+                response = vertex_multimodal_embedding.multimodal_embedding(
+                    model=model,
+                    input=input,
+                    encoding=_get_encoding(),
+                    logging_obj=logging,
+                    optional_params=optional_params,
+                    litellm_params=litellm_params_dict,
+                    model_response=EmbeddingResponse(),
+                    vertex_project=vertex_ai_project,
+                    vertex_location=vertex_ai_location,
+                    vertex_credentials=vertex_credentials,
+                    aembedding=aembedding,
+                    print_verbose=print_verbose,
+                    custom_llm_provider="vertex_ai",
+                    client=client,
+                    api_base=api_base,
                 )
             else:
-                response = _in_encoding_format(
-                    vertex_embedding.embedding(
-                        model=model,
-                        input=input,
-                        encoding=_get_encoding(),
-                        logging_obj=logging,
-                        optional_params=optional_params,
-                        model_response=EmbeddingResponse(),
-                        vertex_project=vertex_ai_project,
-                        vertex_location=vertex_ai_location,
-                        vertex_credentials=vertex_credentials,
-                        custom_llm_provider="vertex_ai",
-                        timeout=timeout,
-                        aembedding=aembedding,
-                        print_verbose=print_verbose,
-                        api_key=api_key,
-                        api_base=api_base,
-                        client=client,
-                        litellm_params=litellm_params_dict,
-                    ),
-                    encoding_format,
+                response = vertex_embedding.embedding(
+                    model=model,
+                    input=input,
+                    encoding=_get_encoding(),
+                    logging_obj=logging,
+                    optional_params=optional_params,
+                    model_response=EmbeddingResponse(),
+                    vertex_project=vertex_ai_project,
+                    vertex_location=vertex_ai_location,
+                    vertex_credentials=vertex_credentials,
+                    custom_llm_provider="vertex_ai",
+                    timeout=timeout,
+                    aembedding=aembedding,
+                    print_verbose=print_verbose,
+                    api_key=api_key,
+                    api_base=api_base,
+                    client=client,
+                    litellm_params=litellm_params_dict,
                 )
         elif custom_llm_provider == "oobabooga":
             response = oobabooga.embedding(
@@ -7439,7 +7417,7 @@ def embedding(
 
         if response is None:
             raise LiteLLMUnknownProvider(model=model, custom_llm_provider=custom_llm_provider)
-        return response
+        return with_base64_embedding_result(response) if google_base64 else response
     except Exception as e:
         ## LOGGING
         litellm_logging_obj.post_call(

@@ -3927,9 +3927,6 @@ def get_optional_params_image_gen(
     return optional_params
 
 
-_VERTEX_EMBEDDING_ENCODING_FORMATS: Final = ("float", "base64")
-
-
 def get_optional_params_embeddings(
     # 2 optional params
     model: str,
@@ -4065,20 +4062,27 @@ def get_optional_params_embeddings(
         optional_params = litellm.nvidiaNimEmbeddingConfig.map_openai_params(
             non_default_params=non_default_params, optional_params={}, kwargs=kwargs
         )
-    elif custom_llm_provider == "vertex_ai" or custom_llm_provider == "gemini":
-        supported_params = get_supported_openai_params(
-            model=model,
-            custom_llm_provider="vertex_ai",
-            request_type="embeddings",
+    elif custom_llm_provider in ("vertex_ai", "gemini"):
+        google_embedding_config: Final = litellm.VertexAITextEmbeddingConfig()
+        google_supported_params: Final = google_embedding_config.get_supported_openai_params()
+        google_non_default_params: Final = cast(  # cast-ok: preprocessing takes keys from named and keyword parameters
+            "dict[str, object]", non_default_params
         )
-        if non_default_params.get("encoding_format", "float") not in _VERTEX_EMBEDDING_ENCODING_FORMATS:
-            _check_valid_arg(supported_params=[param for param in supported_params or [] if param != "encoding_format"])
-        _check_valid_arg(supported_params=supported_params)
-        (
-            optional_params,
-            kwargs,
-        ) = litellm.VertexAITextEmbeddingConfig().map_openai_params(
-            non_default_params=non_default_params, optional_params={}, kwargs=kwargs
+        google_encoding_format: Final = google_non_default_params.get("encoding_format", "float")
+        _check_valid_arg(
+            supported_params=(
+                google_supported_params
+                if google_encoding_format in google_embedding_config.servable_encoding_formats
+                else [param for param in google_supported_params if param != "encoding_format"]
+            )
+        )
+        google_params, _ = google_embedding_config.map_openai_params(
+            non_default_params=google_non_default_params,
+            optional_params={},
+            kwargs=cast("dict[str, object]", kwargs),  # cast-ok: keyword arguments have string keys
+        )
+        optional_params = (
+            {**google_params, "encoding_format": "base64"} if google_encoding_format == "base64" else google_params
         )
     elif custom_llm_provider == "lm_studio":
         supported_params = litellm.LmStudioEmbeddingConfig().get_supported_openai_params()
