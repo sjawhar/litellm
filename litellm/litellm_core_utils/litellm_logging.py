@@ -560,6 +560,7 @@ def _timestamp_seconds(moment: object) -> float | None:
 
 
 FailureLogging: TypeAlias = Literal["every_call", "deferred_to_request_end", "request_end"]
+FailureEvent: TypeAlias = Literal["async_failure", "sync_failure"]
 
 
 def _is_router_attempt_callback(callback: object) -> bool:
@@ -784,6 +785,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self._async_success_scheduled: bool = False
         self._async_success_enqueued: bool = False
         self.failure_logging: FailureLogging = "every_call"
+        self._attempt_failures_logged: tuple[tuple[FailureEvent, BaseException], ...] = ()
         self.on_detached_stream_failure: Callable[[Exception], Awaitable[None]] | None = None
         self.shadow_eval_request_snapshot: GuardrailRequestSnapshot | None = None
 
@@ -2285,6 +2287,17 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def resume_failure_logging_per_call(self) -> None:
         self.failure_logging = "every_call"
+
+    def _should_log_failure(self, event_type: FailureEvent, exception: BaseException) -> bool:
+        if self.failure_logging != "deferred_to_request_end":
+            return self.should_run_logging(event_type=event_type)
+        return not any(kind == event_type and logged is exception for kind, logged in self._attempt_failures_logged)
+
+    def _mark_failure_logged(self, event_type: FailureEvent, exception: BaseException) -> None:
+        if self.failure_logging != "deferred_to_request_end":
+            self.mark_logging_complete(event_type=event_type)
+            return
+        self._attempt_failures_logged = (*self._attempt_failures_logged, (event_type, exception))
 
     async def log_request_failure(
         self, exception: Exception, traceback_exception: str, billed: tuple[Usage, float] | None
@@ -3834,7 +3847,7 @@ class Logging(LiteLLMLoggingBaseClass):
         end_time: datetime.datetime | None = None,
     ) -> None:
         verbose_logger.debug("Logging Details LiteLLM-Failure Call: %s", litellm.failure_callback)
-        if not self.should_run_logging(event_type="sync_failure"):  # prevent double logging
+        if not self._should_log_failure("sync_failure", exception):  # prevent double logging
             return
         litellm_params: Final = self.model_call_details.get("litellm_params", {})
         is_sync_request: Final = self.is_sync_litellm_request(litellm_params)
@@ -3860,7 +3873,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 model_call_details=(self.model_call_details if hasattr(self, "model_call_details") else {}),
                 result=result,
             )
-            self.mark_logging_complete(event_type="sync_failure")
+            self._mark_failure_logged("sync_failure", exception)
             for callback in callbacks:
                 try:
                     should_run = self.should_run_callback(
@@ -4036,7 +4049,7 @@ class Logging(LiteLLMLoggingBaseClass):
         if self.baseline_cache_context is not None:
             await self.invalidate_baseline_cache_estimate("failed_request")
         await self.special_failure_handlers(exception=exception)
-        if not self.should_run_logging(event_type="async_failure"):  # prevent double logging
+        if not self._should_log_failure("async_failure", exception):  # prevent double logging
             return
         start_time, end_time = self._failure_handler_helper_fn(
             exception=exception,
@@ -4055,7 +4068,7 @@ class Logging(LiteLLMLoggingBaseClass):
 
         result: Final = None  # result sent to all loggers, init this to None incase it's not created
 
-        self.mark_logging_complete(event_type="async_failure")
+        self._mark_failure_logged("async_failure", exception)
         for callback in callbacks:
             try:
                 litellm_params = self.model_call_details.get("litellm_params", {})

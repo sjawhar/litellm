@@ -3124,6 +3124,27 @@ def _deployment(group: str, deployment_id: str, api_base: str = _PROVIDER) -> di
     }
 
 
+def _responses_stream(status: str, **fields: object) -> httpx.Response:
+    import json
+
+    response = {"id": "resp_fixture", "object": "response", "created_at": 1, "model": "gpt-4.1", "output": []}
+    events = (
+        {"type": "response.created", "sequence_number": 0, "response": {**response, "status": "in_progress"}},
+        {"type": f"response.{status}", "sequence_number": 1, "response": {**response, "status": status, **fields}},
+    )
+    return httpx.Response(
+        200,
+        content="".join(f"data: {json.dumps(event)}\n\n" for event in events),
+        headers={"Content-Type": "text/event-stream"},
+    )
+
+
+def _deployments_on_their_own_hosts(count: int) -> list[dict[str, object]]:
+    return [
+        _deployment("fixture-group", f"dep-{n}", f"https://host{n}.provider.test/v1") for n in range(1, count + 1)
+    ]
+
+
 class TestOneFailureEventPerProxyRequest:
     class _Capture(CustomLogger):
         def __init__(self) -> None:
@@ -3314,3 +3335,73 @@ class TestOneFailureEventPerProxyRequest:
 
         assert "stream failed" in run.reply.text
         assert len(run.events.failures) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_stream_a_retry_opens_logs_its_own_failure(self, monkeypatch):
+        run = await self._run(
+            monkeypatch,
+            [
+                _provider_error(500, "first error"),
+                _responses_stream("failed", error={"code": "server_error", "message": "stream failed"}),
+            ],
+            [_deployment("fixture-group", "dep-1"), _deployment("fixture-group", "dep-2")],
+            path="/v1/responses",
+            num_retries=1,
+            disable_cooldowns=True,
+        )
+
+        (failure,) = run.events.failures
+        assert "stream failed" in str(failure[1])
+
+    @pytest.mark.asyncio
+    async def test_a_stream_a_retry_opens_that_completes_logs_only_its_success(self, monkeypatch):
+        run = await self._run(
+            monkeypatch,
+            [
+                _provider_error(500, "first error"),
+                _responses_stream("completed", usage={"input_tokens": 5, "output_tokens": 2, "total_tokens": 7}),
+            ],
+            [_deployment("fixture-group", "dep-1"), _deployment("fixture-group", "dep-2")],
+            path="/v1/responses",
+            num_retries=1,
+            disable_cooldowns=True,
+        )
+
+        assert (run.events.failures, run.events.successes) == ([], 1)
+
+    @staticmethod
+    def _failed_attempts_the_router_heard(run) -> int:
+        from litellm.router_utils.router_callbacks.track_deployment_metrics import (
+            get_deployment_failures_for_current_minute,
+        )
+
+        return sum(
+            get_deployment_failures_for_current_minute(run.router, deployment["model_info"]["id"])
+            for deployment in run.router.model_list
+        )
+
+    @pytest.mark.asyncio
+    async def test_the_router_hears_each_failed_attempt_of_a_request_that_succeeds(self, monkeypatch):
+        run = await self._run(
+            monkeypatch,
+            [_provider_error(500, "first error"), _provider_error(500, "second error"), _provider_reply()],
+            _deployments_on_their_own_hosts(3),
+            num_retries=2,
+            allowed_fails=10,
+        )
+
+        assert run.reply.status_code == 200
+        assert (self._failed_attempts_the_router_heard(run), run.events.failures) == (2, [])
+
+    @pytest.mark.asyncio
+    async def test_the_router_hears_each_failed_attempt_of_a_request_that_fails(self, monkeypatch):
+        run = await self._run(
+            monkeypatch,
+            [_provider_error(500, "first error"), _provider_error(500, "final error")],
+            _deployments_on_their_own_hosts(2),
+            num_retries=1,
+            allowed_fails=10,
+        )
+
+        (row,) = run.rows
+        assert (self._failed_attempts_the_router_heard(run), run.events.failures) == (2, [row])
