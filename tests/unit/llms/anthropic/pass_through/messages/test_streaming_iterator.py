@@ -1523,3 +1523,70 @@ async def test_relay_teardown_dispatches_deferred_billing_when_sentinel_never_co
     assert len(worker.enqueued) == 1, "teardown billing enqueued alongside the deferred dispatch"
     await worker.enqueued[0]
     assert deferred_fired.is_set()
+
+
+ERROR_FRAME_STREAM_EVENTS = (
+    {"type": "message_start", "message": {"id": "msg_1", "usage": {"input_tokens": 10, "output_tokens": 1}}},
+    {"type": "error", "error": {"type": "overloaded_error", "message": "boom"}},
+)
+
+
+async def _pumps_drained() -> None:
+    loop = asyncio.get_running_loop()
+    pumps = streaming_iterator_module._UPSTREAM_PUMP_TASKS
+    await asyncio.gather(*(task for task in pumps if task.get_loop() is loop))
+
+
+@pytest.mark.asyncio
+async def test_a_reader_that_leaves_after_a_forwarded_error_frame_logs_one_failure_billing_the_stream(monkeypatch):
+    """A router marks an error frame's failure on the logging object as it reads the frame. A reader that then
+    leaves without reading the end of the stream logs that failure with the stream's usage, and no success."""
+    worker = _RecordingLoggingWorker()
+    monkeypatch.setattr(streaming_iterator_module, "GLOBAL_LOGGING_WORKER", worker)
+    recorder = _FailureRecorder()
+    logging_obj = _make_logging_obj("test_reader_leaves_after_forwarded_error_frame", recorder)
+    logging_obj.defer_failure_logging_to_request_end()
+    iterator = BaseAnthropicMessagesStreamingIterator(litellm_logging_obj=logging_obj, request_body={})
+
+    wrapped = iterator.async_sse_wrapper(_stream_of(ERROR_FRAME_STREAM_EVENTS))
+    for _ in ERROR_FRAME_STREAM_EVENTS:
+        await wrapped.__anext__()
+    logging_obj.forward_stream_failure(Exception("boom"))
+    await _pumps_drained()
+    await wrapped.aclose()
+
+    (logging_coroutine,) = worker.enqueued
+    await logging_coroutine
+    failure = await _wait_for_failure_event(recorder)
+    assert failure["standard_logging_object"]["total_tokens"] == 11
+    assert logging_obj.take_forwarded_stream_failure() is None
+
+
+@pytest.mark.asyncio
+async def test_a_reader_that_leaves_after_an_error_frame_nobody_forwarded_still_bills_the_stream():
+    iterator = _RecordingLoggingIterator(
+        litellm_logging_obj=_make_logging_obj("test_reader_leaves_after_unforwarded_error_frame"),
+        request_body={},
+    )
+
+    wrapped = iterator.async_sse_wrapper(_stream_of(ERROR_FRAME_STREAM_EVENTS))
+    received = [await wrapped.__anext__() for _ in ERROR_FRAME_STREAM_EVENTS]
+    await _pumps_drained()
+    await wrapped.aclose()
+
+    assert (iterator.logging_call_count, iterator.logged_chunks) == (1, received)
+
+
+@pytest.mark.asyncio
+async def test_a_fully_read_stream_ending_in_an_error_frame_nobody_forwarded_parks_its_billing(monkeypatch):
+    worker = _RecordingLoggingWorker()
+    monkeypatch.setattr(streaming_iterator_module, "GLOBAL_LOGGING_WORKER", worker)
+    iterator = _make_iterator("test_fully_read_unforwarded_error_frame_parks")
+    iterator.litellm_logging_obj._on_deferred_stream_complete = _noop_deferred_dispatch
+
+    await _collect(iterator, _stream_of(ERROR_FRAME_STREAM_EVENTS))
+
+    parked = getattr(iterator.litellm_logging_obj, "_deferred_stream_complete_args", None)
+    assert worker.enqueued == []
+    assert parked is not None
+    parked[0].close()
