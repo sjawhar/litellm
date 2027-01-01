@@ -3639,8 +3639,8 @@ async def test_a_batch_input_rate_leaves_a_billed_failure_priced_as_the_publishe
     finally:
         _invalidate_model_cost_lowercase_map()
 
-    expected_unpriced: Final = "input_cost_per_token" not in published_rates
-    assert [cost is None for _, cost in (*batch_input_only, *registers_nothing)] == [expected_unpriced] * 4
+    expected_cost: Final = 0.0 if "input_cost_per_token" in published_rates else None
+    assert [cost for _, cost in (*batch_input_only, *registers_nothing)] == [expected_cost] * 4
     assert batch_input_only == registers_nothing
 
 
