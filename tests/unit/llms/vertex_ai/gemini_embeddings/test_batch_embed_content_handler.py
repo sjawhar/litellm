@@ -411,11 +411,6 @@ async def _embed_251_inputs_with_replies(
     with pytest.raises(openai.APIError) as caught:
         _ = litellm.embedding(**params) if sync_mode else await litellm.aembedding(**params)
 
-    for _ in range(50):
-        if usage_log.events:
-            break
-        await asyncio.sleep(0.05)
-    await asyncio.sleep(0.2)
     return caught.value, route.call_count, usage_log.events
 
 
@@ -442,21 +437,41 @@ async def test_vertex_chunk_reply_with_the_wrong_embedding_count_fails_before_th
     )
 
     assert posts == 1
-    assert usage_events
-    assert all(tokens in (None, 0) and not cost for tokens, cost in usage_events)
-    assert f"has {first_chunk_embeddings} embeddings for 250 requests" in str(error)
+    assert usage_events == [(None, 0.0)]
+    assert type(error) is litellm.APIConnectionError
+    assert f"Vertex batchEmbedContents reply has {first_chunk_embeddings} embeddings for 250 requests" in str(error)
 
 
 @pytest.mark.usefixtures("error_test_vertex_credentials")
 @pytest.mark.parametrize(
-    ("second_reply", "expected_error"),
+    ("second_reply", "expected_type", "expected_message"),
     [
-        (_chunk_reply(0, 1), "has 0 embeddings for 1 requests"),
-        (_chunk_reply(2, 1), "has 2 embeddings for 1 requests"),
-        (httpx.Response(200, json={"usageMetadata": {"promptTokenCount": 1}}), "embeddings: Field required"),
-        (httpx.Response(200, json={"embeddings": [{"value": [1.0]}]}), "embeddings.0.values: Field required"),
-        (httpx.Response(200, content=b"not json"), "Expecting value"),
-        (httpx.Response(500, json={"error": {"message": "backend unavailable"}}), "backend unavailable"),
+        (
+            _chunk_reply(0, 1),
+            litellm.APIConnectionError,
+            "Vertex batchEmbedContents reply has 0 embeddings for 1 requests",
+        ),
+        (
+            _chunk_reply(2, 1),
+            litellm.APIConnectionError,
+            "Vertex batchEmbedContents reply has 2 embeddings for 1 requests",
+        ),
+        (
+            httpx.Response(200, json={"usageMetadata": {"promptTokenCount": 1}}),
+            litellm.APIConnectionError,
+            "Vertex batchEmbedContents reply is malformed: embeddings:",
+        ),
+        (
+            httpx.Response(200, json={"embeddings": [{"value": [1.0]}]}),
+            litellm.APIConnectionError,
+            "Vertex batchEmbedContents reply is malformed: embeddings.0.values:",
+        ),
+        (httpx.Response(200, content=b"not json"), litellm.APIConnectionError, None),
+        (
+            httpx.Response(500, json={"error": {"message": "backend unavailable"}}),
+            litellm.InternalServerError,
+            "backend unavailable",
+        ),
     ],
     ids=["short", "long", "no-embeddings", "entry-missing-values", "not-json", "transport-failure"],
 )
@@ -467,13 +482,14 @@ async def test_vertex_bad_second_chunk_reply_bills_the_answered_first_chunk_once
     monkeypatch: pytest.MonkeyPatch,
     sync_mode: bool,
     second_reply: httpx.Response,
-    expected_error: str,
+    expected_type: type[openai.APIError],
+    expected_message: str | None,
 ) -> None:
     error, posts, usage_events = await _embed_251_inputs_with_replies(
         respx_mock, monkeypatch, sync_mode, [_chunk_reply(250, 250), second_reply]
     )
 
     assert posts == 2
-    assert usage_events
-    assert all(event == (250, pytest.approx(250 * 0.001)) for event in usage_events)
-    assert expected_error in str(error)
+    assert usage_events == [(250, pytest.approx(250 * 0.001))]
+    assert type(error) is expected_type
+    assert expected_message is None or expected_message in str(error)
