@@ -714,7 +714,7 @@ class BaseResponsesAPIStreamingIterator:
             return
         self.logging_obj.record_partial_usage_for_failure(
             chat_usage,
-            self.logging_obj.response_cost_calculator(result=response_obj) or 0.0,
+            self.logging_obj.response_cost_calculator(result=response_obj),
             relayed_output=bool(self._relayed_output()),
         )
         self._failure_usage_recorded = True
@@ -1090,7 +1090,7 @@ class BaseResponsesAPIStreamingIterator:
         billed: Final = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage)
         self.logging_obj.record_partial_usage_for_failure(
             billed.as_estimate() if self._bills_a_count_of_its_own() else billed,
-            self.logging_obj.response_cost_calculator(result=partial.response) or 0.0,
+            self.logging_obj.response_cost_calculator(result=partial.response),
             relayed_output=bool(self._relayed_output()),
         )
 
@@ -2285,7 +2285,7 @@ class ResponsesWebSocketStreaming:
         logging_result: Final = LiteLLMRealtimeStreamLoggingObject(
             usage=usage, results=self.messages, service_tier=service_tier
         )
-        response_cost: Final = self.logging_obj.response_cost_calculator(result=logging_result) or 0.0
+        response_cost: Final = self.logging_obj.response_cost_calculator(result=logging_result)
         self.logging_obj.record_partial_usage_for_failure(usage, response_cost)
 
     def _wrap_response_event(self, response_str: str) -> str:

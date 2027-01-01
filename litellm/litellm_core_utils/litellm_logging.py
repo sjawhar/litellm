@@ -934,7 +934,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 return model_id
         return None
 
-    def failed_attempt(self, *, relayed_output: bool, response_cost: float) -> FailedAttempt:
+    def failed_attempt(self, *, relayed_output: bool, response_cost: float | None) -> FailedAttempt:
         """Snapshot the recovered charge with the attempt's order, relay status, and deployment."""
         params: Final[Mapping[str, object]] = cast(  # cast-ok: a params dict
             "Mapping[str, object]", self.litellm_params
@@ -2276,7 +2276,7 @@ class Logging(LiteLLMLoggingBaseClass):
         )
 
     def record_partial_usage_for_failure(
-        self, usage: Usage, response_cost: float, *, relayed_output: bool = True
+        self, usage: Usage, response_cost: float | None, *, relayed_output: bool = True
     ) -> None:
         """
         Stash what an interrupted stream already consumed so the failure log bills it instead of zero. A request's
@@ -2321,7 +2321,7 @@ class Logging(LiteLLMLoggingBaseClass):
         """Bill a fully streamed response on the failure log when a post-call hook rejects it."""
         usage: Final = getattr(assembled, "usage", None)
         if isinstance(usage, Usage):
-            self.record_partial_usage_for_failure(usage, self.response_cost_calculator(result=assembled) or 0.0)
+            self.record_partial_usage_for_failure(usage, self.response_cost_calculator(result=assembled))
 
     async def dispatch_failure_handlers(
         self,

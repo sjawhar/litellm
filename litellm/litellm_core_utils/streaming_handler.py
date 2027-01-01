@@ -2298,7 +2298,7 @@ class CustomStreamWrapper:
             backfill_missing_cache_usage_fields(usage)
             self.logging_obj.record_partial_usage_for_failure(
                 usage,
-                self.logging_obj.response_cost_calculator(result=partial_response) or 0.0,
+                self.logging_obj.response_cost_calculator(result=partial_response),
                 relayed_output=relayed_output,
             )
         except Exception as recover_error:

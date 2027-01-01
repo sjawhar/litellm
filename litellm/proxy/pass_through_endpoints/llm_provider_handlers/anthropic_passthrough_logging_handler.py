@@ -717,29 +717,29 @@ class AnthropicPassthroughLoggingHandler:
             return
         litellm_logging_obj.record_partial_usage_for_failure(
             usage=usage if served else _unserved_usage(usage, events),
-            response_cost=AnthropicPassthroughLoggingHandler._cost_partial_stream_or_zero(
+            response_cost=AnthropicPassthroughLoggingHandler._cost_partial_stream(
                 partial_response=partial_response, model=model, logging_obj=litellm_logging_obj
             ),
             relayed_output=served,
         )
 
     @staticmethod
-    def _cost_partial_stream_or_zero(
+    def _cost_partial_stream(
         partial_response: ModelResponse | TextCompletionResponse, model: str, logging_obj: LiteLLMLoggingObj
-    ) -> float:
+    ) -> float | None:
         try:
             return AnthropicPassthroughLoggingHandler._compute_response_cost(
                 litellm_model_response=partial_response,
                 model=AnthropicPassthroughLoggingHandler._resolve_costing_model(model, logging_obj),
                 logging_obj=logging_obj,
             )
-        except Exception as e:  # noqa: BLE001  # an uncostable partial stream still bills its tokens, at zero cost
+        except Exception as e:  # noqa: BLE001  # an uncostable partial stream still bills its tokens, at an unknown cost
             verbose_proxy_logger.warning(
                 "Anthropic passthrough: could not cost the partial usage of an interrupted stream (model=%s): %s",
                 model,
                 e,
             )
-            return 0.0
+            return None
 
     @staticmethod
     def _compute_response_cost(

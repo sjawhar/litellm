@@ -3505,6 +3505,7 @@ def test_record_partial_usage_for_failure_stashes_usage_and_cost():
         function_id="1245",
     )
     logging_obj.model_call_details["custom_llm_provider"] = "openai"
+    logging_obj.optional_params = {}
 
     wrapper = CustomStreamWrapper(
         completion_stream=None,
@@ -3539,7 +3540,7 @@ def test_record_partial_usage_for_failure_stashes_usage_and_cost():
     assert stashed.completion_tokens == 1
     assert stashed.total_tokens == 31
     assert stashed.usage_source == "provider"
-    assert isinstance(logging_obj.model_call_details["response_cost"], float)
+    assert logging_obj.model_call_details["response_cost"] > 0
 
 
 def test_record_partial_usage_for_failure_records_a_role_only_frame_as_no_output_relayed():
@@ -7077,3 +7078,47 @@ def validate_last_format(chunk):
         assert isinstance(
             choice["finish_reason"], str
         ), "'finish_reason' should be a string."
+
+
+def test_record_partial_usage_for_failure_leaves_the_cost_of_an_unpriced_model_unknown_not_free():
+    """A partial stream on a model with no price keeps its usage but must not be written as a free call."""
+    unpriced_model: Final = "model-without-a-price"
+    logging_obj: Final = Logging(
+        model=unpriced_model,
+        messages=[{"role": "user", "content": "Hey"}],
+        stream=True,
+        call_type="completion",
+        start_time=time.time(),
+        litellm_call_id="partial-usage-unpriced",
+        function_id="1245",
+    )
+    logging_obj.model_call_details["custom_llm_provider"] = "openai"
+    logging_obj.optional_params = {}
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=None,
+        model=unpriced_model,
+        logging_obj=logging_obj,
+        custom_llm_provider="openai",
+    )
+    wrapper.chunks = [
+        ModelResponseStream(
+            id="chatcmpl-partial-unpriced",
+            created=1742056047,
+            model=unpriced_model,
+            object="chat.completion.chunk",
+            choices=[
+                StreamingChoices(
+                    finish_reason=None,
+                    index=0,
+                    delta=Delta(content="The Roman Empire began when", role="assistant"),
+                )
+            ],
+            usage=Usage(prompt_tokens=30, completion_tokens=1, total_tokens=31),
+        )
+    ]
+    assert unpriced_model not in litellm.model_cost
+
+    wrapper._record_partial_usage_for_failure()
+
+    assert logging_obj.model_call_details["combined_usage_object"].total_tokens == 31
+    assert logging_obj.model_call_details["response_cost"] is None

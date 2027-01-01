@@ -316,3 +316,40 @@ async def test_stream_that_fails_before_response_created_reached_the_caller_reco
         await iterator.__anext__()
 
     assert "combined_usage_object" not in logging_obj.model_call_details
+
+
+@pytest.mark.parametrize(("model", "priced"), [("gpt-5.4-nano", True), ("model-without-a-price", False)])
+def test_stream_cut_after_relaying_text_bills_the_relayed_usage_at_its_price_or_unpriced(model: str, priced: bool):
+    logging_obj: Final = LitellmLogging(
+        model=model,
+        messages=[{"role": "user", "content": "tell me a story"}],
+        stream=True,
+        call_type="aresponses",
+        start_time=time.time(),
+        litellm_call_id="relayed-usage-on-failure",
+        function_id="relayed-usage-on-failure",
+    )
+    logging_obj.model_call_details["litellm_params"] = {"aresponses": True}
+    logging_obj.model_call_details["custom_llm_provider"] = "openai"
+    logging_obj.optional_params = {}
+    created: Final = {
+        "type": "response.created",
+        "sequence_number": 0,
+        "response": {**_CREATED_RESPONSE_WITH_PRIORITY_TIER, "model": model},
+    }
+    iterator: Final = ResponsesAPIStreamingIterator(
+        response=httpx.Response(200),
+        model=model,
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=logging_obj,
+        request_data={"model": model, "input": "tell me a story"},
+        custom_llm_provider="openai",
+    )
+    for event in (created, _text_delta("Once upon a time ", 1), _text_delta("a fox slept.", 2)):
+        iterator._process_chunk(json.dumps(event))
+
+    iterator._record_relayed_usage_for_failure()
+
+    assert logging_obj.model_call_details["combined_usage_object"].completion_tokens > 0
+    cost: Final = logging_obj.model_call_details["response_cost"]
+    assert (cost > 0) if priced else (cost is None)
