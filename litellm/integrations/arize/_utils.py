@@ -253,9 +253,9 @@ def _safe_get(obj, key, default=None):
 
 
 def _token_count(*counts: object) -> int | None:
-    return max(
+    return next(
         (count for count in counts if isinstance(count, int) and not isinstance(count, bool) and count >= 0),
-        default=None,
+        None,
     )
 
 
@@ -296,9 +296,9 @@ def _set_usage_outputs(span: "Span", response_obj, span_attrs):
             cache_read,
         )
     cache_write: Final = _token_count(
-        _safe_get(usage, "cache_creation_input_tokens"),
         _safe_get(prompt_token_details, "cache_write_tokens"),
         _safe_get(prompt_token_details, "cache_creation_tokens"),
+        _safe_get(usage, "cache_creation_input_tokens"),
     )
     if cache_write is not None:
         safe_set_attribute(

@@ -569,6 +569,94 @@ def test_arize_emits_cache_tokens_from_responses_usage(cached_tokens, cache_writ
     assert attrs[SpanAttributes.LLM_TOKEN_COUNT_PROMPT_DETAILS_CACHE_READ] == cached_tokens
 
 
+@pytest.mark.parametrize(
+    ("usage", "expected_read", "expected_write"),
+    [
+        pytest.param(
+            {
+                "prompt_tokens_details": {"cached_tokens": 1, "cache_write_tokens": 2},
+                "cache_read_input_tokens": 6,
+                "cache_creation_input_tokens": 5,
+            },
+            1,
+            2,
+            id="details_win_over_larger_top_level_counts",
+        ),
+        pytest.param(
+            {
+                "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+                "cache_read_input_tokens": 6,
+                "cache_creation_input_tokens": 5,
+            },
+            0,
+            0,
+            id="explicit_zero_in_details_wins",
+        ),
+        pytest.param(
+            {"prompt_tokens_details": {"cache_write_tokens": 5}, "cache_creation_input_tokens": 0},
+            None,
+            5,
+            id="details_win_over_a_top_level_zero",
+        ),
+        pytest.param(
+            {
+                "prompt_tokens_details": {"cached_tokens": None},
+                "cache_read_input_tokens": 6,
+                "cache_creation_input_tokens": 0,
+            },
+            6,
+            0,
+            id="top_level_counts_when_details_are_missing",
+        ),
+        pytest.param(
+            {
+                "prompt_tokens_details": {"cache_write_tokens": True, "cache_creation_tokens": 4},
+                "cache_creation_input_tokens": -1,
+            },
+            None,
+            4,
+            id="invalid_counts_are_skipped",
+        ),
+    ],
+)
+def test_arize_cache_counts_take_the_first_valid_alias(usage, expected_read, expected_write):
+    """prompt_tokens_details is where LiteLLM normalizes cache counts, so it is read first and top-level aliases after."""
+    from unittest.mock import MagicMock
+
+    from litellm.integrations.arize._utils import _set_usage_outputs
+
+    span = MagicMock()
+    _set_usage_outputs(span, {"usage": usage}, SpanAttributes)
+    attrs = _collect_calls(span)
+    assert attrs.get(SpanAttributes.LLM_TOKEN_COUNT_PROMPT_DETAILS_CACHE_READ) == expected_read
+    assert attrs.get(SpanAttributes.LLM_TOKEN_COUNT_PROMPT_DETAILS_CACHE_WRITE) == expected_write
+
+
+@pytest.mark.parametrize(
+    ("usage_fields", "expected_read", "expected_write"),
+    [
+        pytest.param({}, None, None, id="no_cache_fields"),
+        pytest.param({"prompt_tokens_details": {"cached_tokens": 0}}, 0, None, id="chat_usage_reporting_zero_reads"),
+        pytest.param({"cache_read_input_tokens": 3, "cache_creation_input_tokens": 4}, 3, 4, id="anthropic_aliases"),
+        pytest.param({"cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}, 0, 0, id="anthropic_zeros"),
+    ],
+)
+def test_arize_cache_counts_from_litellm_usage_emit_only_reported_counts(usage_fields, expected_read, expected_write):
+    """LiteLLM's Usage mirrors cache aliases into prompt_tokens_details, and a count nobody reported stays absent."""
+    from unittest.mock import MagicMock
+
+    from litellm.integrations.arize._utils import _set_usage_outputs
+    from litellm.types.utils import Usage
+
+    span = MagicMock()
+    _set_usage_outputs(
+        span, {"usage": Usage(prompt_tokens=10, completion_tokens=2, total_tokens=12, **usage_fields)}, SpanAttributes
+    )
+    attrs = _collect_calls(span)
+    assert attrs.get(SpanAttributes.LLM_TOKEN_COUNT_PROMPT_DETAILS_CACHE_READ) == expected_read
+    assert attrs.get(SpanAttributes.LLM_TOKEN_COUNT_PROMPT_DETAILS_CACHE_WRITE) == expected_write
+
+
 def test_arize_emits_no_cache_tokens_when_absent():
     """Regression guard: when no cache fields exist, no cache attrs emitted."""
     from unittest.mock import MagicMock
