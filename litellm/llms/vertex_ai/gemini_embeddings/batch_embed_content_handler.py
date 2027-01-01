@@ -27,6 +27,7 @@ from litellm.types.utils import EmbeddingResponse
 from ..gemini.vertex_and_google_ai_studio_gemini import VertexLLM
 from .batch_embed_content_transformation import (
     batch_embed_contents_chunks,
+    checked_batch_embed_contents_reply,
     file_reference_name,
     flatten_media_sources,
     is_file_reference,
@@ -124,6 +125,20 @@ async def _async_post_json(
 ) -> dict[str, object]:
     response: Final = await async_handler.post(url=url, headers=headers, data=json.dumps(request_body))
     return _embed_content_json(response)
+
+
+def _post_chunk(
+    sync_handler: HTTPHandler, url: str, headers: dict[str, str], chunk: Sequence[Mapping[str, object]]
+) -> dict[str, object]:
+    return checked_batch_embed_contents_reply(_post_json(sync_handler, url, headers, {"requests": chunk}), len(chunk))
+
+
+async def _async_post_chunk(
+    async_handler: AsyncHTTPHandler, url: str, headers: dict[str, str], chunk: Sequence[Mapping[str, object]]
+) -> dict[str, object]:
+    return checked_batch_embed_contents_reply(
+        await _async_post_json(async_handler, url, headers, {"requests": chunk}), len(chunk)
+    )
 
 
 class GoogleBatchEmbeddings(VertexLLM):
@@ -338,7 +353,7 @@ class GoogleBatchEmbeddings(VertexLLM):
                 logging_obj,
                 answer,
                 (
-                    functools.partial(_post_json, sync_handler, batch_url, headers, {"requests": chunk})
+                    functools.partial(_post_chunk, sync_handler, batch_url, headers, chunk)
                     for chunk in batch_embed_contents_chunks(embed_content_requests)
                 ),
             )
@@ -456,7 +471,7 @@ class GoogleBatchEmbeddings(VertexLLM):
                 logging_obj,
                 answer,
                 (
-                    functools.partial(_async_post_json, async_handler, batch_url, headers, {"requests": chunk})
+                    functools.partial(_async_post_chunk, async_handler, batch_url, headers, chunk)
                     for chunk in batch_embed_contents_chunks(embed_content_requests)
                 ),
             )
