@@ -56,6 +56,7 @@ from litellm.types.utils import (
 
 if TYPE_CHECKING:
     from opentelemetry.sdk.resources import Resource as _Resource
+    from opentelemetry.sdk.trace import SpanLimits as _SpanLimits
     from opentelemetry.sdk.trace import TracerProvider as _SDKTracerProvider
     from opentelemetry.sdk.trace.export import SpanExporter as _SpanExporter
     from opentelemetry.trace import Context as _Context
@@ -594,6 +595,9 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
 
         return provider
 
+    def _span_limits(self) -> "_SpanLimits | None":
+        return None
+
     def _skip_set_global(self) -> bool:
         # langfuse_otel relies on the Langfuse SDK's providers; don't overwrite them.
         return self.config.skip_set_global or (hasattr(self, "callback_name") and self.callback_name == "langfuse_otel")
@@ -656,7 +660,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         from opentelemetry.trace import SpanKind
 
         def create_tracer_provider():
-            provider: Final = TracerProvider(resource=self._litellm_resource())
+            provider: Final = TracerProvider(resource=self._litellm_resource(), span_limits=self._span_limits())
             provider.add_span_processor(self._get_span_processor())
             return provider
 
@@ -1206,7 +1210,9 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         owns_exporter: Final = _provider_owns_exporter(dynamic_config.exporter)
 
         def _build() -> "_SDKTracerProvider":
-            provider: Final = TracerProvider(resource=self._litellm_resource(), shutdown_on_exit=owns_exporter)
+            provider: Final = TracerProvider(
+                resource=self._litellm_resource(), shutdown_on_exit=owns_exporter, span_limits=self._span_limits()
+            )
             provider.add_span_processor(self._get_span_processor(config_override=dynamic_config))
             return provider
 
@@ -1222,7 +1228,9 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         owns_exporter: Final = _provider_owns_exporter(self.OTEL_EXPORTER)
 
         def _build() -> "_SDKTracerProvider":
-            provider: Final = TracerProvider(resource=self._litellm_resource(), shutdown_on_exit=owns_exporter)
+            provider: Final = TracerProvider(
+                resource=self._litellm_resource(), shutdown_on_exit=owns_exporter, span_limits=self._span_limits()
+            )
             provider.add_span_processor(self._get_span_processor(dynamic_headers=dynamic_headers))
             return provider
 

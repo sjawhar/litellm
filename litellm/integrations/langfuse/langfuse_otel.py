@@ -17,6 +17,7 @@ from litellm.types.integrations.langfuse_otel import (
 from litellm.types.utils import StandardCallbackDynamicParams
 
 if TYPE_CHECKING:
+    from opentelemetry.sdk.trace import SpanLimits
     from opentelemetry.trace import Span as _Span
 
     Span = _Span | Any
@@ -37,6 +38,14 @@ class LangfuseOtelLogger(OpenTelemetry):
         if config is None:
             config = self._create_open_telemetry_config_from_langfuse_env()
         super().__init__(config=config, *args, **kwargs)
+
+    def _span_limits(self) -> "SpanLimits":
+        """The SDK drops a full span's oldest attributes first, and those are the call's identity. The
+        OTEL_SPAN_ATTRIBUTE_* limits are meant for the host application's own tracing, so a Langfuse generation
+        keeps every attribute"""
+        from opentelemetry.sdk.trace import SpanLimits
+
+        return SpanLimits(max_span_attributes=SpanLimits.UNSET, max_span_attribute_length=SpanLimits.UNSET)
 
     @staticmethod
     def set_langfuse_otel_attributes(span: Span, kwargs, response_obj):
