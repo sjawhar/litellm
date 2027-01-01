@@ -4,6 +4,7 @@ import time
 from typing import Final, NoReturn, Optional
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
+import httpx
 import pytest
 
 import litellm
@@ -3923,6 +3924,36 @@ async def test_transport_read_error_before_finish_reason_raises(logging_obj: Log
         if chunk.choices and chunk.choices[0].finish_reason
     ]
     assert fabricated_finish_reasons == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "dropped",
+    [httpx.ReadError("Response payload is not completed"), httpx.ReadTimeout("Timeout on reading data from socket")],
+    ids=["read error", "read timeout"],
+)
+async def test_a_stream_that_drops_hands_its_own_error_to_the_fallback_that_carries_its_spend(
+    logging_obj: Logging, dropped: Exception
+):
+    from litellm.exceptions import MidStreamFallbackError
+    from litellm.litellm_core_utils.litellm_logging import failed_attempts_spend
+
+    response = CustomStreamWrapper(
+        completion_stream=TransportErrorAfterChunksIterator(
+            model_responses=[_reset_test_chunk(content="Hel")], exception=dropped
+        ),
+        model="hosted_vllm/stub-model",
+        custom_llm_provider="hosted_vllm",
+        logging_obj=logging_obj,
+    )
+
+    with pytest.raises(MidStreamFallbackError):
+        async for _ in response:
+            pass
+    logging_obj.carry_failed_attempt_spend()
+
+    (attempt,) = failed_attempts_spend(logging_obj.model_call_details)
+    assert attempt.exception is dropped
 
 
 def test_openai_custom_tool_call_stream_deltas_survive_conversion(logging_obj: Logging):

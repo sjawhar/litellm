@@ -2121,6 +2121,7 @@ class CustomStreamWrapper:
             traceback_exception += f"\nLiteLLM Default Request Timeout - {litellm.request_timeout}"
             if self.logging_obj is not None:
                 self._record_partial_usage_for_failure()
+                self.logging_obj.record_attempt_failure(e)
                 ## LOGGING
                 asyncio.create_task(
                     self.logging_obj.dispatch_failure_handlers(e, traceback_exception, prefer_async_handlers=True)
@@ -2251,6 +2252,7 @@ class CustomStreamWrapper:
         traceback_exception: Final = traceback.format_exc()
         if self.logging_obj is not None:
             self._record_partial_usage_for_failure()
+            self.logging_obj.record_attempt_failure(e)
             ## LOGGING
             asyncio.create_task(
                 self.logging_obj.dispatch_failure_handlers(e, traceback_exception, prefer_async_handlers=True)
