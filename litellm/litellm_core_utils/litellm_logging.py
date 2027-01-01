@@ -3312,7 +3312,9 @@ class Logging(LiteLLMLoggingBaseClass):
             batch_models = kwargs.get("batch_models", None)
             batch_successful_requests: Final = kwargs.get("batch_successful_requests", None)
             batch_failed_requests: Final = kwargs.get("batch_failed_requests", None)
-            has_explicit_batch_data: Final = all(x is not None for x in (batch_cost, batch_usage, batch_models))
+            has_explicit_batch_data: Final = (
+                "batch_cost" in kwargs and batch_usage is not None and batch_models is not None
+            )
             should_compute_batch_data: Final = not has_explicit_batch_data and batch_cost_is_final(result)
             if has_explicit_batch_data:
                 set_hidden_param(result, "response_cost", batch_cost)
@@ -3356,12 +3358,17 @@ class Logging(LiteLLMLoggingBaseClass):
                 set_hidden_param(result, "batch_successful_requests", batch_result.successful_requests)
                 set_hidden_param(result, "batch_failed_requests", batch_result.failed_requests)
                 result.usage = batch_result.usage
-                self.set_cost_breakdown(
-                    input_cost=batch_result.prompt_cost,
-                    output_cost=batch_result.completion_cost,
-                    total_cost=batch_result.cost,
-                    cost_for_built_in_tools_cost_usd_dollar=0.0,
-                )
+                if (
+                    batch_result.cost is not None
+                    and batch_result.prompt_cost is not None
+                    and batch_result.completion_cost is not None
+                ):
+                    self.set_cost_breakdown(
+                        input_cost=batch_result.prompt_cost,
+                        output_cost=batch_result.completion_cost,
+                        total_cost=batch_result.cost,
+                        cost_for_built_in_tools_cost_usd_dollar=0.0,
+                    )
 
         self.truncated_messages_for_logging = await truncate_base64_in_messages_async(
             StandardLoggingPayloadSetup.append_system_prompt_messages(

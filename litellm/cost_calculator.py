@@ -2420,15 +2420,13 @@ def ocr_batch_cost(
         if deployment_annotation_rate is not None
         else _first_price(published, *_OCR_BATCH_ANNOTATION_RATE_KEYS)
     )
-    if page_rate is None and pages_processed > 0:
-        verbose_logger.warning(
-            "OCR batch cost: model=%s custom_llm_provider=%s reported pages_processed=%s but no "
-            "ocr_cost_per_page is configured; returning 0.0 cost for those pages.",
-            _single_log_line(model),
-            _single_log_line(custom_llm_provider),
-            pages_processed,
-        )
     effective_annotation_rate: Final = annotation_rate if annotation_rate is not None else page_rate
+    if (page_rate is None and pages_processed > 0) or (effective_annotation_rate is None and annotation_pages > 0):
+        raise ValueError(
+            f"OCR batch cost: model={_single_log_line(model)} custom_llm_provider={_single_log_line(custom_llm_provider)} "
+            f"reported pages_processed={pages_processed} and pages_processed_annotation={annotation_pages} "
+            "without a per-page price for them"
+        )
     return (page_rate or 0.0) * pages_processed + (effective_annotation_rate or 0.0) * annotation_pages, 0.0
 
 
@@ -2734,7 +2732,13 @@ def batch_cost_calculator(
             batch pricing (e.g. input_cost_per_token_batches). When provided,
             skips the global litellm.get_model_info() lookup so that
             deployment-specific pricing is used.
+
+    Usage with no tokens costs nothing whatever the model. Tokens of a model
+    with no pricing entry raise, so the caller records an unknown cost
+    instead of a free one.
     """
+    if not (usage.prompt_tokens or usage.completion_tokens or usage.total_tokens):
+        return 0.0, 0.0
 
     _, custom_llm_provider, _, _ = litellm.get_llm_provider(model=model, custom_llm_provider=custom_llm_provider)
 
@@ -2745,10 +2749,7 @@ def batch_cost_calculator(
     )
 
     if model_info is None:
-        try:
-            model_info = litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)
-        except Exception:
-            model_info = None
+        model_info = litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)
     elif not any(
         model_info.get(k) is not None
         for k in (

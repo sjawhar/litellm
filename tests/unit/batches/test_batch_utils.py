@@ -15,7 +15,6 @@ deterministic stand-ins so the arithmetic under test is the only variable.
 """
 
 import asyncio, json, time
-import logging
 from types import MappingProxyType
 from typing import Final, Literal
 
@@ -871,7 +870,7 @@ def test_vertex_cost_error_in_line_is_swallowed(monkeypatch):
     ]
 
     result = bu.calculate_vertex_ai_batch_cost_and_usage(responses, "gemini-x")
-    assert result.cost == 0.0
+    assert result.cost is None
     assert result.usage.total_tokens == 10
 
 
@@ -1806,14 +1805,14 @@ async def test_handle_completed_bedrock_batch_prices_from_deployment_model(monke
 
     assert (result.usage.prompt_tokens, result.usage.completion_tokens, result.usage.total_tokens) == (1800, 1000, 2800)
 
-    # The response model alone cannot price a bedrock batch: this is the $0 bug.
-    zero_result = await bu.handle_completed_batch(
+    # The response model alone cannot price a bedrock batch, so its cost is unknown rather than $0.
+    unpriced_result = await bu.handle_completed_batch(
         _batch("of"),
         custom_llm_provider="bedrock",
         model_name=None,
     )
-    assert zero_result.cost == 0.0
-    assert zero_result.usage.total_tokens == 2800
+    assert unpriced_result.cost is None
+    assert unpriced_result.usage.total_tokens == 2800
 
 
 @pytest.mark.asyncio
@@ -1925,20 +1924,15 @@ def test_bedrock_titan_embedding_batch_is_billed():
         {"results": [{"outputText": "hi", "tokenCount": 2}], "inputTextTokenCount": 17},
     ],
 )
-def test_bedrock_input_text_token_count_outside_embedding_lines_is_not_billed(body):
-    """Only embedding lines are parsed here; Titan text generation lines are left as they were."""
-    usage = bu._get_batch_job_usage_from_response_body(body, custom_llm_provider="bedrock")
-    assert usage.total_tokens == 0
+def test_bedrock_input_text_token_count_the_parser_cannot_read_raises(body):
+    with pytest.raises(ValueError, match="inputTextTokenCount"):
+        bu._get_batch_job_usage_from_response_body(body, custom_llm_provider="bedrock")
 
 
-def test_unparsable_bedrock_batch_usage_warns(caplog):
-    """An unrecognized usage shape must be visible, not a silent $0."""
+def test_unparsable_bedrock_batch_usage_raises():
     body = {"model": "amazon.titan-text-lite-v1", "usage": {"inputTextTokenCount": 42}}
-    with caplog.at_level(logging.WARNING):
-        usage = bu._get_batch_job_usage_from_response_body(body, custom_llm_provider="bedrock")
-    assert usage.total_tokens == 0
-    assert "does not understand" in caplog.text
-    assert "inputTextTokenCount" in caplog.text
+    with pytest.raises(ValueError, match=r"does not understand.*inputTextTokenCount"):
+        bu._get_batch_job_usage_from_response_body(body, custom_llm_provider="bedrock")
 
 
 class TestFileAccessCredentialsCarryFederation:
@@ -2172,10 +2166,10 @@ def test_ocr_rows_bill_the_deployment_sync_page_rate_over_the_published_batch_ra
     assert result.cost == pytest.approx(3 * 0.0912)
 
 
-def test_ocr_rows_without_pricing_bill_zero_but_count_as_successful(monkeypatch):
+def test_ocr_rows_without_pricing_leave_the_cost_unknown_but_count_as_successful(monkeypatch):
     monkeypatch.setattr(litellm, "get_model_info", lambda model, custom_llm_provider=None: {"mode": "ocr"})
     result = bu._aggregate_batch_cost_usage_models(entries=[_ocr_row(3)], custom_llm_provider="mistral")
-    assert result.cost == 0.0
+    assert result.cost is None
     assert (result.successful_requests, result.failed_requests) == (1, 0)
 
 
@@ -2386,7 +2380,7 @@ def test_native_vertex_rows_are_priced_by_model_version_without_a_model_name(mon
 
     assert [call["model"] for call in calls] == ["gemini-2.5-flash", "gemini-2.5-pro"]
     assert result.models == ["gemini-2.5-flash", "gemini-2.5-pro"]
-    assert result.cost == pytest.approx(1.5)
+    assert result.cost is None
     assert result.successful_requests == 3
     assert result.usage.total_tokens == 557 + 336 + 336
 
@@ -2499,7 +2493,7 @@ def test_native_vertex_row_without_model_version_under_a_wildcard_deployment_bil
     assert (both.successful_requests, both.failed_requests) == (2, 0)
 
 
-def test_native_vertex_row_the_cost_map_cannot_price_is_billed_at_zero_and_the_rest_still_bills(monkeypatch):
+def test_native_vertex_row_the_cost_map_cannot_price_leaves_the_batch_cost_unknown(monkeypatch):
     import litellm.cost_calculator as cc
 
     def _calc(**kw):
@@ -2515,10 +2509,194 @@ def test_native_vertex_row_the_cost_map_cannot_price_is_billed_at_zero_and_the_r
 
     result = bu.calculate_vertex_ai_batch_cost_and_usage(rows)
 
-    assert result.cost == pytest.approx(0.75)
+    assert (result.cost, result.prompt_cost, result.completion_cost) == (None, None, None)
     assert (result.successful_requests, result.failed_requests) == (2, 0)
     assert result.usage.total_tokens == 557 + 336
     assert result.models == ["gemini-unpriced", "gemini-2.5-flash"]
+
+
+def _completed_batch() -> LiteLLMBatch:
+    batch: Final = LiteLLMBatch(
+        id="batch-unpriced-line",
+        object="batch",
+        endpoint="/v1/chat/completions",
+        input_file_id="file-input",
+        completion_window="24h",
+        status="completed",
+        output_file_id="file-output",
+        created_at=1,
+        request_counts={"total": 3, "completed": 2, "failed": 1},
+    )
+    batch._hidden_params = {}
+    return batch
+
+
+def _retrieve_logging_obj():
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.types.utils import CallTypes
+
+    logging_obj: Final = Logging(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "<retrieve_batch>"}],
+        stream=False,
+        call_type=CallTypes.aretrieve_batch.value,
+        litellm_call_id="batch-unpriced-line-call",
+        function_id="batch-unpriced-line-function",
+        start_time=time.time(),
+        dynamic_success_callbacks=[],
+    )
+    logging_obj.custom_llm_provider = "openai"
+    return logging_obj
+
+
+_PRICED_LINE: Final = _success_row(model="gpt-4o", usage=_usage(10, 5))
+_UNPRICED_LINE: Final = _success_row(model="model-without-a-price", usage=_usage(20, 10))
+_UNPRICED_PROMPT_ONLY_LINE: Final = _success_row(model="model-without-a-price", usage=_usage(20, 0, t=0))
+_UNPRICED_COMPLETION_ONLY_LINE: Final = _success_row(model="model-without-a-price", usage=_usage(0, 10, t=0))
+
+
+@pytest.mark.parametrize(
+    "entries,custom_llm_provider,usage_tokens",
+    [
+        ([_PRICED_LINE, _UNPRICED_LINE, _failed_row()], "openai", 45),
+        ([_PRICED_LINE, _UNPRICED_PROMPT_ONLY_LINE, _failed_row()], "openai", 15),
+        ([_PRICED_LINE, _UNPRICED_COMPLETION_ONLY_LINE, _failed_row()], "openai", 15),
+        ([_ocr_row(2), _ocr_row(3, model="ocr-model-without-a-price"), _failed_row()], "mistral", 0),
+        (
+            [_ocr_row(2), _ocr_row(0, annotation_pages=3, model="ocr-model-without-a-price"), _failed_row()],
+            "mistral",
+            0,
+        ),
+    ],
+    ids=[
+        "token-line-of-an-unmapped-model",
+        "prompt-only-line-of-an-unmapped-model",
+        "completion-only-line-of-an-unmapped-model",
+        "ocr-pages-of-an-unmapped-model",
+        "ocr-annotation-pages-of-an-unmapped-model",
+    ],
+)
+def test_a_batch_with_a_successful_line_litellm_cannot_price_has_an_unknown_cost(
+    entries: list, custom_llm_provider: Literal["openai", "mistral"], usage_tokens: int
+):
+    result: Final = bu._aggregate_batch_cost_usage_models(entries=entries, custom_llm_provider=custom_llm_provider)
+
+    assert (result.cost, result.prompt_cost, result.completion_cost) == (None, None, None)
+    assert (result.successful_requests, result.failed_requests) == (2, 1)
+    assert result.usage.total_tokens == usage_tokens
+
+
+def test_a_line_of_an_unmapped_model_that_reports_no_usage_leaves_the_batch_priced():
+    priced_alone: Final = bu._aggregate_batch_cost_usage_models(entries=[_PRICED_LINE], custom_llm_provider="openai")
+    with_an_empty_line: Final = bu._aggregate_batch_cost_usage_models(
+        entries=[_PRICED_LINE, _success_row(model="model-without-a-price", usage=_usage(0, 0))],
+        custom_llm_provider="openai",
+    )
+
+    assert priced_alone.cost is not None and priced_alone.cost > 0.0
+    assert (with_an_empty_line.cost, with_an_empty_line.prompt_cost, with_an_empty_line.completion_cost) == (
+        priced_alone.cost,
+        priced_alone.prompt_cost,
+        priced_alone.completion_cost,
+    )
+    assert with_an_empty_line.successful_requests == 2
+
+
+_BEDROCK_PRICED_LINE: Final = {"recordId": "0", "modelOutput": {"usage": {"input_tokens": 10, "output_tokens": 5}}}
+
+
+def _aggregate_bedrock_batch(entries: list) -> bu.BatchCostUsageResult:
+    return bu._aggregate_batch_cost_usage_models(
+        entries=entries,
+        custom_llm_provider="bedrock",
+        model_name="anthropic.claude-haiku-4-5-20251001-v1:0",
+        model_info={"input_cost_per_token_batches": 1e-6, "output_cost_per_token_batches": 2e-6},
+    )
+
+
+@pytest.mark.parametrize(
+    "unreadable_output",
+    [
+        {"usage": {"inputTextTokenCount": 42}},
+        {"results": [{"outputText": "hi", "tokenCount": 2}], "inputTextTokenCount": 17},
+        {"embedding": [0.1], "inputTextTokenCount": "17"},
+    ],
+    ids=["usage-block-of-an-unknown-shape", "titan-text-generation-line", "titan-embedding-line-with-a-bad-count"],
+)
+def test_a_batch_with_a_successful_line_whose_usage_cannot_be_read_has_an_unknown_cost(unreadable_output: dict):
+    priced_alone: Final = _aggregate_bedrock_batch([_BEDROCK_PRICED_LINE])
+    with_unreadable: Final = _aggregate_bedrock_batch(
+        [_BEDROCK_PRICED_LINE, {"recordId": "1", "modelOutput": unreadable_output}]
+    )
+
+    assert priced_alone.cost is not None and priced_alone.cost > 0.0
+    assert (with_unreadable.cost, with_unreadable.prompt_cost, with_unreadable.completion_cost) == (None, None, None)
+    assert (with_unreadable.successful_requests, with_unreadable.failed_requests) == (2, 0)
+    assert with_unreadable.usage.total_tokens == priced_alone.usage.total_tokens == 15
+
+
+@pytest.mark.parametrize(
+    "unpriced_row",
+    [
+        _native_vertex_row(UNGROUNDED_USAGE_METADATA, grounded=False, model_version="gemini-without-a-price"),
+        _native_vertex_row(UNGROUNDED_USAGE_METADATA, grounded=False, model_version=None),
+    ],
+    ids=["row-of-an-unmapped-model", "row-with-no-model-to-price"],
+)
+def test_a_native_vertex_batch_with_a_row_litellm_cannot_price_has_an_unknown_cost(unpriced_row: dict):
+    priced_row: Final = _native_vertex_row(UNGROUNDED_USAGE_METADATA, grounded=False, model_version="gemini-2.5-flash")
+
+    result: Final = bu.calculate_vertex_ai_batch_cost_and_usage([priced_row, unpriced_row])
+
+    assert (result.cost, result.prompt_cost, result.completion_cost) == (None, None, None)
+    assert (result.successful_requests, result.failed_requests) == (2, 0)
+    assert result.usage.total_tokens == 2 * 336
+
+
+@pytest.mark.asyncio
+async def test_a_retrieved_batch_with_a_line_litellm_cannot_price_logs_an_unknown_cost(monkeypatch):
+    async def fake_fetch(batch: object, custom_llm_provider: str, litellm_params: dict | None = None) -> bytes:
+        return _vertex_jsonl([_PRICED_LINE, _UNPRICED_LINE, _failed_row()])
+
+    monkeypatch.setattr(bu, "_fetch_batch_output_file_content", fake_fetch)
+    batch: Final = _completed_batch()
+    logging_obj: Final = _retrieve_logging_obj()
+
+    await logging_obj.async_success_handler(result=batch, start_time=time.time(), end_time=time.time())
+
+    assert batch._hidden_params["response_cost"] is None
+    assert logging_obj.model_call_details["response_cost"] is None
+    assert (batch._hidden_params["batch_successful_requests"], batch._hidden_params["batch_failed_requests"]) == (2, 1)
+    assert batch.usage is not None and batch.usage.total_tokens == 45
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_batch_cost_handed_to_the_logger_stays_unknown_without_refetching_the_output(monkeypatch):
+    async def refetch(batch: object, custom_llm_provider: str, litellm_params: dict | None = None) -> bytes:
+        raise AssertionError("the output file was fetched again")
+
+    monkeypatch.setattr(bu, "_fetch_batch_output_file_content", refetch)
+    batch: Final = _completed_batch()
+    logging_obj: Final = _retrieve_logging_obj()
+    usage: Final = Usage(prompt_tokens=30, completion_tokens=15, total_tokens=45)
+
+    await logging_obj.async_success_handler(
+        result=batch,
+        start_time=time.time(),
+        end_time=time.time(),
+        batch_cost=None,
+        batch_usage=usage,
+        batch_models=["gpt-4o"],
+        batch_successful_requests=2,
+        batch_failed_requests=1,
+        batch_prompt_cost=None,
+        batch_completion_cost=None,
+    )
+
+    assert batch._hidden_params["response_cost"] is None
+    assert logging_obj.model_call_details["response_cost"] is None
+    assert batch._hidden_params["batch_models"] == ["gpt-4o"]
+    assert batch.usage == usage
 
 
 @pytest.mark.asyncio

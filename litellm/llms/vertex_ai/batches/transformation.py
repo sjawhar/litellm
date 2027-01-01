@@ -64,8 +64,8 @@ class NativeVertexBatchRowStats:
     usage: Usage
     total_tokens: int
     model: str | None
-    prompt_cost: float
-    completion_cost: float
+    prompt_cost: float | None
+    completion_cost: float | None
 
 
 def _native_vertex_row_usage(
@@ -116,11 +116,11 @@ def native_vertex_batch_row_stats(
     model: Final = deployment_model or (model_version if isinstance(model_version, str) else model_name)
     if model is None:
         verbose_logger.warning(
-            "vertex_ai batch output row could not be costed, so it is billed at $0 and the rest of the batch "
-            "is still billed: the row has no modelVersion and the batch has no deployment model"
+            "vertex_ai batch output row could not be costed, so the batch's cost is unknown: "
+            "the row has no modelVersion and the batch has no deployment model"
         )
         return NativeVertexBatchRowStats(
-            usage=usage, total_tokens=total_tokens, model=None, prompt_cost=0.0, completion_cost=0.0
+            usage=usage, total_tokens=total_tokens, model=None, prompt_cost=None, completion_cost=None
         )
     try:
         prompt_cost, completion_cost = cost_calculator(
@@ -132,13 +132,12 @@ def native_vertex_batch_row_stats(
         )
     except Exception as e:  # noqa: BLE001  # one unpriceable row must not abort the batch's cost accounting
         verbose_logger.warning(
-            "vertex_ai batch output row could not be costed, so it is billed at $0 and the rest of the batch "
-            "is still billed. model=%s error=%s",
+            "vertex_ai batch output row could not be costed, so the batch's cost is unknown. model=%s error=%s",
             model,
             str(e),
         )
         return NativeVertexBatchRowStats(
-            usage=usage, total_tokens=total_tokens, model=model, prompt_cost=0.0, completion_cost=0.0
+            usage=usage, total_tokens=total_tokens, model=model, prompt_cost=None, completion_cost=None
         )
     return NativeVertexBatchRowStats(
         usage=usage, total_tokens=total_tokens, model=model, prompt_cost=prompt_cost, completion_cost=completion_cost
