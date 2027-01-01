@@ -13,6 +13,7 @@ from litellm.proxy.pass_through_endpoints.llm_provider_handlers.vertex_passthrou
     VertexPassthroughLoggingHandler,
 )
 from litellm.proxy.pass_through_endpoints.streaming_handler import (
+    PassThroughStreamContext,
     PassThroughStreamingHandler,
 )
 from litellm.proxy.pass_through_endpoints.success_handler import (
@@ -262,3 +263,92 @@ def test_failed_anthropic_stream_split_across_transport_reads_bills_the_input_me
     )
 
     assert logging_obj.model_call_details["combined_usage_object"].prompt_tokens == 29
+
+
+_UNPRICED_MODEL = "model-without-a-price"
+_OPENAI_INPUT_RATE = 2e-07
+_OPENAI_OUTPUT_RATE = 8e-07
+
+
+def _chat_completion_chunks(model: str) -> list[bytes]:
+    chunk = {
+        "id": "chatcmpl-partial",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": model,
+        "choices": [{"index": 0, "delta": {"role": "assistant", "content": "hi"}, "finish_reason": None}],
+        "usage": {
+            "prompt_tokens": PROMPT_TOKENS,
+            "completion_tokens": COMPLETION_TOKENS,
+            "total_tokens": PROMPT_TOKENS + COMPLETION_TOKENS,
+        },
+    }
+    return [f"data: {json.dumps(chunk)}\n\n".encode()]
+
+
+def _generate_content_chunks(model: str) -> list[bytes]:
+    return [f"{_chunks()[0].replace(MODEL, model)}\n\n".encode()]
+
+
+@pytest.mark.parametrize(
+    ("endpoint_type", "model", "expected_cost"),
+    [
+        (EndpointType.GEMINI, _UNPRICED_MODEL, None),
+        (EndpointType.VERTEX_AI, _UNPRICED_MODEL, None),
+        (EndpointType.OPENAI, _UNPRICED_MODEL, None),
+        (EndpointType.GEMINI, MODEL, GEMINI_COST),
+        (EndpointType.VERTEX_AI, MODEL, VERTEX_COST),
+        (EndpointType.OPENAI, MODEL, PROMPT_TOKENS * _OPENAI_INPUT_RATE + COMPLETION_TOKENS * _OPENAI_OUTPUT_RATE),
+    ],
+    ids=["gemini-unpriced", "vertex-unpriced", "openai-unpriced", "gemini-priced", "vertex-priced", "openai-priced"],
+)
+def test_a_failed_pass_through_stream_keeps_its_usage_and_an_unknown_price_stays_unknown(
+    monkeypatch: pytest.MonkeyPatch, endpoint_type: EndpointType, model: str, expected_cost: float | None
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"openai/{MODEL}",
+        {
+            "input_cost_per_token": _OPENAI_INPUT_RATE,
+            "output_cost_per_token": _OPENAI_OUTPUT_RATE,
+            "litellm_provider": "openai",
+            "mode": "chat",
+        },
+    )
+    url_route, raw_bytes = {
+        EndpointType.GEMINI: (f"/v1beta/models/{model}:streamGenerateContent", _generate_content_chunks(model)),
+        EndpointType.VERTEX_AI: (
+            f"/v1/projects/p/locations/us-central1/publishers/google/models/{model}:streamGenerateContent",
+            _generate_content_chunks(model),
+        ),
+        EndpointType.OPENAI: ("/v1/chat/completions", _chat_completion_chunks(model)),
+    }[endpoint_type]
+    logging_obj = LiteLLMLoggingObj(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="pass_through_endpoint",
+        start_time=datetime.now(),
+        litellm_call_id="failed-pass-through-stream",
+        function_id="failed-pass-through-stream",
+    )
+    logging_obj.optional_params = {}
+
+    PassThroughStreamingHandler._record_partial_usage_for_failure(
+        litellm_logging_obj=logging_obj,
+        endpoint_type=endpoint_type,
+        request_body={"model": model},
+        raw_bytes=raw_bytes,
+        stream_context=PassThroughStreamContext(
+            passthrough_success_handler_obj=PassThroughEndpointLogging(),
+            url_route=url_route,
+            start_time=datetime.now(),
+        ),
+        relayed_to_client=True,
+    )
+
+    usage = logging_obj.model_call_details["combined_usage_object"]
+    assert (usage.prompt_tokens, usage.completion_tokens) == (PROMPT_TOKENS, COMPLETION_TOKENS)
+    assert logging_obj.model_call_details["response_cost"] == (
+        None if expected_cost is None else pytest.approx(expected_cost)
+    )
