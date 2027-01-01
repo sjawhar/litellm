@@ -645,6 +645,22 @@ def _anthropic_stream_raised_error_status(error: Exception) -> int | None:
     return response_status if isinstance(response_status, int) else None
 
 
+def _request_logging(kwargs: Mapping[str, object]) -> LiteLLMLogging | None:
+    logging_obj: Final = kwargs.get("litellm_logging_obj")
+    return logging_obj if isinstance(logging_obj, LiteLLMLogging) else None
+
+
+async def _log_forwarded_error_frame(
+    logging_obj: LiteLLMLogging | None, error_event: tuple[str, str, int], model_group: str
+) -> None:
+    if logging_obj is None:
+        return
+    error_type, message, status_code = error_event
+    await logging_obj.log_request_failure(
+        anthropic_error_frame_exception(error_type, message, status_code, model_group), "", None
+    )
+
+
 def _anthropic_stream_fallback_error_for_raised(
     error: Exception, model: str, has_generated_content: bool
 ) -> "MidStreamFallbackError | None":
@@ -5688,11 +5704,14 @@ class Router:
             # upstream can't grow the buffer forever. With no fallback able
             # to take over there is nothing to buffer for, so every frame,
             # including pings and provider error frames, is forwarded live.
+            request_logging: Final = _request_logging(initial_kwargs)
             model: Final = cast(str, initial_kwargs.get("model"))  # cast-ok: kwargs always carries the model group
             has_generated_content = not (  # rebind-ok: set once real content is seen, the buffer cap is hit, or neither a retry nor a fallback can take over
                 self._anthropic_messages_stream_can_retry(initial_kwargs)
                 or self._anthropic_messages_stream_can_fall_back(model, initial_kwargs)
             )
+            if request_logging is not None:
+                request_logging.defer_failure_logging_to_request_end()
             buffered_lifecycle_chunks: tuple[bytes, ...] = ()  # rebind-ok: flushed once committed or on decline
             try:
                 async for chunk in source_iterator:
@@ -5739,6 +5758,8 @@ class Router:
                             original_exception=recoverable_frame_error,
                             is_pre_first_chunk=True,
                         )
+                    if error_event is not None:
+                        await _log_forwarded_error_frame(request_logging, error_event, model)
                     for buffered_chunk in buffered_lifecycle_chunks:
                         yield buffered_chunk
                     buffered_lifecycle_chunks = ()

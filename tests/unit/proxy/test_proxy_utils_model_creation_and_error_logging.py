@@ -1,5 +1,6 @@
 import datetime as real_datetime
 import smtplib
+from collections.abc import Coroutine
 from typing import Final
 
 import httpx
@@ -3145,6 +3146,121 @@ def _deployments_on_their_own_hosts(count: int) -> list[dict[str, object]]:
     ]
 
 
+def _responses_events(*events: dict[str, object]) -> httpx.Response:
+    import json
+
+    return httpx.Response(
+        200,
+        content="".join(f"data: {json.dumps(event)}\n\n" for event in events),
+        headers={"Content-Type": "text/event-stream"},
+    )
+
+
+_RESPONSE: Final = {"id": "resp_fixture", "object": "response", "created_at": 1, "model": "gpt-4.1", "output": []}
+_RESPONSE_CREATED: Final = {
+    "type": "response.created",
+    "sequence_number": 0,
+    "response": {**_RESPONSE, "status": "in_progress"},
+}
+_FLAGGED: Final = "Invalid prompt: your prompt was flagged as potentially violating our usage policy"
+
+
+def _responses_error_event_stream(code: str, message: str) -> httpx.Response:
+    error: Final = {"type": "invalid_request_error", "code": code, "message": message, "param": None}
+    return _responses_events(_RESPONSE_CREATED, {"type": "error", "sequence_number": 1, "error": error})
+
+
+def _anthropic_deployment(deployment_id: str) -> dict[str, object]:
+    return {
+        "model_name": "fixture-group",
+        "model_info": {"id": deployment_id},
+        "litellm_params": {
+            "model": "anthropic/claude-sonnet-4-5",
+            "api_base": f"https://{deployment_id}.provider.test",
+            "api_key": "fixture-provider-key",
+            "max_retries": 0,
+            "input_cost_per_token": 1e-06,
+            "output_cost_per_token": 5e-06,
+        },
+    }
+
+
+def _anthropic_sse(*events: dict[str, object]) -> bytes:
+    import json
+
+    return "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events).encode()
+
+
+def _anthropic_message_start(input_tokens: int) -> dict[str, object]:
+    message: Final = {
+        "id": "msg_fixture",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-4-5",
+        "content": [],
+        "stop_reason": None,
+        "stop_sequence": None,
+        "usage": {"input_tokens": input_tokens, "output_tokens": 1},
+    }
+    return {"type": "message_start", "message": message}
+
+
+class _StreamDroppedAfter(httpx.AsyncByteStream):
+    def __init__(self, sent: bytes) -> None:
+        self._sent: Final = sent
+
+    async def __aiter__(self):
+        yield self._sent
+        raise httpx.ReadError("provider dropped the stream")
+
+
+def _dropped_anthropic_stream(input_tokens: int) -> httpx.Response:
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        stream=_StreamDroppedAfter(_anthropic_sse(_anthropic_message_start(input_tokens))),
+    )
+
+
+def _complete_anthropic_stream(input_tokens: int, output_tokens: int) -> httpx.Response:
+    text_delta: Final = {"type": "text_delta", "text": "retried reply"}
+    message_delta: Final = {
+        "type": "message_delta",
+        "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+        "usage": {"output_tokens": output_tokens},
+    }
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        content=_anthropic_sse(
+            _anthropic_message_start(input_tokens),
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": text_delta},
+            {"type": "content_block_stop", "index": 0},
+            message_delta,
+            {"type": "message_stop"},
+        ),
+    )
+
+
+def _responses_text_then_failed_stream(text: str, message: str) -> httpx.Response:
+    item: Final = {"id": "msg_fixture", "type": "message", "role": "assistant", "status": "in_progress", "content": []}
+    position: Final = {"item_id": "msg_fixture", "output_index": 0, "content_index": 0}
+    failed: Final = {**_RESPONSE, "status": "failed", "error": {"code": "server_error", "message": message}}
+    return _responses_events(
+        _RESPONSE_CREATED,
+        {"type": "response.output_item.added", "sequence_number": 1, "output_index": 0, "item": item},
+        {
+            "type": "response.content_part.added",
+            "sequence_number": 2,
+            **position,
+            "part": {"type": "output_text", "text": "", "annotations": []},
+        },
+        {"type": "response.output_text.delta", "sequence_number": 3, **position, "delta": text},
+        {"type": "response.failed", "sequence_number": 4, "response": failed},
+    )
+
+
 class TestOneFailureEventPerProxyRequest:
     class _Capture(CustomLogger):
         def __init__(self) -> None:
@@ -3368,6 +3484,95 @@ class TestOneFailureEventPerProxyRequest:
         )
 
         assert (run.events.failures, run.events.successes) == ([], 1)
+
+    @pytest.mark.asyncio
+    async def test_a_messages_stream_retried_after_a_drop_logs_no_failure(self, monkeypatch):
+        run = await self._run(
+            monkeypatch,
+            [_dropped_anthropic_stream(100), _complete_anthropic_stream(100, 3)],
+            [_anthropic_deployment("dep-1"), _anthropic_deployment("dep-2")],
+            path="/v1/messages",
+            num_retries=1,
+            disable_cooldowns=True,
+        )
+
+        assert "retried reply" in run.reply.text
+        assert (run.events.failures, run.events.successes) == ([], 1)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("num_retries", [1, 2])
+    async def test_a_messages_stream_retried_after_a_drop_logs_no_failure_when_its_logging_runs_late(
+        self, monkeypatch, num_retries
+    ):
+        from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+
+        held: list[Coroutine[object, object, object]] = []
+
+        def hold(async_coroutine: Coroutine[object, object, object]) -> None:
+            held.append(async_coroutine)
+
+        monkeypatch.setattr(GLOBAL_LOGGING_WORKER, "ensure_initialized_and_enqueue", hold)
+        run = await self._run(
+            monkeypatch,
+            [_dropped_anthropic_stream(100), _complete_anthropic_stream(100, 3)],
+            [_anthropic_deployment("dep-1"), _anthropic_deployment("dep-2")],
+            path="/v1/messages",
+            num_retries=num_retries,
+            disable_cooldowns=True,
+        )
+        for late in held:
+            await late
+
+        assert "retried reply" in run.reply.text
+        assert (run.events.failures, run.events.successes) == ([], 1)
+
+    @pytest.mark.asyncio
+    async def test_a_messages_stream_that_forwards_an_error_frame_no_retry_takes_logs_one_failure(self, monkeypatch):
+        run = await self._run(
+            monkeypatch,
+            _responses_error_event_stream("invalid_prompt", _FLAGGED),
+            [_deployment("fixture-group", "dep-1"), _deployment("fixture-group", "dep-2")],
+            path="/v1/messages",
+            num_retries=1,
+            disable_cooldowns=True,
+        )
+
+        assert _FLAGGED in run.reply.text
+        (failure,) = run.events.failures
+        assert _FLAGGED in str(failure[1])
+
+    @pytest.mark.asyncio
+    async def test_a_messages_stream_whose_retry_fails_logs_the_retry_error(self, monkeypatch):
+        run = await self._run(
+            monkeypatch,
+            [
+                _responses_stream("failed", error={"code": "server_error", "message": "first attempt failed"}),
+                _responses_error_event_stream("invalid_prompt", _FLAGGED),
+            ],
+            [_deployment("fixture-group", "dep-1"), _deployment("fixture-group", "dep-2")],
+            path="/v1/messages",
+            num_retries=1,
+            disable_cooldowns=True,
+        )
+
+        assert _FLAGGED in run.reply.text
+        (failure,) = run.events.failures
+        assert _FLAGGED in str(failure[1])
+
+    @pytest.mark.asyncio
+    async def test_a_messages_stream_that_fails_after_content_logs_one_failure(self, monkeypatch):
+        run = await self._run(
+            monkeypatch,
+            _responses_text_then_failed_stream("partial reply", "failed after content"),
+            [_deployment("fixture-group", "dep-1"), _deployment("fixture-group", "dep-2")],
+            path="/v1/messages",
+            num_retries=1,
+            disable_cooldowns=True,
+        )
+
+        assert "partial reply" in run.reply.text
+        (failure,) = run.events.failures
+        assert "failed after content" in str(failure[1])
 
     @staticmethod
     def _failed_attempts_the_router_heard(run) -> int:
