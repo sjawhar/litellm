@@ -16,7 +16,7 @@ from litellm.proxy.pass_through_endpoints.llm_provider_handlers.tinyfish_passthr
     sse_poller_spawned,
 )
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj, failed_attempts_spend
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy.pass_through_endpoints.streaming_handler import (
     PassThroughStreamingHandler,
@@ -747,6 +747,37 @@ async def test_chunk_processor_logs_failure_not_success_on_mid_stream_exception(
     assert failure_payload["prompt_tokens"] == 52
     assert failure_payload["response_cost"] > 0
     assert isinstance(recorder.failure_kwargs[0]["exception"], httpx.ReadTimeout)
+
+
+@pytest.mark.asyncio
+async def test_a_stream_that_drops_mid_stream_hands_its_own_error_to_the_retry_that_carries_its_spend():
+    logging_obj = LiteLLMLoggingObj(
+        model="claude-sonnet-5",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime.now(),
+        litellm_call_id="test-dropped-then-retried",
+        function_id="test-dropped-then-retried",
+    )
+
+    with pytest.raises(httpx.ReadTimeout) as dropped:
+        async for _ in PassThroughStreamingHandler.chunk_processor(
+            response=_anthropic_stream_that_times_out_mid_stream(),
+            request_body={"model": "claude-sonnet-5", "stream": True},
+            litellm_logging_obj=logging_obj,
+            endpoint_type=EndpointType.ANTHROPIC,
+            start_time=datetime.now(),
+            passthrough_success_handler_obj=MagicMock(),
+            url_route="/v1/messages",
+            route_streaming_logging=AsyncMock(),
+        ):
+            pass
+    logging_obj.carry_failed_attempt_spend()
+
+    (attempt,) = failed_attempts_spend(logging_obj.model_call_details)
+    assert attempt.exception is dropped.value
+    assert attempt.usage.prompt_tokens == 52
 
 
 def _google_sse(prompt_tokens: int, completion_tokens: int, text: str) -> bytes:

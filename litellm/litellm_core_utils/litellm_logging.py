@@ -2273,6 +2273,10 @@ class Logging(LiteLLMLoggingBaseClass):
         self.model_call_details["combined_usage_object"] = usage
         self.model_call_details["response_cost"] = response_cost
 
+    def record_attempt_failure(self, exception: Exception) -> None:
+        """Name the error a failed attempt's spend is carried with, before its queued failure logging runs."""
+        self._attempt_failure = exception
+
     def carry_failed_attempt_spend(self) -> None:
         """A retry or fallback reuses the request's Logging object. The usage the failed attempt recorded
         moves to ``failed_attempts_spend`` so it keeps its own spend row and does not reach this attempt's logs."""
