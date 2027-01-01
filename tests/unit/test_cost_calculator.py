@@ -16,6 +16,7 @@ import litellm
 from litellm import TranscriptionResponse, model_cost
 from litellm.cost_calculator import BaseTokenUsageProcessor, RealtimeAPITokenUsageProcessor, ResponsesWebSocketTokenUsageProcessor, batch_cost_calculator, completion_cost, cost_per_token, handle_realtime_stream_cost_calculation, response_cost_calculator
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.llm_cost_calc.utils import UnreadableRate, UnreadableRateError
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
     convert_to_model_response_object,
 )
@@ -5108,6 +5109,124 @@ def test_batch_cost_of_a_cache_read_at_an_unreadable_rate_is_unknown() -> None:
         )
 
     assert unreadable.value.rate == UnreadableRate(key="cache_read_input_token_cost", value="n/a")
+
+
+_TEN_OUTPUT_TOKENS: Final = Usage(prompt_tokens=0, completion_tokens=10, total_tokens=10)
+_PROMPT_WITH_CACHED_INPUT: Final = Usage(
+    prompt_tokens=1000, completion_tokens=10, total_tokens=1010, prompt_tokens_details={"cached_tokens": 400}
+)
+_PLAIN_PROMPT: Final = Usage(prompt_tokens=1000, completion_tokens=10, total_tokens=1010)
+_BATCH_INPUT_AND_OUTPUT_RATES: Final = {"input_cost_per_token_batches": 1e-06, "output_cost_per_token_batches": 2e-06}
+
+
+@pytest.mark.parametrize(
+    ("rates", "usage", "unreadable"),
+    [
+        pytest.param(
+            {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002, "output_cost_per_token_batches": "n/a"},
+            _TEN_OUTPUT_TOKENS,
+            UnreadableRate(key="output_cost_per_token_batches", value="n/a"),
+            id="output",
+        ),
+        pytest.param(
+            {**_BATCH_INPUT_AND_OUTPUT_RATES, "output_cost_per_token_above_200k_tokens_batches": "n/a"},
+            Usage(prompt_tokens=300_000, completion_tokens=10, total_tokens=300_010),
+            UnreadableRate(key="output_cost_per_token_above_200k_tokens_batches", value="n/a"),
+            id="output-of-the-crossed-tier",
+        ),
+        pytest.param(
+            {**_BATCH_INPUT_AND_OUTPUT_RATES, "cache_read_input_token_cost_batches": "n/a"},
+            _PROMPT_WITH_CACHED_INPUT,
+            UnreadableRate(key="cache_read_input_token_cost_batches", value="n/a"),
+            id="cached-input-beside-a-batch-input-rate",
+        ),
+        pytest.param(
+            {**_BATCH_INPUT_AND_OUTPUT_RATES, "input_cost_per_audio_token_batches": "n/a"},
+            Usage(
+                prompt_tokens=1000, completion_tokens=10, total_tokens=1010, prompt_tokens_details={"audio_tokens": 300}
+            ),
+            UnreadableRate(key="input_cost_per_audio_token_batches", value="n/a"),
+            id="audio-input",
+        ),
+        pytest.param(
+            {**_BATCH_INPUT_AND_OUTPUT_RATES, "output_cost_per_image_token_batches": "n/a"},
+            Usage(
+                prompt_tokens=1000,
+                completion_tokens=10,
+                total_tokens=1010,
+                completion_tokens_details={"image_tokens": 4},
+            ),
+            UnreadableRate(key="output_cost_per_image_token_batches", value="n/a"),
+            id="image-output",
+        ),
+    ],
+)
+def test_a_batch_cost_billed_at_an_unreadable_batch_rate_is_unknown(
+    rates: dict[str, object], usage: Usage, unreadable: UnreadableRate
+) -> None:
+    with pytest.raises(UnreadableRateError) as raised:
+        batch_cost_calculator(
+            usage=usage,
+            model="unreadable-rate-model",
+            custom_llm_provider="openai",
+            model_info=cast(ModelInfo, rates),
+        )
+
+    assert raised.value.rate == unreadable
+
+
+@pytest.mark.parametrize(
+    ("rates", "usage", "expected"),
+    [
+        pytest.param(
+            {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002},
+            _TEN_OUTPUT_TOKENS,
+            (0.0, 0.01),
+            id="absent-output-bills-half-the-ordinary-rate",
+        ),
+        pytest.param(
+            {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002, "output_cost_per_token_batches": 0},
+            _TEN_OUTPUT_TOKENS,
+            (0.0, 0.0),
+            id="zero-output",
+        ),
+        pytest.param(
+            {**_BATCH_INPUT_AND_OUTPUT_RATES, "output_cost_per_token_above_200k_tokens_batches": "n/a"},
+            _PLAIN_PROMPT,
+            (1000 * 1e-06, 10 * 2e-06),
+            id="unreadable-rate-of-an-uncrossed-tier",
+        ),
+        pytest.param(
+            _BATCH_INPUT_AND_OUTPUT_RATES,
+            _PROMPT_WITH_CACHED_INPUT,
+            (1000 * 1e-06, 10 * 2e-06),
+            id="absent-cache-read-bills-cached-input-at-the-batch-input-rate",
+        ),
+        pytest.param(
+            {**_BATCH_INPUT_AND_OUTPUT_RATES, "cache_read_input_token_cost_batches": 0},
+            _PROMPT_WITH_CACHED_INPUT,
+            (600 * 1e-06, 10 * 2e-06),
+            id="zero-cache-read",
+        ),
+        pytest.param(
+            {**_BATCH_INPUT_AND_OUTPUT_RATES, "cache_read_input_token_cost_batches": "n/a"},
+            _PLAIN_PROMPT,
+            (1000 * 1e-06, 10 * 2e-06),
+            id="unreadable-cache-read-without-cached-input",
+        ),
+    ],
+)
+def test_a_batch_cost_bills_absent_and_zero_batch_rates_and_a_batch_rate_the_usage_does_not_bill_may_be_unreadable(
+    rates: dict[str, object], usage: Usage, expected: tuple[float, float]
+) -> None:
+    cost: Final = batch_cost_calculator(
+        usage=usage,
+        model="unreadable-rate-model",
+        custom_llm_provider="openai",
+        model_info=cast(ModelInfo, rates),
+    )
+
+    assert cost == pytest.approx(expected)
 
 
 def test_batch_cost_calculator_ignores_malformed_batch_tier_keys():

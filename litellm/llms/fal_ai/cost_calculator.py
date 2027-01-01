@@ -7,7 +7,13 @@ from typing import Final
 from pydantic import TypeAdapter
 
 import litellm
-from litellm.litellm_core_utils.llm_cost_calc.utils import deployment_pricing, readable, resolve_image_model_info
+from litellm.litellm_core_utils.llm_cost_calc.utils import (
+    UnreadableRate,
+    deployment_pricing,
+    get_cost_per_unit,
+    readable,
+    resolve_image_model_info,
+)
 from litellm.types.utils import ImageObject, ImageResponse, ModelInfo
 
 FAL_KEYED_PRICING_DEFAULT_QUALITY: Final[str] = "high"
@@ -118,15 +124,15 @@ def _keyed_cost_per_image(
 
 def _flat_cost_per_image(
     image: object,
-    output_cost_per_image: float,
-    output_cost_per_pixel: float | None,
+    output_cost_per_image: float | UnreadableRate,
+    output_cost_per_pixel: float | UnreadableRate | None,
 ) -> float:
     dimensions: Final = _image_dimensions(image)
     if dimensions is None or output_cost_per_pixel is None:
-        return output_cost_per_image
+        return readable(output_cost_per_image)
     width, height = dimensions
     megapixels: Final = ceil(width * height / FAL_PIXELS_PER_MEGAPIXEL)
-    return output_cost_per_pixel * FAL_PIXELS_PER_MEGAPIXEL * megapixels
+    return readable(output_cost_per_pixel) * FAL_PIXELS_PER_MEGAPIXEL * megapixels
 
 
 def _entry(key: str) -> Mapping[str, object] | None:
@@ -186,12 +192,14 @@ def cost_calculator(
         raise ValueError(f"image_response must be of type ImageResponse got type={type(image_response)}")
     normalized_model: Final = model.removeprefix(f"{litellm.LlmProviders.FAL_AI.value}/")
     images: Final = tuple(image_response.data or ())
-    deployment_prices: Final = readable(deployment_pricing(model_info))
+    deployment_prices: Final = deployment_pricing(model_info)
     deployment_cost_per_image: Final = (
-        None if deployment_prices is None else deployment_prices.get("output_cost_per_image")
+        None
+        if deployment_prices is None
+        else get_cost_per_unit(deployment_prices, "output_cost_per_image", default_value=None)
     )
     if deployment_cost_per_image is not None:
-        return deployment_cost_per_image * len(images)
+        return readable(deployment_cost_per_image) * len(images)
     params: Final[Mapping[str, object]] = optional_params or MappingProxyType({})
     resolution_cost_per_image: Final = _resolution_cost_per_image(
         _entry(f"{litellm.LlmProviders.FAL_AI.value}/{normalized_model}"), params.get("resolution")
@@ -213,14 +221,8 @@ def cost_calculator(
         custom_llm_provider=litellm.LlmProviders.FAL_AI.value,
         model_info=deployment_prices,
     )
-    raw_output_cost_per_image: Final = resolved_model_info.get("output_cost_per_image")
-    output_cost_per_image: Final = (
-        float(raw_output_cost_per_image) if isinstance(raw_output_cost_per_image, (int, float)) else 0.0
-    )
-    raw_output_cost_per_pixel: Final = resolved_model_info.get("output_cost_per_pixel")
-    output_cost_per_pixel: Final = (
-        float(raw_output_cost_per_pixel) if isinstance(raw_output_cost_per_pixel, (int, float)) else None
-    )
+    output_cost_per_image: Final = get_cost_per_unit(resolved_model_info, "output_cost_per_image")
+    output_cost_per_pixel: Final = get_cost_per_unit(resolved_model_info, "output_cost_per_pixel", default_value=None)
     return sum(
         keyed_cost
         if keyed_cost is not None

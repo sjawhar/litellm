@@ -335,25 +335,17 @@ def _prompt_exceeds_threshold(prompt_tokens: int, threshold: float, inclusive: b
 
 @dataclass(frozen=True, slots=True)
 class BatchCostRates:
-    input: float | None
-    output: float | None
-    cache_read: float | None
-    cache_creation: float | None
+    input: float | UnreadableRate | None
+    output: float | UnreadableRate | None
+    cache_read: float | UnreadableRate | None
+    cache_creation: float | UnreadableRate | None
 
 
-def _batch_rate(model_info: ModelInfo, key: str) -> float | None:
-    value: Final = model_info.get(key)
-    if isinstance(value, (int, float)):
-        return float(value)
-    if not isinstance(value, str):
-        return None
-    try:
-        return float(value)
-    except ValueError:
-        return None
+def _batch_rate(model_info: ModelInfo, key: str) -> float | UnreadableRate | None:
+    return _declared_rate(key, model_info.get(key), None)
 
 
-def _batch_tier_rate(model_info: ModelInfo, tier_key: str, flat_key: str) -> float | None:
+def _batch_tier_rate(model_info: ModelInfo, tier_key: str, flat_key: str) -> float | UnreadableRate | None:
     tier_rate: Final = _batch_rate(model_info, tier_key)
     return _batch_rate(model_info, flat_key) if tier_rate is None else tier_rate
 
@@ -379,7 +371,9 @@ def _crossed_batch_tier(model_info: ModelInfo, prefix: str, usage: Usage, inclus
     )
 
 
-def _batch_rate_for_prefix(model_info: ModelInfo, prefix: str, usage: Usage, inclusive: bool) -> float | None:
+def _batch_rate_for_prefix(
+    model_info: ModelInfo, prefix: str, usage: Usage, inclusive: bool
+) -> float | UnreadableRate | None:
     flat_key: Final = f"{prefix}{_BATCH_KEY_SUFFIX}"
     threshold: Final = _crossed_batch_tier(model_info, prefix, usage, inclusive)
     if threshold is None:
@@ -908,20 +902,21 @@ def _declared_rate(
 _get_cost_per_unit = get_cost_per_unit
 
 
-def deployment_pricing(model_info: ModelInfo | None) -> ModelInfo | UnreadableRate | None:
-    """The prices a deployment sets itself, as floats; None when it sets none, and an ``UnreadableRate`` when
-    one it sets is a string that is not a number."""
+def deployment_pricing(model_info: ModelInfo | None) -> ModelInfo | None:
+    """The prices a deployment sets itself, as floats; None when it sets none. A price declared as a string that is
+    not a number stays as declared, so it still shadows the shared entry's price and ``get_cost_per_unit`` reports it
+    as an ``UnreadableRate`` to the calculator that bills at it, while a calculator that bills at another price is
+    unaffected."""
     if model_info is None:
         return None
     priced_keys: Final = tuple(key for key in _DEPLOYMENT_PRICING_KEYS if model_info.get(key) is not None)
     prices: Final = tuple((key, get_cost_per_unit(model_info, key, default_value=None)) for key in priced_keys)
-    unreadable: Final = next((price for _, price in prices if isinstance(price, UnreadableRate)), None)
-    if unreadable is not None:
-        return unreadable
-    pricing: Final = MappingProxyType({key: price for key, price in prices if isinstance(price, float)})
+    pricing: Final = MappingProxyType(
+        {key: price.value if isinstance(price, UnreadableRate) else price for key, price in prices if price is not None}
+    )
     if not pricing:
         return None
-    return cast(ModelInfo, pricing)  # cast-ok: a read-only subset of ModelInfo pricing keys, values validated above
+    return cast(ModelInfo, pricing)  # cast-ok: a read-only subset of ModelInfo pricing keys, values checked above
 
 
 def prices_tokens(model_info: ModelInfo) -> bool:
@@ -2047,8 +2042,9 @@ class CostCalculatorUtils:
         ``model_info`` is the deployment's own price table. Its valid prices are laid over the shared
         cost-map entry and handed to the provider calculator, so per-image, per-pixel and per-token
         deployment prices all apply while provider logic (token-first billing, grounding surcharges,
-        image counting) stays in one place. A price that is not a number leaves the cost unknown, so it raises
-        ``UnreadableRateError`` rather than billing the shared entry's price in its place.
+        image counting) stays in one place. A price that is not a number leaves the cost unknown where the provider
+        calculator bills at it, so that calculator raises ``UnreadableRateError`` rather than billing the shared
+        entry's price in its place.
         """
         from litellm.cost_calculator import default_image_cost_calculator
         from litellm.llms.azure_ai.image_generation.cost_calculator import (
@@ -2074,7 +2070,7 @@ class CostCalculatorUtils:
             quality or completion_response.quality or _requested_image_param(optional_params, "quality") or "standard"
         )
         resolved_n: Final = n if n is not None else (len(completion_response.data) if completion_response.data else 0)
-        pricing: Final = readable(deployment_pricing(model_info))
+        pricing: Final = deployment_pricing(model_info)
 
         if custom_llm_provider == litellm.LlmProviders.VERTEX_AI.value:
             if isinstance(completion_response, ImageResponse):

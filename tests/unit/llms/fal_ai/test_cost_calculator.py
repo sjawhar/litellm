@@ -1,11 +1,11 @@
-from typing import Final
+from typing import Final, cast
 
 import pytest
 
 import litellm
 from litellm.litellm_core_utils.llm_cost_calc.utils import CostCalculatorUtils
 from litellm.llms.fal_ai.cost_calculator import cost_calculator, fal_ai_passthrough_cost
-from litellm.types.utils import ImageObject, ImageResponse
+from litellm.types.utils import ImageObject, ImageResponse, ModelInfo
 
 
 @pytest.fixture(autouse=True)
@@ -329,3 +329,37 @@ def test_an_unreadable_deployment_price_per_image_leaves_the_cost_unknown() -> N
         )
 
     assert unreadable.value.rate == UnreadableRate(key="output_cost_per_image", value="0.08 USD")
+
+
+def _unlisted_model_cost(routed: bool, image_response: ImageResponse, prices: dict[str, object]) -> float:
+    model_info: Final = cast(ModelInfo, prices)
+    if routed:
+        return CostCalculatorUtils.route_image_generation_cost_calculator(
+            model="fal-ai/unlisted-image-model",
+            completion_response=image_response,
+            custom_llm_provider="fal_ai",
+            call_type="image_generation",
+            model_info=model_info,
+        )
+    return cost_calculator(model="fal-ai/unlisted-image-model", image_response=image_response, model_info=model_info)
+
+
+@pytest.mark.parametrize("routed", [False, True], ids=["direct", "routed"])
+def test_an_unreadable_price_per_pixel_leaves_the_flat_deployment_price_billed(routed: bool) -> None:
+    cost: Final = _unlisted_model_cost(
+        routed,
+        _image_response_with_dimensions(((1024, 1024), (1024, 1024))),
+        {"output_cost_per_image": 0.02, "output_cost_per_pixel": "n/a"},
+    )
+
+    assert cost == pytest.approx(0.04)
+
+
+@pytest.mark.parametrize("routed", [False, True], ids=["direct", "routed"])
+def test_an_unreadable_price_per_pixel_the_images_are_billed_at_leaves_the_cost_unknown(routed: bool) -> None:
+    from litellm.litellm_core_utils.llm_cost_calc.utils import UnreadableRate, UnreadableRateError
+
+    with pytest.raises(UnreadableRateError) as unreadable:
+        _unlisted_model_cost(routed, _image_response_with_dimensions(((1024, 1024),)), {"output_cost_per_pixel": "n/a"})
+
+    assert unreadable.value.rate == UnreadableRate(key="output_cost_per_pixel", value="n/a")

@@ -50,7 +50,7 @@ def cost_calculator(
             return token_based_cost
 
         num_images: Final = n if n is not None else len(image_response.data or ())
-        output_cost_per_image: Final[float] = _model_info.get("output_cost_per_image") or 0.0
+        output_cost_per_image: Final = readable(get_cost_per_unit(_model_info, "output_cost_per_image"))
         if output_cost_per_image:
             return output_cost_per_image * num_images
 

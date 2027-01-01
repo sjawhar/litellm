@@ -26,6 +26,7 @@ from litellm.litellm_core_utils.llm_cost_calc.utils import (
     flat_image_cost,
     generic_cost_per_token,
     get_billed_token_rates,
+    get_cost_per_unit,
     get_token_type_cost_breakdown,
 )
 from litellm.llms.gemini.image_generation.cost_calculator import (
@@ -3767,6 +3768,56 @@ def test_route_image_generation_cost_leaves_an_unreadable_deployment_price_unkno
     assert unreadable.value.rate == UnreadableRate(key="output_cost_per_image", value="0.08 USD")
 
 
+_FLAT_PRICED_IMAGE_ROUTES: Final = pytest.mark.parametrize(
+    ("custom_llm_provider", "model"),
+    [
+        ("fal_ai", "fal-ai/unlisted-image-model"),
+        ("vertex_ai", "vertex_ai/unlisted-image-model"),
+        ("gemini", "gemini/unlisted-image-model"),
+        ("recraft", "recraft/unlisted-image-model"),
+        ("aiml", "aiml/unlisted-image-model"),
+        ("cometapi", "cometapi/unlisted-image-model"),
+        ("runwayml", "runwayml/unlisted-image-model"),
+        ("azure_ai", "unlisted-image-model"),
+        ("openai", "gpt-image-unlisted"),
+        ("openai", "dall-e-unlisted"),
+    ],
+)
+
+
+@_FLAT_PRICED_IMAGE_ROUTES
+def test_route_image_generation_cost_bills_the_flat_price_when_only_an_unused_pixel_price_is_unreadable(
+    _local_model_cost_map: None, custom_llm_provider: str, model: str
+) -> None:
+    cost: Final = CostCalculatorUtils.route_image_generation_cost_calculator(
+        model=model,
+        completion_response=_image_response(2),
+        custom_llm_provider=custom_llm_provider,
+        call_type="image_generation",
+        model_info=cast(
+            ModelInfo, {"output_cost_per_image": 0.02, "output_cost_per_pixel": "n/a", "input_cost_per_pixel": "n/a"}
+        ),
+    )
+
+    assert cost == pytest.approx(0.04)
+
+
+@_FLAT_PRICED_IMAGE_ROUTES
+def test_route_image_generation_cost_leaves_an_unreadable_flat_price_it_bills_unknown(
+    _local_model_cost_map: None, custom_llm_provider: str, model: str
+) -> None:
+    with pytest.raises(UnreadableRateError) as unreadable:
+        CostCalculatorUtils.route_image_generation_cost_calculator(
+            model=model,
+            completion_response=_image_response(2),
+            custom_llm_provider=custom_llm_provider,
+            call_type="image_generation",
+            model_info=cast(ModelInfo, {"output_cost_per_image": "n/a", "input_cost_per_pixel": 1e-08}),
+        )
+
+    assert unreadable.value.rate == UnreadableRate(key="output_cost_per_image", value="n/a")
+
+
 def test_route_image_generation_cost_openai_honors_deployment_input_cost_per_image(
     _local_model_cost_map: None,
 ) -> None:
@@ -3840,10 +3891,28 @@ def test_get_batch_cost_rates_parses_string_rates():
     assert (rates.input, rates.output, rates.cache_read) == (2e-6, 6e-6, 2e-7)
 
 
-def test_get_batch_cost_rates_falls_back_to_the_flat_rates_when_tier_rates_are_unparsable():
+@pytest.mark.parametrize(
+    ("prompt_tokens", "expected"),
+    [
+        (1_000, (1e-6, 4e-6, 1e-7, 1.25e-7)),
+        (
+            300_000,
+            (
+                UnreadableRate(key="input_cost_per_token_above_272k_tokens_batches", value="two"),
+                UnreadableRate(key="output_cost_per_token_above_272k_tokens_batches", value="six"),
+                UnreadableRate(key="cache_read_input_token_cost_above_272k_tokens_batches", value="none"),
+                UnreadableRate(key="cache_creation_input_token_cost_above_272k_tokens_batches", value="nope"),
+            ),
+        ),
+    ],
+    ids=["tier-not-crossed", "tier-crossed"],
+)
+def test_get_batch_cost_rates_keeps_an_unparsable_rate_of_the_crossed_tier_unreadable(
+    prompt_tokens: int, expected: tuple[float | UnreadableRate, ...]
+) -> None:
     from litellm.litellm_core_utils.llm_cost_calc.utils import get_batch_cost_rates
 
-    rates = get_batch_cost_rates(
+    rates: Final = get_batch_cost_rates(
         _batch_rates_model_info(
             input_cost_per_token_batches=1e-6,
             output_cost_per_token_batches=4e-6,
@@ -3854,11 +3923,11 @@ def test_get_batch_cost_rates_falls_back_to_the_flat_rates_when_tier_rates_are_u
             cache_creation_input_token_cost_batches=1.25e-7,
             cache_creation_input_token_cost_above_272k_tokens_batches="nope",
         ),
-        Usage(prompt_tokens=300_000, completion_tokens=1, total_tokens=300_001),
+        Usage(prompt_tokens=prompt_tokens, completion_tokens=1, total_tokens=prompt_tokens + 1),
         "openai",
     )
 
-    assert (rates.input, rates.output, rates.cache_read, rates.cache_creation) == (1e-6, 4e-6, 1e-7, 1.25e-7)
+    assert (rates.input, rates.output, rates.cache_read, rates.cache_creation) == expected
 
 
 def test_get_batch_cost_rates_has_no_cached_rate_without_a_cached_batch_key():
@@ -4328,10 +4397,24 @@ def test_rate_readers_that_return_values_report_an_unreadable_rate_instead_of_a_
         prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=400),
     )
 
-    assert get_billed_token_rates(model="m", custom_llm_provider="openai", usage=cached_usage, model_info=model_info) is None
-    assert calculate_prompt_caching_savings(model_info=model_info, usage=cached_usage, custom_llm_provider="openai") is None
-    assert deployment_pricing(cast(ModelInfo, {"output_cost_per_image": "0.08 USD", "input_cost_per_token": 1e-6})) == (
-        UnreadableRate(key="output_cost_per_image", value="0.08 USD")
+    assert (
+        get_billed_token_rates(model="m", custom_llm_provider="openai", usage=cached_usage, model_info=model_info)
+        is None
+    )
+    assert (
+        calculate_prompt_caching_savings(model_info=model_info, usage=cached_usage, custom_llm_provider="openai")
+        is None
+    )
+    pricing: Final = deployment_pricing(
+        cast(ModelInfo, {"output_cost_per_image": "0.08 USD", "input_cost_per_token": "1e-06"})
+    )
+    assert pricing is not None
+    assert (
+        get_cost_per_unit(pricing, "output_cost_per_image"),
+        get_cost_per_unit(pricing, "input_cost_per_token"),
+    ) == (
+        UnreadableRate(key="output_cost_per_image", value="0.08 USD"),
+        1e-06,
     )
     assert flat_image_cost(cast(ModelInfo, {"output_cost_per_image": "0.08 USD"}), _image_response(2)) == (
         UnreadableRate(key="output_cost_per_image", value="0.08 USD")

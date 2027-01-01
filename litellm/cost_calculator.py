@@ -30,12 +30,14 @@ from litellm.litellm_core_utils.llm_cost_calc.utils import (
     _SERVICE_TIER_TO_COST_KEY_SUFFIX,
     BilledTokenRates,
     CostCalculatorUtils,
+    UnreadableRate,
     UnreadableRateError,
     calculate_cost_component,
     generic_cost_per_character,
     generic_cost_per_token,
     get_batch_cost_rates,
     get_billable_input_tokens,
+    get_cost_per_unit,
     get_regional_uplift_multiplier,
     get_service_tier_cost_key,
     get_token_type_cost_breakdown,
@@ -2607,10 +2609,10 @@ def default_image_cost_calculator(
     )
     cost: Final = next(
         (
-            price * units
+            readable(price) * units
             for price_table in price_tables
             for cost_key, units in unit_counts
-            if (price := price_table.get(cost_key)) is not None
+            if (price := get_cost_per_unit(price_table, cost_key, default_value=None)) is not None
         ),
         None,
     )
@@ -2705,18 +2707,23 @@ def _batch_rate(
         "input_cost_per_image_token_batches",
         "input_cost_per_video_token_batches",
     ],
-    fallback: float,
-) -> float:
-    rate: Final = model_info.get(key)
-    return fallback if rate is None else rate
+    fallback: float | UnreadableRate,
+) -> float | UnreadableRate:
+    return get_cost_per_unit(model_info, key, default_value=fallback)
 
 
-def _batch_or_half(batch_rate: float | None, standard_rate: float | None, default: float = 0.0) -> float:
+def _batch_or_half(
+    batch_rate: float | UnreadableRate | None, standard_rate: float | None, default: float | UnreadableRate = 0.0
+) -> float | UnreadableRate:
     if batch_rate is not None:
         return batch_rate
     if standard_rate is not None:
         return standard_rate / 2
     return default
+
+
+def _billed_at(tokens: int, rate: float | UnreadableRate | None) -> float:
+    return tokens * readable(rate) if tokens and rate is not None else 0.0
 
 
 def _completion_image_tokens(usage: Usage) -> int:
@@ -2809,13 +2816,13 @@ def batch_cost_calculator(
         total_prompt_cost += cache_creation_tokens * cache_creation_cost / 2
     text_rate: Final = _batch_or_half(batch_rates.output, output_cost_per_token)
     image_rate: Final = _batch_or_half(
-        model_info.get("output_cost_per_image_token_batches"),
+        get_cost_per_unit(model_info, "output_cost_per_image_token_batches", default_value=None),
         model_info.get("output_cost_per_image_token"),
         default=text_rate,
     )
     image_tokens: Final = _completion_image_tokens(usage)
     text_tokens: Final = usage.completion_tokens - image_tokens
-    total_completion_cost = text_tokens * text_rate + image_tokens * image_rate
+    total_completion_cost = _billed_at(text_tokens, text_rate) + _billed_at(image_tokens, image_rate)
 
     uplift: Final = get_regional_uplift_multiplier(model_info, data_residency)
     if uplift != 1.0:
@@ -2829,9 +2836,9 @@ def batch_cost_calculator(
 def _batch_prompt_cost(
     usage: Usage,
     model_info: ModelInfo,
-    input_rate: float,
-    cache_read_rate: float | None,
-    cache_creation_rate: float | None,
+    input_rate: float | UnreadableRate,
+    cache_read_rate: float | UnreadableRate | None,
+    cache_creation_rate: float | UnreadableRate | None,
 ) -> float:
     details: Final = parse_prompt_tokens_details(usage)
     cached_tokens: Final = details["cache_hit_tokens"] if cache_read_rate is not None else 0
@@ -2845,12 +2852,12 @@ def _batch_prompt_cost(
         (usage.prompt_tokens or 0) - audio_tokens - image_tokens - video_tokens - cached_tokens - written_tokens, 0
     )
     return (
-        text_tokens * input_rate
-        + audio_tokens * _batch_rate(model_info, "input_cost_per_audio_token_batches", input_rate)
-        + image_tokens * _batch_rate(model_info, "input_cost_per_image_token_batches", input_rate)
-        + video_tokens * _batch_rate(model_info, "input_cost_per_video_token_batches", input_rate)
-        + cached_tokens * (cache_read_rate or 0.0)
-        + written_tokens * (cache_creation_rate or 0.0)
+        _billed_at(text_tokens, input_rate)
+        + _billed_at(audio_tokens, _batch_rate(model_info, "input_cost_per_audio_token_batches", input_rate))
+        + _billed_at(image_tokens, _batch_rate(model_info, "input_cost_per_image_token_batches", input_rate))
+        + _billed_at(video_tokens, _batch_rate(model_info, "input_cost_per_video_token_batches", input_rate))
+        + _billed_at(cached_tokens, cache_read_rate)
+        + _billed_at(written_tokens, cache_creation_rate)
     )
 
 
