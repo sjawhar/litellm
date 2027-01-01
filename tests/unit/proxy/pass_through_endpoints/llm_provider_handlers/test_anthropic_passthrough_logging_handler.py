@@ -2164,17 +2164,18 @@ def _sse_bytes(data: dict) -> bytes:
 _ERROR_FRAME_MODEL: Final = "claude-sonnet-4-5"
 
 
-def _error_ended_stream(start_usage: dict[str, object], *, content: bool) -> list[str]:
-    """A /v1/messages stream: message_start reporting `start_usage`, a ping, a text delta where `content`, then an
-    overloaded error frame, with no message_delta"""
-    message: Final = {"id": "msg_opening", "type": "message", "role": "assistant", "content": [], "usage": start_usage}
+def _error_ended_stream(start_usage: dict[str, object] | None, *, content: bool, text: str = "ok") -> list[str]:
+    """A /v1/messages stream: message_start reporting `start_usage`, or carrying no usage object where it is None, a
+    ping, a `text` delta where `content`, then an overloaded error frame, with no message_delta"""
+    usage: Final = {} if start_usage is None else {"usage": start_usage}
+    message: Final = {"id": "msg_opening", "type": "message", "role": "assistant", "content": [], **usage}
     events: Final = (
         {"type": "message_start", "message": {**message, "model": _ERROR_FRAME_MODEL}},
         {"type": "ping"},
         *(
             (
                 {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
-                {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}},
+                {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}},
             )
             if content
             else ()
@@ -2239,13 +2240,61 @@ def test_a_messages_stream_that_relayed_no_content_before_its_error_frame_is_bil
 
 
 def test_a_messages_stream_that_relayed_content_before_its_error_frame_keeps_the_cut_rule():
-    """A stream that relayed content and then ended on an error frame is a served cut: LiteLLM counted its output"""
-    billed, spend, label = _error_ended_row(_error_ended_stream({"input_tokens": 10, "output_tokens": 1}, content=True))
+    """
+    A stream that relayed content and then ended on an error frame is a served cut with no final usage: LiteLLM counts
+    the output it relayed in place of message_start's placeholder, beside the input message_start reported
+    """
+    relayed: Final = "a partial answer the deployment relayed before its error frame"
+    billed, spend, label = _error_ended_row(
+        _error_ended_stream({"input_tokens": 10, "output_tokens": 1}, content=True, text=relayed)
+    )
 
-    reply: Final = litellm.token_counter(model=_ERROR_FRAME_MODEL, text="ok", count_response_tokens=True)
+    reply: Final = litellm.token_counter(model=_ERROR_FRAME_MODEL, text=relayed, count_response_tokens=True)
     rates: Final = litellm.model_cost[_ERROR_FRAME_MODEL]
+    assert reply > 1
     assert (billed, label) == ((10, reply, 10 + reply), "estimated")
     assert spend == pytest.approx(10 * rates["input_cost_per_token"] + reply * rates["output_cost_per_token"])
+
+
+@pytest.mark.parametrize(
+    ("chunks", "counts", "source"),
+    [
+        pytest.param(
+            _error_ended_stream({"input_tokens": 12, "output_tokens": 3}, content=True),
+            (12, 3),
+            "provider",
+            id="message-start-usage",
+        ),
+        pytest.param(
+            [
+                *_error_ended_stream(None, content=False)[:-1],
+                _sse_bytes({"type": "message_delta", "delta": {}, "usage": {"output_tokens": 3}}).decode(),
+                _error_ended_stream(None, content=False)[-1],
+            ],
+            (0, 3),
+            "provider",
+            id="message-delta-usage-only",
+        ),
+        pytest.param(_error_ended_stream(None, content=True), (0, 0), "none", id="no-usage-object"),
+        pytest.param(_error_ended_stream({}, content=True), (0, 0), "none", id="usage-object-with-no-count"),
+    ],
+)
+def test_the_usage_only_fallback_reports_provider_usage_only_where_an_event_carried_a_usage_count(
+    chunks: list[str], counts: tuple[int, int], source: str
+):
+    """
+    The usage-only fallback is still built for every stream with a message_start, so its cost is as before, but only a
+    usage object that carries a count makes its usage the provider's: a message_start with no usage object reports none
+    """
+    rebuilt: Final = AnthropicPassthroughLoggingHandler.build_usage_only_response_from_chunks(
+        all_chunks=chunks, model=_ERROR_FRAME_MODEL
+    )
+
+    assert rebuilt is not None
+    assert (rebuilt.usage.prompt_tokens, rebuilt.usage.completion_tokens, rebuilt.usage.usage_source) == (
+        *counts,
+        source,
+    )
 
 
 class TestAnthropicUsageOnlyFallback:
