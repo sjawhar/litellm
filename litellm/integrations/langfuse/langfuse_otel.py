@@ -223,7 +223,7 @@ class LangfuseOtelLogger(OpenTelemetry):
                         safe_dumps(output_data),
                     )
 
-        output: Final = response_obj.get("output", [])
+        output: Final = stream_item_items(response_obj, "output")
         if output:
             output_items_data: Final = _responses_output_data(output)
             if output_items_data:

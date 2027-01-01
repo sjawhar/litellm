@@ -1157,6 +1157,79 @@ class TestLangfuseOtelResponsesAPI:
             ["custom_tool_call", "assistant", "assistant", "reasoning_summary"],
         )
 
+    @staticmethod
+    def _output_in_shape(shape: str, secret: str) -> object:
+        from openai.types.responses import ResponseCustomToolCall, ResponseOutputMessage, ResponseReasoningItem
+        from openai.types.responses.response_reasoning_item import Summary
+
+        typed_items: Final = [
+            ResponseCustomToolCall(call_id="call_1", input=secret, name="apply_patch", type="custom_tool_call"),
+            ResponseOutputMessage.model_construct(
+                id="msg_1",
+                type="message",
+                role="assistant",
+                status="completed",
+                content=[{"type": "output_text", "text": secret, "annotations": []}],
+            ),
+            ResponseReasoningItem.model_construct(
+                id="rs_1", type="reasoning", summary=[{"type": "summary_text", "text": secret}]
+            ),
+        ]
+        items_with_tuple_parts: Final = (
+            {"type": "custom_tool_call", "call_id": "call_2", "name": "apply_patch", "input": secret},
+            {"type": "message", "role": "assistant", "content": ({"type": "output_text", "text": secret},)},
+            {"type": "reasoning", "id": "rs_2", "summary": (Summary(type="summary_text", text=secret),)},
+        )
+        match shape:
+            case "typed_items_in_a_dict_result":
+                return {"id": "resp_dict", "output": typed_items}
+            case "tuple_output_and_parts_in_a_dict_result":
+                return {"id": "resp_dict", "output": items_with_tuple_parts}
+            case "typed_items_with_dict_parts_in_a_response":
+                return ResponsesAPIResponse.model_construct(id="resp_typed", created_at=1, output=typed_items)
+            case _:
+                return ResponsesAPIResponse.model_construct(
+                    id="resp_typed", created_at=1, output=list(items_with_tuple_parts)
+                )
+
+    @pytest.mark.parametrize(
+        "shape",
+        [
+            "typed_items_in_a_dict_result",
+            "tuple_output_and_parts_in_a_dict_result",
+            "typed_items_with_dict_parts_in_a_response",
+            "dict_items_with_tuple_parts_in_a_response",
+        ],
+    )
+    def test_redaction_covers_every_output_shape_the_renderer_reads(self, shape: str):
+        """Redaction reads the output list, items, and parts as the renderer does, and leaves the original alone."""
+        from litellm.constants import REDACTED_BY_LITELLM
+        from litellm.litellm_core_utils.redact_messages import perform_redaction
+
+        original: Final = self._output_in_shape(shape, self._SECRET)
+        assert self._logged_output(original).count(self._SECRET) == 3
+
+        redacted: Final = self._logged_output(perform_redaction({}, original))
+
+        assert self._SECRET not in redacted
+        assert redacted.count(REDACTED_BY_LITELLM) == 3
+        assert self._logged_output(original).count(self._SECRET) == 3
+
+    def test_standard_logging_object_redaction_covers_typed_items(self):
+        """The standard logging payload's response goes through the same redaction as the callback result."""
+        from litellm.constants import REDACTED_BY_LITELLM
+        from litellm.litellm_core_utils.redact_messages import perform_redaction
+
+        model_call_details: Final = {
+            "standard_logging_object": {"response": self._output_in_shape("typed_items_in_a_dict_result", self._SECRET)}
+        }
+
+        perform_redaction(model_call_details, None)
+
+        redacted: Final = self._logged_output(model_call_details["standard_logging_object"]["response"])
+        assert self._SECRET not in redacted
+        assert redacted.count(REDACTED_BY_LITELLM) == 3
+
 
 LANGFUSE_ENV_ONLY: Final = {
     key: value

@@ -199,7 +199,7 @@ def _set_embedding_outputs(span: "Span", response_obj, embedding_attrs, span_att
 
 
 def _set_structured_outputs(span: "Span", response_obj, msg_attrs, span_attrs):
-    output_items: Final = response_obj.get("output", [])
+    output_items: Final = stream_item_items(response_obj, "output")
     for i, item in enumerate(output_items):
         _set_structured_output_item(span, f"{span_attrs.LLM_OUTPUT_MESSAGES}.{i}", item, msg_attrs, span_attrs)
 

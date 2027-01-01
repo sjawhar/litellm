@@ -659,8 +659,6 @@ class TestPerformRedaction:
         assert output_items[1] == "non-dict output item"
 
     def test_preserves_none_text_in_responses_output(self):
-        from litellm.litellm_core_utils.redact_messages import _redact_responses_api_output_dict
-
         none_item = SimpleNamespace(type="output_text", text=None, content=[SimpleNamespace(text=None)])
         real_item = SimpleNamespace(type="output_text", text="real answer", content=[SimpleNamespace(text="real part")])
 
@@ -674,7 +672,7 @@ class TestPerformRedaction:
         none_dict = {"type": "output_text", "text": None, "content": [{"text": None}]}
         real_dict = {"type": "output_text", "text": "real answer", "content": [{"text": "real part"}]}
 
-        _redact_responses_api_output_dict([none_dict, real_dict], "redacted-by-litellm")
+        _redact_responses_api_output([none_dict, real_dict])
 
         assert none_dict["text"] is None
         assert none_dict["content"][0]["text"] is None
