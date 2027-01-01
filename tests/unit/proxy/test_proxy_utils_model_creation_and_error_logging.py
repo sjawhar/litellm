@@ -552,6 +552,135 @@ class TestPostCallFailureHookLiftsRecoveredPartialSpend:
         assert "response_cost" not in request_data
 
 
+class TestChatStreamErrorFrameLogsOneExceptionOnEveryRecord:
+    """A /v1/chat/completions stream whose provider reports usage and then sends an in-stream error frame, through the
+    proxy. The failure callback and the spend row read the same exception, which keeps the provider's error code."""
+
+    class _Failures(CustomLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.errors: list[dict[str, object]] = []
+
+        async def async_log_failure_event(
+            self,
+            kwargs: dict[str, dict[str, dict[str, object]]],
+            response_obj: object,
+            start_time: object,
+            end_time: object,
+        ) -> None:
+            self.errors.append(kwargs["standard_logging_object"]["error_information"])
+
+    class _SpendRows:
+        def __init__(self) -> None:
+            self.payloads: list[dict[str, object]] = []
+
+        async def update_database(self, **values: object) -> bool:
+            from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+
+            payload = get_logging_payload(
+                values["kwargs"], values["completion_response"], values["start_time"], values["end_time"]
+            )
+            self.payloads.append(dict(payload))
+            return True
+
+    @staticmethod
+    def _deployment(deployment_id: str) -> dict[str, object]:
+        return {
+            "model_name": "fixture-chat",
+            "model_info": {"id": deployment_id},
+            "litellm_params": {
+                "model": "openai/gpt-4o-mini",
+                "api_base": f"https://{deployment_id}.provider.test/v1",
+                "api_key": "fixture-provider-key",
+                "max_retries": 0,
+                "input_cost_per_token": 1e-06,
+                "output_cost_per_token": 5e-06,
+            },
+        }
+
+    @staticmethod
+    def _usage_then_error_frame() -> httpx.Response:
+        import json
+
+        usage_chunk: Final[dict[str, object]] = {
+            "id": "chatcmpl-fixture",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "gpt-4o-mini",
+            "choices": [],
+            "usage": {"prompt_tokens": 11, "completion_tokens": 3, "total_tokens": 14},
+        }
+        error_frame: Final = {
+            "error": {"message": "synthetic cyber-policy", "type": "invalid_request_error", "code": "cyber_policy"}
+        }
+        body: Final = "".join(f"data: {json.dumps(event)}\n\n" for event in (usage_chunk, error_frame))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body.encode())
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("after_a_retry", [False, True])
+    async def test_the_failure_callback_and_the_spend_row_record_the_error_frame_with_the_providers_code(
+        self, monkeypatch: pytest.MonkeyPatch, after_a_retry: bool
+    ) -> None:
+        import json
+
+        import respx
+
+        import litellm
+        from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+        from litellm.proxy import proxy_server
+        from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+
+        held: Final[list[Coroutine[object, object, object]]] = []  # mutable-ok: collects the worker's coroutines
+        failures: Final = self._Failures()
+        spend_rows: Final = self._SpendRows()
+        monkeypatch.setattr(GLOBAL_LOGGING_WORKER, "ensure_initialized_and_enqueue", held.append)
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        for name in ("success_callback", "failure_callback", "input_callback", "service_callback"):
+            monkeypatch.setattr(litellm, name, [])
+        monkeypatch.setattr(litellm, "_async_success_callback", [failures])
+        monkeypatch.setattr(litellm, "_async_failure_callback", [failures])
+        monkeypatch.setattr(litellm, "callbacks", [failures, ProxyDBLogger()])
+        monkeypatch.setattr(proxy_server.proxy_logging_obj, "db_spend_update_writer", spend_rows)
+        monkeypatch.setattr(
+            proxy_server,
+            "llm_router",
+            litellm.Router(model_list=[self._deployment("chat-dep")], num_retries=int(after_a_retry)),
+        )
+        overloaded: Final = httpx.Response(500, json={"error": {"message": "fixture overload", "type": "server_error"}})
+        answers: Final = iter(
+            (overloaded, self._usage_then_error_frame()) if after_a_retry else (self._usage_then_error_frame(),)
+        )
+        monkeypatch.setattr(proxy_server, "master_key", "sk-fixture-master")
+        body: Final = {
+            "model": "fixture-chat",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        with respx.mock(assert_all_called=False) as provider_mock:
+            provider_mock.route(method="POST", url__startswith="https://chat-dep.provider.test").mock(
+                side_effect=lambda _: next(answers)
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=proxy_server.app), base_url="http://proxy.test"
+            ) as client:
+                reply: Final = await client.post(
+                    "/v1/chat/completions", json=body, headers={"Authorization": "Bearer sk-fixture-master"}
+                )
+        for late in tuple(held):
+            await late
+
+        [logged] = failures.errors
+        [row] = spend_rows.payloads
+        recorded: Final = json.loads(str(row["metadata"]))["error_information"]
+        fields: Final = ("error_class", "error_code", "error_message", "llm_provider")
+        assert {field: recorded[field] for field in fields} == {field: logged[field] for field in fields}
+        assert recorded["error_code"] == "cyber_policy"
+        assert "synthetic cyber-policy" in recorded["error_message"]
+        assert reply.status_code == 400
+        assert (row["status"], row["prompt_tokens"], row["completion_tokens"]) == ("failure", 11, 3)
+
+
 class TestPostCallFailureHookLiftsStandardLoggingObject:
     """Failure callbacks read standard_logging_object from request_data, but
     post_call_failure_hook pops litellm_logging_obj before they run. The hook

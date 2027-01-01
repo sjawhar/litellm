@@ -1138,6 +1138,126 @@ async def test_async_streaming_read_timeout_triggers_midstream_fallback(
     assert isinstance(excinfo.value.original_exception, Exception)
 
 
+class TestStreamFailureCallbacksGetTheExceptionTheCallerGets:
+    """A stream failure reaches the failure callbacks as the exception its caller ends up with. That is the provider
+    exception a MidStreamFallbackError carries, which the Router raises when no fallback takes over, or the mapped
+    exception the stream raises directly."""
+
+    @staticmethod
+    def _cyber_policy_frame() -> Exception:
+        import httpx
+        import openai
+
+        return openai.APIError(
+            message="synthetic cyber-policy",
+            request=httpx.Request("POST", "https://provider.test/v1/chat/completions"),
+            body={"message": "synthetic cyber-policy", "type": "invalid_request_error", "code": "cyber_policy"},
+        )
+
+    @staticmethod
+    def _transport_failures() -> tuple[Exception, ...]:
+        import httpx
+
+        return (httpx.ReadTimeout("fixture read timeout"), httpx.ReadError("fixture read error"))
+
+    @staticmethod
+    def _stream(logging_obj: MagicMock, make_call: object) -> CustomStreamWrapper:
+        return CustomStreamWrapper(
+            completion_stream=None,
+            model="gpt-4o-mini",
+            logging_obj=logging_obj,
+            custom_llm_provider="openai",
+            make_call=make_call,
+        )
+
+    @staticmethod
+    async def _async_failure_logged_and_raised(failure: Exception) -> tuple[object, Exception]:
+        async def _raise(**kwargs: object) -> NoReturn:
+            raise failure
+
+        logging_obj: Final = MagicMock(dispatch_failure_handlers=AsyncMock())
+        stream: Final = TestStreamFailureCallbacksGetTheExceptionTheCallerGets._stream(logging_obj, _raise)
+        with pytest.raises(Exception) as excinfo:
+            await stream.__anext__()
+        return logging_obj.dispatch_failure_handlers.call_args.args[0], excinfo.value
+
+    @staticmethod
+    def _sync_failure_logged_and_raised(failure: Exception) -> tuple[object, Exception]:
+        import threading
+
+        def _raise(**kwargs: object) -> NoReturn:
+            raise failure
+
+        handled: Final = threading.Event()
+        logging_obj: Final = MagicMock(failure_handler=MagicMock(side_effect=lambda *_: handled.set()))
+        stream: Final = TestStreamFailureCallbacksGetTheExceptionTheCallerGets._stream(logging_obj, _raise)
+        with pytest.raises(Exception) as excinfo:
+            next(stream)
+        assert handled.wait(timeout=5)
+        return logging_obj.failure_handler.call_args.args[0], excinfo.value
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure_index", [0, 1], ids=["read timeout", "read error"])
+    async def test_an_async_transport_failure_logs_the_provider_exception_the_fallback_error_carries(
+        self, failure_index: int
+    ) -> None:
+        from litellm.exceptions import MidStreamFallbackError
+
+        logged, raised = await self._async_failure_logged_and_raised(self._transport_failures()[failure_index])
+
+        assert isinstance(raised, MidStreamFallbackError)
+        assert raised.original_exception is not None
+        assert logged is raised.original_exception
+
+    @pytest.mark.parametrize("failure_index", [0, 1], ids=["read timeout", "read error"])
+    def test_a_sync_transport_failure_logs_the_provider_exception_the_fallback_error_carries(
+        self, failure_index: int
+    ) -> None:
+        from litellm.exceptions import MidStreamFallbackError
+
+        logged, raised = self._sync_failure_logged_and_raised(self._transport_failures()[failure_index])
+
+        assert isinstance(raised, MidStreamFallbackError)
+        assert raised.original_exception is not None
+        assert logged is raised.original_exception
+
+    @pytest.mark.asyncio
+    async def test_an_async_error_frame_logs_the_mapped_exception_it_raises(self) -> None:
+        logged, raised = await self._async_failure_logged_and_raised(self._cyber_policy_frame())
+
+        assert isinstance(raised, litellm.ContentPolicyViolationError)
+        assert logged is raised
+
+    @pytest.mark.asyncio
+    async def test_the_failure_log_keeps_the_calls_correlation_ids_after_the_consumer_gets_its_own_back(self) -> None:
+        import httpx
+
+        async def _raise(**kwargs: object) -> NoReturn:
+            raise httpx.ReadError("fixture read error")
+
+        logged_under: Final = asyncio.get_running_loop().create_future()
+        logging_obj: Final = MagicMock(
+            dispatch_failure_handlers=AsyncMock(
+                side_effect=lambda *_a, **_k: logged_under.set_result(trace_id_var.get())
+            ),
+            _restore_correlation_context=lambda: trace_id_var.set("consumer-trace"),
+        )
+        trace_id_var.set("stream-call-trace")
+        try:
+            with pytest.raises(Exception):
+                await self._stream(logging_obj, _raise).__anext__()
+            assert trace_id_var.get() == "consumer-trace"
+            assert await asyncio.wait_for(logged_under, timeout=5) == "stream-call-trace"
+        finally:
+            trace_id_var.set("")
+
+    def test_a_sync_error_frame_logs_the_mapped_exception_it_raises(self) -> None:
+        logged, raised = self._sync_failure_logged_and_raised(self._cyber_policy_frame())
+
+        assert isinstance(raised, litellm.ContentPolicyViolationError)
+        assert logged is raised
+
+
 def test_streaming_handler_with_created_time_propagation(
     initialized_custom_stream_wrapper: CustomStreamWrapper, logging_obj: Logging
 ):
