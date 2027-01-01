@@ -9,11 +9,15 @@ import asyncio
 import importlib
 import json
 import os
+import pickle
+import sys
 import threading
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
+from dataclasses import dataclass
 from datetime import datetime
+from functools import partial, reduce
 from types import MappingProxyType, SimpleNamespace
-from typing import Final, Optional, Union
+from typing import Final, NoReturn, Optional, Union
 from unittest.mock import patch
 
 import httpx
@@ -1719,3 +1723,163 @@ async def test_redaction_with_metadata_completion_api():
     response = standard_logging_payload["response"]
     assert response["choices"][0]["message"]["content"] == "redacted-by-litellm"
     assert standard_logging_payload["messages"][0]["content"] == "redacted-by-litellm"
+
+
+SECRET: Final = "secret-marker-7f3a"
+_LOGGED_AT: Final = datetime(2027, 1, 1)
+
+
+class _StandardLoggingRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: tuple[object, ...] = ()
+
+    def log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.logged = (*self.logged, kwargs.get("standard_logging_object"))
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.logged = (*self.logged, kwargs.get("standard_logging_object"))
+
+
+async def _deliver_success(call_type: str, served: object, loggers: list[CustomLogger], *, sync: bool) -> None:
+    from litellm.litellm_core_utils.litellm_logging import Logging
+
+    logging_obj: Final = Logging(
+        model="gpt-5.6",
+        messages=[{"role": "user", "content": SECRET}],
+        stream=False,
+        call_type=call_type,
+        start_time=_LOGGED_AT,
+        litellm_call_id=call_type,
+        function_id=call_type,
+        dynamic_success_callbacks=loggers if sync else None,
+        dynamic_async_success_callbacks=None if sync else loggers,
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5.6",
+        user=None,
+        optional_params={},
+        litellm_params={"litellm_call_id": call_type, "metadata": {}},
+        custom_llm_provider="openai",
+    )
+    if sync:
+        logging_obj.success_handler(result=served, start_time=_LOGGED_AT, end_time=_LOGGED_AT)
+        return
+    await logging_obj.async_success_handler(result=served, start_time=_LOGGED_AT, end_time=_LOGGED_AT)
+
+
+def _responses_result_echoing_a_lazily_validated_allowed_tools_list() -> ResponsesAPIResponse:
+    return ResponsesAPIResponse.model_validate(
+        {
+            **mock_responses_api_response(SECRET).model_dump(),
+            "tool_choice": {"type": "allowed_tools", "mode": "auto", "tools": ["get_weather"]},
+        }
+    )
+
+
+def _responses_result_nested_past_the_recursion_limit() -> ResponsesAPIResponse:
+    nested: Final = reduce(lambda inner, _: {"next": inner}, range(sys.getrecursionlimit()), {})
+    return ResponsesAPIResponse.model_validate({**mock_responses_api_response(SECRET).model_dump(), "metadata": nested})
+
+
+def _chat_result_carrying(uncopyable: object) -> ModelResponse:
+    served: Final = ModelResponse(
+        choices=[{"index": 0, "message": {"role": "assistant", "content": SECRET}}],
+        usage={"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8},
+    )
+    served._hidden_params = {**served._hidden_params, "session": uncopyable}
+    return served
+
+
+def _chat_result_carrying_a_mappingproxy() -> ModelResponse:
+    return _chat_result_carrying(MappingProxyType({"id": "rt"}))
+
+
+@dataclass(frozen=True, slots=True)
+class _RefusesCopying:
+    refusal: type[Exception]
+
+    def __deepcopy__(self, memo: dict[int, object]) -> NoReturn:
+        raise self.refusal("this value refuses copying")
+
+
+def _chat_result_holding_a_response_that_points_back_at_itself() -> ModelResponse:
+    looped: Final = ModelResponse()
+    looped._hidden_params = {"response": looped}
+    served: Final = _chat_result_carrying_a_mappingproxy()
+    served._hidden_params = {**served._hidden_params, "looped": looped}
+    return served
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [pytest.param(True, id="sync"), pytest.param(False, id="async")])
+@pytest.mark.parametrize(
+    ("call_type", "build_served"),
+    [
+        pytest.param("aresponses", _responses_result_echoing_a_lazily_validated_allowed_tools_list, id="iterator"),
+        pytest.param("acompletion", _chat_result_carrying_a_mappingproxy, id="mappingproxy"),
+        pytest.param("acompletion", _chat_result_holding_a_response_that_points_back_at_itself, id="cycle"),
+        pytest.param("aresponses", _responses_result_nested_past_the_recursion_limit, id="too-deep"),
+        *(
+            pytest.param("acompletion", partial(_chat_result_carrying, _RefusesCopying(refusal)), id=refusal.__name__)
+            for refusal in (pickle.PicklingError, AttributeError, NotImplementedError)
+        ),
+        pytest.param(
+            "acompletion", partial(_chat_result_carrying, {(key for key in ()): "rt"}), id="uncopyable-dict-key"
+        ),
+    ],
+)
+@pytest.mark.timeout(30)
+async def test_turning_off_message_logging_still_logs_a_response_deepcopy_refuses(
+    call_type: str,
+    build_served: Callable[[], ResponsesAPIResponse | ModelResponse],
+    sync: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    served: Final = build_served()
+    logged: Final = _StandardLoggingRecorder()
+
+    await _deliver_success(call_type, served, [logged], sync=sync)
+
+    (standard_logging_object,) = logged.logged
+    assert isinstance(standard_logging_object, dict)
+    assert served.usage is not None
+    assert standard_logging_object["total_tokens"] == served.usage.total_tokens
+    assert SECRET not in str(standard_logging_object["response"])
+    assert SECRET in served.model_dump_json(exclude={"metadata"})
+
+
+@pytest.mark.parametrize("key", ["complete_streaming_response", "async_complete_streaming_response"])
+def test_an_opted_out_callback_gets_a_redacted_copy_of_a_streamed_response_deepcopy_refuses(key: str) -> None:
+    streamed: Final = _chat_result_carrying_a_mappingproxy()
+
+    redacted: Final = redact_streaming_responses_for_custom_logger(
+        {"stream": True, key: streamed}, CustomLogger(message_logging=False)
+    )
+
+    logged_response: Final = redacted[key]
+    assert isinstance(logged_response, ModelResponse)
+    assert SECRET not in logged_response.model_dump_json()
+    assert logged_response.usage == streamed.usage
+    assert SECRET in streamed.model_dump_json()
+
+
+def test_a_redacted_standard_logging_payload_shares_only_the_value_deepcopy_refuses() -> None:
+    read_only: Final = MappingProxyType({"id": "rt"})
+    payload: Final = {
+        "messages": [{"role": "user", "content": SECRET}],
+        "response": {"choices": [{"message": {"role": "assistant", "content": SECRET}}], "session": read_only},
+    }
+
+    redacted: Final = redacted_standard_logging_payload(payload)
+
+    assert SECRET not in str(redacted)
+    assert redacted["response"]["session"] is read_only
+    assert redacted["response"] is not payload["response"]
+    assert SECRET in str(payload)

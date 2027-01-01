@@ -10,9 +10,13 @@
 import asyncio
 import copy
 import inspect
-from collections.abc import Iterable, Mapping
-from dataclasses import replace
-from typing import TYPE_CHECKING, Any, Final
+import pickle
+from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import dataclass, replace
+from itertools import accumulate, chain, islice, repeat, takewhile
+from typing import TYPE_CHECKING, Any, Final, TypeVar
+
+from pydantic import BaseModel, TypeAdapter
 
 import litellm
 from litellm.constants import REDACTED_BY_LITELLM
@@ -67,9 +71,75 @@ def redact_streaming_responses_for_custom_logger(model_call_details: dict, custo
     return {**model_call_details, **redacted_entries}
 
 
+DEEPCOPY_REFUSALS: Final = (
+    TypeError,
+    copy.Error,
+    pickle.PickleError,
+    AttributeError,
+    RecursionError,
+    NotImplementedError,
+)
+_COPIED_LEVELS: Final = 64
+_OBJECT_DICT: Final = TypeAdapter(dict[object, object])
+_RESPONSE_ITEMS: Final = TypeAdapter(tuple[object, ...])
+_Copied = TypeVar("_Copied")
+
+
+def _logged_copy(value: _Copied) -> _Copied:
+    try:
+        return copy.deepcopy(value)
+    except DEEPCOPY_REFUSALS:
+        return copy.deepcopy(value, dict(_fallback_copy_memo(value)))
+
+
+def _children(node: object) -> tuple[object, ...]:
+    if isinstance(node, BaseModel):
+        return (
+            *vars(node).values(),
+            *(node.__pydantic_extra__ or {}).values(),
+            *(node.__pydantic_private__ or {}).values(),
+        )
+    if isinstance(node, dict):
+        return tuple(chain.from_iterable(_OBJECT_DICT.validate_python(node).items()))
+    if isinstance(node, (list, tuple)):
+        return _RESPONSE_ITEMS.validate_python(node)
+    return ()
+
+
+def _is_copyable(leaf: object) -> bool:
+    try:
+        copy.deepcopy(leaf)
+    except DEEPCOPY_REFUSALS:
+        return False
+    return True
+
+
+@dataclass(frozen=True, slots=True)
+class _CopyWalk:
+    frontier: tuple[object, ...]
+    seen: frozenset[int]
+
+
+def _next_copy_walk(walk: _CopyWalk, _: object) -> _CopyWalk:
+    children: Final = chain.from_iterable(_children(node) for node in walk.frontier)
+    fresh: Final = tuple({id(child): child for child in children if id(child) not in walk.seen}.values())
+    return _CopyWalk(frontier=fresh, seen=walk.seen | frozenset(id(child) for child in fresh))
+
+
+def _fallback_copy_memo(value: object) -> Iterator[tuple[int, object]]:
+    walks: Final = accumulate(
+        repeat(None), _next_copy_walk, initial=_CopyWalk(frontier=(value,), seen=frozenset({id(value)}))
+    )
+    levels: Final = tuple(islice(takewhile(lambda walk: bool(walk.frontier), walks), _COPIED_LEVELS + 1))
+    copied: Final = chain.from_iterable(walk.frontier for walk in levels[:_COPIED_LEVELS])
+    uncopyable: Final = (node for node in copied if not _children(node) and not _is_copyable(node))
+    too_deep: Final = chain.from_iterable(walk.frontier for walk in levels[_COPIED_LEVELS:])
+    return ((id(node), node) for node in chain(uncopyable, too_deep))
+
+
 def redacted_response_copy(response: object) -> object:
     """A deep copy of a logged response with its chat choices and Responses output redacted."""
-    redacted_response: Final = copy.deepcopy(response)
+    redacted_response: Final = _logged_copy(response)
     _redact_response_in_place(redacted_response)
     return redacted_response
 
@@ -162,7 +232,7 @@ def redacted_standard_logging_payload(payload: Mapping[str, object]) -> Mapping[
 
 
 def _redact_standard_logging_object(payload: Mapping[str, object]) -> dict[str, object]:
-    standard_logging_object: Final = copy.deepcopy(without_classifier_audit(payload))
+    standard_logging_object: Final = _logged_copy(without_classifier_audit(payload))
     redacted_str: Final = REDACTED_BY_LITELLM
 
     if standard_logging_object.get("messages") is not None:
@@ -286,7 +356,7 @@ def perform_redaction(model_call_details: dict, result, redact_streaming_respons
         ):
             return {"text": REDACTED_BY_LITELLM}
 
-        _result: Final = copy.deepcopy(result)
+        _result: Final = _logged_copy(result)
         if isinstance(_result, litellm.EmbeddingResponse):
             if _result.data is not None:
                 _result.data = []
