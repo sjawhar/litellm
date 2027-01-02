@@ -367,6 +367,55 @@ class TestPerformRedaction:
         assert choice.message.content == "redacted-by-litellm"
         assert choice.message.reasoning_content == "redacted-by-litellm"
 
+    def test_redacts_a_chat_refusal_like_the_content_beside_it(self):
+        """A refusal repeats what the caller asked for, so a redacted reply keeps none of it, also where LiteLLM moved
+        it into the message's provider_specific_fields."""
+        from litellm.llms.base_llm.guardrail_translation.utils import stream_item_field, stream_item_items
+
+        nested: Final = {
+            "role": "assistant",
+            "content": None,
+            "provider_specific_fields": {"refusal": "nested refusal"},
+        }
+        result: Final = {
+            "choices": [
+                {"message": {"role": "assistant", "content": None, "refusal": "message refusal"}},
+                {"delta": {"refusal": "delta refusal"}},
+                {"message": nested},
+                litellm.Choices(message=litellm.Message(content=None, role="assistant", refusal="object refusal")),
+                litellm.utils.StreamingChoices(delta=litellm.utils.Delta(refusal="object delta refusal")),
+            ]
+        }
+
+        choices: Final = stream_item_items(perform_redaction({}, result), "choices")
+        holders: Final = (
+            stream_item_field(choices[0], "message"),
+            stream_item_field(choices[1], "delta"),
+            stream_item_field(stream_item_field(choices[2], "message"), "provider_specific_fields"),
+            stream_item_field(choices[3], "message"),
+            stream_item_field(choices[4], "delta"),
+        )
+        assert [stream_item_field(holder, "refusal") for holder in holders] == ["redacted-by-litellm"] * 5
+        assert stream_item_field(holders[0], "content") is None
+
+    def test_redacts_the_reasoning_a_provider_reply_keeps_in_provider_specific_fields(self):
+        """LiteLLM copies a provider message's `reasoning` and `thinking_blocks` into its provider_specific_fields."""
+        from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
+            convert_to_model_response_object,
+        )
+
+        thinking: Final = [{"type": "thinking", "thinking": "secret thinking", "signature": "sig"}]
+        message: Final = {"role": "assistant", "content": "answer", "reasoning": "secret reasoning"}
+        choice: Final = {"index": 0, "finish_reason": "stop", "message": {**message, "thinking_blocks": thinking}}
+        reply: Final = convert_to_model_response_object(
+            response_object={"id": "chatcmpl-1", "choices": [choice]},
+            model_response_object=litellm.ModelResponse(),
+        )
+        kept: Final = reply.model_dump_json()
+        assert "secret reasoning" in kept and "secret thinking" in kept, "the control: LiteLLM keeps both"
+
+        assert "secret" not in perform_redaction({}, reply).model_dump_json()
+
     def test_redacts_tool_call_arguments_in_model_response_dict(self):
         """Assistant tool call arguments must not leak when redaction is on."""
         result = {

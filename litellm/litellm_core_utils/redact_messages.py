@@ -34,7 +34,12 @@ from litellm.llms.vertex_ai.common_utils import (
 )
 from litellm.secret_managers.main import str_to_bool
 from litellm.types.router import BaselineRouteStamp
-from litellm.types.utils import StandardCallbackDynamicParams, StandardLoggingRecoveredProviderError
+from litellm.types.utils import (
+    Choices,
+    StandardCallbackDynamicParams,
+    StandardLoggingRecoveredProviderError,
+    StreamingChoices,
+)
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import (
@@ -226,22 +231,31 @@ def _redact_function_call(function_call: object) -> None:
         _set_output_field(function_call, "arguments", REDACTED_BY_LITELLM)
 
 
-def _redact_choice_content(choice):
-    """Helper to redact content in a choice (message or delta)."""
-    if isinstance(choice, litellm.Choices):
-        if choice.message.content is not None:
-            choice.message.content = REDACTED_BY_LITELLM
-        if getattr(choice.message, "reasoning_content", None) is not None:
-            choice.message.reasoning_content = REDACTED_BY_LITELLM
+CHAT_REPLY_TEXT_FIELDS: Final = ("content", "reasoning_content", "refusal")
+_PROVIDER_REPLY_TEXT_FIELDS: Final = (*CHAT_REPLY_TEXT_FIELDS, "reasoning")
+
+
+def _replace_fields(holder: object, fields: Iterable[str], value: object) -> None:
+    for field in fields:
+        if stream_item_field(holder, field) is not None:
+            _set_output_field(holder, field, value)
+
+
+def _redact_choice_texts(message: object, marker: str) -> None:
+    provider_fields: Final = stream_item_field(message, "provider_specific_fields")
+    _replace_fields(message, CHAT_REPLY_TEXT_FIELDS, marker)
+    _replace_fields(provider_fields, _PROVIDER_REPLY_TEXT_FIELDS, marker)
+    _replace_fields(provider_fields, ("thinking_blocks",), None)
+
+
+def _redact_choice_content(choice: object) -> None:
+    """Helper to redact the thinking blocks and tool call arguments of a choice object (message or delta)."""
+    if isinstance(choice, Choices):
         if hasattr(choice.message, "thinking_blocks"):
             choice.message.thinking_blocks = None
         _redact_tool_calls(getattr(choice.message, "tool_calls", None))
         _redact_function_call(getattr(choice.message, "function_call", None))
-    elif isinstance(choice, litellm.utils.StreamingChoices):
-        if choice.delta.content is not None:
-            choice.delta.content = REDACTED_BY_LITELLM
-        if getattr(choice.delta, "reasoning_content", None) is not None:
-            choice.delta.reasoning_content = REDACTED_BY_LITELLM
+    elif isinstance(choice, StreamingChoices):
         if hasattr(choice.delta, "thinking_blocks"):
             choice.delta.thinking_blocks = None
         _redact_tool_calls(getattr(choice.delta, "tool_calls", None))
@@ -469,24 +483,18 @@ def _redact_tool_calls_dict(message: Mapping[str, object]) -> None:
     _redact_function_call(message.get("function_call"))
 
 
-def _redact_model_response_dict_choices(choices, redacted_str: str):
+def _redact_model_response_dict_choices(choices: Iterable[object], redacted_str: str) -> None:
     for choice in choices:
+        for holder in (stream_item_field(choice, "message"), stream_item_field(choice, "delta")):
+            _redact_choice_texts(holder, redacted_str)
         if isinstance(choice, dict):
             if "message" in choice and isinstance(choice["message"], dict):
-                if choice["message"].get("content") is not None:
-                    choice["message"]["content"] = redacted_str
-                if choice["message"].get("reasoning_content") is not None:
-                    choice["message"]["reasoning_content"] = redacted_str
                 if "thinking_blocks" in choice["message"]:
                     choice["message"]["thinking_blocks"] = None
                 if "audio" in choice["message"]:
                     choice["message"]["audio"] = None
                 _redact_tool_calls_dict(choice["message"])
             elif "delta" in choice and isinstance(choice["delta"], dict):
-                if choice["delta"].get("content") is not None:
-                    choice["delta"]["content"] = redacted_str
-                if choice["delta"].get("reasoning_content") is not None:
-                    choice["delta"]["reasoning_content"] = redacted_str
                 if "thinking_blocks" in choice["delta"]:
                     choice["delta"]["thinking_blocks"] = None
                 if "audio" in choice["delta"]:

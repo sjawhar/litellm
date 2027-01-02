@@ -12,6 +12,7 @@ from litellm.integrations.langfuse.langfuse_otel_attributes import (
     LangfuseLLMObsOTELAttributes,
 )
 from litellm.integrations.opentelemetry import OpenTelemetry, OpenTelemetryConfig
+from litellm.litellm_core_utils.redact_messages import CHAT_REPLY_TEXT_FIELDS
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.llms.base_llm.guardrail_translation.utils import stream_item_field, stream_item_items
 from litellm.types.integrations.langfuse_otel import (
@@ -39,18 +40,32 @@ def _item_stub(item: object) -> Mapping[str, str]:
     return {name: value for name in _ITEM_STUB_FIELDS if isinstance(value := stream_item_field(item, name), str)}
 
 
+def _part_texts(item: object, field: str, part_type: str, text_field: str) -> tuple[str, ...]:
+    parts: Final = (part for part in stream_item_items(item, field) if stream_item_field(part, "type") == part_type)
+    texts: Final = (stream_item_field(part, text_field) for part in parts)
+    return tuple(text for text in texts if isinstance(text, str))
+
+
 def _responses_output_entries(item: object) -> tuple[object, ...]:
     match stream_item_field(item, "type"):
         case "reasoning":
             summary_texts: Final = (
                 stream_item_field(summary, "text") for summary in stream_item_items(item, "summary")
             )
-            return tuple({"role": "reasoning_summary", "content": text} for text in summary_texts if text is not None)
+            return (
+                *({"role": "reasoning_summary", "content": text} for text in summary_texts if text is not None),
+                *(
+                    {"role": "reasoning", "content": text}
+                    for text in _part_texts(item, "content", "reasoning_text", "text")
+                ),
+            )
         case "message":
+            refusal: Final = "".join(_part_texts(item, "content", "refusal", "refusal"))
             return (
                 {
                     "role": stream_item_field(item, "role") or "assistant",
                     "content": _utils.responses_message_text(item),
+                    **({"refusal": refusal} if refusal else {}),
                 },
             )
         case "function_call":
@@ -84,6 +99,19 @@ def _responses_output_data(output: Sequence[object]) -> tuple[object, ...]:
 
 def _output_item_stubs(output: Sequence[object]) -> tuple[Mapping[str, str], ...]:
     return tuple(stub for stub in map(_item_stub, output) if stub)
+
+
+def _chat_reply_text(message: object, field: str) -> object | None:
+    text: Final = stream_item_field(message, field)
+    return stream_item_field(stream_item_field(message, "provider_specific_fields"), field) if text is None else text
+
+
+def _chat_reply(message: object) -> Mapping[str, object]:
+    role: Final = stream_item_field(message, "role")
+    texts: Final = {
+        field: text for field in CHAT_REPLY_TEXT_FIELDS if (text := _chat_reply_text(message, field)) is not None
+    }
+    return {**({"role": role} if role else {}), **texts}
 
 
 class LangfuseOtelLogger(OpenTelemetry):
@@ -206,6 +234,7 @@ class LangfuseOtelLogger(OpenTelemetry):
 
         choices: Final = response_obj.get("choices", [])
         message: Final = choices[0].get("message", {}) if choices else {}
+        reply: Final = _chat_reply(message)
         tool_calls: Final = message.get("tool_calls")
         if tool_calls:
             transformed_tool_calls: Final = []
@@ -224,19 +253,15 @@ class LangfuseOtelLogger(OpenTelemetry):
                     "arguments": arguments_obj,
                 }
                 transformed_tool_calls.append(langfuse_tool_call)
+            replied: Final = any(reply.get(field) for field in CHAT_REPLY_TEXT_FIELDS)
             safe_set_attribute(
                 span,
                 LangfuseSpanAttributes.OBSERVATION_OUTPUT.value,
-                safe_dumps(transformed_tool_calls),
+                safe_dumps([reply, *transformed_tool_calls] if replied else transformed_tool_calls),
             )
             return
 
-        output_data: Final = {}
-        if message.get("role"):
-            output_data["role"] = message.get("role")
-        if message.get("content") is not None:
-            output_data["content"] = message.get("content")
-        observed: Final = output_data or _output_item_stubs(output)
+        observed: Final = reply or _output_item_stubs(output)
         if observed:
             safe_set_attribute(span, LangfuseSpanAttributes.OBSERVATION_OUTPUT.value, safe_dumps(observed))
 

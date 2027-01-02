@@ -1163,6 +1163,118 @@ class TestLangfuseOtelResponsesAPI:
             {"type": "compaction", "id": "cmp_1"}
         ]
 
+    @staticmethod
+    def _thinking_reply(*, tool_call: bool) -> object:
+        from litellm.types.utils import ChatCompletionMessageToolCall, Choices, Function, ModelResponse
+
+        call: Final = ChatCompletionMessageToolCall(function=Function(arguments="{}", name="lookup"), id="call_1")
+        tool_calls: Final = [call] if tool_call else None
+        return ModelResponse(
+            id="msg_1",
+            choices=[
+                Choices(
+                    message={
+                        "role": "assistant",
+                        "content": "the answer",
+                        "reasoning_content": "the thinking",
+                        "thinking_blocks": [{"type": "thinking", "thinking": "the thinking", "signature": "sig"}],
+                        "tool_calls": tool_calls,
+                    }
+                )
+            ],
+        )
+
+    def test_a_chat_reply_logs_its_thinking_beside_its_text(self):
+        """A reply the caller got with thinking, such as a /v1/messages reply, logs the thinking with the text."""
+        assert json.loads(self._logged_output(self._thinking_reply(tool_call=False))) == {
+            "role": "assistant",
+            "content": "the answer",
+            "reasoning_content": "the thinking",
+        }
+
+    def test_a_chat_reply_with_tool_calls_logs_its_text_and_thinking_before_them(self):
+        """Text and thinking that come with tool calls are logged before the calls, not dropped for them."""
+        assert json.loads(self._logged_output(self._thinking_reply(tool_call=True))) == [
+            {"role": "assistant", "content": "the answer", "reasoning_content": "the thinking"},
+            {"id": "msg_1", "name": "lookup", "call_id": "call_1", "type": "function_call", "arguments": {}},
+        ]
+
+    def test_a_chat_refusal_is_logged(self):
+        """A chat refusal the caller got is logged as the reply, as Responses refusal parts are."""
+        refused: Final = {"choices": [{"message": {"role": "assistant", "content": None, "refusal": "no"}}]}
+
+        assert json.loads(self._logged_output(refused)) == {"role": "assistant", "refusal": "no"}
+
+    @staticmethod
+    def _openai_refusal() -> object:
+        from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
+            convert_to_model_response_object,
+        )
+        from litellm.types.utils import ModelResponse
+
+        message: Final = {"role": "assistant", "content": None, "refusal": "the refusal"}
+        return convert_to_model_response_object(
+            response_object={
+                "id": "chatcmpl_1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "gpt-4o",
+                "choices": [{"index": 0, "finish_reason": "stop", "message": message}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+            model_response_object=ModelResponse(),
+        )
+
+    def test_a_chat_refusal_as_litellm_hands_it_to_the_caller_is_logged(self):
+        """LiteLLM gives the caller an OpenAI chat refusal in its message's provider_specific_fields."""
+        assert json.loads(self._logged_output(self._openai_refusal())) == {
+            "role": "assistant",
+            "refusal": "the refusal",
+        }
+
+    @staticmethod
+    def _redacted(response_obj: object) -> object:
+        from litellm.litellm_core_utils.redact_messages import perform_redaction
+
+        return perform_redaction({}, response_obj)
+
+    def test_a_redacted_chat_refusal_is_not_logged(self):
+        assert "the refusal" not in self._logged_output(self._redacted(self._openai_refusal()))
+
+    def test_responses_reasoning_text_and_refusal_parts_are_logged(self):
+        """A reasoning item's text parts and a message's refusal part reach the trace with the summary and text."""
+        response_obj: Final[dict[str, object]] = {
+            "output": [
+                {
+                    "type": "reasoning",
+                    "id": "rs_1",
+                    "summary": [{"type": "summary_text", "text": "the summary"}],
+                    "content": [{"type": "reasoning_text", "text": "the thinking"}],
+                },
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [
+                        {"type": "output_text", "text": "the answer", "annotations": []},
+                        {"type": "refusal", "refusal": "no"},
+                    ],
+                },
+            ]
+        }
+
+        assert json.loads(self._logged_output(response_obj)) == [
+            {"role": "reasoning_summary", "content": "the summary"},
+            {"role": "reasoning", "content": "the thinking"},
+            {"role": "assistant", "content": "the answer", "refusal": "no"},
+        ]
+
+    def test_a_redacted_chat_reply_logs_no_thinking(self):
+        """LiteLLM's redaction of a reply with thinking and tool calls leaves none of their text in the trace."""
+        logged: Final = self._logged_output(self._redacted(self._thinking_reply(tool_call=True)))
+
+        assert "the thinking" not in logged
+        assert "the answer" not in logged
+
     def test_an_item_stub_keeps_only_a_string_type_and_id(self):
         """A status or id that is not a string, such as an object left after redaction, never reaches the trace."""
         logged: Final = self._logged_output(
