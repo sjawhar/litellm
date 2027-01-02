@@ -1,11 +1,21 @@
+import asyncio
 import base64
+import functools
 import json
 import os
+import queue
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import chain
+from threading import Thread
 from typing import Final
 from unittest.mock import MagicMock, patch
 
 import pytest
+from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
+from opentelemetry.proto.trace.v1.trace_pb2 import Span as OtlpSpan
 from opentelemetry.sdk.trace import TracerProvider
 
 from litellm.integrations.langfuse.langfuse_otel import LangfuseOtelLogger
@@ -1028,6 +1038,304 @@ class TestLangfuseOtelResponsesAPI:
             assert output_data[0]["name"] == "get_weather"
             assert output_data[0]["arguments"] == {}
 
+    _SECRET: Final = "prompt-derived-secret"
+
+    @staticmethod
+    def _logged_output(response_obj: object) -> str:
+        from litellm.types.integrations.langfuse_otel import LangfuseSpanAttributes
+
+        span: Final = MagicMock()
+        LangfuseOtelLogger._set_observation_output(span=span, response_obj=response_obj)
+        outputs: Final = [
+            call.args[1]
+            for call in span.set_attribute.call_args_list
+            if call.args[0] == LangfuseSpanAttributes.OBSERVATION_OUTPUT.value
+        ]
+        assert len(outputs) == 1
+        return outputs[0]
+
+    def test_responses_api_output_keeps_items_without_a_text_rendering(self):
+        """A reply whose items have no rendering, such as a Compact reply, logs their type and id instead of nothing."""
+        from openai.types.responses import ResponseCompactionItem, ResponseReasoningItem
+
+        compaction: Final = ResponseCompactionItem(id="cmp_1", type="compaction", encrypted_content="opaque-state")
+        reasoning: Final = ResponseReasoningItem(id="rs_1", type="reasoning", summary=[], encrypted_content="opaque")
+        response_obj: Final = ResponsesAPIResponse.model_construct(
+            id="resp_items", created_at=1, output=[compaction, reasoning]
+        )
+
+        assert json.loads(self._logged_output(response_obj)) == [
+            {"type": "compaction", "id": compaction.id},
+            {"type": "reasoning", "id": reasoning.id},
+        ]
+
+    def test_responses_api_output_renders_custom_tool_calls_and_dict_items(self):
+        """Custom tool calls and dict items render, and items without a rendering add nothing beside them."""
+        from openai.types.responses import ResponseCompactionItem, ResponseCustomToolCall, ResponseReasoningItem
+
+        custom_call: Final = ResponseCustomToolCall(
+            call_id="call_1", input="*** Begin Patch", name="apply_patch", type="custom_tool_call"
+        )
+        dict_message: Final = {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "done", "annotations": []}],
+        }
+        response_obj: Final = ResponsesAPIResponse.model_construct(
+            id="resp_items",
+            created_at=1,
+            output=[
+                ResponseCompactionItem(id="cmp_1", type="compaction", encrypted_content="opaque-state"),
+                custom_call,
+                ResponseReasoningItem(id="rs_1", type="reasoning", summary=[], encrypted_content="opaque"),
+                dict_message,
+            ],
+        )
+
+        assert json.loads(self._logged_output(response_obj)) == [
+            {
+                "id": custom_call.id,
+                "name": custom_call.name,
+                "call_id": custom_call.call_id,
+                "type": "custom_tool_call",
+                "input": custom_call.input,
+            },
+            {"role": "assistant", "content": "done"},
+        ]
+
+    def _assert_redacted_output_holds_no_secret(self, output: list[object], expected_entries: list[str]) -> None:
+        from litellm.litellm_core_utils.redact_messages import perform_redaction
+
+        response_obj: Final = ResponsesAPIResponse.model_construct(id="resp_redacted", created_at=1, output=output)
+        logged: Final = self._logged_output(perform_redaction({}, response_obj))
+
+        assert self._SECRET not in logged
+        assert [entry.get("type", entry.get("role")) for entry in json.loads(logged)] == expected_entries
+
+    def test_redacted_items_without_a_rendering_log_no_prompt_derived_field(self):
+        """Stubs carry only a string type and id, so fields the redactor leaves in place never reach the trace."""
+        from openai.types.responses import ResponseCodeInterpreterToolCall, ResponseFunctionWebSearch
+        from openai.types.responses.response_function_web_search import ActionSearch
+        from openai.types.responses.response_output_item import McpCall
+
+        self._assert_redacted_output_holds_no_secret(
+            [
+                ResponseCodeInterpreterToolCall(
+                    id="ci_1",
+                    type="code_interpreter_call",
+                    status="completed",
+                    container_id="c_1",
+                    code=self._SECRET,
+                    outputs=None,
+                ),
+                ResponseFunctionWebSearch(
+                    id="ws_1",
+                    type="web_search_call",
+                    status="completed",
+                    action=ActionSearch(type="search", query=self._SECRET),
+                ),
+                McpCall(
+                    id="mcp_1",
+                    type="mcp_call",
+                    name="lookup",
+                    server_label="srv",
+                    arguments=self._SECRET,
+                    output=self._SECRET,
+                ),
+            ],
+            ["code_interpreter_call", "web_search_call", "mcp_call"],
+        )
+
+    def test_a_chat_reply_is_logged_over_stubs_of_items_without_a_rendering(self):
+        """A reply with a chat choice and only unrendered output items logs the chat reply, not the item stubs."""
+        chat_choice: Final = {"message": {"role": "assistant", "content": "visible chat reply"}}
+        compaction: Final = {"type": "compaction", "id": "cmp_1", "encrypted_content": "opaque"}
+        rendered: Final = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "item"}]}
+
+        assert json.loads(self._logged_output({"choices": [chat_choice], "output": [compaction]})) == {
+            "role": "assistant",
+            "content": "visible chat reply",
+        }
+        assert json.loads(self._logged_output({"choices": [chat_choice], "output": [compaction, rendered]})) == [
+            {"role": "assistant", "content": "item"}
+        ]
+        assert json.loads(self._logged_output({"choices": [{"message": {}}], "output": [compaction]})) == [
+            {"type": "compaction", "id": "cmp_1"}
+        ]
+
+    def test_an_item_stub_keeps_only_a_string_type_and_id(self):
+        """A status or id that is not a string, such as an object left after redaction, never reaches the trace."""
+        logged: Final = self._logged_output(
+            {
+                "output": [
+                    {"type": "compaction", "id": "cmp_1", "status": {"debug": self._SECRET}},
+                    {"type": "image_generation_call", "id": {"debug": self._SECRET}, "status": "completed"},
+                ]
+            }
+        )
+
+        assert json.loads(logged) == [{"type": "compaction", "id": "cmp_1"}, {"type": "image_generation_call"}]
+
+    def test_a_reply_without_choices_or_output_items_logs_no_output(self):
+        """A reply with no chat choice and no output item sets no observation output, not even null."""
+        from litellm.types.integrations.langfuse_otel import LangfuseSpanAttributes
+
+        span: Final = MagicMock()
+        LangfuseOtelLogger._set_observation_output(
+            span=span, response_obj={"id": "resp_1", "choices": [], "output": []}
+        )
+
+        assert LangfuseSpanAttributes.OBSERVATION_OUTPUT.value not in {
+            call.args[0] for call in span.set_attribute.call_args_list
+        }
+
+    def test_redacted_rendered_items_log_no_prompt_derived_field(self):
+        """Rendered fields of typed and dict items, and typed parts inside dict items, are all redacted."""
+        from openai.types.responses import ResponseCustomToolCall, ResponseOutputText
+        from openai.types.responses.response_reasoning_item import Summary
+
+        self._assert_redacted_output_holds_no_secret(
+            [
+                ResponseCustomToolCall(
+                    call_id="call_1", input=self._SECRET, name="apply_patch", type="custom_tool_call"
+                ),
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": self._SECRET}]},
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [ResponseOutputText(type="output_text", text=self._SECRET, annotations=[])],
+                },
+                {"type": "reasoning", "id": "rs_1", "summary": [Summary(type="summary_text", text=self._SECRET)]},
+            ],
+            ["custom_tool_call", "assistant", "assistant", "reasoning_summary"],
+        )
+
+    @staticmethod
+    def _output_in_shape(shape: str, secret: str) -> object:
+        from openai.types.responses import ResponseCustomToolCall, ResponseOutputMessage, ResponseReasoningItem
+        from openai.types.responses.response_reasoning_item import Summary
+
+        typed_items: Final = [
+            ResponseCustomToolCall(call_id="call_1", input=secret, name="apply_patch", type="custom_tool_call"),
+            ResponseOutputMessage.model_construct(
+                id="msg_1",
+                type="message",
+                role="assistant",
+                status="completed",
+                content=[{"type": "output_text", "text": secret, "annotations": []}],
+            ),
+            ResponseReasoningItem.model_construct(
+                id="rs_1", type="reasoning", summary=[{"type": "summary_text", "text": secret}]
+            ),
+        ]
+        items_with_tuple_parts: Final = (
+            {"type": "custom_tool_call", "call_id": "call_2", "name": "apply_patch", "input": secret},
+            {"type": "message", "role": "assistant", "content": ({"type": "output_text", "text": secret},)},
+            {"type": "reasoning", "id": "rs_2", "summary": (Summary(type="summary_text", text=secret),)},
+        )
+        match shape:
+            case "typed_items_in_a_dict_result":
+                return {"id": "resp_dict", "output": typed_items}
+            case "tuple_output_and_parts_in_a_dict_result":
+                return {"id": "resp_dict", "output": items_with_tuple_parts}
+            case "typed_items_with_dict_parts_in_a_response":
+                return ResponsesAPIResponse.model_construct(id="resp_typed", created_at=1, output=typed_items)
+            case _:
+                return ResponsesAPIResponse.model_construct(
+                    id="resp_typed", created_at=1, output=list(items_with_tuple_parts)
+                )
+
+    @pytest.mark.parametrize(
+        "shape",
+        [
+            "typed_items_in_a_dict_result",
+            "tuple_output_and_parts_in_a_dict_result",
+            "typed_items_with_dict_parts_in_a_response",
+            "dict_items_with_tuple_parts_in_a_response",
+        ],
+    )
+    def test_redaction_covers_every_output_shape_the_renderer_reads(self, shape: str):
+        """Redaction reads the output list, items, and parts as the renderer does, and leaves the original alone."""
+        from litellm.constants import REDACTED_BY_LITELLM
+        from litellm.litellm_core_utils.redact_messages import perform_redaction
+
+        original: Final = self._output_in_shape(shape, self._SECRET)
+        assert self._logged_output(original).count(self._SECRET) == 3
+
+        redacted: Final = self._logged_output(perform_redaction({}, original))
+
+        assert self._SECRET not in redacted
+        assert redacted.count(REDACTED_BY_LITELLM) == 3
+        assert self._logged_output(original).count(self._SECRET) == 3
+
+    def test_standard_logging_object_redaction_covers_typed_items(self):
+        """The standard logging payload's response goes through the same redaction as the callback result."""
+        from litellm.constants import REDACTED_BY_LITELLM
+        from litellm.litellm_core_utils.redact_messages import perform_redaction
+
+        model_call_details: Final = {
+            "standard_logging_object": {"response": self._output_in_shape("typed_items_in_a_dict_result", self._SECRET)}
+        }
+
+        perform_redaction(model_call_details, None)
+
+        redacted: Final = self._logged_output(model_call_details["standard_logging_object"]["response"])
+        assert self._SECRET not in redacted
+        assert redacted.count(REDACTED_BY_LITELLM) == 3
+
+    def _assert_redacted(self, response: object) -> None:
+        from litellm.constants import REDACTED_BY_LITELLM
+
+        rendered: Final = self._logged_output(response)
+        assert self._SECRET not in rendered
+        assert rendered.count(REDACTED_BY_LITELLM) == 3
+
+    def _assert_unredacted(self, response: object) -> None:
+        assert self._logged_output(response).count(self._SECRET) == 3
+
+    @pytest.mark.parametrize("slot", ["complete_streaming_response", "async_complete_streaming_response"])
+    def test_redaction_covers_streaming_responses_held_as_dicts(self, slot: str):
+        """A streaming response held as a dict is redacted in either slot, in place and for a logger that opted out."""
+        from litellm.integrations.custom_logger import CustomLogger
+        from litellm.litellm_core_utils.redact_messages import (
+            perform_redaction,
+            redact_streaming_responses_for_custom_logger,
+        )
+
+        shared: Final = {"stream": True, slot: self._output_in_shape("typed_items_in_a_dict_result", self._SECRET)}
+        opted_out: Final = redact_streaming_responses_for_custom_logger(shared, CustomLogger(message_logging=False))
+        enabled: Final = redact_streaming_responses_for_custom_logger(shared, CustomLogger())
+
+        self._assert_redacted(opted_out[slot])
+        self._assert_unredacted(enabled[slot])
+        self._assert_unredacted(shared[slot])
+
+        perform_redaction(shared, None)
+
+        self._assert_redacted(shared[slot])
+
+    def test_redaction_covers_output_next_to_empty_choices(self):
+        """A result holding both choices and output has its output redacted too, and the original is left alone."""
+        from litellm.litellm_core_utils.redact_messages import perform_redaction
+
+        original: Final = {"choices": [], **self._output_in_shape("typed_items_in_a_dict_result", self._SECRET)}
+
+        self._assert_redacted(perform_redaction({}, original))
+        self._assert_unredacted(original)
+
+    def test_custom_logger_payload_redaction_covers_typed_items(self):
+        """With message logging off, a logger redacts typed items in the payload response and leaves the original."""
+        from litellm.integrations.custom_logger import CustomLogger
+
+        original: Final = {"choices": [], **self._output_in_shape("typed_items_in_a_dict_result", self._SECRET)}
+        model_call_details: Final = {"standard_logging_object": {"response": original}}
+
+        logger: Final = CustomLogger(turn_off_message_logging=True)
+        redacted: Final = logger.redact_standard_logging_payload_from_model_call_details(model_call_details)
+
+        self._assert_redacted(redacted["standard_logging_object"]["response"])
+        self._assert_unredacted(original)
+
 
 LANGFUSE_ENV_ONLY: Final = {
     key: value
@@ -1084,3 +1392,108 @@ def test_langfuse_otel_does_not_start_proxy_request_span() -> None:
     finally:
         langfuse_provider.shutdown()
         generic_provider.shutdown()
+
+
+HOST_SPAN_ATTRIBUTE_COUNT_LIMIT: Final = 32
+HOST_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT: Final = 8
+
+
+@dataclass(frozen=True, slots=True)
+class _OtlpCollector:
+    url: str
+    spans: "queue.Queue[OtlpSpan]"
+
+
+class _OtlpSpanHandler(BaseHTTPRequestHandler):
+    def __init__(self, *args: object, spans: "queue.Queue[OtlpSpan]", **kwargs: object) -> None:
+        self._spans: Final = spans
+        super().__init__(*args, **kwargs)
+
+    def do_POST(self) -> None:
+        request: Final = ExportTraceServiceRequest.FromString(self.rfile.read(int(self.headers["Content-Length"])))
+        scopes: Final = chain.from_iterable(resource.scope_spans for resource in request.resource_spans)
+        for span in chain.from_iterable(scope.spans for scope in scopes):
+            self._spans.put(span)
+        self.send_response(200)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+
+@pytest.fixture
+def otlp_collector() -> Iterator[_OtlpCollector]:
+    spans: Final[queue.Queue[OtlpSpan]] = queue.Queue()
+    server: Final = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(_OtlpSpanHandler, spans=spans))
+    thread: Final = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield _OtlpCollector(url=f"http://127.0.0.1:{server.server_port}", spans=spans)
+    server.shutdown()
+    server.server_close()
+    thread.join(timeout=5)
+
+
+async def _exported_generation(collector: _OtlpCollector, logger: LangfuseOtelLogger) -> OtlpSpan:
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+
+    for _ in range(100):
+        await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=30)
+        providers = (logger._tracer_provider, *(cached.provider for cached in logger._tracer_provider_cache.values()))
+        assert all(provider.force_flush(5000) for provider in providers)
+        while not collector.spans.empty():
+            span = collector.spans.get_nowait()
+            if span.name == "litellm_request":
+                return span
+        await asyncio.sleep(0.1)
+    pytest.fail("no litellm_request span reached the collector")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("credentials", ["environment", "key", "config"])
+async def test_reply_with_many_tool_calls_keeps_every_span_attribute(
+    monkeypatch: pytest.MonkeyPatch, otlp_collector: _OtlpCollector, credentials: str
+):
+    import litellm
+
+    for name in ("LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY", "LANGFUSE_HOST", "LANGFUSE_OTEL_HOST"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", str(HOST_SPAN_ATTRIBUTE_COUNT_LIMIT))
+    monkeypatch.setenv("OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT", str(HOST_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT))
+    if credentials == "environment":
+        monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "env_public")
+        monkeypatch.setenv("LANGFUSE_SECRET_KEY", "env_secret")
+        monkeypatch.setenv("LANGFUSE_OTEL_HOST", otlp_collector.url)
+    key_params: Final[Mapping[str, str]] = (
+        {"langfuse_public_key": "key_public", "langfuse_secret_key": "key_secret", "langfuse_host": otlp_collector.url}
+        if credentials == "key"
+        else {}
+    )
+    config: Final = (
+        OpenTelemetryConfig(exporter="otlp_http", endpoint=f"{otlp_collector.url}/api/public/otel")
+        if credentials == "config"
+        else None
+    )
+    logger: Final = LangfuseOtelLogger(config=config, callback_name="langfuse_otel")
+    tool_calls: Final = [
+        {"id": f"call_{index}", "type": "function", "function": {"name": "read", "arguments": f'{{"file": {index}}}'}}
+        for index in range(HOST_SPAN_ATTRIBUTE_COUNT_LIMIT)
+    ]
+    monkeypatch.setattr(litellm, "callbacks", [logger])
+
+    reply: Final = await litellm.acompletion(
+        model="gpt-5.4-mini",
+        messages=[{"role": "user", "content": "read the files"}],
+        mock_response="",
+        mock_tool_calls=tool_calls,
+        **key_params,
+    )
+
+    span: Final = await _exported_generation(otlp_collector, logger)
+    attributes: Final = {attribute.key: attribute.value.string_value for attribute in span.attributes}
+    assert span.dropped_attributes_count == 0
+    assert attributes["llm.response.id"] == reply.id
+    assert attributes["llm.request.type"] == "acompletion"
+    assert {
+        attributes[f"llm.output_messages.0.message.tool_calls.{index}.tool_call.id"] for index in range(len(tool_calls))
+    } == {tool_call["id"] for tool_call in tool_calls}

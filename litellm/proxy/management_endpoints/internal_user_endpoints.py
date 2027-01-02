@@ -3060,6 +3060,56 @@ def resolve_user_daily_activity_entity_ids(
     return (caller_user_id,)
 
 
+class ModelSpeed(BaseModel):
+    model: str
+    streams: int
+    otps: float
+    ttft_seconds: float
+
+
+_MODEL_SPEED_SQL = """
+    SELECT COALESCE(NULLIF(model_group, ''), model) AS model,
+           COUNT(*)::int AS streams,
+           SUM(completion_tokens)::float8 /
+               SUM(EXTRACT(EPOCH FROM ("endTime" - "completionStartTime")))::float8 AS otps,
+           AVG(EXTRACT(EPOCH FROM ("completionStartTime" - "startTime")))::float8 AS ttft_seconds
+    FROM "LiteLLM_SpendLogs"
+    WHERE "startTime" >= $1::timestamp AND "startTime" < $2::timestamp
+      AND ($3::text IS NULL OR "user" = $3)
+      AND status = 'success' AND lower(coalesce(cache_hit, '')) <> 'true'
+      AND completion_tokens > 0 AND "startTime" < "completionStartTime" AND "completionStartTime" < "endTime"
+      AND COALESCE(NULLIF(model_group, ''), model) <> ''
+    GROUP BY 1
+    ORDER BY streams DESC, 1
+"""
+
+
+@router.get("/user/daily/activity/model_speed", include_in_schema=False)
+async def get_user_model_speed(
+    start_time: datetime,
+    end_time: datetime,
+    user_id: str | None = None,
+    user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+) -> list[ModelSpeed]:
+    from litellm.proxy.proxy_server import prisma_client
+
+    scope = resolve_user_daily_activity_entity_ids(user_id=user_id, user_api_key_dict=user_api_key_dict)
+    if isinstance(scope, ScopeDenied):
+        raise_public(scope)
+    if start_time.tzinfo is None or end_time.tzinfo is None or start_time >= end_time:
+        raise HTTPException(status_code=400, detail="Expected an increasing time range with timezone offsets.")
+    if prisma_client is None:
+        raise HTTPException(status_code=500, detail=CommonProxyErrors.db_not_connected_error.value)
+
+    rows = await prisma_client.db.query_raw(
+        _MODEL_SPEED_SQL,
+        start_time.astimezone(timezone.utc).replace(tzinfo=None),
+        end_time.astimezone(timezone.utc).replace(tzinfo=None),
+        scope[0] if scope is not None else None,
+    )
+    return [ModelSpeed.model_validate(row) for row in rows]
+
+
 async def _resolve_user_email_metadata(
     prisma_client: "PrismaClient", records: Sequence[DailySpendRecord]
 ) -> dict[str, dict]:

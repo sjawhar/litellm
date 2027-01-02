@@ -31,6 +31,7 @@ interface UsageOverviewProps {
   requestCountsPending: boolean;
   budget: number | null;
   topKeys: ReactNode;
+  modelSpeed: ReactNode;
   gatewayByEndpoint: ReactNode;
   topAgents: ReactNode;
   providerBreakdown: ReactNode;
@@ -52,6 +53,7 @@ export default function UsageOverview({
   loading,
   requestCountsPending,
   topKeys,
+  modelSpeed,
   gatewayByEndpoint,
   topAgents,
   providerBreakdown,
@@ -121,6 +123,7 @@ export default function UsageOverview({
         </div>
       </Panel>
 
+      {modelSpeed}
       {topAgents}
       {providerBreakdown}
 

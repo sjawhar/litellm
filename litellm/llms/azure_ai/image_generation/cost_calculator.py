@@ -5,6 +5,7 @@ import litellm
 from litellm.litellm_core_utils.llm_cost_calc.utils import (
     calculate_image_response_cost_from_usage,
     get_cost_per_unit,
+    readable,
     resolve_image_model_info,
 )
 from litellm.types.utils import ImageResponse, ModelInfo
@@ -13,7 +14,7 @@ from litellm.types.utils import ImageResponse, ModelInfo
 def _input_cost_per_pixel(resolved: ModelInfo) -> float:
     deployment_price: Final = get_cost_per_unit(resolved, "input_cost_per_pixel", default_value=None)
     if deployment_price is not None:
-        return deployment_price
+        return readable(deployment_price)
     model_cost_key: Final = resolved.get("key")
     shared_entry: Final = litellm.model_cost.get(model_cost_key) if model_cost_key is not None else None
     if shared_entry is None:
@@ -49,7 +50,7 @@ def cost_calculator(
             return token_based_cost
 
         num_images: Final = n if n is not None else len(image_response.data or ())
-        output_cost_per_image: Final[float] = _model_info.get("output_cost_per_image") or 0.0
+        output_cost_per_image: Final = readable(get_cost_per_unit(_model_info, "output_cost_per_image"))
         if output_cost_per_image:
             return output_cost_per_image * num_images
 

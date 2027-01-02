@@ -2671,6 +2671,8 @@ class ModelResponse(ModelResponseBase):
 
 
 class Embedding(OpenAIObject):
+    model_config = ConfigDict(defer_build=False)
+
     embedding: list | str = []
     index: int
     object: Literal["embedding"]

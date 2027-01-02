@@ -6,6 +6,7 @@ from types import MappingProxyType
 from typing import Final, NoReturn, Optional
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
+import httpx
 import pytest
 
 import litellm
@@ -1138,6 +1139,126 @@ async def test_async_streaming_read_timeout_triggers_midstream_fallback(
 
     assert excinfo.value.is_pre_first_chunk is True
     assert isinstance(excinfo.value.original_exception, Exception)
+
+
+class TestStreamFailureCallbacksGetTheExceptionTheCallerGets:
+    """A stream failure reaches the failure callbacks as the exception its caller ends up with. That is the provider
+    exception a MidStreamFallbackError carries, which the Router raises when no fallback takes over, or the mapped
+    exception the stream raises directly."""
+
+    @staticmethod
+    def _cyber_policy_frame() -> Exception:
+        import httpx
+        import openai
+
+        return openai.APIError(
+            message="synthetic cyber-policy",
+            request=httpx.Request("POST", "https://provider.test/v1/chat/completions"),
+            body={"message": "synthetic cyber-policy", "type": "invalid_request_error", "code": "cyber_policy"},
+        )
+
+    @staticmethod
+    def _transport_failures() -> tuple[Exception, ...]:
+        import httpx
+
+        return (httpx.ReadTimeout("fixture read timeout"), httpx.ReadError("fixture read error"))
+
+    @staticmethod
+    def _stream(logging_obj: MagicMock, make_call: object) -> CustomStreamWrapper:
+        return CustomStreamWrapper(
+            completion_stream=None,
+            model="gpt-4o-mini",
+            logging_obj=logging_obj,
+            custom_llm_provider="openai",
+            make_call=make_call,
+        )
+
+    @staticmethod
+    async def _async_failure_logged_and_raised(failure: Exception) -> tuple[object, Exception]:
+        async def _raise(**kwargs: object) -> NoReturn:
+            raise failure
+
+        logging_obj: Final = MagicMock(dispatch_failure_handlers=AsyncMock())
+        stream: Final = TestStreamFailureCallbacksGetTheExceptionTheCallerGets._stream(logging_obj, _raise)
+        with pytest.raises(Exception) as excinfo:
+            await stream.__anext__()
+        return logging_obj.dispatch_failure_handlers.call_args.args[0], excinfo.value
+
+    @staticmethod
+    def _sync_failure_logged_and_raised(failure: Exception) -> tuple[object, Exception]:
+        import threading
+
+        def _raise(**kwargs: object) -> NoReturn:
+            raise failure
+
+        handled: Final = threading.Event()
+        logging_obj: Final = MagicMock(failure_handler=MagicMock(side_effect=lambda *_: handled.set()))
+        stream: Final = TestStreamFailureCallbacksGetTheExceptionTheCallerGets._stream(logging_obj, _raise)
+        with pytest.raises(Exception) as excinfo:
+            next(stream)
+        assert handled.wait(timeout=5)
+        return logging_obj.failure_handler.call_args.args[0], excinfo.value
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure_index", [0, 1], ids=["read timeout", "read error"])
+    async def test_an_async_transport_failure_logs_the_provider_exception_the_fallback_error_carries(
+        self, failure_index: int
+    ) -> None:
+        from litellm.exceptions import MidStreamFallbackError
+
+        logged, raised = await self._async_failure_logged_and_raised(self._transport_failures()[failure_index])
+
+        assert isinstance(raised, MidStreamFallbackError)
+        assert raised.original_exception is not None
+        assert logged is raised.original_exception
+
+    @pytest.mark.parametrize("failure_index", [0, 1], ids=["read timeout", "read error"])
+    def test_a_sync_transport_failure_logs_the_provider_exception_the_fallback_error_carries(
+        self, failure_index: int
+    ) -> None:
+        from litellm.exceptions import MidStreamFallbackError
+
+        logged, raised = self._sync_failure_logged_and_raised(self._transport_failures()[failure_index])
+
+        assert isinstance(raised, MidStreamFallbackError)
+        assert raised.original_exception is not None
+        assert logged is raised.original_exception
+
+    @pytest.mark.asyncio
+    async def test_an_async_error_frame_logs_the_mapped_exception_it_raises(self) -> None:
+        logged, raised = await self._async_failure_logged_and_raised(self._cyber_policy_frame())
+
+        assert isinstance(raised, litellm.ContentPolicyViolationError)
+        assert logged is raised
+
+    @pytest.mark.asyncio
+    async def test_the_failure_log_keeps_the_calls_correlation_ids_after_the_consumer_gets_its_own_back(self) -> None:
+        import httpx
+
+        async def _raise(**kwargs: object) -> NoReturn:
+            raise httpx.ReadError("fixture read error")
+
+        logged_under: Final = asyncio.get_running_loop().create_future()
+        logging_obj: Final = MagicMock(
+            dispatch_failure_handlers=AsyncMock(
+                side_effect=lambda *_a, **_k: logged_under.set_result(trace_id_var.get())
+            ),
+            _restore_correlation_context=lambda: trace_id_var.set("consumer-trace"),
+        )
+        trace_id_var.set("stream-call-trace")
+        try:
+            with pytest.raises(Exception):
+                await self._stream(logging_obj, _raise).__anext__()
+            assert trace_id_var.get() == "consumer-trace"
+            assert await asyncio.wait_for(logged_under, timeout=5) == "stream-call-trace"
+        finally:
+            trace_id_var.set("")
+
+    def test_a_sync_error_frame_logs_the_mapped_exception_it_raises(self) -> None:
+        logged, raised = self._sync_failure_logged_and_raised(self._cyber_policy_frame())
+
+        assert isinstance(raised, litellm.ContentPolicyViolationError)
+        assert logged is raised
 
 
 def test_streaming_handler_with_created_time_propagation(
@@ -3505,6 +3626,7 @@ def test_record_partial_usage_for_failure_stashes_usage_and_cost():
         function_id="1245",
     )
     logging_obj.model_call_details["custom_llm_provider"] = "openai"
+    logging_obj.optional_params = {}
 
     wrapper = CustomStreamWrapper(
         completion_stream=None,
@@ -3539,7 +3661,7 @@ def test_record_partial_usage_for_failure_stashes_usage_and_cost():
     assert stashed.completion_tokens == 1
     assert stashed.total_tokens == 31
     assert stashed.usage_source == "provider"
-    assert isinstance(logging_obj.model_call_details["response_cost"], float)
+    assert logging_obj.model_call_details["response_cost"] > 0
 
 
 def test_record_partial_usage_for_failure_records_a_role_only_frame_as_no_output_relayed():
@@ -4583,6 +4705,36 @@ async def test_transport_read_error_before_finish_reason_raises(logging_obj: Log
         if chunk.choices and chunk.choices[0].finish_reason
     ]
     assert fabricated_finish_reasons == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "dropped",
+    [httpx.ReadError("Response payload is not completed"), httpx.ReadTimeout("Timeout on reading data from socket")],
+    ids=["read error", "read timeout"],
+)
+async def test_a_stream_that_drops_hands_its_own_error_to_the_fallback_that_carries_its_spend(
+    logging_obj: Logging, dropped: Exception
+):
+    from litellm.exceptions import MidStreamFallbackError
+    from litellm.litellm_core_utils.litellm_logging import failed_attempts_spend
+
+    response = CustomStreamWrapper(
+        completion_stream=TransportErrorAfterChunksIterator(
+            model_responses=[_reset_test_chunk(content="Hel")], exception=dropped
+        ),
+        model="hosted_vllm/stub-model",
+        custom_llm_provider="hosted_vllm",
+        logging_obj=logging_obj,
+    )
+
+    with pytest.raises(MidStreamFallbackError):
+        async for _ in response:
+            pass
+    logging_obj.carry_failed_attempt_spend()
+
+    (attempt,) = failed_attempts_spend(logging_obj.model_call_details)
+    assert attempt.exception is dropped
 
 
 def test_openai_custom_tool_call_stream_deltas_survive_conversion(logging_obj: Logging):
@@ -7077,3 +7229,47 @@ def validate_last_format(chunk):
         assert isinstance(
             choice["finish_reason"], str
         ), "'finish_reason' should be a string."
+
+
+def test_record_partial_usage_for_failure_leaves_the_cost_of_an_unpriced_model_unknown_not_free():
+    """A partial stream on a model with no price keeps its usage but must not be written as a free call."""
+    unpriced_model: Final = "model-without-a-price"
+    logging_obj: Final = Logging(
+        model=unpriced_model,
+        messages=[{"role": "user", "content": "Hey"}],
+        stream=True,
+        call_type="completion",
+        start_time=time.time(),
+        litellm_call_id="partial-usage-unpriced",
+        function_id="1245",
+    )
+    logging_obj.model_call_details["custom_llm_provider"] = "openai"
+    logging_obj.optional_params = {}
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=None,
+        model=unpriced_model,
+        logging_obj=logging_obj,
+        custom_llm_provider="openai",
+    )
+    wrapper.chunks = [
+        ModelResponseStream(
+            id="chatcmpl-partial-unpriced",
+            created=1742056047,
+            model=unpriced_model,
+            object="chat.completion.chunk",
+            choices=[
+                StreamingChoices(
+                    finish_reason=None,
+                    index=0,
+                    delta=Delta(content="The Roman Empire began when", role="assistant"),
+                )
+            ],
+            usage=Usage(prompt_tokens=30, completion_tokens=1, total_tokens=31),
+        )
+    ]
+    assert unpriced_model not in litellm.model_cost
+
+    wrapper._record_partial_usage_for_failure()
+
+    assert logging_obj.model_call_details["combined_usage_object"].total_tokens == 31
+    assert logging_obj.model_call_details["response_cost"] is None

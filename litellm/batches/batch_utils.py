@@ -23,18 +23,20 @@ from litellm.utils import token_counter
 
 @dataclass(frozen=True, slots=True)
 class BatchCostUsageResult:
-    """Aggregate cost, usage, and per-line pass/fail counts for a completed batch."""
+    """Aggregate cost, usage, and per-line pass/fail counts for a completed batch. The costs are None when a
+    successful line could not be read or priced, so the batch reads as unpriced instead of free."""
 
-    cost: float
+    cost: float | None
     usage: Usage
     models: list[str]
     successful_requests: int
     failed_requests: int
-    prompt_cost: float = 0.0
-    completion_cost: float = 0.0
+    prompt_cost: float | None = 0.0
+    completion_cost: float | None = 0.0
 
 
 _COMPLETED_BATCH_STATUSES: Final = frozenset({"completed", "complete"})
+_ANTHROPIC_TOKEN_KEYS: Final = frozenset({"input_tokens", "output_tokens"})
 
 
 def _uses_native_vertex_output(
@@ -187,8 +189,8 @@ class _LineOutcome(Enum):
 
 @dataclass(frozen=True, slots=True)
 class _BatchOutputLineStats:
-    prompt_cost: float
-    completion_cost: float
+    prompt_cost: float | None
+    completion_cost: float | None
     prompt_tokens: int
     completion_tokens: int
     total_tokens: int
@@ -207,9 +209,10 @@ def _classify_output_line_stats(
 ) -> Iterator[_BatchOutputLineStats | _LineOutcome]:
     """Classify every output line in a single pass, so counting failures never needs
     a second read of a potentially huge output file. A line the provider reported as
-    failed yields ``PROVIDER_FAILED``; a successful line litellm could not price
-    yields ``UNCOSTABLE`` and still counts as a successful request billed at $0, so
-    the counts stay reconcilable with the provider's own ``request_counts``."""
+    failed yields ``PROVIDER_FAILED``; a successful line litellm could not read
+    yields ``UNCOSTABLE`` and still counts as a successful request, so the counts
+    stay reconcilable with the provider's own ``request_counts``, while the batch's
+    cost becomes unknown."""
     for entry in entries:
         if not _batch_response_was_successful(entry, custom_llm_provider):
             yield _LineOutcome.PROVIDER_FAILED
@@ -226,15 +229,15 @@ def _safe_output_line_stats(
     vertex_location: str | None = None,
 ) -> _BatchOutputLineStats | None:
     """Return the stats for one provider-successful batch output line, or None when
-    it cannot be costed, so a single bad line never aborts the whole batch's cost
-    accounting."""
+    it cannot be read, so a single bad line never aborts the whole batch's cost
+    accounting. A line whose usage litellm cannot price keeps its usage at an
+    unknown cost."""
     custom_id: Final = entry.get("custom_id") if isinstance(entry, dict) else None
     try:
         return _compute_output_line_stats(entry, custom_llm_provider, model_name, model_info, vertex_location)
-    except Exception as e:  # noqa: BLE001  # any single line's costing failure must not abort the whole batch
+    except Exception as e:  # noqa: BLE001  # any single line's failure must not abort the whole batch
         verbose_logger.warning(
-            "batch output line could not be costed, so it is billed at $0 and the rest of the batch "
-            "is still billed. custom_id=%s error=%s",
+            "batch output line could not be read, so the batch's cost is unknown. custom_id=%s error=%s",
             custom_id,
             str(e),
         )
@@ -254,7 +257,8 @@ def _compute_output_line_stats(
     raw_model: Final = response_body.get("model")
     response_model: Final = raw_model if isinstance(raw_model, str) and raw_model else None
     completion_details: Final = usage.completion_tokens_details
-    line_prompt_cost, line_completion_cost = _output_line_cost(
+    line_cost: Final = _output_line_cost_or_unknown(
+        custom_id=entry.get("custom_id"),
         response_body=response_body,
         usage=usage,
         custom_llm_provider=custom_llm_provider,
@@ -264,8 +268,8 @@ def _compute_output_line_stats(
         vertex_location=vertex_location,
     )
     return _BatchOutputLineStats(
-        prompt_cost=line_prompt_cost,
-        completion_cost=line_completion_cost,
+        prompt_cost=line_cost[0] if line_cost is not None else None,
+        completion_cost=line_cost[1] if line_cost is not None else None,
         prompt_tokens=usage.prompt_tokens,
         completion_tokens=usage.completion_tokens,
         total_tokens=usage.total_tokens,
@@ -282,6 +286,43 @@ def _ocr_usage_info_from_response_body(response_body: Mapping[str, object]) -> O
     if not isinstance(raw_usage_info, Mapping):
         return None
     return OCRUsageInfo.model_validate(raw_usage_info)
+
+
+def _output_line_cost_or_unknown(
+    custom_id: object,
+    response_body: Mapping[str, object],
+    usage: Usage,
+    custom_llm_provider: Literal["openai", "azure", "vertex_ai", "hosted_vllm", "anthropic", "bedrock", "mistral"],
+    model_name: str | None,
+    response_model: str | None,
+    model_info: ModelInfo | None,
+    vertex_location: str | None,
+) -> tuple[float, float] | None:
+    """The line's (prompt_cost, completion_cost), or None when litellm cannot price the usage it reported."""
+    try:
+        return _output_line_cost(
+            response_body=response_body,
+            usage=usage,
+            custom_llm_provider=custom_llm_provider,
+            model_name=model_name,
+            response_model=response_model,
+            model_info=model_info,
+            vertex_location=vertex_location,
+        )
+    except Exception as e:  # noqa: BLE001  # an unpriceable line keeps its usage and leaves the batch unpriced
+        verbose_logger.warning(
+            "batch output line could not be priced, so the batch's cost is unknown. custom_id=%s error=%s",
+            custom_id,
+            str(e),
+        )
+        return None
+
+
+def _known_total(costs: Iterable[float | None]) -> float | None:
+    """The sum of the costs, or None when any of them is unknown, so one unpriced line leaves its batch unpriced."""
+    collected: Final = tuple(costs)
+    known: Final = tuple(cost for cost in collected if cost is not None)
+    return sum(known, 0.0) if len(known) == len(collected) else None
 
 
 def _output_line_cost(
@@ -349,9 +390,12 @@ def _aggregate_batch_cost_usage_models(
         **cache_token_params,
     )
     batch_models: Final = [model_name] if model_name else [stats.model for stats in line_stats if stats.model]
-    total_prompt_cost: Final = sum((stats.prompt_cost for stats in line_stats), 0.0)
-    total_completion_cost: Final = sum((stats.completion_cost for stats in line_stats), 0.0)
-    total_cost: Final = total_prompt_cost + total_completion_cost
+    unreadable_line: Final = any(result is _LineOutcome.UNCOSTABLE for result in all_results)
+    total_prompt_cost: Final = None if unreadable_line else _known_total(stats.prompt_cost for stats in line_stats)
+    total_completion_cost: Final = (
+        None if unreadable_line else _known_total(stats.completion_cost for stats in line_stats)
+    )
+    total_cost: Final = _known_total((total_prompt_cost, total_completion_cost))
     verbose_logger.debug(
         "batch output aggregate: cost=%s usage=%s models=%s successful=%d failed=%d",
         total_cost,
@@ -382,7 +426,8 @@ def calculate_vertex_ai_batch_cost_and_usage(
     `{"request": ..., "response": {"candidates": [...], "usageMetadata": {...}, "modelVersion": ...}}`
     generateContent row or `{"request": ..., "response": {"embedding": {...}, "usageMetadata": {...}}}`
     embedding row per line. `model_name` (the deployment model) prices every row, else each row's own
-    `modelVersion` does; a row without a usable response counts as failed.
+    `modelVersion` does. A row without a response, or with an error status and an unreadable response,
+    counts as failed. A served row whose usage cannot be read counts as successful and leaves the cost unknown.
     """
     from litellm.cost_calculator import batch_cost_calculator
     from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
@@ -398,21 +443,21 @@ def calculate_vertex_ai_batch_cost_and_usage(
         )
         for row in vertex_ai_batch_responses
     )
-    priced: Final = tuple(stats for stats in row_stats if stats is not None)
-    total_prompt_cost: Final = sum(stats.prompt_cost for stats in priced)
-    total_completion_cost: Final = sum(stats.completion_cost for stats in priced)
-    prompt_tokens: Final = sum(stats.usage.prompt_tokens for stats in priced)
-    completion_tokens: Final = sum(stats.usage.completion_tokens for stats in priced)
-    total_tokens: Final = sum(stats.total_tokens for stats in priced)
-    total_cost: Final = total_prompt_cost + total_completion_cost
+    served: Final = tuple(stats for stats in row_stats if stats is not None)
+    total_prompt_cost: Final = _known_total(stats.prompt_cost for stats in served)
+    total_completion_cost: Final = _known_total(stats.completion_cost for stats in served)
+    prompt_tokens: Final = sum(stats.usage.prompt_tokens for stats in served)
+    completion_tokens: Final = sum(stats.usage.completion_tokens for stats in served)
+    total_tokens: Final = sum(stats.total_tokens for stats in served)
+    total_cost: Final = _known_total((total_prompt_cost, total_completion_cost))
     verbose_logger.info(
         "vertex_ai batch cost: cost=%s, prompt=%d, completion=%d, total=%d, successful=%d, failed=%d",
         total_cost,
         prompt_tokens,
         completion_tokens,
         total_tokens,
-        len(priced),
-        len(row_stats) - len(priced),
+        len(served),
+        len(row_stats) - len(served),
     )
 
     return BatchCostUsageResult(
@@ -425,10 +470,10 @@ def calculate_vertex_ai_batch_cost_and_usage(
         models=(
             [model_name]
             if model_name
-            else list(dict.fromkeys(stats.model for stats in priced if stats.model is not None))
+            else list(dict.fromkeys(stats.model for stats in served if stats.model is not None))
         ),
-        successful_requests=len(priced),
-        failed_requests=len(row_stats) - len(priced),
+        successful_requests=len(served),
+        failed_requests=len(row_stats) - len(served),
         prompt_cost=total_prompt_cost,
         completion_cost=total_completion_cost,
     )
@@ -724,9 +769,8 @@ def _count_prompt_or_input_tokens(model: str, value: object) -> int:
 def _get_batch_job_usage_from_response_body(
     response_body: Mapping[str, Any], custom_llm_provider: str = "openai"
 ) -> Usage:
-    """
-    Get the tokens of a batch job from the response body
-    """
+    """The tokens a batch output line reported. Raises when the line reports usage in a shape this parser
+    cannot read, so the line is not billed as if it used no tokens."""
     if custom_llm_provider in ("anthropic", "bedrock"):
         from litellm.llms.anthropic.chat.transformation import AnthropicConfig
         from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
@@ -736,21 +780,17 @@ def _get_batch_job_usage_from_response_body(
         )
         if titan_usage is not None:
             return titan_usage
+        if custom_llm_provider == "bedrock" and "inputTextTokenCount" in response_body:
+            raise ValueError("bedrock batch output line reported an inputTextTokenCount this parser cannot read")
         usage_object: Final = response_body.get("usage", None) or {}
         if custom_llm_provider == "bedrock" and AmazonConverseConfig.is_converse_usage_shape(usage_object):
             return AmazonConverseConfig().usage_from_batch_output(usage_object)
-        anthropic_usage: Final = AnthropicConfig().calculate_usage(
-            usage_object=usage_object,
-            reasoning_content=None,
-        )
-        if usage_object and anthropic_usage.total_tokens == 0:
-            verbose_logger.warning(
-                "batch output line reported usage this parser does not understand, so it will be billed at $0. "
-                "provider=%s usage_keys=%s",
-                custom_llm_provider,
-                sorted(usage_object.keys()),
+        if usage_object and not _ANTHROPIC_TOKEN_KEYS & usage_object.keys():
+            raise ValueError(
+                f"batch output line reported usage this parser does not understand. provider={custom_llm_provider} "
+                f"usage_keys={sorted(usage_object.keys())}"
             )
-        return anthropic_usage
+        return AnthropicConfig().calculate_usage(usage_object=usage_object, reasoning_content=None)
     from litellm.responses.utils import ResponseAPILoggingUtils
 
     _usage_dict: Final = response_body.get("usage", None) or {}

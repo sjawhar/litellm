@@ -134,6 +134,7 @@ from litellm._service_logger import ServiceLogging, ServiceTypes
 from litellm.caching.caching import DualCache, RedisCache
 from litellm.caching.dual_cache import LimitedSizeOrderedDict
 from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.cost_calculator import raw_cost_map_entry
 from litellm.exceptions import (
     GuardrailRaisedException,
     RateLimitErrorCategory,
@@ -154,9 +155,15 @@ from litellm.litellm_core_utils.core_helpers import (
     get_or_create_metadata_bucket,
     independent_snapshot,
     is_expected_client_error,
+    timed_out_reading_from_provider,
 )
 from litellm.litellm_core_utils.duration_parser import get_budget_window_start
-from litellm.litellm_core_utils.litellm_logging import Logging, deployment_pricing_model_info
+from litellm.litellm_core_utils.litellm_logging import (
+    FailedAttemptSpend,
+    Logging,
+    deployment_pricing_model_info,
+    failed_attempts_spend,
+)
 from litellm.litellm_core_utils.llm_cost_calc.utils import generic_cost_per_token
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
@@ -282,6 +289,7 @@ from litellm.types.proxy.policy_engine.pipeline_types import PipelineExecutionRe
 from litellm.types.utils import LLMResponseTypes, LoggedLiteLLMParams
 from litellm.utils import (
     add_custom_logger_callback_to_specific_event,
+    cost_map_omits_input_price,
     get_base_model_from_metadata,
 )
 
@@ -1020,6 +1028,9 @@ def _failure_usage_to_lift(
     )
 
 
+_MAPPING: Final = TypeAdapter(Mapping[str, object])
+
+
 def _estimated_prompt_usage(
     model_call_details: Mapping[str, object], request_body: Mapping[str, object]
 ) -> Usage | None:
@@ -1029,27 +1040,80 @@ def _estimated_prompt_usage(
     if str(model_call_details.get("call_type")) not in _INPUT_ESTIMABLE_CALL_TYPES:
         return None
     optional_params: Final = model_call_details.get("optional_params")
-    dispatched_system: Final = (
-        (optional_params.get("system") or optional_params.get("instructions"))
-        if isinstance(optional_params, dict)
-        else None
-    )
+    dispatched_params: Final = _MAPPING.validate_python(optional_params if isinstance(optional_params, dict) else {})
+    dispatched_system: Final = dispatched_params.get("system") or dispatched_params.get("instructions")
     system_input: Final = dispatched_system or request_body.get("system") or request_body.get("instructions")
     return _estimate_dispatched_failure_usage(
         model=str(model_call_details.get("model") or ""),
-        request_input=model_call_details.get("messages"),
+        request_input=_sent_request_input(model_call_details, request_body),
         system_input=system_input,
     )
 
 
+def _sent_request_input(model_call_details: Mapping[str, object], request_body: Mapping[str, object]) -> object:
+    """The logged messages are not always the ones LiteLLM sent: a logging hook can return edited ones and
+    ``turn_off_message_logging`` redacts them, while the logging object keeps the messages it sent."""
+    logging_obj: Final = request_body.get("litellm_logging_obj")
+    if isinstance(logging_obj, Logging) and logging_obj.messages is not None:
+        return logging_obj.messages
+    return model_call_details.get("messages")
+
+
+def _logged_success_lift(model_call_details: Mapping[str, object]) -> tuple[Usage, float] | None:
+    """A failure raised after the request logged its success lifts the usage the provider reported on that success,
+    at no cost since the success row billed it, and never an estimate. None while the logging worker has not built
+    that success's payload."""
+    payload: Final = _MAPPING.validate_python(model_call_details.get("standard_logging_object") or {})
+    if payload.get("status") != "success":
+        return None
+    metadata: Final = _MAPPING.validate_python(payload.get("metadata") or {})
+    usage_object: Final = _MAPPING.validate_python(metadata.get("usage_object") or {})
+    if not usage_object:
+        return None
+    reported: Final = Usage.model_validate(usage_object)
+    match metadata.get("usage_source"):
+        case "estimated":
+            return reported.as_estimate(), 0.0
+        case "none":
+            return reported.as_reporting_no_count(), 0.0
+        case _:
+            return reported, 0.0
+
+
 @dataclass(frozen=True)
 class BilledFailedAttempt:
-    """An earlier retry attempt the provider also billed, written as its own spend row."""
+    """An earlier retry attempt the provider also billed, written as its own spend row, labelled with its own model
+    and model group where the router's record of it names them"""
 
     attempted_retries: int
     deployment_id: str | None
     usage: Usage
-    response_cost: float
+    response_cost: float | None
+    exception: Exception | None = None
+    model: str | None = None
+    model_group: str | None = None
+
+
+def _billed_carried_attempt(position: int, attempt: FailedAttemptSpend) -> BilledFailedAttempt | None:
+    usage: Final = attempt.usage
+    if not isinstance(usage, Usage):
+        return None
+    return BilledFailedAttempt(
+        attempted_retries=position,
+        deployment_id=attempt.deployment_id,
+        usage=usage,
+        response_cost=attempt.response_cost,
+        exception=attempt.exception,
+    )
+
+
+def carried_billed_attempts(model_call_details: Mapping[str, object]) -> tuple[BilledFailedAttempt, ...]:
+    """The earlier attempts of the request the provider billed before they failed and the router moved on."""
+    billed: Final = (
+        _billed_carried_attempt(position, attempt)
+        for position, attempt in enumerate(failed_attempts_spend(model_call_details))
+    )
+    return tuple(attempt for attempt in billed if attempt is not None)
 
 
 _NO_RETRY_METADATA: Final[Mapping[str, object]] = MappingProxyType({})
@@ -1096,24 +1160,34 @@ def _record_deployment_id(record: Mapping[str, object]) -> str | None:
     return deployment_id if isinstance(deployment_id, str) else None
 
 
+def _record_text(record: Mapping[str, object], field: Literal["model", "model_group"]) -> str | None:
+    value: Final = record.get(field)
+    return value if isinstance(value, str) else None
+
+
 def _attempt_identity(record: Mapping[str, object]) -> tuple[str | None, int | None]:
-    """What tells one provider call from another across the request: the deployment that served it
-    and the retry count within its model group. Two records with the same identity describe the
-    same call (the fallback handler re-logs the attempt that exhausted the previous group)."""
+    """The deployment that served a call and its retry count within its model group. A fallback hop can reach the
+    same deployment again with the count restarted at 0, so the identity alone cannot tell two calls apart."""
     attempted_retries: Final = record.get("attempted_retries")
     return _record_deployment_id(record), attempted_retries if isinstance(attempted_retries, int) else None
+
+
+def _final_attempt_record(
+    records: tuple[Mapping[str, object], ...], final_identity: tuple[str | None, int | None]
+) -> Mapping[str, object] | None:
+    """The router's record of the attempt the request ended on. The router records each attempt once, when it
+    fails, so that record is the newest one and carries the request's own identity."""
+    newest: Final = records[-1] if records else None
+    return newest if newest is not None and _attempt_identity(newest) == final_identity else None
 
 
 def _timed_out_earlier_records(
     litellm_params: Mapping[str, object] | None, final_identity: tuple[str | None, int | None]
 ) -> tuple[Mapping[str, object], ...]:
-    """The ``Timeout`` breadcrumbs for calls other than the final attempt, one per provider call."""
-    by_identity: Final = {
-        _attempt_identity(record): record
-        for record in _retry_attempt_records(litellm_params)
-        if record.get("exception_type") == litellm.Timeout.__name__
-    }
-    return tuple(record for identity, record in by_identity.items() if identity != final_identity)
+    """The read-timeout breadcrumbs for calls other than the final attempt, one per provider call."""
+    records: Final = _retry_attempt_records(litellm_params)
+    final_record: Final = _final_attempt_record(records, final_identity)
+    return tuple(record for record in records if record is not final_record and record.get("read_timeout") is True)
 
 
 def _record_pricing(
@@ -1129,6 +1203,20 @@ def _record_pricing(
     return (
         {**model_call_details, "model": record_model, "custom_llm_provider": None},
         record_base_model if isinstance(record_base_model, str) else None,
+    )
+
+
+def _recorded_timeout(model_call_details: Mapping[str, object], record: Mapping[str, object]) -> litellm.Timeout:
+    """The ``Timeout`` an earlier attempt ended in, rebuilt from the text, provider and status its retry record keeps."""
+    recorded_text: Final = record.get("exception_string")
+    recorded_model: Final = record.get("model")
+    provider: Final = record.get("llm_provider")
+    status_code: Final = record.get("status_code")
+    return litellm.Timeout(
+        message=recorded_text.removeprefix("litellm.Timeout: ") if isinstance(recorded_text, str) else "",
+        model=recorded_model if isinstance(recorded_model, str) else model_call_details.get("model"),
+        llm_provider=provider if isinstance(provider, str) else "",
+        exception_status_code=status_code if type(status_code) is int else None,
     )
 
 
@@ -1150,6 +1238,9 @@ def _billed_earlier_attempt(
             deployment_id=_record_deployment_id(record),
             base_model=pricing_base_model,
         ),
+        exception=_recorded_timeout(model_call_details, record),
+        model=_record_text(record, "model"),
+        model_group=_record_text(record, "model_group"),
     )
 
 
@@ -1162,29 +1253,86 @@ def _billed_earlier_attempts(
 ) -> tuple[BilledFailedAttempt, ...]:
     """Every earlier retry attempt the provider also billed. The router records one
     ``RetryAttemptRecord`` per failed attempt in ``metadata.previous_models``, the final attempt
-    included, which the failure row itself bills. The final attempt is the record with the
-    request's own deployment and retry count (``attempted_retries`` restarts at 0 after a fallback
-    hop, so the count alone cannot tell the groups apart). An earlier attempt that ended in a
-    ``Timeout`` had the same prompt accepted by its deployment, so it is billed like the final
-    attempt, at that deployment's input rate (else the cost map's rate for the record's own
+    included, which the failure row itself bills. The final attempt is the newest record when it
+    has the request's own deployment and retry count. An earlier attempt the router saw time
+    out reading the answer had the same prompt accepted by its deployment, so it is billed like the
+    final attempt, at that deployment's input rate (else the cost map's rate for the record's own
     ``base_model`` or model, which a fallback hop can make a different model than the final one).
-    Only the exception class survives on the record, so an earlier connect timeout is billed too;
-    any other failure class is not."""
-    final_attempt: Final = _retry_metadata_bucket(litellm_params).get("attempted_retries")
-    final_identity: Final = (deployment_id, final_attempt if isinstance(final_attempt, int) else None)
+    A connect timeout never reached the provider and any other failure class is not billed."""
+    final_identity: Final = _final_attempt_identity(litellm_params, deployment_id)
     return tuple(
         _billed_earlier_attempt(model_call_details, record, index, estimated_usage, base_model)
         for index, record in enumerate(_timed_out_earlier_records(litellm_params, final_identity))
     )
 
 
+def _final_attempt_identity(
+    litellm_params: Mapping[str, object] | None, deployment_id: str | None
+) -> tuple[str | None, int | None]:
+    final_attempt: Final = _retry_metadata_bucket(litellm_params).get("attempted_retries")
+    return deployment_id, final_attempt if isinstance(final_attempt, int) else None
+
+
+def _final_attempt_billed(
+    litellm_params: Mapping[str, object] | None, final_identity: tuple[str | None, int | None], provider_billed: bool
+) -> bool:
+    """Whether the provider billed the attempt the request ended on. After a retry the raised error's chain also
+    holds the earlier attempts' errors, so the router's record of the final attempt decides."""
+    final_record: Final = _final_attempt_record(_retry_attempt_records(litellm_params), final_identity)
+    return provider_billed if final_record is None else final_record.get("read_timeout") is True
+
+
+_NO_REQUEST_BODY: Final[Mapping[str, object]] = MappingProxyType({})
+
+
+def _str_keyed_dict(value: object) -> Mapping[str, object] | None:
+    return cast("Mapping[str, object]", value) if isinstance(value, dict) else None  # cast-ok: untyped logging dict
+
+
+def _read_timeout_records(litellm_params: Mapping[str, object] | None) -> tuple[Mapping[str, object], ...]:
+    """The retry breadcrumbs of attempts the router saw time out reading the answer, one per provider call."""
+    return tuple(record for record in _retry_attempt_records(litellm_params) if record.get("read_timeout") is True)
+
+
+def earlier_read_timeouts(model_call_details: Mapping[str, object]) -> tuple[BilledFailedAttempt, ...]:
+    """The earlier attempts of a request that answered in the end which timed out reading the answer. The
+    provider had their prompt, so each is billed like the earlier attempts of a request that failed: the
+    estimated prompt at its own deployment's input rate."""
+    litellm_params: Final = _str_keyed_dict(model_call_details.get("litellm_params"))
+    records: Final = _read_timeout_records(litellm_params)
+    if not records:
+        return ()
+    proxy_request: Final = _str_keyed_dict(litellm_params.get("proxy_server_request")) if litellm_params else None
+    request_body: Final = _str_keyed_dict(proxy_request.get("body")) if proxy_request else None
+    estimate: Final = _estimated_prompt_usage(model_call_details, request_body or _NO_REQUEST_BODY)
+    if estimate is None:
+        return ()
+    base_model: Final = get_base_model_from_metadata(model_call_details=model_call_details)
+    return tuple(
+        _billed_earlier_attempt(model_call_details, record, index, estimate, base_model)
+        for index, record in enumerate(records)
+    )
+
+
 def _deployment_priced_input_cost(
-    model: str, custom_llm_provider: str | None, prompt_tokens: int, deployment_pricing: ModelInfo
-) -> float:
+    deployment_id: str | None,
+    model: str,
+    custom_llm_provider: str | None,
+    prompt_tokens: int,
+    deployment_pricing: ModelInfo,
+) -> float | None:
     """Input price for the estimated prompt at the deployment's registered rates, read through
     ``deployment_pricing_model_info`` and priced by ``generic_cost_per_token`` the way the success
     path prices them, so a long-context tier the deployment declares (``input_cost_per_token_above_200k_tokens``)
-    is honoured instead of flattened to the standard rate. An entry it cannot price keeps the row at $0."""
+    is honoured instead of flattened to the standard rate. None when the registered entry cannot be priced or
+    gives no input price of its own and inherits none."""
+    if not _deployment_input_price_known(deployment_id, deployment_pricing):
+        verbose_proxy_logger.warning(
+            "failure spend estimate: deployment %s of %s has no input price, the billed row stays unpriced",
+            deployment_id,
+            model,
+        )
+        return None
     usage: Final = Usage(prompt_tokens=prompt_tokens, completion_tokens=0, total_tokens=prompt_tokens)
     try:
         prompt_cost, _ = generic_cost_per_token(
@@ -1193,13 +1341,15 @@ def _deployment_priced_input_cost(
             custom_llm_provider=custom_llm_provider or str(deployment_pricing.get("litellm_provider") or ""),
             model_info=deployment_pricing,
         )
-    except Exception as exc:  # noqa: BLE001  # a malformed registered entry must not drop the failure row
-        verbose_proxy_logger.debug("failure spend estimate: could not price deployment of %s: %s", model, exc)
-        return 0.0
+    except Exception as exc:  # noqa: BLE001  # a malformed registered entry leaves the billed row unpriced, not dropped
+        verbose_proxy_logger.warning("failure spend estimate: could not price deployment of %s: %s", model, exc)
+        return None
     return prompt_cost
 
 
 def _priced_input_cost(pricing_model: str, custom_llm_provider: str | None, prompt_tokens: int) -> float | None:
+    if cost_map_omits_input_price(pricing_model, f"{custom_llm_provider}/{pricing_model}"):
+        return None
     try:
         estimated_input_cost, _ = litellm.cost_per_token(
             model=pricing_model,
@@ -1212,28 +1362,42 @@ def _priced_input_cost(pricing_model: str, custom_llm_provider: str | None, prom
     return estimated_input_cost
 
 
+def _deployment_input_price_known(deployment_id: str | None, deployment_pricing: ModelInfo) -> bool:
+    """``get_model_info`` fills an input price nobody set with 0, so the rate the deployment pricing selected counts
+    when it is not zero (the deployment's own or the published one it inherits) or the deployment registered it."""
+    registered: Final = raw_cost_map_entry(deployment_id) if deployment_id is not None else None
+    return bool(deployment_pricing.get("input_cost_per_token")) or (
+        registered is not None and registered.get("input_cost_per_token") is not None
+    )
+
+
 def _estimated_input_cost(
     model_call_details: Mapping[str, object],
     prompt_tokens: int,
     deployment_id: str | None,
     base_model: str | None,
-) -> float:
+) -> float | None:
     """Input price for the estimated prompt: the deployment's registered rates when it has any (the id
     is ``Logging.get_router_model_id()``, never the flattened ``model_call_details`` copy a request body
     key can overwrite), else the cost map's rate for ``base_model``, else the deployment model, the same
     candidate order ``completion_cost`` walks (an Azure deployment name is not in the cost map, its
     ``base_model`` is; a ``base_model`` the cost map does not know falls through to the deployment
-    model). A model no candidate can price keeps the row at $0 rather than dropping the failure row."""
+    model). None when nothing can price it, so the billed row is written unpriced instead of free."""
     model: Final = str(model_call_details.get("model") or "")
     custom_llm_provider: Final = str(model_call_details.get("custom_llm_provider") or "") or None
     deployment_pricing: Final = deployment_pricing_model_info(model_id=deployment_id, deployment_model=model)
     if deployment_pricing is not None:
-        return _deployment_priced_input_cost(model, custom_llm_provider, prompt_tokens, deployment_pricing)
+        return _deployment_priced_input_cost(
+            deployment_id, model, custom_llm_provider, prompt_tokens, deployment_pricing
+        )
     pricing_models_to_try: Final = pricing_models(base_model, model)
     candidate_costs: Final = (
         _priced_input_cost(pricing_model, custom_llm_provider, prompt_tokens) for pricing_model in pricing_models_to_try
     )
-    return next((cost for cost in candidate_costs if cost is not None), 0.0)
+    priced: Final = next((cost for cost in candidate_costs if cost is not None), None)
+    if priced is None:
+        verbose_proxy_logger.warning("failure spend estimate: no price for %s, the billed row stays unpriced", model)
+    return priced
 
 
 _EMPTY_LIFT: Final = MappingProxyType({})
@@ -1479,27 +1643,6 @@ def _proxy_only_error_log_fields(
     )
 
 
-_EXCEPTION_CHAIN_MAX_DEPTH: Final = 16
-
-
-def _exception_chain(exception: BaseException) -> tuple[BaseException, ...]:
-    chain: Final[list[BaseException]] = [exception]  # mutable-ok: built once, returned frozen
-    for _ in range(_EXCEPTION_CHAIN_MAX_DEPTH):
-        following = chain[-1].__cause__ or chain[-1].__context__
-        if following is None or following in chain:
-            break
-        chain.append(following)
-    return tuple(chain)
-
-
-def _timed_out_reading_from_provider(exception: Exception) -> bool:
-    """A read timeout means the request was sent and the provider was working on it; a connect
-    timeout (``httpx.ConnectTimeout``) never reached the provider, so it is not billed."""
-    return isinstance(exception, litellm.Timeout) and any(
-        isinstance(cause, httpx.ReadTimeout) for cause in _exception_chain(exception)
-    )
-
-
 def _client_disconnected(exception: Exception) -> bool:
     """The 499 the proxy itself raises when the caller hung up while the provider was still working on the
     request. A provider's own 499 arrives as a litellm exception and is a plain upstream failure."""
@@ -1507,7 +1650,7 @@ def _client_disconnected(exception: Exception) -> bool:
 
 
 def _provider_billed_the_failure(exception: Exception) -> bool:
-    return _timed_out_reading_from_provider(exception) or _client_disconnected(exception)
+    return timed_out_reading_from_provider(exception) or _client_disconnected(exception)
 
 
 _PROVIDER_RATE_LIMIT_CATEGORIES: Final = frozenset(
@@ -1525,6 +1668,21 @@ def _provider_refused_the_request(exception: Exception) -> bool:
         and exception.category in _PROVIDER_RATE_LIMIT_CATEGORIES
         and isinstance(exception.llm_provider, str)
         and exception.llm_provider != ""
+    )
+
+
+def _failure_payload_to_lift(
+    logging_obj: object, model_call_details: Mapping[str, object], billed: tuple[object, object] | None
+) -> object:
+    """The failure payload the row's callbacks read, over the usage and cost the row bills. A failure raised after the
+    request logged its success keeps that success's payload"""
+    stored: Final = model_call_details.get("standard_logging_object")
+    if not isinstance(logging_obj, Logging) or logging_obj.async_success_log_enqueued:
+        return stored
+    usage: Final = None if billed is None else billed[0]
+    cost: Final = None if billed is None else billed[1]
+    return logging_obj.failure_payload_billing(
+        usage if isinstance(usage, Usage) else None, float(cost) if isinstance(cost, (int, float)) else None
     )
 
 
@@ -1546,19 +1704,28 @@ def _failure_fields_to_lift(
     _base_model: Final = get_base_model_from_metadata(model_call_details=_model_call_details)
     _deployment_id: Final = _logging_obj.get_router_model_id() if isinstance(_logging_obj, Logging) else None
     _success_already_logged: Final = isinstance(_logging_obj, Logging) and _logging_obj.async_success_log_enqueued
-    _billed: Final = provider_billed and not _success_already_logged
-    _usage_to_lift: Final = _failure_usage_to_lift(
-        model_call_details=_model_call_details,
-        request_body=request_data,
-        dispatched=_first_handoff is not None,
-        provider_billed=_billed,
-        provider_refused=provider_refused,
-        deployment_id=_deployment_id,
-        base_model=_base_model,
+    _final_identity: Final = _final_attempt_identity(_litellm_params, _deployment_id)
+    _billed: Final = (
+        _final_attempt_billed(_litellm_params, _final_identity, provider_billed) and not _success_already_logged
+    )
+    _usage_to_lift: Final = (
+        _logged_success_lift(_model_call_details)
+        if _success_already_logged
+        else _failure_usage_to_lift(
+            model_call_details=_model_call_details,
+            request_body=request_data,
+            dispatched=_first_handoff is not None,
+            provider_billed=_billed,
+            provider_refused=provider_refused,
+            deployment_id=_deployment_id,
+            base_model=_base_model,
+        )
     )
     _prompt_estimate: Final = (
         _estimated_prompt_usage(_model_call_details, request_data)
-        if _billed and _first_handoff is not None and not _model_call_details.get("failed_attempts_usage")
+        if _timed_out_earlier_records(_litellm_params, _final_identity)
+        and not _success_already_logged
+        and _first_handoff is not None
         else None
     )
     _earlier_attempts: Final = (
@@ -1571,11 +1738,27 @@ def _failure_fields_to_lift(
         ("first_api_call_start_time", _first_handoff),
         ("call_type", _model_call_details.get("call_type")),
         ("combined_usage_object", None if _usage_to_lift is None else _usage_to_lift[0]),
-        ("response_cost", None if _usage_to_lift is None else (_usage_to_lift[1] or 0.0)),
-        ("standard_logging_object", _model_call_details.get("standard_logging_object")),
-        ("billed_failed_attempts", _earlier_attempts or None),
+        ("response_cost", None if _usage_to_lift is None else _usage_to_lift[1]),
+        ("standard_logging_object", _failure_payload_to_lift(_logging_obj, _model_call_details, _usage_to_lift)),
+        ("billed_failed_attempts", (*_earlier_attempts, *carried_billed_attempts(_model_call_details)) or None),
     )
-    return MappingProxyType({key: value for key, value in _entries if value is not None})
+    _lifted: Final = {key: value for key, value in _entries if value is not None}
+    _unpriced: Final = _usage_to_lift is not None and _usage_to_lift[1] is None
+    return MappingProxyType({**_lifted, "response_cost": None} if _unpriced else _lifted)
+
+
+def _billed_usage(request_data: Mapping[str, object]) -> tuple[Usage, float | None] | None:
+    usage: Final = request_data.get("combined_usage_object")
+    if not isinstance(usage, Usage):
+        return None
+    cost: Final = request_data.get("response_cost")
+    return usage, float(cost) if isinstance(cost, (int, float)) else None
+
+
+def _request_failure_traceback(exception: Exception, traceback_str: str | None) -> str:
+    if is_expected_client_error(exception) and not litellm.log_client_error_tracebacks:
+        return ""
+    return traceback_str or "".join(traceback.format_exception(exception))
 
 
 @dataclass(frozen=True)
@@ -3770,6 +3953,13 @@ class ProxyLogging:
             )
         )
 
+        if isinstance(logging_obj, Logging):
+            await logging_obj.log_request_failure(
+                original_exception,
+                _request_failure_traceback(original_exception, traceback_str),
+                _billed_usage(request_data),
+            )
+
         # Remove before callbacks iterate — not serialisable
         request_data.pop("litellm_logging_obj", None)
 
@@ -4068,6 +4258,8 @@ class ProxyLogging:
         """Runs the async failure handler plus the threaded sync handler. Expected
         client (4xx) errors skip traceback formatting unless
         litellm.log_client_error_tracebacks is set."""
+        if litellm_logging_obj.failure_logging == "deferred_to_request_end":
+            return
         include_traceback: Final = litellm.log_client_error_tracebacks or not is_expected_client_error(
             original_exception
         )

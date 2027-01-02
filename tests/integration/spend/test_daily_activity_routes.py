@@ -546,3 +546,42 @@ async def test_team_routes_exclusion_keeps_unassigned_keys() -> None:
             page_body: Final = DailyActivityKeyPageResponse.model_validate_json(page.content)
             assert page_body.total_api_keys == 3
             assert frozenset(row.api_key for row in page_body.api_keys) == surviving_keys
+
+
+@pytest.mark.asyncio
+async def test_model_speed_aggregates_only_timed_streams_for_caller(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with _daily_activity_database() as database:
+        await database.execute_raw('CREATE TABLE "LiteLLM_SpendLogs" (LIKE public."LiteLLM_SpendLogs" INCLUDING DEFAULTS)')
+        await database.execute_raw(
+            """
+            INSERT INTO "LiteLLM_SpendLogs"
+                (request_id, call_type, model_group, model, "user", status, cache_hit,
+                 completion_tokens, "startTime", "completionStartTime", "endTime")
+            SELECT id, 'acompletion', 'chat', id, owner, state, hit, tokens, t,
+                   t + first_s * interval '1 second', t + end_s * interval '1 second'
+            FROM (VALUES
+                ('fast', 'alice', 'success', 'False', 100, 1, 2),
+                ('slow', 'alice', 'success', 'False', 120, 3, 13),
+                ('other', 'bob', 'success', 'False', 900, 1, 3),
+                ('cached', 'alice', 'success', 'True', 50, 1, 2),
+                ('failed', 'alice', 'failure', 'False', 50, 1, 2),
+                ('missing', 'alice', 'success', 'False', 50, NULL, 2),
+                ('nonstream', 'alice', 'success', 'False', 50, 2, 2),
+                ('empty', 'alice', 'success', 'False', 0, 1, 2)
+            ) AS logs(id, owner, state, hit, tokens, first_s, end_s)
+            CROSS JOIN (SELECT timestamp '2026-03-08 08:00:00' AS t) AS clock
+            """
+        )
+        app = FastAPI()
+        app.include_router(internal_user_router)
+        monkeypatch.setattr(proxy_server, "prisma_client", _PrismaDatabase(database))
+        app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+            user_id="alice", user_role=LitellmUserRoles.INTERNAL_USER
+        )
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+            response = await client.get(
+                "/user/daily/activity/model_speed",
+                params={"start_time": "2026-03-08T00:00:00-08:00", "end_time": "2026-03-09T00:00:00-07:00"},
+            )
+            assert response.status_code == 200, response.text
+            assert response.json() == [{"model": "chat", "streams": 2, "otps": 20.0, "ttft_seconds": 2.0}]

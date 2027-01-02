@@ -1,7 +1,7 @@
 import asyncio
 import json
 import threading
-from collections.abc import Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from types import MappingProxyType
 from typing import Final, Literal, TypeAlias
 
@@ -12,6 +12,7 @@ from pydantic import BaseModel, TypeAdapter
 
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
 from litellm.types.llms.openai import (
     IncompleteDetails,
     ResponseAPIUsage,
@@ -473,6 +474,46 @@ async def test_responses_stream_error_event_raises_bad_request() -> None:
     assert len(requests) == 1
     assert exc_info.value.status_code == 400
     assert message in str(exc_info.value)
+
+
+_PROVIDER_REJECTION: Final = MappingProxyType(
+    {"type": "invalid_request_error", "code": "fixture_code", "message": "fixture provider error", "param": None}
+)
+
+
+def _provider_rejection(_request: httpx.Request) -> httpx.Response:
+    return httpx.Response(400, json={"error": dict(_PROVIDER_REJECTION)})
+
+
+async def _logged_error_code(call: Callable[[], Awaitable[object]]) -> str:
+    with pytest.raises(litellm.BadRequestError) as raised:
+        await call()
+    return StandardLoggingPayloadSetup.get_error_information(raised.value)["error_code"]
+
+
+@pytest.mark.asyncio
+async def test_a_responses_rejection_logs_the_error_code_its_chat_rejection_logs() -> None:
+    with respx.mock() as mock_router:
+        mock_router.post("https://api.openai.com/v1/chat/completions").mock(side_effect=_provider_rejection)
+        mock_router.post(_OPENAI_URL).mock(side_effect=_provider_rejection)
+        mock_router.post(f"{_OPENAI_URL}/compact").mock(side_effect=_provider_rejection)
+        chat: Final = await _logged_error_code(
+            lambda: litellm.acompletion(
+                model="openai/gpt-5-mini", api_key="sk-test", messages=[{"role": "user", "content": "hi"}]
+            )
+        )
+        responses: Final = await _logged_error_code(
+            lambda: litellm.aresponses(model="openai/gpt-5-mini", api_key="sk-test", input="hi")
+        )
+        streamed: Final = await _logged_error_code(
+            lambda: litellm.aresponses(model="openai/gpt-5-mini", api_key="sk-test", input="hi", stream=True)
+        )
+        compacted: Final = await _logged_error_code(
+            lambda: litellm.acompact_responses(model="openai/gpt-5-mini", api_key="sk-test", input="hi")
+        )
+
+    assert chat != "400"
+    assert (responses, streamed, compacted) == (chat, chat, chat)
 
 
 def _alias_router() -> litellm.Router:

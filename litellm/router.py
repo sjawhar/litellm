@@ -16,6 +16,7 @@ import inspect
 import json
 import logging
 import re
+import sys
 import threading
 import time
 import traceback
@@ -24,6 +25,7 @@ from collections import defaultdict
 from collections.abc import (
     AsyncGenerator,
     AsyncIterator,
+    Awaitable,
     Callable,
     Generator,
     Iterable,
@@ -84,6 +86,7 @@ from litellm.litellm_core_utils.core_helpers import (
     get_or_create_metadata_bucket,
     get_parent_otel_span_from_kwargs,
     string_tags,
+    timed_out_reading_from_provider,
 )
 from litellm.litellm_core_utils.coroutine_checker import coroutine_checker
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
@@ -100,6 +103,7 @@ from litellm.litellm_core_utils.hidden_params import (
     set_hidden_params,
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+from litellm.litellm_core_utils.litellm_logging import inherited_direction_rates
 from litellm.litellm_core_utils.llm_cost_calc.utils import SERVICE_TIER_COST_KEY_SUFFIXES
 from litellm.litellm_core_utils.ptu_pricing import (
     PTU_COST_ATTRIBUTION_ENV_VAR,
@@ -485,6 +489,24 @@ def model_info_is_active_for_environment(model_info: Mapping[str, object] | None
 
 _PreRoutingStrategyT = TypeVar("_PreRoutingStrategyT")
 _CallbackT = TypeVar("_CallbackT")
+_RetryResultT: Final = TypeVar("_RetryResultT")
+
+
+async def _await_keeping_its_own_cause(retry: Awaitable[_RetryResultT], handled_before: BaseException) -> _RetryResultT:
+    """
+    Await a retry that runs while the caller still handles ``handled_before``. asyncio throws a socket error into the
+    awaiting coroutines, and CPython sets the error's context to the handled error as it enters the caller's frame,
+    which cuts the retry's own timeout out of its chain. So the retry's own context becomes its cause here, before the
+    error gets there
+    """
+    try:
+        return await retry
+    except Exception as e:
+        own_context: Final = e.__context__
+        if e.__cause__ is not None or own_context is None or own_context is handled_before:
+            raise
+        raise e from own_context
+
 
 _ALIAS_PARAMS_NEVER_FORWARDED: Final = frozenset({"model", "api_base", "api_key", "api_version"})
 _ALIAS_MARKER_FORWARDED_PARAMS_KWARG: Final = "_alias_marker_forwarded_params"
@@ -530,6 +552,12 @@ _RESOLVED_RETRY_POLICY_ADAPTER: Final = TypeAdapter(RetryPolicy | None)
 _ROUTING_KWARGS_ADAPTER: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(Mapping[str, object] | None)
 _FALLBACK_HOP_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 _DEPLOYMENT_SELECTED_EVENT: Final = "litellm.request.deployment_selected"
+_DEPLOYMENT_TOKEN_RATE_FIELDS: Final = (
+    "input_cost_per_token",
+    "output_cost_per_token",
+    "input_cost_per_token_batches",
+    "output_cost_per_token_batches",
+)
 
 
 def _is_fallback_hop(request_kwargs: Mapping[str, object]) -> bool:
@@ -616,6 +644,8 @@ def _with_router_resolved_session_model(session: object, model_name: str) -> Map
 # hitting this cap forces an early commit instead.
 MAX_BUFFERED_PRE_CONTENT_ANTHROPIC_CHUNKS: Final = 200
 
+MAX_UNFINISHED_ANTHROPIC_SSE_LINE_BYTES: Final = 64 * 1024
+
 
 def _anthropic_stream_forwards_ping_live(chunk: object, has_generated_content: bool) -> bool:
     """A `ping` keepalive reaches the client live whenever the stream has not committed: it carries no
@@ -663,6 +693,47 @@ def _anthropic_stream_raised_error_status(error: Exception) -> int | None:
         return int(raw_status)
     response_status: Final = getattr(getattr(error, "response", None), "status_code", None)
     return response_status if isinstance(response_status, int) else None
+
+
+def _request_logging(kwargs: Mapping[str, object]) -> LiteLLMLogging | None:
+    logging_obj: Final = kwargs.get("litellm_logging_obj")
+    return logging_obj if isinstance(logging_obj, LiteLLMLogging) else None
+
+
+def _logged_llm_provider(logging_obj: LiteLLMLogging | None) -> str | None:
+    if logging_obj is None:
+        return None
+    llm_provider: Final = logging_obj.model_call_details.get("custom_llm_provider")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # Logging.model_call_details is an untyped request dict
+    return llm_provider if isinstance(llm_provider, str) and llm_provider else None
+
+
+def _defer_failure_logging_to_request_end(kwargs: Mapping[str, object]) -> None:
+    logging_obj: Final = _request_logging(kwargs)
+    if logging_obj is not None:
+        logging_obj.defer_failure_logging_to_request_end()
+
+
+def _forward_error_frame_failure(
+    logging_obj: LiteLLMLogging | None, error_event: tuple[str, str, int], model_group: str
+) -> None:
+    if logging_obj is None:
+        return
+    error_type, message, status_code = error_event
+    logging_obj.forward_stream_failure(
+        anthropic_error_frame_exception(
+            error_type, message, status_code, model_group, llm_provider=_logged_llm_provider(logging_obj)
+        )
+    )
+
+
+async def _log_unclaimed_forwarded_failure(logging_obj: LiteLLMLogging | None) -> None:
+    failure: Final = None if logging_obj is None else logging_obj.take_forwarded_stream_failure()
+    if logging_obj is None or failure is None:
+        return
+    try:
+        await logging_obj.log_forwarded_stream_failure(failure)
+    except Exception:  # noqa: BLE001  # the client already has the error frame; a failed log must not end its stream
+        verbose_router_logger.exception("Could not log the failure an anthropic_messages stream forwarded")
 
 
 def _anthropic_stream_fallback_error_for_raised(
@@ -717,6 +788,28 @@ def _mid_stream_retry_trigger(error: "MidStreamFallbackError") -> Exception:
     return error.original_exception if error.original_exception is not None else error
 
 
+async def _close_replaced_stream_attempt(attempt: object, kwargs: Mapping[str, object], failure: Exception) -> None:
+    """Closes the stream of an attempt a retry or a fallback takes over before the replacement opens, so the replaced
+    stream leaves its usage for the replacement to carry onto the attempt's own spend row, with this failure."""
+    from litellm.llms.anthropic.pass_through.messages.streaming_iterator import aclose_if_supported
+
+    logging_obj: Final = kwargs.get("litellm_logging_obj")
+    closing: Final = (
+        logging_obj.closing_replaced_stream_attempt(failure)
+        if isinstance(logging_obj, LiteLLMLogging)
+        else contextlib.nullcontext()
+    )
+    with anyio.CancelScope(shield=True), contextlib.suppress(BaseException), closing:
+        await aclose_if_supported(attempt)
+
+
+def _stream_logging_object(stream: object) -> "LiteLLMLogging | None":
+    """The Logging object a stream records its failure on. The Responses completion bridge keeps it as
+    litellm_logging_obj"""
+    held: Final = (getattr(stream, "logging_obj", None), getattr(stream, "litellm_logging_obj", None))
+    return next((logging_obj for logging_obj in held if isinstance(logging_obj, LiteLLMLogging)), None)
+
+
 def _anthropic_stream_commits_now(chunk: object, has_generated_content: bool, buffered_chunk_count: int) -> bool:
     """
     Whether `chunk` should make Router._aanthropic_messages_streaming_iterator
@@ -731,6 +824,31 @@ def _anthropic_stream_commits_now(chunk: object, has_generated_content: bool, bu
     if has_generated_content:
         return False
     return is_anthropic_content_delta_chunk(chunk) or buffered_chunk_count >= MAX_BUFFERED_PRE_CONTENT_ANTHROPIC_CHUNKS
+
+
+def _anthropic_stream_parse_window(
+    chunk: object, buffered_chunks: tuple[object, ...], unfinished_line: bytes, has_generated_content: bool
+) -> object:
+    """The bytes a chunk's error or refusal frame is parsed from. A transport can split one SSE data line across
+    reads, so a byte chunk is never parsed alone: before the stream commits its window is the buffered chunks plus it,
+    which the buffer cap bounds, and after that the line the earlier reads left unfinished plus it."""
+    if not isinstance(chunk, (bytes, bytearray)):
+        return chunk
+    if has_generated_content:
+        return unfinished_line + chunk
+    return b"".join(buffered for buffered in (*buffered_chunks, chunk) if isinstance(buffered, (bytes, bytearray)))
+
+
+def _unfinished_sse_line(parse_window: object) -> bytes:
+    """The bytes after the window's last line break, which start a line a later read ends. A line longer than
+    MAX_UNFINISHED_ANTHROPIC_SSE_LINE_BYTES is dropped instead, so a stream that never ends a line cannot grow what
+    each read re-parses: an error frame is a short line, and the reads after a longer one are parsed as they come."""
+    if not isinstance(parse_window, (bytes, bytearray)):
+        return b""
+    line_start: Final = max(parse_window.rfind(b"\n"), parse_window.rfind(b"\r")) + 1
+    if len(parse_window) - line_start > MAX_UNFINISHED_ANTHROPIC_SSE_LINE_BYTES:
+        return b""
+    return bytes(parse_window[line_start:])
 
 
 @dataclass(frozen=True, slots=True)
@@ -924,6 +1042,31 @@ set_live_deployment_replay(_replay_live_router_model_cost)
 
 
 RETRY_BREADCRUMB_LIMIT: Final = 4
+
+
+def _breadcrumb_fields(record: object) -> Mapping[str, object] | None:
+    return cast("Mapping[str, object]", record) if isinstance(record, dict) else None  # cast-ok: router dict
+
+
+def _counted_failed_attempts(request_metadata: Mapping[str, object]) -> int:
+    counted: Final = request_metadata.get("request_retry_count")
+    return counted if type(counted) is int and 0 <= counted else 0
+
+
+def _provider_billed_breadcrumb(record: object) -> bool:
+    fields: Final = _breadcrumb_fields(record)
+    return fields is not None and fields.get("read_timeout") is True
+
+
+def _kept_retry_breadcrumbs(earlier: object) -> tuple[object, ...]:
+    """The request's earlier retry records a new one joins: the last ``RETRY_BREADCRUMB_LIMIT - 1`` for diagnosis,
+    and every attempt that timed out reading the answer whatever its age, since the provider billed it and its
+    spend row is built from its record."""
+    records: Final[tuple[object, ...]] = tuple(earlier) if isinstance(earlier, (list, tuple)) else ()
+    recent_from: Final = len(records) - (RETRY_BREADCRUMB_LIMIT - 1)
+    return tuple(
+        record for index, record in enumerate(records) if index >= recent_from or _provider_billed_breadcrumb(record)
+    )
 
 
 class FallbackAwareStreamWrapper(CustomStreamWrapper):
@@ -3124,7 +3267,7 @@ class Router:
         self,
         model_response: CustomStreamWrapper,
         messages: list[dict[str, str]],
-        initial_kwargs: dict,
+        initial_kwargs: dict[str, Any],
         deployment_slot: contextlib.AsyncExitStack | None = None,
     ) -> CustomStreamWrapper:
         """
@@ -3176,6 +3319,7 @@ class Router:
                 )
 
         async def stream_with_fallbacks():
+            _defer_failure_logging_to_request_end(initial_kwargs)
             fallback_response = None  # Track for cleanup in finally
             try:
                 async for item in model_response:
@@ -3211,6 +3355,7 @@ class Router:
                     initial_kwargs["original_function"] = self._acompletion
                     initial_kwargs["messages"] = messages
                     self._update_kwargs_before_fallbacks(model=model_group, kwargs=initial_kwargs)
+                    self._record_stream_failure(initial_kwargs, e, model_response)  # pyright: ignore[reportUnknownArgumentType]  # the Router's untyped call kwargs
                     fallback_response = await self.async_function_with_fallbacks_common_utils(
                         e=e,
                         disable_fallbacks=fallbacks_disabled_for_request(initial_kwargs),
@@ -3563,6 +3708,8 @@ class Router:
                 self._completed_response_cache_hit = None
                 self._persist_completed_response_before_logging = True
                 self._stream_created_time = time.time()
+                self._streamed_output_items = {}
+                self._streamed_text_items = {}
                 self.litellm_metadata = getattr(source_iterator, "litellm_metadata", None)
                 self.custom_llm_provider = getattr(source_iterator, "custom_llm_provider", None)
                 self.request_data = getattr(source_iterator, "request_data", {}) or {}
@@ -3636,6 +3783,7 @@ class Router:
                 await self._async_generator.aclose()
 
         async def stream_with_fallbacks():
+            _defer_failure_logging_to_request_end(initial_kwargs)
             held_lifecycle_events: tuple[object, ...] = ()  # rebind-ok: flushed at first output, dropped on fallback
             try:
                 async for item in cast(  # cast-ok: response iterators are async streams
@@ -3726,6 +3874,7 @@ class Router:
                 kwargs=initial_kwargs,
                 metadata_variable_name="litellm_metadata",
             )
+            self._record_stream_failure(initial_kwargs, e, source_iterator)
             # The content-policy dispatch branch matches on the trigger's own type, so a refusal's
             # MidStreamFallbackError envelope is unwrapped here or the wrong fallback list is consulted.
             fallback_trigger: Final[Exception] = (
@@ -3816,9 +3965,8 @@ class Router:
                 for item in model_response:
                     yield item
             except MidStreamFallbackError as e:
-                if fallbacks_disabled_for_request(initial_kwargs) or (
-                    not e.is_pre_first_chunk
-                    and (e.generated_content or _stream_chunks_have_generated_content(model_response.chunks))
+                if not e.is_pre_first_chunk and (
+                    e.generated_content or _stream_chunks_have_generated_content(model_response.chunks)
                 ):
                     if e.original_exception is not None:
                         raise e.original_exception from e
@@ -3845,6 +3993,7 @@ class Router:
                     initial_kwargs["original_function"] = router_self._completion
                     initial_kwargs["messages"] = messages
                     router_self._update_kwargs_before_fallbacks(model=model_group, kwargs=initial_kwargs)
+                    router_self._record_stream_failure(initial_kwargs, e, model_response)  # pyright: ignore[reportUnknownArgumentType]  # the Router's untyped call kwargs
                     fallback_response = run_async_function(
                         router_self.async_function_with_fallbacks_common_utils,
                         e=e,
@@ -5775,12 +5924,16 @@ class Router:
             # upstream can't grow the buffer forever. With no fallback able
             # to take over there is nothing to buffer for, so every frame,
             # including pings and provider error frames, is forwarded live.
+            request_logging: Final = _request_logging(initial_kwargs)
             model: Final = cast(str, initial_kwargs.get("model"))  # cast-ok: kwargs always carries the model group
             has_generated_content = not (  # rebind-ok: set once real content is seen, the buffer cap is hit, or neither a retry nor a fallback can take over
                 self._anthropic_messages_stream_can_retry(initial_kwargs)
                 or self._anthropic_messages_stream_can_fall_back(model, initial_kwargs)
             )
+            if request_logging is not None:
+                request_logging.defer_failure_logging_to_request_end()
             buffered_lifecycle_chunks: tuple[bytes, ...] = ()  # rebind-ok: flushed once committed or on decline
+            unfinished_sse_line = b""  # rebind-ok: the line the reads so far left unfinished, which a later read ends
             try:
                 async for chunk in source_iterator:
                     if _anthropic_stream_forwards_ping_live(chunk, has_generated_content):
@@ -5788,14 +5941,10 @@ class Router:
                         continue
                     if _anthropic_stream_commits_now(chunk, has_generated_content, len(buffered_lifecycle_chunks)):
                         has_generated_content = True
-                    # A transport can split one SSE data line across byte chunks, so pre-content
-                    # detection parses the accumulated buffer plus the current chunk, never the
-                    # chunk alone; the buffer is already capped, which bounds this window too.
-                    parse_window = (
-                        b"".join(c for c in (*buffered_lifecycle_chunks, chunk) if isinstance(c, (bytes, bytearray)))  # pyright: ignore[reportUnnecessaryIsInstance]  # bridge-path chunks are not always bytes at runtime
-                        if not has_generated_content and isinstance(chunk, (bytes, bytearray))  # pyright: ignore[reportUnnecessaryIsInstance]  # bridge-path chunks are not always bytes at runtime
-                        else chunk
+                    parse_window = _anthropic_stream_parse_window(
+                        chunk, buffered_lifecycle_chunks, unfinished_sse_line, has_generated_content
                     )
+                    unfinished_sse_line = _unfinished_sse_line(parse_window)
                     error_event = parse_anthropic_error_event(parse_window)
                     recoverable_frame_error = self._anthropic_messages_recoverable_frame_error(
                         error_event, chunk, has_generated_content, model, initial_kwargs
@@ -5826,6 +5975,8 @@ class Router:
                             original_exception=recoverable_frame_error,
                             is_pre_first_chunk=True,
                         )
+                    if error_event is not None:
+                        _forward_error_frame_failure(request_logging, error_event, model)
                     for buffered_chunk in buffered_lifecycle_chunks:
                         yield buffered_chunk
                     buffered_lifecycle_chunks = ()
@@ -5833,6 +5984,8 @@ class Router:
                 for buffered_chunk in buffered_lifecycle_chunks:
                     yield buffered_chunk
             except Exception as stream_error:  # noqa: BLE001  # any raised provider error must reach the fallback gate
+                if request_logging is not None:
+                    request_logging.take_forwarded_stream_failure()
                 async for item in self._aanthropic_messages_recover_stream_error(
                     stream_error,
                     has_generated_content,
@@ -5840,16 +5993,31 @@ class Router:
                     model,
                     initial_kwargs,
                     wrapper,
+                    source_iterator,
                 ):
                     yield item
             finally:
                 with anyio.CancelScope(shield=True), contextlib.suppress(BaseException):
                     await aclose_if_supported(source_iterator)
+                with anyio.CancelScope(shield=True):
+                    await _log_unclaimed_forwarded_failure(request_logging)
+
+        async def settled_stream_with_fallbacks() -> AsyncGenerator[bytes, None]:
+            logging_obj: Final = initial_kwargs.get("litellm_logging_obj")
+            settling: Final = (
+                logging_obj.router_settles_stream_failures()
+                if isinstance(logging_obj, LiteLLMLogging)
+                else contextlib.nullcontext()
+            )
+            with settling:
+                async with contextlib.aclosing(stream_with_fallbacks()) as attempts:
+                    async for chunk in attempts:
+                        yield chunk
 
         # Referenced by stream_with_fallbacks via closure - assigned here, before
         # the generator body ever runs, so the reference resolves fine despite
         # being defined textually after the function that captures it.
-        wrapper: Final = FallbackAwareAnthropicMessagesStream(stream_with_fallbacks(), source_iterator)
+        wrapper: Final = FallbackAwareAnthropicMessagesStream(settled_stream_with_fallbacks(), source_iterator)
         return wrapper
 
     async def _aanthropic_messages_recover_stream_error(
@@ -5860,6 +6028,7 @@ class Router:
         model: str,
         initial_kwargs: dict[str, Any],  # mutable-ok: handed to _aanthropic_messages_fallback_attempt, which mutates it
         wrapper: "FallbackAwareAnthropicMessagesStream",
+        replaced_attempt: object,
     ) -> AsyncGenerator[bytes, None]:
         """Turns a source-iterator failure into a fallback attempt or the error reaching the caller."""
         from litellm.exceptions import MidStreamFallbackError
@@ -5879,6 +6048,9 @@ class Router:
         )
         if fallback_error is None:
             raise stream_error
+        await _close_replaced_stream_attempt(
+            replaced_attempt, initial_kwargs, _mid_stream_retry_trigger(fallback_error)
+        )
         outcome: Final = await self._aanthropic_messages_retry_same_group(fallback_error, initial_kwargs)
         match outcome:
             case _AnthropicStreamRetryOpened(response=retried, attempted_retries=attempted, max_retries=budget):
@@ -5987,7 +6159,9 @@ class Router:
         error_type, message, status_code = error_event
         if not _is_retriable_anthropic_status(status_code) or _anthropic_stream_error_is_gateway_verdict(chunk):
             return None
-        frame_error: Final = anthropic_error_frame_exception(error_type, message, status_code, model_group)
+        frame_error: Final = anthropic_error_frame_exception(
+            error_type, message, status_code, model_group, llm_provider=_logged_llm_provider(_request_logging(kwargs))
+        )
         budget, _ = self._anthropic_messages_retry_budget(frame_error, kwargs)
         if budget > attempted_retries_for_request(kwargs):
             return frame_error
@@ -6034,10 +6208,14 @@ class Router:
         Re-runs the attempt within the request's own model group, the way async_function_with_retries
         would have for a failure raised before the stream opened, until a retry opens a stream or the
         budget runs out. Each retry's stream carries its own wrapper with the remaining budget, so a
-        retry that drops before content again continues the same count instead of starting over.
+        retry that drops before content again continues the same count instead of starting over. Each attempt is
+        recorded as it fails. A retry starts while the router handles the stream's error, so a retry's failure is
+        judged down to that error.
         """
+        handled_before_retries: Final = sys.exc_info()[1]
         model_group: Final = cast(str, initial_kwargs.get("model"))  # cast-ok: kwargs always carries the model group
         retry_kwargs: Final = mid_stream_retry_kwargs(initial_kwargs)
+        self._record_failed_attempt(retry_kwargs, _mid_stream_retry_trigger(e), None)
         healthy_deployments, all_deployments = await self._async_get_healthy_deployments(
             model=model_group, parent_otel_span=get_parent_otel_span_from_kwargs(retry_kwargs)
         )
@@ -6049,7 +6227,7 @@ class Router:
                 trigger, healthy_deployments, all_deployments, initial_kwargs
             ):
                 return _AnthropicStreamRetriesExhausted(last_error)
-            self.log_retry(kwargs=retry_kwargs, e=trigger)
+            self.trace_retry(retry_kwargs, trigger)
             await asyncio.sleep(
                 self._time_to_sleep_before_retry(
                     e=trigger,
@@ -6066,6 +6244,7 @@ class Router:
             try:
                 response = await self._ageneric_api_call_with_fallbacks_anthropic_messages_attempt(**retry_kwargs)
             except Exception as retry_error:  # noqa: BLE001  # every failure of a retry before its stream opens is the fallback chain's to judge
+                self._record_failed_attempt(retry_kwargs, retry_error, handled_before_retries)
                 wrapped = _anthropic_stream_fallback_error_for_raised(retry_error, model_group, False)
                 if wrapped is None:
                     return _AnthropicStreamRetriesExhausted(
@@ -8182,6 +8361,7 @@ class Router:
         ## ADD RETRY TRACKING TO METADATA - used for spend logs retry tracking
         _metadata["attempted_retries"] = 0
         _metadata["max_retries"] = num_retries  # Updated after overrides in exception handler
+        handled_before_first_attempt: Final = sys.exc_info()[1]
         try:
             self._handle_mock_testing_rate_limit_error(model_group=model_group, kwargs=kwargs)
             # if the function call is successful, no exception will be raised and we'll break out of the loop
@@ -8191,8 +8371,10 @@ class Router:
         except Exception as e:
             if is_guardrail_intervention(e) or is_admission_refusal(e):
                 raise
+            self._record_failed_attempt(kwargs, e, handled_before_first_attempt)  # pyright: ignore[reportUnknownArgumentType]  # the Router's untyped call kwargs
             current_attempt = None
             original_exception = e
+            first_failure: Final = e
             deployment_num_retries: Final = getattr(e, "num_retries", None)
 
             if (
@@ -8247,7 +8429,6 @@ class Router:
 
             ## LOGGING
             if num_retries > 0:
-                kwargs = self.log_retry(kwargs=kwargs, e=original_exception)
                 first_skipped_ids: Final = self._deployment_ids_to_skip_on_retry(
                     exception=original_exception,
                     already_skipped=kwargs.get("_retry_skipped_deployment_ids"),
@@ -8270,12 +8451,15 @@ class Router:
             await asyncio.sleep(retry_after)
 
             for current_attempt in range(num_retries):
+                self.trace_retry(kwargs, original_exception)  # pyright: ignore[reportUnknownArgumentType]  # the Router's untyped call kwargs
                 try:
                     # Update retry tracking metadata before each retry attempt
                     _metadata["attempted_retries"] = current_attempt + 1
                     _metadata["max_retries"] = num_retries
                     # if the function call is successful, no exception will be raised and we'll break out of the loop
-                    response = await self.make_call(original_function, *args, **kwargs)
+                    response = await _await_keeping_its_own_cause(
+                        self.make_call(original_function, *args, **kwargs), first_failure
+                    )
                     if coroutine_checker.is_async_callable(response):  # async errors are often returned as coroutines
                         response = await response
 
@@ -8294,7 +8478,7 @@ class Router:
                     original_exception = e
 
                     ## LOGGING
-                    kwargs = self.log_retry(kwargs=kwargs, e=e)
+                    kwargs = self.log_retry(kwargs=kwargs, e=e, handled_before=first_failure)
                     remaining_retries = num_retries - current_attempt - 1
                     _model: str | None = kwargs.get("model")
                     if _model is not None:
@@ -8867,17 +9051,35 @@ class Router:
         """
         return get_metadata_variable_name_from_kwargs(kwargs)
 
-    def log_retry(self, kwargs: dict, e: Exception) -> dict:
+    def log_retry(self, kwargs: dict, e: Exception, handled_before: BaseException | None = None) -> dict:
+        """Record the attempt that just failed, which counts it toward the request-wide num_retries_per_request cap"""
+        self._record_failed_attempt(kwargs, e, handled_before)  # pyright: ignore[reportUnknownArgumentType]  # the Router's untyped call kwargs
+        return kwargs
+
+    def _record_failed_attempt(
+        self,
+        request: Mapping[str, object],
+        e: Exception,
+        handled_before: BaseException | None,
+        *,
+        usage_carried: bool = False,
+    ) -> None:
         """
-        When a retry or fallback happens, record which model group, deployment and attempt just failed and why,
-        and count it toward the request-wide num_retries_per_request cap
+        Record which model group, deployment and attempt just failed and why, once, when it fails, and count it toward
+        the request-wide num_retries_per_request cap in request_retry_count, which keeps counting after the records are
+        trimmed. Whether the attempt timed out reading the answer is judged from its own error, down to
+        ``handled_before``: the error the router was handling when the attempt started, under which an earlier attempt's
+        error follows. An attempt whose usage was carried to its own spend row is not billed from its record. A request
+        with no metadata bucket has nowhere to keep the record
         """
         from litellm.litellm_core_utils.get_litellm_params import get_base_model_from_litellm_call_metadata
         from litellm.types.router import RetryAttemptRecord
 
-        _metadata_var: Final = "litellm_metadata" if "litellm_metadata" in kwargs else "metadata"
-        request_metadata: Final = cast("Mapping[str, object]", kwargs[_metadata_var])  # cast-ok: untyped kwargs
-        model_group: Final = kwargs.get("model")
+        bucket: Final = request.get(get_metadata_variable_name_from_kwargs(request))
+        request_metadata: Final = _breadcrumb_fields(bucket)
+        if request_metadata is None or not isinstance(bucket, dict):
+            return
+        model_group: Final = request.get("model")
         model_info: Final = request_metadata.get("model_info")
         deployment_id: Final = model_info.get("id") if isinstance(model_info, Mapping) else None
         base_model: Final = get_base_model_from_litellm_call_metadata(
@@ -8885,40 +9087,60 @@ class Router:
         ) or self._deployment_params_base_model(deployment_id if isinstance(deployment_id, str) else None)
         deployment_model: Final = request_metadata.get("deployment")
         attempted_retries: Final = request_metadata.get("attempted_retries")
+        failed_provider: Final = getattr(e, "llm_provider", None)
+        failed_status: Final = getattr(e, "status_code", None)
+        record_deployment_id: Final = deployment_id if isinstance(deployment_id, str) else None
+        record_attempt: Final = attempted_retries if type(attempted_retries) is int else None
+        kept_breadcrumbs: Final = _kept_retry_breadcrumbs(request_metadata.get("previous_models"))
         attempt_record: Final[RetryAttemptRecord] = {
             "model_group": model_group if isinstance(model_group, str) else None,
-            "deployment_id": deployment_id if isinstance(deployment_id, str) else None,
+            "deployment_id": record_deployment_id,
             "model": deployment_model if isinstance(deployment_model, str) else None,
             "base_model": base_model if isinstance(base_model, str) else None,
             "exception_type": type(e).__name__,
             "exception_string": str(e),
-            "attempted_retries": attempted_retries if type(attempted_retries) is int else None,
+            "llm_provider": failed_provider if isinstance(failed_provider, str) else None,
+            "status_code": failed_status if type(failed_status) is int else None,
+            "attempted_retries": record_attempt,
+            "read_timeout": not usage_carried and timed_out_reading_from_provider(e, handled_before),
         }
-        earlier_breadcrumbs: Final = request_metadata.get("previous_models")
-        kept_breadcrumbs: Final[tuple[object, ...]] = (
-            tuple(earlier_breadcrumbs)[-(RETRY_BREADCRUMB_LIMIT - 1) :]
-            if isinstance(earlier_breadcrumbs, (list, tuple))
-            else ()
-        )
-        breadcrumbs: Final = (*kept_breadcrumbs, attempt_record)
-        earlier: Final = request_metadata.get("request_retry_count")
-        request_retry_count: Final = (earlier if type(earlier) is int and 0 <= earlier else 0) + 1
+        bucket["previous_models"] = (*kept_breadcrumbs, attempt_record)
+        bucket["request_retry_count"] = _counted_failed_attempts(request_metadata) + 1
+
+    def _record_stream_failure(
+        self, request: Mapping[str, object], e: "MidStreamFallbackError", stream: object
+    ) -> None:
+        """
+        Record a stream that failed before its content and falls back, judged by the provider's own error, so a read
+        timeout bills its prompt, unless the stream recorded what it used when it failed, which its own spend row bills
+        """
+        stream_logging: Final = _stream_logging_object(stream)
+        usage_carried: Final = stream_logging is not None and stream_logging.recorded_usage_of_running_attempt()
+        self._record_failed_attempt(request, _mid_stream_retry_trigger(e), None, usage_carried=usage_carried)
+
+    def trace_retry(self, request: Mapping[str, object], e: Exception) -> None:
+        """Mark a retry or fallback hop that starts after ``e`` on the request's span, with the failed attempts counted
+        so far"""
+        request_metadata: Final = _breadcrumb_fields(request.get(get_metadata_variable_name_from_kwargs(request)))
+        if request_metadata is None:
+            return
         decision: Final = request_metadata.get("routing_decision")
         router_name: Final = decision.get("router_model_name") if isinstance(decision, Mapping) else None
-        if isinstance(router_name, str):
-            phase_event(
-                "litellm.routing.retry",
-                {
-                    "litellm.routing.router_model_name": router_name,
-                    "litellm.retry.count": request_retry_count,
-                    "error.type": type(e).__name__,
-                    **({"litellm.deployment.model_group": model_group} if isinstance(model_group, str) else {}),
-                    **({"litellm.deployment.id": deployment_id} if isinstance(deployment_id, str) else {}),
-                },
-            )
-        kwargs[_metadata_var]["previous_models"] = breadcrumbs  # rebind-ok: the logging object already holds this dict
-        kwargs[_metadata_var]["request_retry_count"] = request_retry_count  # rebind-ok: same dict, read by the cap
-        return kwargs
+        if not isinstance(router_name, str):
+            return
+        model_group: Final = request.get("model")
+        model_info: Final = request_metadata.get("model_info")
+        deployment_id: Final = model_info.get("id") if isinstance(model_info, Mapping) else None
+        phase_event(
+            "litellm.routing.retry",
+            {
+                "litellm.routing.router_model_name": router_name,
+                "litellm.retry.count": _counted_failed_attempts(request_metadata),
+                "error.type": type(e).__name__,
+                **({"litellm.deployment.model_group": model_group} if isinstance(model_group, str) else {}),
+                **({"litellm.deployment.id": deployment_id} if isinstance(deployment_id, str) else {}),
+            },
+        )
 
     def _deployment_params_base_model(self, deployment_id: str | None) -> str | None:
         """The ``base_model`` a deployment declares under ``litellm_params`` (the Azure named-deployment
@@ -9432,6 +9654,28 @@ class Router:
             if model_info.get(field) is not None or backend_value is None:
                 continue
             model_info[field] = copy.deepcopy(backend_value)
+
+    @staticmethod
+    def _inherit_builtin_direction_rates(
+        model_info: dict[str, object],  # mutable-ok: deployment cost-map entry filled in place
+        backend_model: str,
+        custom_llm_provider: str | None,
+    ) -> None:
+        """Fill the token rates a partly priced deployment leaves out from the backend model's built-in cost map
+        entry, per token direction (``inherited_direction_rates``), so the rates it does not declare bill at the
+        published price instead of 0. A deployment that declares no token rate is left alone. The raw
+        ``litellm.model_cost`` entry is the source, since ``get_model_info`` synthesizes zero rates a backend does not
+        publish and storing those would mark the deployment priced free."""
+        if all(model_info.get(field) is None for field in _DEPLOYMENT_TOKEN_RATE_FIELDS):
+            return
+        try:
+            backend_info: Final = litellm.get_model_info(model=backend_model, custom_llm_provider=custom_llm_provider)
+        except Exception:  # noqa: BLE001  # get_model_info raises plain Exception for an unmapped backend model
+            return
+        backend_entry: Final = _MODEL_INFO_ADAPTER.validate_python(
+            litellm.model_cost.get(backend_info.get("key") or "", {})
+        )
+        model_info.update(inherited_direction_rates(backend_entry, model_info))
 
     @staticmethod
     def _inherit_builtin_tiered_output_rate(
@@ -10596,6 +10840,11 @@ class Router:
                     {key: value for key, value in priced_info.items() if is_server_derived_pricing_key(key)}
                 )
         Router._inherit_builtin_base_rates_for_off_peak(
+            model_info=model_info,
+            backend_model=backend_model,
+            custom_llm_provider=deployment.litellm_params.custom_llm_provider,
+        )
+        Router._inherit_builtin_direction_rates(
             model_info=model_info,
             backend_model=backend_model,
             custom_llm_provider=deployment.litellm_params.custom_llm_provider,

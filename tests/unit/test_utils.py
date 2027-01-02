@@ -4010,54 +4010,58 @@ class TestValidateEnvironmentTencent:
         assert "TENCENT_API_KEY" in result["missing_keys"]
 
 
+GOOGLE_EMBEDDING_PROVIDERS: Final = ("vertex_ai", "gemini")
+UNSERVABLE_GOOGLE_ENCODING_FORMATS: Final = ("int8", ["float"])
+
+
 class TestVertexEmbeddingEncodingFormat:
-    """vertex_ai/gemini embeddings must accept encoding_format="float" — it's
-    the OpenAI SDK default and float lists are exactly what the vertex API
-    returns. Other values keep the unsupported-param behavior (drop with
-    drop_params, raise otherwise). Issue #33173."""
-
-    def test_encoding_format_float_is_accepted_and_dropped(self):
-        optional_params = litellm.utils.get_optional_params_embeddings(
+    @pytest.mark.parametrize("provider", GOOGLE_EMBEDDING_PROVIDERS)
+    @pytest.mark.parametrize("drop_params", [False, True])
+    @pytest.mark.parametrize("encoding_format", ["float", "base64"])
+    def test_accepts_the_encoding_formats_openai_serves(
+        self, provider: str, drop_params: bool, encoding_format: str
+    ) -> None:
+        optional_params: Final = get_optional_params_embeddings(
             model="gemini-embedding-001",
-            encoding_format="float",
-            custom_llm_provider="vertex_ai",
+            encoding_format=encoding_format,
+            dimensions=256,
+            custom_llm_provider=provider,
+            drop_params=drop_params,
         )
-        assert "encoding_format" not in optional_params
 
-    def test_encoding_format_float_accepted_for_gemini_provider(self):
-        optional_params = litellm.utils.get_optional_params_embeddings(
-            model="gemini-embedding-001",
-            encoding_format="float",
-            custom_llm_provider="gemini",
+        expected: Final = (
+            {"outputDimensionality": 256, "encoding_format": "base64"}
+            if encoding_format == "base64"
+            else {"outputDimensionality": 256}
         )
-        assert "encoding_format" not in optional_params
+        assert optional_params == expected
 
-    def test_encoding_format_base64_still_rejected_without_drop_params(self):
-        with pytest.raises(Exception, match="To drop these, set `litellm\\.drop_params=True` or for proxy") as excinfo:
-            litellm.utils.get_optional_params_embeddings(
-                model="gemini-embedding-001",
-                encoding_format="base64",
-                custom_llm_provider="vertex_ai",
+    @pytest.mark.parametrize("provider", GOOGLE_EMBEDDING_PROVIDERS)
+    @pytest.mark.parametrize("encoding_format", UNSERVABLE_GOOGLE_ENCODING_FORMATS)
+    def test_rejects_an_encoding_format_it_cannot_produce(
+        self, monkeypatch: pytest.MonkeyPatch, provider: str, encoding_format: str
+    ) -> None:
+        monkeypatch.setattr(litellm, "drop_params", False)
+
+        with pytest.raises(litellm.UnsupportedParamsError, match="encoding_format"):
+            get_optional_params_embeddings(
+                model="gemini-embedding-001", encoding_format=encoding_format, custom_llm_provider=provider
             )
-        assert "encoding_format" in str(excinfo.value)
 
-    def test_encoding_format_base64_dropped_with_drop_params(self):
-        optional_params = litellm.utils.get_optional_params_embeddings(
+    @pytest.mark.parametrize("provider", GOOGLE_EMBEDDING_PROVIDERS)
+    @pytest.mark.parametrize("encoding_format", UNSERVABLE_GOOGLE_ENCODING_FORMATS)
+    def test_drops_an_encoding_format_it_cannot_produce_under_drop_params(
+        self, provider: str, encoding_format: str
+    ) -> None:
+        optional_params: Final = get_optional_params_embeddings(
             model="gemini-embedding-001",
-            encoding_format="base64",
-            custom_llm_provider="vertex_ai",
+            encoding_format=encoding_format,
+            dimensions=256,
+            custom_llm_provider=provider,
             drop_params=True,
         )
-        assert "encoding_format" not in optional_params
 
-    def test_dimensions_still_mapped(self):
-        optional_params = litellm.utils.get_optional_params_embeddings(
-            model="gemini-embedding-001",
-            encoding_format="float",
-            dimensions=256,
-            custom_llm_provider="vertex_ai",
-        )
-        assert optional_params.get("outputDimensionality") == 256
+        assert optional_params == {"outputDimensionality": 256}
 
 
 class TestBedrockCohereEmbeddingDispatch:

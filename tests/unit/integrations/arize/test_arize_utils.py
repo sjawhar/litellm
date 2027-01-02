@@ -17,6 +17,7 @@ from litellm.integrations._types.open_inference import (
 from litellm.integrations.arize._utils import _coerce_response_obj_for_attrs, _parse_passthrough_response
 from litellm.integrations.arize.arize import ArizeLogger
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.types.llms.openai import InputTokensDetails, ResponseAPIUsage
 from litellm.types.utils import Choices, StandardCallbackDynamicParams
 
 
@@ -284,6 +285,28 @@ def test_arize_set_attributes_responses_api():
     )
 
 
+def test_arize_structured_outputs_read_dict_items():
+    """Responses output items can be plain dicts, for example when they are recovered from streamed events."""
+    from unittest.mock import MagicMock
+
+    from litellm.integrations.arize._utils import _set_structured_outputs
+
+    span = MagicMock()
+    response_obj = {
+        "output": [
+            {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "Thinking it over"}]},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "The answer is 42"}]},
+        ]
+    }
+    _set_structured_outputs(span, response_obj, MessageAttributes, SpanAttributes)
+    attrs = _collect_calls(span)
+    reasoning_key = f"{SpanAttributes.LLM_OUTPUT_MESSAGES}.0.{MessageAttributes.MESSAGE_REASONING_SUMMARY}"
+    assert attrs[reasoning_key] == "Thinking it over"
+    assert attrs[SpanAttributes.OUTPUT_VALUE] == "The answer is 42"
+    assert attrs[f"{SpanAttributes.LLM_OUTPUT_MESSAGES}.1.{MessageAttributes.MESSAGE_CONTENT}"] == "The answer is 42"
+    assert attrs[f"{SpanAttributes.LLM_OUTPUT_MESSAGES}.1.{MessageAttributes.MESSAGE_ROLE}"] == "assistant"
+
+
 def test_set_usage_outputs_pydantic_completion_usage():
     """
     Regression test for https://github.com/BerriAI/litellm/issues/13672
@@ -521,6 +544,144 @@ def test_arize_emits_cache_tokens_anthropic_style():
     attrs = _collect_calls(span)
     assert attrs[SpanAttributes.LLM_TOKEN_COUNT_PROMPT_DETAILS_CACHE_READ] == 80
     assert attrs[SpanAttributes.LLM_TOKEN_COUNT_PROMPT_DETAILS_CACHE_WRITE] == 20
+
+
+@pytest.mark.parametrize(("cached_tokens", "cache_write_tokens"), [(7, 5), (0, 0)])
+def test_arize_emits_cache_tokens_from_responses_usage(cached_tokens, cache_write_tokens):
+    """Responses usage carries both cache counts in prompt_tokens_details, and 0 is a real count."""
+    from unittest.mock import MagicMock
+
+    from litellm.integrations.arize._utils import _set_usage_outputs
+    from litellm.responses.utils import ResponseAPILoggingUtils
+    from litellm.types.llms.openai import ResponseAPIUsage
+
+    usage = ResponseAPILoggingUtils._transform_response_api_usage_to_chat_usage(
+        ResponseAPIUsage(
+            input_tokens=40,
+            output_tokens=2,
+            total_tokens=42,
+            input_tokens_details={"cached_tokens": cached_tokens, "cache_write_tokens": cache_write_tokens},
+        )
+    )
+    span = MagicMock()
+    _set_usage_outputs(span, {"usage": usage}, SpanAttributes)
+    attrs = _collect_calls(span)
+    assert attrs[SpanAttributes.LLM_TOKEN_COUNT_PROMPT_DETAILS_CACHE_WRITE] == cache_write_tokens
+    assert attrs[SpanAttributes.LLM_TOKEN_COUNT_PROMPT_DETAILS_CACHE_READ] == cached_tokens
+
+
+@pytest.mark.parametrize(
+    ("usage", "expected_read", "expected_write"),
+    [
+        pytest.param(
+            {
+                "prompt_tokens_details": {"cached_tokens": 1, "cache_write_tokens": 2},
+                "cache_read_input_tokens": 6,
+                "cache_creation_input_tokens": 5,
+            },
+            6,
+            5,
+            id="top_level_wins_when_positive_counts_disagree",
+        ),
+        pytest.param(
+            {
+                "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+                "cache_read_input_tokens": 6,
+                "cache_creation_input_tokens": 5,
+            },
+            6,
+            5,
+            id="a_positive_count_wins_over_a_zero_alias",
+        ),
+        pytest.param(
+            {"prompt_tokens_details": {"cache_write_tokens": 5}, "cache_creation_input_tokens": 0},
+            None,
+            5,
+            id="details_win_over_a_top_level_zero",
+        ),
+        pytest.param(
+            {
+                "prompt_tokens_details": {"cached_tokens": None},
+                "cache_read_input_tokens": 6,
+                "cache_creation_input_tokens": 0,
+            },
+            6,
+            0,
+            id="top_level_counts_when_details_are_missing",
+        ),
+        pytest.param(
+            {
+                "prompt_tokens_details": {"cache_write_tokens": True, "cache_creation_tokens": 4},
+                "cache_creation_input_tokens": -1,
+            },
+            None,
+            4,
+            id="invalid_counts_are_skipped",
+        ),
+        pytest.param(
+            {
+                "prompt_tokens_details": {"audio_tokens": 2},
+                "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 7},
+            },
+            0,
+            7,
+            id="input_details_beside_prompt_details_without_cache_counts",
+        ),
+        pytest.param(
+            {"prompt_tokens_details": {"cache_creation_input_tokens": 7}},
+            None,
+            7,
+            id="nested_cache_creation_input_tokens_alias",
+        ),
+        pytest.param(
+            ResponseAPIUsage(
+                input_tokens=40,
+                output_tokens=2,
+                total_tokens=42,
+                input_tokens_details=InputTokensDetails(cached_tokens=0, cache_creation_tokens=7),
+            ),
+            0,
+            7,
+            id="alias_held_as_a_pydantic_extra",
+        ),
+    ],
+)
+def test_arize_cache_counts_take_the_first_valid_alias(usage, expected_read, expected_write):
+    """Each count is the first positive one across the top-level alias and the prompt and input token details."""
+    from unittest.mock import MagicMock
+
+    from litellm.integrations.arize._utils import _set_usage_outputs
+
+    span = MagicMock()
+    _set_usage_outputs(span, {"usage": usage}, SpanAttributes)
+    attrs = _collect_calls(span)
+    assert attrs.get(SpanAttributes.LLM_TOKEN_COUNT_PROMPT_DETAILS_CACHE_READ) == expected_read
+    assert attrs.get(SpanAttributes.LLM_TOKEN_COUNT_PROMPT_DETAILS_CACHE_WRITE) == expected_write
+
+
+@pytest.mark.parametrize(
+    ("usage_fields", "expected_read", "expected_write"),
+    [
+        pytest.param({}, None, None, id="no_cache_fields"),
+        pytest.param({"prompt_tokens_details": {"cached_tokens": 0}}, 0, None, id="chat_usage_reporting_zero_reads"),
+        pytest.param({"cache_read_input_tokens": 3, "cache_creation_input_tokens": 4}, 3, 4, id="anthropic_aliases"),
+        pytest.param({"cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}, 0, 0, id="anthropic_zeros"),
+    ],
+)
+def test_arize_cache_counts_from_litellm_usage_emit_only_reported_counts(usage_fields, expected_read, expected_write):
+    """LiteLLM's Usage mirrors cache aliases into prompt_tokens_details, and a count nobody reported stays absent."""
+    from unittest.mock import MagicMock
+
+    from litellm.integrations.arize._utils import _set_usage_outputs
+    from litellm.types.utils import Usage
+
+    span = MagicMock()
+    _set_usage_outputs(
+        span, {"usage": Usage(prompt_tokens=10, completion_tokens=2, total_tokens=12, **usage_fields)}, SpanAttributes
+    )
+    attrs = _collect_calls(span)
+    assert attrs.get(SpanAttributes.LLM_TOKEN_COUNT_PROMPT_DETAILS_CACHE_READ) == expected_read
+    assert attrs.get(SpanAttributes.LLM_TOKEN_COUNT_PROMPT_DETAILS_CACHE_WRITE) == expected_write
 
 
 def test_arize_emits_no_cache_tokens_when_absent():
@@ -1554,3 +1715,65 @@ def test_parse_passthrough_response_reads_only_json_objects_from_text(
     raw: object, coerced: object, kwargs: dict[str, object], expected: dict[str, object] | None
 ):
     assert _parse_passthrough_response(raw, coerced, kwargs) == expected
+
+
+@pytest.mark.parametrize("as_dict", [False, True], ids=["typed", "dict"])
+def test_arize_renders_responses_tool_calls(as_dict):
+    """Function and custom tool calls in Responses output render as tool calls, and fill the Output pane."""
+    from unittest.mock import MagicMock
+
+    from openai.types.responses import ResponseCustomToolCall, ResponseFunctionToolCall
+
+    from litellm.integrations.arize._utils import _set_structured_outputs
+
+    items = [
+        ResponseFunctionToolCall(type="function_call", name="search", call_id="call_1", arguments='{"q": "x"}'),
+        ResponseCustomToolCall(type="custom_tool_call", name="apply_patch", call_id="call_2", input="*** Begin Patch"),
+    ]
+    span = MagicMock()
+    _set_structured_outputs(
+        span, {"output": [item.model_dump() for item in items] if as_dict else items}, MessageAttributes, SpanAttributes
+    )
+    attrs = _collect_calls(span)
+
+    for index, (name, call_id, arguments) in enumerate(
+        [("search", "call_1", '{"q": "x"}'), ("apply_patch", "call_2", "*** Begin Patch")]
+    ):
+        prefix = f"{SpanAttributes.LLM_OUTPUT_MESSAGES}.{index}"
+        tool_call = f"{prefix}.{MessageAttributes.MESSAGE_TOOL_CALLS}.0"
+        assert attrs[f"{prefix}.{MessageAttributes.MESSAGE_ROLE}"] == "assistant"
+        assert attrs[f"{tool_call}.{ToolCallAttributes.TOOL_CALL_ID}"] == call_id
+        assert attrs[f"{tool_call}.{ToolCallAttributes.TOOL_CALL_FUNCTION_NAME}"] == name
+        assert attrs[f"{tool_call}.{ToolCallAttributes.TOOL_CALL_FUNCTION_ARGUMENTS_JSON}"] == arguments
+    assert json.loads(attrs[SpanAttributes.OUTPUT_VALUE])["tool_calls"][1]["function"]["name"] == "apply_patch"
+
+
+def test_arize_responses_message_keeps_the_output_pane_beside_a_tool_call():
+    from unittest.mock import MagicMock
+
+    from litellm.integrations.arize._utils import _set_structured_outputs
+
+    output = [
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "done"}]},
+        {"type": "function_call", "name": "search", "call_id": "call_1", "arguments": "{}"},
+    ]
+    span = MagicMock()
+    _set_structured_outputs(span, {"output": output}, MessageAttributes, SpanAttributes)
+
+    assert _collect_calls(span)[SpanAttributes.OUTPUT_VALUE] == "done"
+
+
+def test_arize_responses_message_shows_only_its_output_text_parts() -> None:
+    from unittest.mock import MagicMock
+
+    from litellm.integrations.arize._utils import _set_structured_outputs
+
+    content = [
+        {"type": "output_text", "text": "visible", "annotations": []},
+        {"type": "future_internal", "text": "not-for-the-output-pane"},
+    ]
+    span = MagicMock()
+    output = [{"type": "message", "role": "assistant", "content": content}]
+    _set_structured_outputs(span, {"output": output}, MessageAttributes, SpanAttributes)
+
+    assert _collect_calls(span)[SpanAttributes.OUTPUT_VALUE] == "visible"

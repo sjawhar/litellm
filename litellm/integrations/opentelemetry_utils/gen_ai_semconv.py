@@ -29,10 +29,17 @@ Events:
   included only when content capture is enabled).
 """
 
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from enum import Enum
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final
 
+from litellm.cost.shared.cache_tokens import (
+    reported_cache_read_tokens,
+    reported_cache_write_tokens,
+    usage_object_from_metadata,
+)
 from litellm.integrations.otel.mappers.utils import drop_none
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 
@@ -67,11 +74,13 @@ _SEMCONV_REQUEST_ATTRIBUTES: Final = {
     "seed": "gen_ai.request.seed",
 }
 
-# usage_object key -> OTEL gen_ai semconv cache-token span attribute.
-_SEMCONV_CACHE_TOKEN_ATTRIBUTES: Final = {
-    "cache_creation_input_tokens": "gen_ai.usage.cache_creation.input_tokens",
-    "cache_read_input_tokens": "gen_ai.usage.cache_read.input_tokens",
-}
+# OTEL gen_ai semconv cache-token span attribute -> the usage count it reports.
+_SEMCONV_CACHE_TOKEN_ATTRIBUTES: Final[Mapping[str, Callable[[object], int | None]]] = MappingProxyType(
+    {
+        "gen_ai.usage.cache_creation.input_tokens": reported_cache_write_tokens,
+        "gen_ai.usage.cache_read.input_tokens": reported_cache_read_tokens,
+    }
+)
 
 # Name of the consolidated GenAI inference event (replaces the legacy
 # per-message gen_ai.content.prompt / per-choice gen_ai.content.completion).
@@ -190,10 +199,9 @@ class OTELGenAISemconvMixin:
         """
         if not standard_logging_payload:
             return
-        usage: Final = (standard_logging_payload.get("metadata") or {}).get("usage_object") or {}
-        for source_key, semconv_key in _SEMCONV_CACHE_TOKEN_ATTRIBUTES.items():
-            value = usage.get(source_key)
-            if value:
+        usage: Final = usage_object_from_metadata(standard_logging_payload.get("metadata"))
+        for semconv_key, reported_count in _SEMCONV_CACHE_TOKEN_ATTRIBUTES.items():
+            if value := reported_count(usage):
                 self.safe_set_attribute(span=span, key=semconv_key, value=value)
 
     def _build_inference_details_attrs(

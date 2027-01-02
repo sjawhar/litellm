@@ -1,5 +1,6 @@
 import asyncio
 import json
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any, Dict, Final, List
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -14,6 +15,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.anthropic_passthrough_logging_handler import (
     AnthropicPassthroughLoggingHandler,
 )
+from tests.unit.llms.anthropic.anthropic_docs_refusal import ANTHROPIC_DOCS_REFUSAL_MESSAGE
 
 
 async def _drain_tasks():
@@ -2164,17 +2166,18 @@ def _sse_bytes(data: dict) -> bytes:
 _ERROR_FRAME_MODEL: Final = "claude-sonnet-4-5"
 
 
-def _error_ended_stream(start_usage: dict[str, object], *, content: bool) -> list[str]:
-    """A /v1/messages stream: message_start reporting `start_usage`, a ping, a text delta where `content`, then an
-    overloaded error frame, with no message_delta"""
-    message: Final = {"id": "msg_opening", "type": "message", "role": "assistant", "content": [], "usage": start_usage}
+def _error_ended_stream(start_usage: dict[str, object] | None, *, content: bool, text: str = "ok") -> list[str]:
+    """A /v1/messages stream: message_start reporting `start_usage`, or carrying no usage object where it is None, a
+    ping, a `text` delta where `content`, then an overloaded error frame, with no message_delta"""
+    usage: Final = {} if start_usage is None else {"usage": start_usage}
+    message: Final = {"id": "msg_opening", "type": "message", "role": "assistant", "content": [], **usage}
     events: Final = (
         {"type": "message_start", "message": {**message, "model": _ERROR_FRAME_MODEL}},
         {"type": "ping"},
         *(
             (
                 {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
-                {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}},
+                {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}},
             )
             if content
             else ()
@@ -2238,14 +2241,116 @@ def test_a_messages_stream_that_relayed_no_content_before_its_error_frame_is_bil
     )
 
 
-def test_a_messages_stream_that_relayed_content_before_its_error_frame_keeps_the_cut_rule():
-    """A stream that relayed content and then ended on an error frame is a served cut: LiteLLM counted its output"""
-    billed, spend, label = _error_ended_row(_error_ended_stream({"input_tokens": 10, "output_tokens": 1}, content=True))
+def _failed_error_ended_row(chunks: list[str]) -> tuple[tuple[int, int, int], object, object]:
+    """The row the failure path records for `chunks` relayed to the client, as `_error_ended_row` reads the success row"""
+    logging_obj: Final = LiteLLMLoggingObj(
+        model=_ERROR_FRAME_MODEL,
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime.now(),
+        litellm_call_id="error-ended-failure",
+        function_id="error-ended-failure",
+    )
+    AnthropicPassthroughLoggingHandler.record_partial_usage_for_failure(
+        litellm_logging_obj=logging_obj,
+        request_body={"model": _ERROR_FRAME_MODEL, "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]},
+        all_chunks=chunks,
+        relayed_to_client=True,
+    )
+    usage: Final = logging_obj.model_call_details["combined_usage_object"]
+    counts: Final = (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens)
+    return counts, logging_obj.model_call_details["response_cost"], usage.usage_source
 
-    reply: Final = litellm.token_counter(model=_ERROR_FRAME_MODEL, text="ok", count_response_tokens=True)
+
+@pytest.mark.parametrize(
+    ("relayed", "opening_output", "relation"),
+    [
+        pytest.param("ok", lambda reply: reply + 2, "lower", id="recount-below-the-placeholder"),
+        pytest.param("a partial answer", lambda reply: reply, "equal", id="recount-equal-to-the-placeholder"),
+        pytest.param(
+            "a partial answer the deployment relayed before its error frame",
+            lambda reply: 1,
+            "higher",
+            id="recount-above-the-placeholder",
+        ),
+    ],
+)
+def test_a_messages_stream_that_relayed_content_before_its_error_frame_keeps_the_cut_rule(
+    relayed: str, opening_output: Callable[[int], int], relation: str
+):
+    """
+    A stream that relayed content and then ended on an error frame is a served cut with no final usage: LiteLLM counts
+    the output it relayed in place of message_start's placeholder, lower or higher, beside the input message_start
+    reported, and the success and failure paths bill the same counts at the same cost
+    """
+    reply: Final = litellm.token_counter(model=_ERROR_FRAME_MODEL, text=relayed, count_response_tokens=True)
+    placeholder: Final = opening_output(reply)
+    chunks: Final = _error_ended_stream({"input_tokens": 10, "output_tokens": placeholder}, content=True, text=relayed)
+
     rates: Final = litellm.model_cost[_ERROR_FRAME_MODEL]
-    assert (billed, label) == ((10, reply, 10 + reply), "estimated")
-    assert spend == pytest.approx(10 * rates["input_cost_per_token"] + reply * rates["output_cost_per_token"])
+    spend: Final = pytest.approx(10 * rates["input_cost_per_token"] + reply * rates["output_cost_per_token"])
+    expected: Final = ((10, reply, 10 + reply), spend, "estimated")
+    assert {"lower": reply < placeholder, "equal": reply == placeholder, "higher": reply > placeholder}[relation]
+    assert (_error_ended_row(chunks), _failed_error_ended_row(chunks)) == (expected, expected)
+
+
+def test_a_messages_stream_whose_message_delta_reported_its_output_before_the_error_frame_keeps_that_count():
+    """
+    A message_delta that reported the output before the error frame is the provider's final count, so the success and
+    failure paths both bill it, not the placeholder and not the relayed text counted
+    """
+    relayed: Final = "a partial answer the deployment relayed before its error frame"
+    opened: Final = _error_ended_stream({"input_tokens": 10, "output_tokens": 3}, content=True, text=relayed)
+    reported: Final = _sse_bytes({"type": "message_delta", "delta": {}, "usage": {"output_tokens": 7}}).decode()
+    chunks: Final = [*opened[:-1], reported, opened[-1]]
+
+    rates: Final = litellm.model_cost[_ERROR_FRAME_MODEL]
+    spend: Final = pytest.approx(10 * rates["input_cost_per_token"] + 7 * rates["output_cost_per_token"])
+    expected: Final = ((10, 7, 17), spend, "provider")
+    assert litellm.token_counter(model=_ERROR_FRAME_MODEL, text=relayed, count_response_tokens=True) != 7
+    assert (_error_ended_row(chunks), _failed_error_ended_row(chunks)) == (expected, expected)
+
+
+@pytest.mark.parametrize(
+    ("chunks", "counts", "source"),
+    [
+        pytest.param(
+            _error_ended_stream({"input_tokens": 12, "output_tokens": 3}, content=True),
+            (12, 3),
+            "provider",
+            id="message-start-usage",
+        ),
+        pytest.param(
+            [
+                *_error_ended_stream(None, content=False)[:-1],
+                _sse_bytes({"type": "message_delta", "delta": {}, "usage": {"output_tokens": 3}}).decode(),
+                _error_ended_stream(None, content=False)[-1],
+            ],
+            (0, 3),
+            "provider",
+            id="message-delta-usage-only",
+        ),
+        pytest.param(_error_ended_stream(None, content=True), (0, 0), "none", id="no-usage-object"),
+        pytest.param(_error_ended_stream({}, content=True), (0, 0), "none", id="usage-object-with-no-count"),
+    ],
+)
+def test_the_usage_only_fallback_reports_provider_usage_only_where_an_event_carried_a_usage_count(
+    chunks: list[str], counts: tuple[int, int], source: str
+):
+    """
+    The usage-only fallback is still built for every stream with a message_start, so its cost is as before, but only a
+    usage object that carries a count makes its usage the provider's: a message_start with no usage object reports none
+    """
+    rebuilt: Final = AnthropicPassthroughLoggingHandler.build_usage_only_response_from_chunks(
+        all_chunks=chunks, model=_ERROR_FRAME_MODEL
+    )
+
+    assert rebuilt is not None
+    assert (rebuilt.usage.prompt_tokens, rebuilt.usage.completion_tokens, rebuilt.usage.usage_source) == (
+        *counts,
+        source,
+    )
 
 
 class TestAnthropicUsageOnlyFallback:
@@ -2705,7 +2810,7 @@ class TestRecordPartialUsageForFailure:
         assert usage.prompt_tokens == 52
         assert logging_obj.model_call_details["response_cost"] > 0
 
-    def test_stashes_partial_usage_at_zero_cost_when_model_is_unpriced(self):
+    def test_stashes_partial_usage_at_an_unknown_cost_when_model_is_unpriced(self):
         logging_obj = self._make_logging_obj()
 
         AnthropicPassthroughLoggingHandler.record_partial_usage_for_failure(
@@ -2717,7 +2822,7 @@ class TestRecordPartialUsageForFailure:
 
         usage = logging_obj.model_call_details["combined_usage_object"]
         assert usage.prompt_tokens == 52
-        assert logging_obj.model_call_details["response_cost"] == 0.0
+        assert logging_obj.model_call_details["response_cost"] is None
 
     def test_leaves_logging_obj_untouched_when_nothing_streamed(self):
         logging_obj = self._make_logging_obj()
@@ -3077,3 +3182,115 @@ def test_build_complete_streaming_response(all_chunks):
     assert result.usage.prompt_tokens == 17
     assert result.usage.completion_tokens == 249
     assert result.usage.total_tokens == 266
+
+
+def _anthropic_sse_stream(stop_reason: str, stop_details: dict | None) -> list[str]:
+    events: Final = (
+        (
+            "message_start",
+            {
+                "type": "message_start",
+                "message": {
+                    "id": ANTHROPIC_DOCS_REFUSAL_MESSAGE["id"],
+                    "type": "message",
+                    "role": "assistant",
+                    "model": ANTHROPIC_DOCS_REFUSAL_MESSAGE["model"],
+                    "content": [],
+                    "usage": {"input_tokens": 412, "output_tokens": 0},
+                },
+            },
+        ),
+        (
+            "message_delta",
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": stop_reason, "stop_sequence": None, "stop_details": stop_details},
+                "usage": {"output_tokens": 0},
+            },
+        ),
+        ("message_stop", {"type": "message_stop"}),
+    )
+    return [f"event: {name}\ndata: {json.dumps(data)}\n\n" for name, data in events]
+
+
+def test_streamed_messages_refusal_stop_details_on_the_logged_response(mock_logging_obj):
+    stop_details: Final = ANTHROPIC_DOCS_REFUSAL_MESSAGE["stop_details"]
+    logged: Final = AnthropicPassthroughLoggingHandler.build_complete_streaming_response(
+        all_chunks=_anthropic_sse_stream("refusal", stop_details),
+        litellm_logging_obj=mock_logging_obj,
+        model="claude-sonnet-5-5",
+    )
+
+    assert logged.choices[0].finish_reason == "content_filter"
+    provider_fields: Final = logged.choices[0].message.provider_specific_fields
+    assert provider_fields["stop_reason"] == "refusal"
+    assert provider_fields["stop_details"] == stop_details
+
+
+def test_streamed_messages_end_turn_logs_no_stop_details(mock_logging_obj):
+    logged: Final = AnthropicPassthroughLoggingHandler.build_complete_streaming_response(
+        all_chunks=_anthropic_sse_stream("end_turn", None),
+        litellm_logging_obj=mock_logging_obj,
+        model="claude-sonnet-5-5",
+    )
+
+    assert logged.choices[0].finish_reason == "stop"
+    provider_fields: Final = logged.choices[0].message.provider_specific_fields or {}
+    assert "stop_details" not in provider_fields
+
+
+@pytest.mark.parametrize(
+    "assembly_failure",
+    [pytest.param(None, id="assembly-returns-none"), pytest.param(RuntimeError("boom"), id="assembly-raises")],
+)
+@pytest.mark.parametrize(
+    "stop_reason,stop_details,native_fields",
+    [
+        pytest.param(
+            "refusal",
+            ANTHROPIC_DOCS_REFUSAL_MESSAGE["stop_details"],
+            {"stop_reason": "refusal", "stop_details": ANTHROPIC_DOCS_REFUSAL_MESSAGE["stop_details"]},
+            id="refusal-with-details",
+        ),
+        pytest.param("refusal", None, {"stop_reason": "refusal"}, id="refusal-without-details"),
+        pytest.param("content_filtered", None, {}, id="content-filtered"),
+        pytest.param("end_turn", None, {}, id="end-turn"),
+    ],
+)
+def test_usage_only_fallback_logs_the_stop_fields_full_assembly_logs(
+    mock_logging_obj, assembly_failure, stop_reason, stop_details, native_fields
+):
+    mock_logging_obj.litellm_params = {}
+    mock_logging_obj.model_call_details["litellm_params"] = {}
+    chunks: Final = _anthropic_sse_stream(stop_reason, stop_details)
+    assembled: Final = AnthropicPassthroughLoggingHandler.build_complete_streaming_response(
+        all_chunks=chunks, litellm_logging_obj=mock_logging_obj, model="claude-sonnet-5-5"
+    )
+    with patch.object(
+        AnthropicPassthroughLoggingHandler,
+        "build_complete_streaming_response",
+        return_value=None,
+        side_effect=assembly_failure,
+    ):
+        logged: Final = AnthropicPassthroughLoggingHandler.handle_logging_anthropic_collected_chunks(
+            litellm_logging_obj=mock_logging_obj,
+            passthrough_success_handler_obj=MagicMock(),
+            url_route="/v1/messages",
+            request_body={"model": "claude-sonnet-5-5", "stream": True},
+            endpoint_type="messages",
+            start_time=datetime.now(),
+            all_chunks=chunks,
+            end_time=datetime.now(),
+        )["result"]
+
+    logged_choice: Final = logged.choices[0]
+    assembled_choice: Final = assembled.choices[0]
+    assert (logged_choice.message.provider_specific_fields or {}) == native_fields
+    assert (assembled_choice.message.provider_specific_fields or {}) == native_fields
+    assert logged_choice.finish_reason == assembled_choice.finish_reason
+    assert logged_choice.message.content == ""
+    assert (logged.usage.prompt_tokens, logged.usage.completion_tokens) == (
+        assembled.usage.prompt_tokens,
+        assembled.usage.completion_tokens,
+    )
+    assert logged.usage.prompt_tokens == ANTHROPIC_DOCS_REFUSAL_MESSAGE["usage"]["input_tokens"]

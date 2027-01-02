@@ -81,6 +81,16 @@ def _stamp_served_service_tier(response: ModelResponseStream, complete_streaming
         setattr(response, "service_tier", served_tier)  # noqa: B010  # pydantic extra, not a declared field
 
 
+def _recorded_failure(surfaced: Exception) -> Exception:
+    """The exception a stream failure reaches its caller as. The Router unwraps a MidStreamFallbackError to the
+    provider exception it carries, and the proxy's spend row records that one."""
+    from litellm.exceptions import MidStreamFallbackError
+
+    if isinstance(surfaced, MidStreamFallbackError) and surfaced.original_exception is not None:
+        return surfaced.original_exception
+    return surfaced
+
+
 def is_async_iterable(obj: object) -> bool:
     """
     Check if an object is an async iterable (can be used with 'async for').
@@ -1989,9 +1999,13 @@ class CustomStreamWrapper:
                 return processed_chunk
         except Exception as e:
             traceback_exception: Final = traceback.format_exc()
+            surfaced: Final = self._stream_fallback_error(e)
             # LOG FAILURE - handle streaming failure logging in the _next_ object, remove `handle_failure` once it's deprecated
-            threading.Thread(target=self.logging_obj.failure_handler, args=(e, traceback_exception)).start()
-            self._handle_stream_fallback_error(e)
+            threading.Thread(
+                target=self.logging_obj.failure_handler, args=(_recorded_failure(surfaced), traceback_exception)
+            ).start()
+            self._restore_consumer_correlation_context()
+            raise surfaced
 
     def fetch_sync_stream(self):
         if self.completion_stream is None and self.make_call is not None:
@@ -2126,19 +2140,13 @@ class CustomStreamWrapper:
             traceback_exception = traceback.format_exc()
             ## ADD DEBUG INFORMATION - E.G. LITELLM REQUEST TIMEOUT
             traceback_exception += f"\nLiteLLM Default Request Timeout - {litellm.request_timeout}"
-            if self.logging_obj is not None:
-                self._record_partial_usage_for_failure()
-                ## LOGGING
-                asyncio.create_task(
-                    self.logging_obj.dispatch_failure_handlers(e, traceback_exception, prefer_async_handlers=True)
-                )
-            self._handle_stream_fallback_error(e)
+            self._log_stream_failure_and_raise(e, traceback_exception)
         except (httpx.ReadError, httpx.RemoteProtocolError) as e:
             if self.received_finish_reason is None:
-                self._log_stream_failure_and_raise(e)
+                self._log_stream_failure_and_raise(e, traceback.format_exc())
             return await self._finalize_completed_stream(cache_hit=cache_hit)
         except Exception as e:
-            self._log_stream_failure_and_raise(e)
+            self._log_stream_failure_and_raise(e, traceback.format_exc())
 
     async def _finalize_completed_stream(self, cache_hit: bool) -> "ModelResponseStream":
         if self.sent_last_chunk is True:
@@ -2254,15 +2262,19 @@ class CustomStreamWrapper:
             # relies on aclose() or the best-effort __del__ guard.
             return processed_chunk
 
-    def _log_stream_failure_and_raise(self, e: Exception) -> NoReturn:
-        traceback_exception: Final = traceback.format_exc()
+    def _log_stream_failure_and_raise(self, e: Exception, traceback_exception: str) -> NoReturn:
+        """The failure callbacks get the exception the caller ends up with, the one the proxy's spend row reads."""
+        surfaced: Final = self._stream_fallback_error(e)
         if self.logging_obj is not None:
             self._record_partial_usage_for_failure()
-            ## LOGGING
+            self.logging_obj.record_attempt_failure(e)
             asyncio.create_task(
-                self.logging_obj.dispatch_failure_handlers(e, traceback_exception, prefer_async_handlers=True)
+                self.logging_obj.dispatch_failure_handlers(
+                    _recorded_failure(surfaced), traceback_exception, prefer_async_handlers=True
+                )
             )
-        self._handle_stream_fallback_error(e)
+        self._restore_consumer_correlation_context()
+        raise surfaced
 
     def _record_partial_usage_for_failure(self) -> None:
         """
@@ -2298,7 +2310,7 @@ class CustomStreamWrapper:
             backfill_missing_cache_usage_fields(usage)
             self.logging_obj.record_partial_usage_for_failure(
                 usage,
-                self.logging_obj.response_cost_calculator(result=partial_response) or 0.0,
+                self.logging_obj.response_cost_calculator(result=partial_response),
                 relayed_output=relayed_output,
             )
         except Exception as recover_error:
@@ -2312,6 +2324,11 @@ class CustomStreamWrapper:
         return any(map(_relays_output, chunks))
 
     def _handle_stream_fallback_error(self, e: Exception) -> "NoReturn":
+        surfaced: Final = self._stream_fallback_error(e)
+        self._restore_consumer_correlation_context()
+        raise surfaced
+
+    def _stream_fallback_error(self, e: Exception) -> Exception:
         """
         Common error handling for both __next__ and __anext__.
 
@@ -2332,10 +2349,9 @@ class CustomStreamWrapper:
         from litellm.exceptions import MidStreamFallbackError
 
         if isinstance(e, MidStreamFallbackError):
-            self._restore_consumer_correlation_context()
             if e.original_exception is None:
-                raise e
-            raise MidStreamFallbackError(
+                return e
+            return MidStreamFallbackError(
                 message=str(e.original_exception),
                 model=self.model,
                 llm_provider=self.custom_llm_provider or "anthropic",
@@ -2354,16 +2370,16 @@ class CustomStreamWrapper:
             mapped_exception: Exception = e
         else:
             try:
-                mapped_exception = exception_type(
+                returned: Final[object] = exception_type(
                     model=self.model,
                     custom_llm_provider=self.custom_llm_provider,
                     original_exception=e,
                     completion_kwargs={},
                     extra_kwargs={},
                 )
+                mapped_exception = returned if isinstance(returned, Exception) else e
             except Exception as mapping_error:
                 mapped_exception = mapping_error
-        self._restore_consumer_correlation_context()
 
         def _normalize_status_code(exc: Exception) -> int | None:
             """Best-effort status_code extraction."""
@@ -2391,11 +2407,11 @@ class CustomStreamWrapper:
         # Exception: 429 (rate-limit) IS retriable/transient — allow it
         # through so the Router can switch to a different model group.
         if mapped_status_code is not None and 400 <= mapped_status_code < 500 and mapped_status_code != 429:
-            raise mapped_exception
+            return mapped_exception
         if original_status_code is not None and 400 <= original_status_code < 500 and original_status_code != 429:
-            raise mapped_exception
+            return mapped_exception
 
-        raise MidStreamFallbackError(
+        return MidStreamFallbackError(
             message=str(mapped_exception),
             model=self.model,
             llm_provider=self.custom_llm_provider or "anthropic",

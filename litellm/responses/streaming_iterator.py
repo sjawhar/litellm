@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn, Protocol, cast,
 
 import httpx
 from openai._streaming import SSEDecoder
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 from typing_extensions import TypeIs
 
 import litellm
@@ -41,6 +41,7 @@ from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfi
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
 )
+from litellm.responses.sse_output_recovery import record_output_item_chunk, record_output_text_chunk
 from litellm.responses.utils import (
     ResponseAPILoggingUtils,
     ResponsesAPIRequestUtils,
@@ -269,6 +270,7 @@ _ERROR_CODE_HTTP_STATUS: Final[Mapping[str, int]] = MappingProxyType(
         "invalid_request_error": 400,
         "context_length_exceeded": 400,
         "content_policy_violation": 400,
+        "cyber_policy": 400,
         "model_not_found": 400,
     }
 )
@@ -311,7 +313,9 @@ def stream_error_status_and_message(error_obj: object) -> tuple[int, str]:
     return _status_code_for_error_fields(error_type, error_code), message
 
 
-def _map_stream_error_to_exception(error_obj: object, model: str, custom_llm_provider: str) -> Exception:
+def _map_stream_error_to_exception(
+    error_obj: object, model: str, custom_llm_provider: str, headers: Mapping[str, str] | None = None
+) -> Exception:
     from litellm.llms.base_llm.chat.transformation import BaseLLMException
 
     error_message, error_type, error_code = _error_event_fields(error_obj)
@@ -320,6 +324,7 @@ def _map_stream_error_to_exception(error_obj: object, model: str, custom_llm_pro
     provider_exception: Final = BaseLLMException(
         status_code=status_code,
         message=f"Error code: {status_code} - {{'error': {error_body}}}",
+        headers=None if headers is None else dict(headers),
         body=error_body,
     )
     try:
@@ -332,6 +337,48 @@ def _map_stream_error_to_exception(error_obj: object, model: str, custom_llm_pro
         )
     except Exception as mapped_exception:
         return mapped_exception
+
+
+_FAILED_RESPONSE_WITHOUT_ERROR: Final[Mapping[str, str]] = MappingProxyType(
+    {"message": "The provider reported a failed response"}
+)
+_RESPONSE_HEADERS: Final = TypeAdapter(dict[str, str])
+
+
+def _provider_headers(response: ResponsesAPIResponse) -> Mapping[str, str] | None:
+    try:
+        return _RESPONSE_HEADERS.validate_python(response.hidden_params.get("headers"))
+    except ValidationError:
+        return None
+
+
+def record_failed_response_usage(response: ResponsesAPIResponse, logging_obj: LiteLLMLoggingObj) -> None:
+    usage_obj: Final[ResponseAPIUsage | None] = _usage_as_model(getattr(response, "usage", None))
+    if usage_obj is None:
+        return
+    try:
+        chat_usage: Final = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage_obj)
+    except (TypeError, ValueError) as usage_error:
+        verbose_logger.debug("could not record usage for a failed response: %s", usage_error)
+        return
+    response_cost: Final = logging_obj.response_cost_calculator(result=response)
+    logging_obj.record_partial_usage_for_failure(chat_usage, response_cost)
+
+
+def raise_for_failed_response(
+    response: ResponsesAPIResponse, model: str, custom_llm_provider: str, logging_obj: LiteLLMLoggingObj
+) -> ResponsesAPIResponse:
+    """A provider can answer HTTP 200 with a response whose status is failed. Raise the error the streamed
+    response.failed event raises for it, after billing the usage the provider reported."""
+    if response.status != "failed":
+        return response
+    record_failed_response_usage(response, logging_obj)
+    raise _map_stream_error_to_exception(
+        getattr(response, "error", None) or _FAILED_RESPONSE_WITHOUT_ERROR,
+        model,
+        custom_llm_provider,
+        _provider_headers(response),
+    )
 
 
 def _mid_stream_fallback_eligible(mapped_exception: Exception) -> bool:
@@ -387,6 +434,8 @@ class BaseResponsesAPIStreamingIterator:
         self._completed_response_cache_hit: bool | None = None
         self._persist_completed_response_before_logging = True
         self._stream_created_time: float = time.time()
+        self._streamed_output_items: dict[int, dict[str, object]] = {}  # mutable-ok: filled per output_item.done
+        self._streamed_text_items: dict[int, dict[str, object]] = {}  # mutable-ok: filled per output_text.done
 
         # track request context for hooks
         self.litellm_metadata = litellm_metadata
@@ -600,6 +649,7 @@ class BaseResponsesAPIStreamingIterator:
 
                     return _terminal_chunk
 
+                self._record_streamed_output(openai_responses_api_chunk)
                 return openai_responses_api_chunk
 
             return None
@@ -612,6 +662,29 @@ class BaseResponsesAPIStreamingIterator:
             self._handle_failure(e)
             raise
 
+    def _record_streamed_output(self, event: object) -> None:
+        if not isinstance(event, BaseModel):
+            return
+        match getattr(event, "type", None):
+            case ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE:
+                record_output_item_chunk(event.model_dump(), self._streamed_output_items)
+            case ResponsesAPIStreamEvents.OUTPUT_TEXT_DONE:
+                record_output_text_chunk(event.model_dump(), self._streamed_output_items, self._streamed_text_items)
+            case _:
+                return
+
+    def _with_streamed_output(
+        self, event: ResponsesAPIStreamingResponse | None
+    ) -> ResponsesAPIStreamingResponse | None:
+        response: Final = getattr(event, "response", None)
+        if event is None or not isinstance(response, ResponsesAPIResponse) or getattr(response, "output", None):
+            return event
+        streamed: Final = {**self._streamed_text_items, **self._streamed_output_items}
+        if not streamed:
+            return event
+        output: Final = [item for _, item in sorted(streamed.items())]
+        return event.model_copy(update={"response": response.model_copy(update={"output": output})})
+
     def _log_completed_response(self, *, is_async: bool) -> None:
         if self._completed_response_logged:
             return
@@ -620,7 +693,7 @@ class BaseResponsesAPIStreamingIterator:
         if self._persist_completed_response_before_logging:
             self._persist_completed_response_to_cache(is_async=is_async)
 
-        logging_response: Final[object] = _logging_copy(self.completed_response)
+        logging_response: Final[object] = _logging_copy(self._with_streamed_output(self.completed_response))
         self._restore_provider_response_headers(logging_response)
 
         end_time: Final = datetime.now()
@@ -722,7 +795,7 @@ class BaseResponsesAPIStreamingIterator:
             return
         self.logging_obj.record_partial_usage_for_failure(
             chat_usage,
-            self.logging_obj.response_cost_calculator(result=response_obj) or 0.0,
+            self.logging_obj.response_cost_calculator(result=response_obj),
             relayed_output=bool(self._relayed_output()),
         )
         self._failure_usage_recorded = True
@@ -744,6 +817,7 @@ class BaseResponsesAPIStreamingIterator:
         mapped_exception: Final = self._map_error_event_exception(error_obj)
         if not _mid_stream_fallback_eligible(mapped_exception):
             raise mapped_exception
+        self._handle_failure(mapped_exception)
         raise MidStreamFallbackError(
             message=str(mapped_exception),
             model=self.model or "",
@@ -1098,7 +1172,7 @@ class BaseResponsesAPIStreamingIterator:
         billed: Final = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage)
         self.logging_obj.record_partial_usage_for_failure(
             billed.as_estimate() if self._bills_a_count_of_its_own() else billed,
-            self.logging_obj.response_cost_calculator(result=partial.response) or 0.0,
+            self.logging_obj.response_cost_calculator(result=partial.response),
             relayed_output=bool(self._relayed_output()),
         )
 
@@ -1354,10 +1428,15 @@ class MockResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
         request_data: dict[str, object] | None = None,
         call_type: str | None = None,
     ):
-        transformed: Final = responses_api_provider_config.transform_response_api_response(
-            model=model,
-            raw_response=response,
-            logging_obj=logging_obj,
+        transformed: Final = raise_for_failed_response(
+            responses_api_provider_config.transform_response_api_response(
+                model=model,
+                raw_response=response,
+                logging_obj=logging_obj,
+            ),
+            model,
+            custom_llm_provider or "",
+            logging_obj,
         )
         super().__init__(
             response=httpx.Response(200),
@@ -2293,7 +2372,7 @@ class ResponsesWebSocketStreaming:
         logging_result: Final = LiteLLMRealtimeStreamLoggingObject(
             usage=usage, results=self.messages, service_tier=service_tier
         )
-        response_cost: Final = self.logging_obj.response_cost_calculator(result=logging_result) or 0.0
+        response_cost: Final = self.logging_obj.response_cost_calculator(result=logging_result)
         self.logging_obj.record_partial_usage_for_failure(usage, response_cost)
 
     def _wrap_response_event(self, response_str: str) -> str:

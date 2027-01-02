@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone, tzinfo
 from types import MappingProxyType
-from typing import Final, Literal, TypedDict, cast
+from typing import Final, Literal, TypedDict, TypeVar, cast, overload
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from typing_extensions import ReadOnly
@@ -58,6 +58,47 @@ _IMAGE_TOKEN_RATE_KEYS: Final[tuple[str, ...]] = (
     "input_cost_per_image_token",
     "output_cost_per_image_token",
 )
+
+
+@dataclass(frozen=True, slots=True)
+class UnreadableRate:
+    """A rate a price table declares as a string that is not a number, so nothing it prices is known."""
+
+    key: str
+    value: str
+
+
+class UnreadableRateError(ValueError):
+    """An ``UnreadableRate`` reaching a caller that takes a plain float cost and reports an unpriced call by
+    raising, as it does for a model with no price."""
+
+    def __init__(self, rate: UnreadableRate) -> None:
+        super().__init__(f"{rate.key} is declared as {rate.value!r}, which is not a number")
+        self.rate: Final = rate
+
+
+_Priced = TypeVar("_Priced")
+
+
+def readable(priced: _Priced | UnreadableRate) -> _Priced:
+    """``priced`` itself, for a caller whose contract has no way to say a rate could not be read."""
+    if isinstance(priced, UnreadableRate):
+        raise UnreadableRateError(priced)
+    return priced
+
+
+def _priced(units: float, rate: float | UnreadableRate) -> float | UnreadableRate:
+    if not units:
+        return 0.0
+    return rate if isinstance(rate, UnreadableRate) else float(units) * rate
+
+
+def _total(*costs: float | UnreadableRate) -> float | UnreadableRate:
+    unreadable: Final = next((cost for cost in costs if isinstance(cost, UnreadableRate)), None)
+    if unreadable is not None:
+        return unreadable
+    return sum(cost for cost in costs if not isinstance(cost, UnreadableRate))
+
 
 # Pre-resolved service-tier cost-key suffixes (e.g. "_priority"). Used per
 # request in the cost-calc path, so the f-strings are built once here instead
@@ -294,25 +335,17 @@ def _prompt_exceeds_threshold(prompt_tokens: int, threshold: float, inclusive: b
 
 @dataclass(frozen=True, slots=True)
 class BatchCostRates:
-    input: float | None
-    output: float | None
-    cache_read: float | None
-    cache_creation: float | None
+    input: float | UnreadableRate | None
+    output: float | UnreadableRate | None
+    cache_read: float | UnreadableRate | None
+    cache_creation: float | UnreadableRate | None
 
 
-def _batch_rate(model_info: ModelInfo, key: str) -> float | None:
-    value: Final = model_info.get(key)
-    if isinstance(value, (int, float)):
-        return float(value)
-    if not isinstance(value, str):
-        return None
-    try:
-        return float(value)
-    except ValueError:
-        return None
+def _batch_rate(model_info: ModelInfo, key: str) -> float | UnreadableRate | None:
+    return _declared_rate(key, model_info.get(key), None)
 
 
-def _batch_tier_rate(model_info: ModelInfo, tier_key: str, flat_key: str) -> float | None:
+def _batch_tier_rate(model_info: ModelInfo, tier_key: str, flat_key: str) -> float | UnreadableRate | None:
     tier_rate: Final = _batch_rate(model_info, tier_key)
     return _batch_rate(model_info, flat_key) if tier_rate is None else tier_rate
 
@@ -338,7 +371,9 @@ def _crossed_batch_tier(model_info: ModelInfo, prefix: str, usage: Usage, inclus
     )
 
 
-def _batch_rate_for_prefix(model_info: ModelInfo, prefix: str, usage: Usage, inclusive: bool) -> float | None:
+def _batch_rate_for_prefix(
+    model_info: ModelInfo, prefix: str, usage: Usage, inclusive: bool
+) -> float | UnreadableRate | None:
     flat_key: Final = f"{prefix}{_BATCH_KEY_SUFFIX}"
     threshold: Final = _crossed_batch_tier(model_info, prefix, usage, inclusive)
     if threshold is None:
@@ -376,7 +411,9 @@ def _get_tiered_reasoning_rate(model_info: ModelInfo, usage: Usage) -> float | N
     return tier_rate(tier, "output_cost_per_reasoning_token", "output_cost_per_token")
 
 
-def _get_tiered_base_costs(model_info: ModelInfo, usage: Usage) -> tuple[float, float, float, float, float] | None:
+def _get_tiered_base_costs(
+    model_info: ModelInfo, usage: Usage
+) -> tuple[float, float, float, float, float] | UnreadableRate | None:
     """
     Resolve the base rates from a model's ``tiered_pricing`` table, if it has one.
 
@@ -395,8 +432,10 @@ def _get_tiered_base_costs(model_info: ModelInfo, usage: Usage) -> tuple[float, 
     completion_cost: Final = (
         tier_rate(tier, "output_cost_per_token")
         if "output_cost_per_token" in tier
-        else get_cost_per_unit(model_info, "output_cost_per_token") or 0.0
+        else get_cost_per_unit(model_info, "output_cost_per_token")
     )
+    if isinstance(completion_cost, UnreadableRate):
+        return completion_cost
     return (
         tier_rate(tier, "input_cost_per_token"),
         completion_cost,
@@ -629,7 +668,7 @@ def _get_token_base_cost(
     current_time: datetime | None = None,
     *,
     threshold_is_inclusive: bool = False,
-) -> tuple[float, float, float, float, float]:
+) -> tuple[float, float, float, float, float] | UnreadableRate:
     """
     Return prompt cost, completion cost, and cache costs for a given model and usage.
 
@@ -649,6 +688,8 @@ def _get_token_base_cost(
         Tuple[float, float, float, float] - (prompt_cost, completion_cost, cache_creation_cost, cache_read_cost)
     """
     tiered_base_costs: Final = _get_tiered_base_costs(model_info=model_info, usage=usage)
+    if isinstance(tiered_base_costs, UnreadableRate):
+        return tiered_base_costs
     if tiered_base_costs is not None:
         return _apply_off_peak_to_base_costs(model_info, current_time, tiered_base_costs)
 
@@ -658,12 +699,8 @@ def _get_token_base_cost(
     cache_creation_cost_key: Final = get_service_tier_cost_key("cache_creation_input_token_cost", service_tier)
     cache_read_cost_key: Final = get_service_tier_cost_key("cache_read_input_token_cost", service_tier)
 
-    prompt_base_cost = cast(  # cast-ok: model pricing data is external
-        float, get_cost_per_unit(model_info, input_cost_key)
-    )
-    completion_base_cost = cast(  # cast-ok: model pricing data is external
-        float, get_cost_per_unit(model_info, output_cost_key)
-    )
+    prompt_base_cost = get_cost_per_unit(model_info, input_cost_key)
+    completion_base_cost = get_cost_per_unit(model_info, output_cost_key)
 
     # For image generation models that don't have output_cost_per_token,
     # use output_cost_per_image_token as the base cost (all output tokens are image tokens)
@@ -714,10 +751,7 @@ def _get_token_base_cost(
                         if service_tier
                         else f"input_cost_per_token_above_{threshold_str}_tokens"
                     )
-                    prompt_base_cost = cast(
-                        float,
-                        get_cost_per_unit(model_info, tiered_input_key, prompt_base_cost),
-                    )
+                    prompt_base_cost = get_cost_per_unit(model_info, tiered_input_key, prompt_base_cost)
                     tiered_output_key = (
                         get_service_tier_cost_key(
                             f"output_cost_per_token_above_{threshold_str}_tokens",
@@ -726,14 +760,7 @@ def _get_token_base_cost(
                         if service_tier
                         else f"output_cost_per_token_above_{threshold_str}_tokens"
                     )
-                    completion_base_cost = cast(
-                        float,
-                        get_cost_per_unit(
-                            model_info,
-                            tiered_output_key,
-                            completion_base_cost,
-                        ),
-                    )
+                    completion_base_cost = get_cost_per_unit(model_info, tiered_output_key, completion_base_cost)
 
                     # Apply tiered pricing to cache costs
                     cache_creation_tiered_key = (
@@ -773,6 +800,16 @@ def _get_token_base_cost(
             except Exception:
                 continue
 
+    if isinstance(prompt_base_cost, UnreadableRate):
+        return prompt_base_cost
+    if isinstance(completion_base_cost, UnreadableRate):
+        return completion_base_cost
+    if isinstance(cache_creation_cost, UnreadableRate):
+        return cache_creation_cost
+    if isinstance(cache_creation_cost_above_1hr, UnreadableRate):
+        return cache_creation_cost_above_1hr
+    if isinstance(cache_read_cost, UnreadableRate):
+        return cache_read_cost
     input_rate_for_missing_cache_rates: Final = _off_peak_rate(
         _open_off_peak_block(model_info, current_time) or MappingProxyType({}),
         "input_cost_per_token",
@@ -796,7 +833,7 @@ def _get_token_base_cost(
     )
 
 
-def calculate_cost_component(model_info: ModelInfo, cost_key: str, usage_value: float | None) -> float:
+def calculate_cost_component(model_info: ModelInfo, cost_key: str, usage_value: float | None) -> float | UnreadableRate:
     """
     Generic cost calculator for any usage component
 
@@ -806,73 +843,80 @@ def calculate_cost_component(model_info: ModelInfo, cost_key: str, usage_value: 
         usage_value: The actual usage value (e.g., number of tokens, characters, seconds)
 
     Returns:
-        float: The calculated cost
+        float: The calculated cost, 0.0 when the rate is absent or nothing was used
+        UnreadableRate: the rate is declared as a string that is not a number and something was used
     """
-    cost_per_unit: Final = get_cost_per_unit(model_info, cost_key)
-    if cost_per_unit is not None and isinstance(cost_per_unit, float) and usage_value is not None and usage_value > 0:
-        return float(usage_value) * cost_per_unit
-    return 0.0
+    if usage_value is None or usage_value <= 0:
+        return 0.0
+    return _priced(usage_value, get_cost_per_unit(model_info, cost_key))
 
 
-def get_cost_per_unit(model_info: ModelInfo, cost_key: str, default_value: float | None = 0.0) -> float | None:
-    # Sometimes the cost per unit is a string (e.g.: If a value like "3e-7" was read from the config.yaml)
-    cost_per_unit: Final = model_info.get(cost_key)
-    if isinstance(cost_per_unit, float):
-        return cost_per_unit
-    if isinstance(cost_per_unit, int):
-        return float(cost_per_unit)
-    if isinstance(cost_per_unit, str):
-        try:
-            return float(cost_per_unit)
-        except ValueError:
-            verbose_logger.exception(
-                "litellm.litellm_core_utils.llm_cost_calc.utils.py::calculate_cost_per_component(): Exception occured - %s\nDefaulting to 0.0",
-                cost_per_unit,
-            )
+@overload
+def get_cost_per_unit(model_info: ModelInfo, cost_key: str) -> float | UnreadableRate: ...
 
-    # If the service tier key doesn't exist or is None, try to fall back to the standard key
-    if cost_per_unit is None:
-        # Check if any service tier suffix exists in the cost key
-        for suffix in _SERVICE_TIER_SUFFIXES:
-            if suffix in cost_key:
-                # Extract the base key by removing the matched suffix
-                base_key = cost_key.replace(suffix, "")
-                fallback_cost = model_info.get(base_key)
-                if isinstance(fallback_cost, float):
-                    return fallback_cost
-                if isinstance(fallback_cost, int):
-                    return float(fallback_cost)
-                if isinstance(fallback_cost, str):
-                    try:
-                        return float(fallback_cost)
-                    except ValueError:
-                        verbose_logger.exception(
-                            "litellm.litellm_core_utils.llm_cost_calc.utils.py::get_cost_per_unit(): Exception occured - %s\nDefaulting to 0.0",
-                            fallback_cost,
-                        )
-                break  # Only try the first matching suffix
 
-    return default_value
+@overload
+def get_cost_per_unit(
+    model_info: ModelInfo, cost_key: str, default_value: float | UnreadableRate
+) -> float | UnreadableRate: ...
+
+
+@overload
+def get_cost_per_unit(
+    model_info: ModelInfo, cost_key: str, default_value: float | UnreadableRate | None
+) -> float | UnreadableRate | None: ...
+
+
+def get_cost_per_unit(
+    model_info: ModelInfo, cost_key: str, default_value: float | UnreadableRate | None = 0.0
+) -> float | UnreadableRate | None:
+    """The rate ``cost_key`` declares, as a float. A string is parsed, since a value like "3e-7" read from the
+    config.yaml arrives as one. A service-tier key the table leaves out falls back to its standard key.
+    ``default_value`` when neither is declared. A declared string that is not a number is an ``UnreadableRate``,
+    never the default, so a caller cannot mistake a broken rate for an absent one."""
+    declared: Final[object] = model_info.get(cost_key)
+    if declared is not None:
+        return _declared_rate(cost_key, declared, default_value)
+    base_key: Final = next(
+        (cost_key.replace(suffix, "") for suffix in _SERVICE_TIER_SUFFIXES if suffix in cost_key), None
+    )
+    fallback: Final[object] = None if base_key is None else model_info.get(base_key)
+    if base_key is None or fallback is None:
+        return default_value
+    return _declared_rate(base_key, fallback, default_value)
+
+
+def _declared_rate(
+    key: str, value: object, default_value: float | UnreadableRate | None
+) -> float | UnreadableRate | None:
+    if isinstance(value, (int, float)):
+        return float(value)
+    if not isinstance(value, str):
+        return default_value
+    try:
+        return float(value)
+    except ValueError:
+        return UnreadableRate(key=key, value=value)
 
 
 _get_cost_per_unit = get_cost_per_unit
 
 
 def deployment_pricing(model_info: ModelInfo | None) -> ModelInfo | None:
-    """The prices a deployment sets itself, as floats; None when it sets none that parse."""
+    """The prices a deployment sets itself, as floats; None when it sets none. A price declared as a string that is
+    not a number stays as declared, so it still shadows the shared entry's price and ``get_cost_per_unit`` reports it
+    as an ``UnreadableRate`` to the calculator that bills at it, while a calculator that bills at another price is
+    unaffected."""
     if model_info is None:
         return None
     priced_keys: Final = tuple(key for key in _DEPLOYMENT_PRICING_KEYS if model_info.get(key) is not None)
+    prices: Final = tuple((key, get_cost_per_unit(model_info, key, default_value=None)) for key in priced_keys)
     pricing: Final = MappingProxyType(
-        {
-            key: price
-            for key in priced_keys
-            if (price := get_cost_per_unit(model_info, key, default_value=None)) is not None
-        }
+        {key: price.value if isinstance(price, UnreadableRate) else price for key, price in prices if price is not None}
     )
     if not pricing:
         return None
-    return cast(ModelInfo, pricing)  # cast-ok: a read-only subset of ModelInfo pricing keys, values validated above
+    return cast(ModelInfo, pricing)  # cast-ok: a read-only subset of ModelInfo pricing keys, values checked above
 
 
 def prices_tokens(model_info: ModelInfo) -> bool:
@@ -880,13 +924,13 @@ def prices_tokens(model_info: ModelInfo) -> bool:
     return any(model_info.get(key) is not None for key in _IMAGE_TOKEN_RATE_KEYS)
 
 
-def flat_image_cost(model_info: ModelInfo | None, image_response: ImageResponse) -> float:
-    """The per-image price times the images returned; 0.0 when the table sets no per-image price."""
+def flat_image_cost(model_info: ModelInfo | None, image_response: ImageResponse) -> float | UnreadableRate:
+    """The per-image price times the images returned; 0.0 when the table sets no per-image price, and an
+    ``UnreadableRate`` when the price it sets is not a number."""
     if model_info is None:
         return 0.0
-    output_cost_per_image: Final = get_cost_per_unit(model_info, "output_cost_per_image", default_value=None) or 0.0
     num_images: Final = len(image_response.data) if image_response.data else 0
-    return output_cost_per_image * num_images
+    return _priced(num_images, get_cost_per_unit(model_info, "output_cost_per_image"))
 
 
 def resolve_image_model_info(model: str, custom_llm_provider: str, model_info: ModelInfo | None) -> ModelInfo:
@@ -1092,7 +1136,7 @@ def _modality_token_cost(
     tokens: int,
     prompt_base_cost: float,
     service_tier: str | None,
-) -> float:
+) -> float | UnreadableRate:
     """
     Audio, image and video prompt tokens bill at their modality rate when the model has one.
     Without one they are ordinary prompt tokens, so they bill at `prompt_base_cost`, which
@@ -1113,114 +1157,101 @@ def _calculate_input_cost(
     cache_creation_cost: float,
     cache_creation_cost_above_1hr: float,
     service_tier: str | None = None,
-) -> float:
+) -> float | UnreadableRate:
     """
     Calculates the input cost for a given model, prompt tokens, and completion tokens.
 
     A model priced per character (`input_cost_per_character`) bills the reported character count
     in place of its text tokens, so the same prompt is never charged under both units.
+    A rate the prompt bills at that is declared as a string that is not a number comes back as the
+    ``UnreadableRate``, since the input cost is then unknown.
     """
     bills_characters: Final = (
         prompt_tokens_details["character_count"] > 0 and model_info.get("input_cost_per_character") is not None
     )
-    prompt_cost = 0.0 if bills_characters else float(prompt_tokens_details["text_tokens"]) * prompt_base_cost
-
-    ### CACHE READ COST - Now uses tiered pricing
+    text_cost: Final = 0.0 if bills_characters else float(prompt_tokens_details["text_tokens"]) * prompt_base_cost
     cache_hit_audio_tokens: Final = prompt_tokens_details["cache_hit_audio_tokens"]
     audio_cache_read_rate: Final = get_cost_per_unit(
         model_info,
         get_service_tier_cost_key("cache_read_input_audio_token_cost", service_tier),
         None,
     )
-    prompt_cost += float(prompt_tokens_details["cache_hit_tokens"] - cache_hit_audio_tokens) * cache_read_cost
-    prompt_cost += float(cache_hit_audio_tokens) * (
-        audio_cache_read_rate if audio_cache_read_rate is not None else cache_read_cost
+    cache_read_text_cost: Final = (
+        float(prompt_tokens_details["cache_hit_tokens"] - cache_hit_audio_tokens) * cache_read_cost
     )
-
-    ### AUDIO COST
-    if prompt_tokens_details["audio_tokens"] and not (
-        prompt_tokens_details["audio_length_seconds"] and model_info.get("input_cost_per_audio_per_second") is not None
-    ):
-        prompt_cost += _modality_token_cost(
+    cache_read_audio_cost: Final = _priced(
+        cache_hit_audio_tokens, audio_cache_read_rate if audio_cache_read_rate is not None else cache_read_cost
+    )
+    audio_token_cost: Final = (
+        _modality_token_cost(
             model_info,
             "input_cost_per_audio_token",
             prompt_tokens_details["audio_tokens"],
             prompt_base_cost,
             service_tier,
         )
-
-    ### IMAGE TOKEN COST
-    if prompt_tokens_details["image_tokens"] and not (
-        prompt_tokens_details["image_count"] and model_info.get("input_cost_per_image") is not None
-    ):
-        prompt_cost += _modality_token_cost(
+        if prompt_tokens_details["audio_tokens"]
+        and not (
+            prompt_tokens_details["audio_length_seconds"]
+            and model_info.get("input_cost_per_audio_per_second") is not None
+        )
+        else 0.0
+    )
+    image_token_cost: Final = (
+        _modality_token_cost(
             model_info,
             "input_cost_per_image_token",
             prompt_tokens_details["image_tokens"],
             prompt_base_cost,
             service_tier,
         )
-
-    ### VIDEO TOKEN COST
-    if prompt_tokens_details["video_tokens"] and not (
-        prompt_tokens_details["video_length_seconds"] and model_info.get("input_cost_per_video_per_second") is not None
-    ):
-        prompt_cost += _modality_token_cost(
+        if prompt_tokens_details["image_tokens"]
+        and not (prompt_tokens_details["image_count"] and model_info.get("input_cost_per_image") is not None)
+        else 0.0
+    )
+    video_token_cost: Final = (
+        _modality_token_cost(
             model_info,
             "input_cost_per_video_token",
             prompt_tokens_details["video_tokens"],
             prompt_base_cost,
             service_tier,
         )
-
-    ### CACHE WRITING COST - Now uses tiered pricing
-    if (
-        prompt_tokens_details["cache_creation_tokens"]
-        or prompt_tokens_details["cache_creation_token_details"] is not None
-    ):
-        prompt_cost += calculate_cache_writing_cost(
+        if prompt_tokens_details["video_tokens"]
+        and not (
+            prompt_tokens_details["video_length_seconds"]
+            and model_info.get("input_cost_per_video_per_second") is not None
+        )
+        else 0.0
+    )
+    cache_writing_cost: Final = (
+        calculate_cache_writing_cost(
             cache_creation_tokens=prompt_tokens_details["cache_creation_tokens"],
             cache_creation_token_details=prompt_tokens_details["cache_creation_token_details"],
             cache_creation_cost_above_1hr=cache_creation_cost_above_1hr,
             cache_creation_cost=cache_creation_cost,
         )
-
-    ### CHARACTER COST
-    if prompt_tokens_details["character_count"]:
-        prompt_cost += calculate_cost_component(
-            model_info,
-            "input_cost_per_character",
-            prompt_tokens_details["character_count"],
-        )
-
-    ### IMAGE COUNT COST
-    if prompt_tokens_details["image_count"]:
-        prompt_cost += calculate_cost_component(
-            model_info, "input_cost_per_image", prompt_tokens_details["image_count"]
-        )
-
-    ### VIDEO LENGTH COST
-    if prompt_tokens_details["video_length_seconds"]:
-        prompt_cost += calculate_cost_component(
-            model_info,
-            "input_cost_per_video_per_second",
-            prompt_tokens_details["video_length_seconds"],
-        )
-
-    ### AUDIO LENGTH COST
-    if prompt_tokens_details["audio_length_seconds"]:
-        prompt_cost += calculate_cost_component(
-            model_info,
-            "input_cost_per_audio_per_second",
-            prompt_tokens_details["audio_length_seconds"],
-        )
-
-    if prompt_tokens_details["query_count"]:
-        prompt_cost += calculate_cost_component(
-            model_info, "input_cost_per_query", prompt_tokens_details["query_count"]
-        )
-
-    return prompt_cost
+        if prompt_tokens_details["cache_creation_tokens"]
+        or prompt_tokens_details["cache_creation_token_details"] is not None
+        else 0.0
+    )
+    return _total(
+        text_cost + cache_read_text_cost,
+        cache_read_audio_cost,
+        audio_token_cost,
+        image_token_cost,
+        video_token_cost,
+        cache_writing_cost,
+        calculate_cost_component(model_info, "input_cost_per_character", prompt_tokens_details["character_count"]),
+        calculate_cost_component(model_info, "input_cost_per_image", prompt_tokens_details["image_count"]),
+        calculate_cost_component(
+            model_info, "input_cost_per_video_per_second", prompt_tokens_details["video_length_seconds"]
+        ),
+        calculate_cost_component(
+            model_info, "input_cost_per_audio_per_second", prompt_tokens_details["audio_length_seconds"]
+        ),
+        calculate_cost_component(model_info, "input_cost_per_query", prompt_tokens_details["query_count"]),
+    )
 
 
 def get_regional_uplift_multiplier(model_info: ModelInfo, data_residency: str | None) -> float:
@@ -1305,7 +1336,7 @@ def _resolve_reasoning_token_cost(
     model_info: ModelInfo,
     service_tier: str | None,
     completion_base_cost: float,
-) -> float:
+) -> float | UnreadableRate:
     tier_reasoning_key: Final = get_service_tier_cost_key("output_cost_per_reasoning_token", service_tier)
     if model_info.get(tier_reasoning_key) is not None:
         tier_reasoning_cost: Final = get_cost_per_unit(model_info, tier_reasoning_key, None)
@@ -1324,7 +1355,7 @@ def _resolve_billed_reasoning_rate(
     service_tier: str | None,
     completion_base_cost: float,
     current_time: datetime | None,
-) -> float:
+) -> float | UnreadableRate:
     off_peak: Final = _open_off_peak_block(model_info, current_time)
     off_peak_reasoning_rate: Final = (
         None if off_peak is None else _parse_off_peak_rate(off_peak.get("output_cost_per_reasoning_token"))
@@ -1368,6 +1399,9 @@ def generic_cost_per_token(
 
     Returns:
         Tuple[float, float] - prompt_cost_in_usd, completion_cost_in_usd
+
+    Raises UnreadableRateError when a rate the usage bills at is declared as a string that is not a number.
+    Its callers take a float pair and report a call they cannot price by raising, as for a model with no price.
     """
 
     ## GET MODEL INFO
@@ -1442,22 +1476,26 @@ def generic_cost_per_token(
         cache_creation_cost,
         cache_creation_cost_above_1hr,
         cache_read_cost,
-    ) = _get_token_base_cost(
-        model_info=resolved_model_info,
-        usage=usage,
-        service_tier=service_tier,
-        current_time=billing_time,
-        threshold_is_inclusive=_uses_inclusive_token_thresholds(custom_llm_provider),
+    ) = readable(
+        _get_token_base_cost(
+            model_info=resolved_model_info,
+            usage=usage,
+            service_tier=service_tier,
+            current_time=billing_time,
+            threshold_is_inclusive=_uses_inclusive_token_thresholds(custom_llm_provider),
+        )
     )
 
-    prompt_cost = _calculate_input_cost(
-        prompt_tokens_details=prompt_tokens_details,
-        model_info=resolved_model_info,
-        prompt_base_cost=prompt_base_cost,
-        cache_read_cost=cache_read_cost,
-        cache_creation_cost=cache_creation_cost,
-        cache_creation_cost_above_1hr=cache_creation_cost_above_1hr,
-        service_tier=service_tier,
+    prompt_cost = readable(
+        _calculate_input_cost(
+            prompt_tokens_details=prompt_tokens_details,
+            model_info=resolved_model_info,
+            prompt_base_cost=prompt_base_cost,
+            cache_read_cost=cache_read_cost,
+            cache_creation_cost=cache_creation_cost,
+            cache_creation_cost_above_1hr=cache_creation_cost_above_1hr,
+            service_tier=service_tier,
+        )
     )
 
     ## CALCULATE OUTPUT COST
@@ -1501,16 +1539,18 @@ def generic_cost_per_token(
         _output_cost_per_audio_token = (
             _output_cost_per_audio_token if _output_cost_per_audio_token is not None else completion_base_cost
         )
-        completion_cost += float(audio_tokens) * _output_cost_per_audio_token
+        completion_cost += float(audio_tokens) * readable(_output_cost_per_audio_token)
 
     ## REASONING COST
     if not is_text_tokens_total and reasoning_tokens and reasoning_tokens > 0:
-        completion_cost += float(reasoning_tokens) * _resolve_billed_reasoning_rate(
-            model_info=resolved_model_info,
-            usage=usage,
-            service_tier=service_tier,
-            completion_base_cost=completion_base_cost,
-            current_time=billing_time,
+        completion_cost += float(reasoning_tokens) * readable(
+            _resolve_billed_reasoning_rate(
+                model_info=resolved_model_info,
+                usage=usage,
+                service_tier=service_tier,
+                completion_base_cost=completion_base_cost,
+                current_time=billing_time,
+            )
         )
 
     ## IMAGE COST
@@ -1519,7 +1559,7 @@ def generic_cost_per_token(
         _output_cost_per_image_token = (
             _output_cost_per_image_token if _output_cost_per_image_token is not None else completion_base_cost
         )
-        completion_cost += float(image_tokens) * _output_cost_per_image_token
+        completion_cost += float(image_tokens) * readable(_output_cost_per_image_token)
 
     ## VIDEO COST
     if not is_text_tokens_total and video_tokens and video_tokens > 0:
@@ -1527,7 +1567,7 @@ def generic_cost_per_token(
         _output_cost_per_video_token = (
             _output_cost_per_video_token if _output_cost_per_video_token is not None else completion_base_cost
         )
-        completion_cost += float(video_tokens) * _output_cost_per_video_token
+        completion_cost += float(video_tokens) * readable(_output_cost_per_video_token)
 
     ## REGIONAL DATA-RESIDENCY UPLIFT
     # Applied as a flat multiplier across all token costs for the request
@@ -1634,21 +1674,24 @@ def _cost_map_billed_rates(
     data_residency: str | None,
     vertex_location: str | None,
     current_time: datetime | None,
-) -> BilledTokenRates:
+) -> BilledTokenRates | UnreadableRate:
     billing_time: Final = current_time if current_time is not None else current_billing_time()
-    (
-        prompt_base_cost,
-        completion_base_cost,
-        cache_creation_cost_rate,
-        cache_creation_cost_above_1hr_rate,
-        cache_read_cost_rate,
-    ) = _get_token_base_cost(
+    base_costs: Final = _get_token_base_cost(
         model_info=model_info,
         usage=usage,
         service_tier=service_tier,
         current_time=billing_time,
         threshold_is_inclusive=_uses_inclusive_token_thresholds(custom_llm_provider),
     )
+    if isinstance(base_costs, UnreadableRate):
+        return base_costs
+    (
+        prompt_base_cost,
+        completion_base_cost,
+        cache_creation_cost_rate,
+        cache_creation_cost_above_1hr_rate,
+        cache_read_cost_rate,
+    ) = base_costs
     reasoning_rate: Final = _resolve_billed_reasoning_rate(
         model_info=model_info,
         usage=usage,
@@ -1656,11 +1699,15 @@ def _cost_map_billed_rates(
         completion_base_cost=completion_base_cost,
         current_time=billing_time,
     )
+    if isinstance(reasoning_rate, UnreadableRate):
+        return reasoning_rate
     audio_cache_read_rate: Final = get_cost_per_unit(
         model_info,
         get_service_tier_cost_key("cache_read_input_audio_token_cost", service_tier),
         None,
     )
+    if isinstance(audio_cache_read_rate, UnreadableRate):
+        return audio_cache_read_rate
     multiplier: Final = (
         get_regional_uplift_multiplier(model_info, data_residency)
         * get_vertex_regional_endpoint_uplift(model_info, vertex_location)
@@ -1691,7 +1738,8 @@ def get_billed_token_rates(
     model_info: ModelInfo | None = None,
 ) -> BilledTokenRates | None:
     """Rates the cost calculator bills ``usage`` at, resolved exactly as the totals and the token-type
-    breakdown resolve them. None when the model's pricing cannot be resolved."""
+    breakdown resolve them. None when the model's pricing cannot be resolved, or declares a rate as a string
+    that is not a number."""
     if custom_cost_per_token is not None:
         return _custom_pricing_rates(custom_cost_per_token)
     try:
@@ -1703,7 +1751,7 @@ def get_billed_token_rates(
         )
     except Exception:  # noqa: BLE001  # get_model_info raises a bare Exception for an unmapped model: no rates
         return None
-    return _cost_map_billed_rates(
+    rates: Final = _cost_map_billed_rates(
         model_info=resolved_model_info,
         usage=usage,
         custom_llm_provider=custom_llm_provider,
@@ -1712,6 +1760,7 @@ def get_billed_token_rates(
         vertex_location=vertex_location,
         current_time=current_time,
     )
+    return None if isinstance(rates, UnreadableRate) else rates
 
 
 def get_token_type_cost_breakdown(
@@ -1785,22 +1834,26 @@ def calculate_prompt_caching_savings(
     data_residency: str | None = None,
     vertex_location: str | None = None,
     billed_at: datetime | None = None,
-) -> float:
+) -> float | None:
     """Read discount minus write premium, using the biller's rate and TTL resolution.
 
     Missing reads and unpublished (missing/zero) writes claim no saving or premium;
     explicit zero reads remain free. An unpublished 1h price uses the ordinary write rate.
     ``billed_at`` is the request's completion time, so off-peak windows resolve as the
-    biller saw them rather than at the later spend write.
+    biller saw them rather than at the later spend write. None when a rate it needs is
+    declared as a string that is not a number.
     """
     model_info_with_cache_read_default: Final = apply_provider_cache_read_default(model_info, custom_llm_provider)
-    prompt_base_cost, _, cache_creation_cost, cache_creation_cost_above_1hr, cache_read_cost = _get_token_base_cost(
+    base_costs: Final = _get_token_base_cost(
         model_info=model_info_with_cache_read_default,
         usage=usage,
         service_tier=service_tier,
         current_time=billed_at,
         threshold_is_inclusive=_uses_inclusive_token_thresholds(custom_llm_provider),
     )
+    if isinstance(base_costs, UnreadableRate):
+        return None
+    prompt_base_cost, _, cache_creation_cost, cache_creation_cost_above_1hr, cache_read_cost = base_costs
     write_rate: Final = cache_creation_cost or prompt_base_cost
     write_rate_1h: Final = cache_creation_cost_above_1hr or write_rate
     prompt_tokens_details: Final = parse_prompt_tokens_details(usage)
@@ -1989,7 +2042,9 @@ class CostCalculatorUtils:
         ``model_info`` is the deployment's own price table. Its valid prices are laid over the shared
         cost-map entry and handed to the provider calculator, so per-image, per-pixel and per-token
         deployment prices all apply while provider logic (token-first billing, grounding surcharges,
-        image counting) stays in one place. An unparseable price is logged and ignored.
+        image counting) stays in one place. A price that is not a number leaves the cost unknown where the provider
+        calculator bills at it, so that calculator raises ``UnreadableRateError`` rather than billing the shared
+        entry's price in its place.
         """
         from litellm.cost_calculator import default_image_cost_calculator
         from litellm.llms.azure_ai.image_generation.cost_calculator import (

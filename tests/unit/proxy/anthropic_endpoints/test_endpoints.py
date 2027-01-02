@@ -5,21 +5,23 @@ Test for anthropic_endpoints/endpoints.py, focusing on handling dictionary objec
 import json
 import logging
 import unittest
-from typing import Final
+from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 from litellm import Router
 from litellm._logging import verbose_proxy_logger
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy import proxy_server
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.anthropic_endpoints.endpoints import router as messages_router
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from tests.integration._support.wire import Reply, wire_server
+from tests.unit.proxy.auth.signed_in import signed_in_override
 
 
 @pytest.mark.parametrize(
@@ -57,7 +59,7 @@ def test_messages_preserves_a_bounded_retry_delay(
     )
     app: Final = FastAPI()
     app.include_router(messages_router)
-    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth()
+    app.dependency_overrides[user_api_key_auth] = signed_in_override(UserAPIKeyAuth())
     with wire_server(lambda _: reply) as provider, TestClient(app) as client:
         monkeypatch.setattr(
             proxy_server,
@@ -91,6 +93,143 @@ def test_messages_preserves_a_bounded_retry_delay(
     else:
         assert (response.status_code, response.headers.get("retry-after")) == (429, expected if anthropic else None)
         assert response.json()["error"]["type"] == "rate_limit_error"
+
+
+_REFUSAL_MESSAGE: Final = "This content was flagged for possible cybersecurity risk."
+_REFUSAL_CODE: Final = "cyber_policy"
+_FORBIDDEN_MESSAGE: Final = "This key may not use the model."
+_OPENAI_MODEL: Final = "openai/gpt-4o"
+_ANTHROPIC_MODEL: Final = "anthropic/claude-sonnet-4-5"
+
+
+class _CodedRefusal(ProxyException, HTTPException):
+    def __init__(self) -> None:
+        Exception.__init__(self, _REFUSAL_MESSAGE)
+        self.message = _REFUSAL_MESSAGE
+        self.type = "invalid_request_error"
+        self.param = None
+        self.code = "400"
+        self.openai_code = _REFUSAL_CODE
+        self.headers = {}
+        self.provider_specific_fields = None
+        self.status_code = 400
+        self.detail = _REFUSAL_MESSAGE
+
+    def to_dict(self) -> dict[str, str | None]:
+        return {"message": self.message, "type": self.type, "param": self.param, "code": _REFUSAL_CODE}
+
+
+class _FailureAnswer(CustomLogger):
+    def __init__(self, answer: Literal["returns", "raises", "forbids", "none"]) -> None:
+        super().__init__()
+        self.answer: Final = answer
+
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict,
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        traceback_str: str | None = None,
+    ) -> HTTPException | None:
+        match self.answer:
+            case "returns":
+                return _CodedRefusal()
+            case "raises":
+                raise _CodedRefusal()
+            case "forbids":
+                return HTTPException(status_code=403, detail=_FORBIDDEN_MESSAGE)
+            case "none":
+                return None
+
+
+def _provider_error(model: str, status: int) -> Reply:
+    if model == _ANTHROPIC_MODEL:
+        error: Final = {"type": "invalid_request_error", "message": "prompt is too long"}
+        return Reply(status=status, body=json.dumps({"type": "error", "error": error}).encode())
+    return Reply(
+        status=status,
+        body=json.dumps(
+            {"error": {"message": _REFUSAL_MESSAGE, "type": "invalid_request_error", "param": None, "code": _REFUSAL_CODE}}
+            if status == 400
+            else {"error": {"message": "upstream failed", "type": "server_error", "param": None, "code": "server_error"}}
+        ).encode(),
+    )
+
+
+def _messages_call(
+    monkeypatch: pytest.MonkeyPatch, model: str, status: int, stream: bool, hooks: list[CustomLogger]
+) -> tuple[int, object]:
+    import litellm
+
+    monkeypatch.setattr(litellm, "callbacks", hooks)
+    app: Final = FastAPI()
+    app.include_router(messages_router)
+    app.dependency_overrides[user_api_key_auth] = signed_in_override(UserAPIKeyAuth())
+    with wire_server(lambda _: _provider_error(model, status)) as provider, TestClient(app) as client:
+        monkeypatch.setattr(
+            proxy_server,
+            "llm_router",
+            Router(
+                model_list=[
+                    {
+                        "model_name": "test-messages",
+                        "litellm_params": {"model": model, "api_key": "<API_KEY>", "api_base": provider.url},
+                    }
+                ],
+                num_retries=0,
+            ),
+        )
+        response: Final = client.post(
+            "/v1/messages",
+            json={
+                "model": "test-messages",
+                "messages": [{"role": "user", "content": "Hello"}],
+                "max_tokens": 8,
+                "stream": stream,
+            },
+        )
+        assert len(provider.drain()) == 1
+    return response.status_code, response.json()
+
+
+_REFUSAL_ENVELOPE: Final = (
+    400,
+    {"type": "error", "error": {"type": "invalid_request_error", "message": _REFUSAL_MESSAGE}},
+)
+_FORBIDDEN_ENVELOPE: Final = (403, {"type": "error", "error": {"type": "permission_error", "message": _FORBIDDEN_MESSAGE}})
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("provider_status", [400, 500])
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [("returns", _REFUSAL_ENVELOPE), ("raises", _REFUSAL_ENVELOPE), ("forbids", _FORBIDDEN_ENVELOPE)],
+)
+def test_messages_answers_with_the_failure_hooks_replacement(
+    monkeypatch: pytest.MonkeyPatch,
+    stream: bool,
+    provider_status: int,
+    answer: Literal["returns", "raises", "forbids"],
+    expected: tuple[int, object],
+) -> None:
+    assert _messages_call(monkeypatch, _OPENAI_MODEL, provider_status, stream, [_FailureAnswer(answer)]) == expected
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("model", [_OPENAI_MODEL, _ANTHROPIC_MODEL])
+def test_messages_keeps_the_original_error_when_the_hook_gives_no_answer(
+    monkeypatch: pytest.MonkeyPatch, stream: bool, model: str
+) -> None:
+    without_hook: Final = _messages_call(monkeypatch, model, 400, stream, [])
+    with_silent_hook: Final = _messages_call(monkeypatch, model, 400, stream, [_FailureAnswer("none")])
+
+    assert with_silent_hook == without_hook
+    status, body = without_hook
+    assert status == 400
+    assert isinstance(body, dict)
+    assert body["type"] == "error"
+    assert body["error"]["type"] == "invalid_request_error"
+    assert set(body["error"]) == {"type", "message"}
 
 
 class TestAnthropicEndpoints(unittest.TestCase):
@@ -194,7 +333,7 @@ class TestBlockedResponseUsage:
             ),
             patch.object(proxy_server, "proxy_logging_obj") as mock_logging,
         ):
-            mock_logging.post_call_failure_hook = AsyncMock()
+            mock_logging.post_call_failure_hook = AsyncMock(return_value=None)
             response = await ep.anthropic_response(
                 fastapi_response=MagicMock(),
                 request=MagicMock(),
@@ -234,7 +373,7 @@ class TestProxyExceptionAnthropicEnvelope:
             ),
             patch.object(proxy_server, "proxy_logging_obj") as mock_logging,
         ):
-            mock_logging.post_call_failure_hook = AsyncMock()
+            mock_logging.post_call_failure_hook = AsyncMock(return_value=None)
             response = await ep.anthropic_response(
                 fastapi_response=MagicMock(),
                 request=request,
@@ -369,7 +508,7 @@ class TestHttpExceptionDictDetail:
                 proxy_server, "proxy_logging_obj"
             ) as mock_logging,  # test-quality-ok: module global imported at call time; no injection seam
         ):
-            mock_logging.post_call_failure_hook = AsyncMock()
+            mock_logging.post_call_failure_hook = AsyncMock(return_value=None)
             response = await ep.anthropic_response(
                 fastapi_response=MagicMock(),
                 request=request,
@@ -417,7 +556,7 @@ class TestRateLimitErrorHeaders:
                 proxy_server, "proxy_logging_obj"
             ) as mock_logging,  # test-quality-ok: module global imported at call time; no injection seam
         ):
-            mock_logging.post_call_failure_hook = AsyncMock()
+            mock_logging.post_call_failure_hook = AsyncMock(return_value=None)
             response = await ep.anthropic_response(
                 fastapi_response=MagicMock(),
                 request=request,
@@ -457,7 +596,7 @@ class TestFailureHookRequestData:
             patch.object(ep.ProxyBaseLLMRequestProcessing, "base_process_llm_request", new=fake_process),
             patch.object(proxy_server, "proxy_logging_obj") as mock_logging,
         ):
-            mock_logging.post_call_failure_hook = AsyncMock()
+            mock_logging.post_call_failure_hook = AsyncMock(return_value=None)
             response = await ep.anthropic_response(
                 fastapi_response=MagicMock(),
                 request=request,
@@ -515,7 +654,7 @@ class TestErrorLogCarriesCallId:
             ) as mock_logging,  # test-quality-ok: module global imported at call time; no injection seam
             caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"),
         ):
-            mock_logging.post_call_failure_hook = AsyncMock()
+            mock_logging.post_call_failure_hook = AsyncMock(return_value=None)
             response = await ep.anthropic_response(
                 fastapi_response=MagicMock(),
                 request=request,
@@ -553,7 +692,7 @@ class TestErrorLogCarriesCallId:
                 proxy_server, "proxy_logging_obj"
             ) as mock_logging,  # test-quality-ok: module global imported at call time; no injection seam
         ):
-            mock_logging.post_call_failure_hook = AsyncMock()
+            mock_logging.post_call_failure_hook = AsyncMock(return_value=None)
             response = await ep.anthropic_response(
                 fastapi_response=MagicMock(),
                 request=request,
@@ -744,7 +883,7 @@ class TestAuthEntriesHeaderOnResponsesBuiltOutsideTheMainPath:
             ),
             patch.object(proxy_server, "proxy_logging_obj") as mock_logging,
         ):
-            mock_logging.post_call_failure_hook = AsyncMock()
+            mock_logging.post_call_failure_hook = AsyncMock(return_value=None)
             response = await ep.anthropic_response(
                 fastapi_response=fastapi_response,
                 request=MagicMock(),
@@ -772,7 +911,7 @@ class TestAuthEntriesHeaderOnResponsesBuiltOutsideTheMainPath:
             patch.object(ep.ProxyBaseLLMRequestProcessing, "async_sse_data_generator", new=blocked_stream),
             patch.object(proxy_server, "proxy_logging_obj") as mock_logging,
         ):
-            mock_logging.post_call_failure_hook = AsyncMock()
+            mock_logging.post_call_failure_hook = AsyncMock(return_value=None)
             response = await ep.anthropic_response(
                 fastapi_response=Response(),
                 request=MagicMock(),
@@ -800,7 +939,7 @@ class TestAuthEntriesHeaderOnResponsesBuiltOutsideTheMainPath:
             ),
             patch.object(proxy_server, "proxy_logging_obj") as mock_logging,
         ):
-            mock_logging.post_call_failure_hook = AsyncMock()
+            mock_logging.post_call_failure_hook = AsyncMock(return_value=None)
             response = await ep.anthropic_response(
                 fastapi_response=Response(),
                 request=request,

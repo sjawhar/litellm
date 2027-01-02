@@ -18813,6 +18813,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/user/daily/activity/model_speed": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get User Model Speed */
+        get: operations["get_user_model_speed_user_daily_activity_model_speed_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/user/delete": {
         parameters: {
             query?: never;
@@ -39474,6 +39491,17 @@ export interface components {
             context_exceeded: boolean;
             /** Cost */
             cost: number;
+        };
+        /** ModelSpeed */
+        ModelSpeed: {
+            /** Model */
+            model: string;
+            /** Otps */
+            otps: number;
+            /** Streams */
+            streams: number;
+            /** Ttft Seconds */
+            ttft_seconds: number;
         };
         /** ModelTopKeysResponse */
         ModelTopKeysResponse: {
@@ -77554,6 +77582,39 @@ export interface operations {
                 content: {
                     "application/json": Record<string, never>[];
                     "text/csv": string;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_user_model_speed_user_daily_activity_model_speed_get: {
+        parameters: {
+            query: {
+                start_time: string;
+                end_time: string;
+                user_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelSpeed"][];
                 };
             };
             /** @description Validation Error */

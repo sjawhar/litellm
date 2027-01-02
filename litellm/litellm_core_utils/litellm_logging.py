@@ -1,6 +1,8 @@
 # What is this?
 ## Common Utility file for Logging handler
 # Logging function -> log the exact model details + what's being sent | Non-Blocking
+import asyncio
+import contextlib
 import copy
 import datetime
 import functools
@@ -12,14 +14,15 @@ import subprocess
 import sys
 import time
 import traceback
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime as dt_object
 from functools import lru_cache
 from types import MappingProxyType, TracebackType
-from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, TypeAlias, cast
 
 from httpx import Response
-from pydantic import BaseModel, JsonValue, TypeAdapter
+from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 
 import litellm
 from litellm import _custom_logger_compatible_callbacks_literal
@@ -104,6 +107,7 @@ from litellm.litellm_core_utils.logging_utils import (
     truncate_base64_in_messages,
     truncate_base64_in_messages_async,
 )
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
@@ -398,6 +402,7 @@ class RawRequestCaptured(Exception):
 
 
 _LITELLM_PARAMS: Final = TypeAdapter(dict[str, object])
+_REQUEST_METADATA: Final = TypeAdapter(dict[object, object])
 
 _DEPLOYMENT_PRICING_KEYS: Final = (
     "input_cost_per_token",
@@ -439,7 +444,7 @@ _NO_CARRIED_RATES: Final[Mapping[str, object]] = MappingProxyType({})
 
 
 def _published_direction(
-    published: ModelInfo, registered: Mapping[str, object], flat_key: str, prefixes: tuple[str, ...]
+    published: Mapping[str, object], registered: Mapping[str, object], flat_key: str, prefixes: tuple[str, ...]
 ) -> Mapping[str, object]:
     return MappingProxyType(
         {
@@ -447,6 +452,33 @@ def _published_direction(
             for key, value in published.items()
             if registered.get(key) is None
             and (key == flat_key or (key.startswith(prefixes) and key.endswith(_BATCH_PRICING_KEY_SUFFIX)))
+        }
+    )
+
+
+def _direction_rates(
+    published: Mapping[str, object], registered: Mapping[str, object], flat_key: str, prefixes: tuple[str, ...]
+) -> Mapping[str, object]:
+    if registered.get(flat_key) is not None:
+        return _NO_CARRIED_RATES
+    if registered.get(f"{flat_key}{_BATCH_PRICING_KEY_SUFFIX}") is None:
+        return _published_direction(published, registered, flat_key, prefixes)
+    standard_rate: Final = published.get(flat_key)
+    return _NO_CARRIED_RATES if standard_rate is None else MappingProxyType({flat_key: standard_rate})
+
+
+def inherited_direction_rates(
+    published: Mapping[str, object], registered: Mapping[str, object]
+) -> Mapping[str, object]:
+    """The published rates a deployment's partial pricing leaves to its model, per token direction.
+
+    A declared flat standard rate takes the whole direction, so no published rate can displace it. A declared flat
+    batch rate takes the batch side and inherits only the published standard rate, so ordinary calls still bill.
+    A direction the deployment is silent on inherits the standard rate and every published batch rate."""
+    return MappingProxyType(
+        {
+            **_direction_rates(published, registered, "input_cost_per_token", _INPUT_PRICING_KEY_PREFIXES),
+            **_direction_rates(published, registered, "output_cost_per_token", _OUTPUT_PRICING_KEY_PREFIXES),
         }
     )
 
@@ -462,13 +494,13 @@ def deployment_pricing_model_info(model_id: str | None, deployment_model: str | 
     may declare only one side of its pricing, so the side it leaves out keeps
     the model's published standard rate and every published batch rate for
     that direction (flat, long-context tier, cached, cache write) instead of
-    billing as zero. Ownership is per token direction: declaring the flat
-    standard or flat batch rate for a direction takes that whole direction, so
-    a published batch rate can never displace a standard rate the deployment
-    configured itself. A tier-only override keeps every published rate it left
-    out. OCR per-page rates count as declared pricing too; they pass through as
-    registered and ``ocr_batch_cost`` layers the published rate under each
-    per-page family the deployment leaves out.
+    billing as zero. Ownership is per token direction, as
+    ``inherited_direction_rates`` describes: a declared standard rate takes the
+    whole direction, and a declared batch rate takes only the batch side. A
+    tier-only override keeps every published rate it left out. OCR per-page
+    rates count as declared pricing too; they pass through as registered and
+    ``ocr_batch_cost`` layers the published rate under each per-page family
+    the deployment leaves out.
     """
     if model_id is None:
         return None
@@ -482,27 +514,9 @@ def deployment_pricing_model_info(model_id: str | None, deployment_model: str | 
     published: Final = _published_pricing(deployment_model)
     if published is None:
         return merged
-    declares_input: Final = (
-        registered.get("input_cost_per_token") is not None or registered.get("input_cost_per_token_batches") is not None
-    )
-    declares_output: Final = (
-        registered.get("output_cost_per_token") is not None
-        or registered.get("output_cost_per_token_batches") is not None
-    )
-    carried_input: Final = (
-        _NO_CARRIED_RATES
-        if declares_input
-        else _published_direction(published, registered, "input_cost_per_token", _INPUT_PRICING_KEY_PREFIXES)
-    )
-    carried_output: Final = (
-        _NO_CARRIED_RATES
-        if declares_output
-        else _published_direction(published, registered, "output_cost_per_token", _OUTPUT_PRICING_KEY_PREFIXES)
-    )
     priced: Final[ModelInfo] = {  # pyright: ignore[reportAssignmentType]  # carried keys are ModelInfo rates
         **merged,
-        **carried_input,
-        **carried_output,
+        **inherited_direction_rates(published, registered),
     }
     return priced
 
@@ -569,12 +583,78 @@ def mask_api_base_credentials(api_base: str) -> str:
     return api_base[:key_end] + "*" * 5 + api_base[-4:]
 
 
+FAILED_ATTEMPTS_SPEND_KEY: Final = "failed_attempts_spend"
+_LOGGING_OWNED_BILLING_FIELDS: Final = frozenset(
+    {FAILED_ATTEMPTS_SPEND_KEY, "failed_attempts_usage", "combined_usage_object", "response_cost"}
+)
+
+
+def _without_logging_owned_billing_fields(request_fields: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: value for key, value in request_fields.items() if key not in _LOGGING_OWNED_BILLING_FIELDS}
+
+
+@dataclass(frozen=True, slots=True)
+class FailedAttemptSpend:
+    usage: object
+    response_cost: float | None
+    deployment_id: str | None
+    exception: Exception | None
+
+
+@dataclass(frozen=True, slots=True)
+class ParkedStreamFailure:
+    """A failure a stream attempt raised while a router reads it. The router's decision settles it: an attempt the
+    router replaces leaves only its usage, for the replacement to carry, and any other attempt logs its failure."""
+
+    record_usage: Callable[[], None]
+    log_failure: Callable[[], None]
+
+
+def failed_attempts_spend(model_call_details: Mapping[str, object]) -> tuple[FailedAttemptSpend, ...]:
+    """The usage each earlier attempt of the request was billed for before it failed and the router moved on."""
+    carried: Final = model_call_details.get(FAILED_ATTEMPTS_SPEND_KEY)
+    if not isinstance(carried, tuple):
+        return ()
+    attempts: Final = cast("tuple[object, ...]", carried)  # cast-ok: written by carry_failed_attempt_spend
+    return tuple(attempt for attempt in attempts if isinstance(attempt, FailedAttemptSpend))
+
+
 def _timestamp_seconds(moment: object) -> float | None:
     if isinstance(moment, datetime.datetime):
         return moment.timestamp()
     if isinstance(moment, (int, float)):
         return float(moment)
     return None
+
+
+FailureLogging: TypeAlias = Literal["every_call", "deferred_to_request_end", "request_end"]
+FailureEvent: TypeAlias = Literal["async_failure", "sync_failure"]
+
+
+def _is_router_attempt_callback(callback: object) -> bool:
+    return isinstance(getattr(callback, "__self__", None), litellm.Router)
+
+
+def _failure_callbacks_for(
+    failure_logging: FailureLogging, callbacks: Sequence[litellm.CALLBACK_TYPES]
+) -> tuple[litellm.CALLBACK_TYPES, ...]:
+    """A proxy request's attempts share one Logging object. Its router cools down each failed deployment
+    as the attempt fails, while every other failure callback hears once, at request end, the error the
+    request failed with."""
+    match failure_logging:
+        case "every_call":
+            return tuple(callbacks)
+        case "deferred_to_request_end":
+            return tuple(callback for callback in callbacks if _is_router_attempt_callback(callback))
+        case "request_end":
+            return tuple(callback for callback in callbacks if not _is_router_attempt_callback(callback))
+
+
+def _with_own_metadata(params: Mapping[str, object]) -> Mapping[str, object]:
+    metadata: Final = params.get("metadata")
+    return (
+        {**params, "metadata": _REQUEST_METADATA.validate_python(metadata)} if isinstance(metadata, Mapping) else params
+    )
 
 
 class Logging(LiteLLMLoggingBaseClass):
@@ -784,6 +864,14 @@ class Logging(LiteLLMLoggingBaseClass):
         self.enqueue_deferred_logging: Callable[[], None] | None = None
         self._async_success_scheduled: bool = False
         self._async_success_enqueued: bool = False
+        self.failure_logging: FailureLogging = "every_call"
+        self._attempt_failures_logged: tuple[tuple[FailureEvent, BaseException], ...] = ()
+        self._attempt_failure: Exception | None = None
+        self._forwarded_stream_failure: Exception | None = None
+        self._closing_replaced_stream_attempt: bool = False
+        self._router_settles_stream_failures: bool = False
+        self._parked_stream_failure: ParkedStreamFailure | None = None
+        self._stream_failure_claimed: bool = False
         self.on_detached_stream_failure: Callable[[Exception], Awaitable[None]] | None = None
         self._stream_generation: int = 0
         self._success_log_generation: int = 0
@@ -973,7 +1061,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 return model_id
         return None
 
-    def failed_attempt(self, *, relayed_output: bool, response_cost: float) -> FailedAttempt:
+    def failed_attempt(self, *, relayed_output: bool, response_cost: float | None) -> FailedAttempt:
         """Snapshot the recovered charge with the attempt's order, relay status, and deployment."""
         params: Final[Mapping[str, object]] = cast(  # cast-ok: a params dict
             "Mapping[str, object]", self.litellm_params
@@ -1082,8 +1170,8 @@ class Logging(LiteLLMLoggingBaseClass):
                 "litellm_call_id": self.litellm_call_id,
                 "completion_start_time": self.completion_start_time,
                 "standard_callback_dynamic_params": self.standard_callback_dynamic_params,
-                **self.optional_params,
-                **additional_params,
+                **_without_logging_owned_billing_fields(_LITELLM_PARAMS.validate_python(optional_params)),
+                **_without_logging_owned_billing_fields(_LITELLM_PARAMS.validate_python(additional_params)),
             }
         )
 
@@ -2346,7 +2434,7 @@ class Logging(LiteLLMLoggingBaseClass):
         )
 
     def record_partial_usage_for_failure(
-        self, usage: Usage, response_cost: float, *, relayed_output: bool = True
+        self, usage: Usage, response_cost: float | None, *, relayed_output: bool = True
     ) -> None:
         """
         Stash what an interrupted stream already consumed so the failure log bills it instead of zero. A request's
@@ -2370,28 +2458,175 @@ class Logging(LiteLLMLoggingBaseClass):
         """
         if self.model_call_details.get("standard_logging_object") is None:
             return
-        end_time: Final = datetime.datetime.now(datetime.timezone.utc)
+        rebuilt: Final = self._failure_payload_over(self.model_call_details)
+        if rebuilt is not None:
+            self.model_call_details["standard_logging_object"] = rebuilt
+
+    def failure_payload_billing(
+        self, usage: Usage | None, response_cost: float | None
+    ) -> StandardLoggingPayload | None:
+        """
+        The request's failure payload over the usage and cost its failure row bills. The stored one was built when this
+        object last recorded usage or logged a failure, so a row that bills an estimate, or bills nothing once a retry or
+        fallback carried the recorded usage to its own row, gets one rebuilt over what it bills
+        """
+        stored: Final[StandardLoggingPayload | None] = self.model_call_details.get("standard_logging_object")
+        if stored is None or stored["status"] != "failure":
+            return stored
+        if usage is not None and usage is self.model_call_details.get("combined_usage_object"):
+            return stored
+        rebuilt: Final = self._failure_payload_over(
+            {**self.model_call_details, "combined_usage_object": usage, "response_cost": response_cost}
+        )
+        return stored if rebuilt is None else rebuilt
+
+    def _failure_payload_over(self, kwargs: dict[str, object]) -> StandardLoggingPayload | None:
         exception: Final[object] = self.model_call_details.get("exception")
         failure: Final = exception if isinstance(exception, Exception) else None
-        rebuilt: Final = get_standard_logging_object_payload(
-            kwargs=self.model_call_details,
+        return get_standard_logging_object_payload(
+            kwargs=kwargs,
             init_response_obj=None,
             start_time=self.start_time,
-            end_time=end_time,
+            end_time=datetime.datetime.now(datetime.timezone.utc),
             logging_obj=self,
             status="failure",
             error_str=None if failure is None else redact_string(str(failure)),
             original_exception=failure,
             standard_built_in_tools_params=self.standard_built_in_tools_params,
         )
-        if rebuilt is not None:
-            self.model_call_details["standard_logging_object"] = rebuilt
+
+    def record_attempt_failure(self, exception: Exception) -> None:
+        """Name the error a failed attempt's spend is carried with, before its queued failure logging runs."""
+        self._attempt_failure = exception
+
+    def carry_failed_attempt_spend(self) -> None:
+        """A retry or fallback reuses the request's Logging object. The usage the failed attempt recorded
+        moves to ``failed_attempts_spend`` so it keeps its own spend row and does not reach this attempt's logs."""
+        usage: Final[object] = self.model_call_details.pop("combined_usage_object", None)
+        if usage is None:
+            return
+        cost: Final[object] = self.model_call_details.pop("response_cost", None)
+        if not isinstance(usage, Usage):
+            return
+        self.model_call_details[FAILED_ATTEMPTS_SPEND_KEY] = (
+            *failed_attempts_spend(self.model_call_details),
+            FailedAttemptSpend(
+                usage=usage,
+                response_cost=float(cost) if isinstance(cost, (int, float)) else None,
+                deployment_id=self.get_router_model_id(),
+                exception=self._attempt_failure,
+            ),
+        )
+
+    @contextlib.contextmanager
+    def closing_replaced_stream_attempt(self, failure: Exception) -> Generator[None, None, None]:
+        """The window in which the router closes the stream of an attempt a retry or a fallback replaced. The stream
+        records its usage instead of logging it, so the replacement carries that usage and this failure onto the
+        attempt's own spend row."""
+        self._attempt_failure = failure
+        self._closing_replaced_stream_attempt = True
+        try:
+            yield
+        finally:
+            self._closing_replaced_stream_attempt = False
+            self._settle_parked_stream_failure(replaced=True)
+
+    def is_closing_replaced_stream_attempt(self) -> bool:
+        return self._closing_replaced_stream_attempt
+
+    @contextlib.contextmanager
+    def router_settles_stream_failures(self) -> Generator[None, None, None]:
+        """The window in which a router reads stream attempts it may replace. A failure an attempt's stream raises
+        here waits for the router's decision, and whatever the router has not settled when it stops reading is
+        logged as the request's failure."""
+        self._router_settles_stream_failures = True
+        try:
+            yield
+        finally:
+            self._router_settles_stream_failures = False
+            self._settle_parked_stream_failure(replaced=False)
+
+    def park_stream_failure(self, parked: ParkedStreamFailure) -> bool:
+        """Whether a router will settle this stream failure, which then waits for its decision."""
+        if not self._router_settles_stream_failures:
+            return False
+        self._parked_stream_failure = parked
+        return True
+
+    def _settle_parked_stream_failure(self, *, replaced: bool) -> None:
+        parked: Final = self._parked_stream_failure
+        if parked is None:
+            return
+        self._parked_stream_failure = None
+        parked.record_usage()
+        if not replaced:
+            parked.log_failure()
+
+    def recorded_usage_of_running_attempt(self) -> bool:
+        """Whether the attempt running now recorded what it used when it failed, which a retry or fallback then bills
+        on that attempt's own spend row"""
+        recorded: Final[object] = self.model_call_details.get("combined_usage_object")
+        attempt: Final = recorded.failed_attempt() if isinstance(recorded, Usage) else None
+        return attempt is not None and attempt.attempt == self._attempt_index
 
     def record_assembled_response_for_failure(self, assembled: ModelResponse) -> None:
         """Bill a fully streamed response on the failure log when a post-call hook rejects it."""
         usage: Final = getattr(assembled, "usage", None)
         if isinstance(usage, Usage):
-            self.record_partial_usage_for_failure(usage, self.response_cost_calculator(result=assembled) or 0.0)
+            self.record_partial_usage_for_failure(usage, self.response_cost_calculator(result=assembled))
+
+    def defer_failure_logging_to_request_end(self) -> None:
+        self.failure_logging = "deferred_to_request_end"
+
+    def resume_failure_logging_per_call(self) -> None:
+        self.failure_logging = "every_call"
+
+    def _should_log_failure(self, event_type: FailureEvent, exception: BaseException) -> bool:
+        if self.failure_logging != "deferred_to_request_end":
+            return self.should_run_logging(event_type=event_type)
+        return not any(kind == event_type and logged is exception for kind, logged in self._attempt_failures_logged)
+
+    def _mark_failure_logged(self, event_type: FailureEvent, exception: BaseException) -> None:
+        if self.failure_logging != "deferred_to_request_end":
+            self.mark_logging_complete(event_type=event_type)
+            return
+        self._attempt_failures_logged = (*self._attempt_failures_logged, (event_type, exception))
+
+    async def log_request_failure(
+        self, exception: Exception, traceback_exception: str, billed: tuple[Usage, float | None] | None
+    ) -> None:
+        """The request's one failure event: the exception the request failed with, and the usage and cost its
+        spend row bills, rebuilt over whatever the first failed attempt logged."""
+        if self.failure_logging != "deferred_to_request_end":
+            return
+        self.failure_logging = "request_end"
+        if billed is not None:
+            self.record_partial_usage_for_failure(*billed)
+        self.model_call_details.pop("standard_logging_object", None)
+        self.model_call_details["has_logged_async_failure"] = False
+        self.model_call_details["has_logged_sync_failure"] = False
+        await self.dispatch_failure_handlers(exception, traceback_exception, prefer_async_handlers=True)
+
+    def claim_stream_failure_report(self) -> bool:
+        if self._stream_failure_claimed:
+            return False
+        self._stream_failure_claimed = True
+        return True
+
+    def forward_stream_failure(self, exception: Exception) -> None:
+        self._forwarded_stream_failure = exception
+
+    def take_forwarded_stream_failure(self) -> Exception | None:
+        failure: Final = self._forwarded_stream_failure
+        self._forwarded_stream_failure = None
+        return failure
+
+    async def log_forwarded_stream_failure(self, exception: Exception) -> None:
+        on_stream_failure: Final = self.on_detached_stream_failure
+        if on_stream_failure is None:
+            await self.log_request_failure(exception, "", None)
+            return
+        await on_stream_failure(exception)
 
     async def dispatch_failure_handlers(
         self,
@@ -3448,7 +3683,9 @@ class Logging(LiteLLMLoggingBaseClass):
             batch_models = kwargs.get("batch_models", None)
             batch_successful_requests: Final = kwargs.get("batch_successful_requests", None)
             batch_failed_requests: Final = kwargs.get("batch_failed_requests", None)
-            has_explicit_batch_data: Final = all(x is not None for x in (batch_cost, batch_usage, batch_models))
+            has_explicit_batch_data: Final = (
+                "batch_cost" in kwargs and batch_usage is not None and batch_models is not None
+            )
             should_compute_batch_data: Final = not has_explicit_batch_data and batch_cost_is_final(result)
             if has_explicit_batch_data:
                 set_hidden_param(result, "response_cost", batch_cost)
@@ -3492,12 +3729,17 @@ class Logging(LiteLLMLoggingBaseClass):
                 set_hidden_param(result, "batch_successful_requests", batch_result.successful_requests)
                 set_hidden_param(result, "batch_failed_requests", batch_result.failed_requests)
                 result.usage = batch_result.usage
-                self.set_cost_breakdown(
-                    input_cost=batch_result.prompt_cost,
-                    output_cost=batch_result.completion_cost,
-                    total_cost=batch_result.cost,
-                    cost_for_built_in_tools_cost_usd_dollar=0.0,
-                )
+                if (
+                    batch_result.cost is not None
+                    and batch_result.prompt_cost is not None
+                    and batch_result.completion_cost is not None
+                ):
+                    self.set_cost_breakdown(
+                        input_cost=batch_result.prompt_cost,
+                        output_cost=batch_result.completion_cost,
+                        total_cost=batch_result.cost,
+                        cost_for_built_in_tools_cost_usd_dollar=0.0,
+                    )
 
         self.truncated_messages_for_logging = await truncate_base64_in_messages_async(
             StandardLoggingPayloadSetup.append_system_prompt_messages(
@@ -3908,6 +4150,7 @@ class Logging(LiteLLMLoggingBaseClass):
     ) -> None:
         """Restores trace_id/session_id contextvars once this attempt's own failure
         logging (including any nested calls its callbacks trigger) is fully done."""
+        self._attempt_failure = exception
         try:
             return self._failure_handler_body(
                 exception=exception,
@@ -3926,7 +4169,7 @@ class Logging(LiteLLMLoggingBaseClass):
         end_time: datetime.datetime | None = None,
     ) -> None:
         verbose_logger.debug("Logging Details LiteLLM-Failure Call: %s", litellm.failure_callback)
-        if not self.should_run_logging(event_type="sync_failure"):  # prevent double logging
+        if not self._should_log_failure("sync_failure", exception):  # prevent double logging
             return
         litellm_params: Final = self.model_call_details.get("litellm_params", {})
         is_sync_request: Final = self.is_sync_litellm_request(litellm_params)
@@ -3938,9 +4181,12 @@ class Logging(LiteLLMLoggingBaseClass):
                 start_time=start_time,
                 end_time=end_time,
             )
-            callbacks: Final = self.get_combined_callback_list(
-                dynamic_success_callbacks=self.dynamic_failure_callbacks,
-                global_callbacks=litellm.failure_callback,
+            callbacks: Final = _failure_callbacks_for(
+                self.failure_logging,
+                self.get_combined_callback_list(
+                    dynamic_success_callbacks=self.dynamic_failure_callbacks,
+                    global_callbacks=litellm.failure_callback,
+                ),
             )
 
             result: object = None  # result sent to all loggers, init this to None incase it's not created
@@ -3949,7 +4195,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 model_call_details=(self.model_call_details if hasattr(self, "model_call_details") else {}),
                 result=result,
             )
-            self.mark_logging_complete(event_type="sync_failure")
+            self._mark_failure_logged("sync_failure", exception)
             for callback in callbacks:
                 try:
                     should_run = self.should_run_callback(
@@ -4102,6 +4348,7 @@ class Logging(LiteLLMLoggingBaseClass):
     ) -> None:
         """Restores trace_id/session_id contextvars once this attempt's own failure
         logging (including any nested calls its callbacks trigger) is fully done."""
+        self._attempt_failure = exception
         try:
             return await self._async_failure_handler_body(
                 exception=exception,
@@ -4125,7 +4372,7 @@ class Logging(LiteLLMLoggingBaseClass):
         if self.baseline_cache_context is not None:
             await self.invalidate_baseline_cache_estimate("failed_request")
         await self.special_failure_handlers(exception=exception)
-        if not self.should_run_logging(event_type="async_failure"):  # prevent double logging
+        if not self._should_log_failure("async_failure", exception):  # prevent double logging
             return
         start_time, end_time = self._failure_handler_helper_fn(
             exception=exception,
@@ -4134,52 +4381,132 @@ class Logging(LiteLLMLoggingBaseClass):
             end_time=end_time,
         )
 
-        callbacks: Final = self.get_combined_callback_list(
-            dynamic_success_callbacks=self.dynamic_async_failure_callbacks,
-            global_callbacks=litellm._async_failure_callback,
+        callbacks: Final = _failure_callbacks_for(
+            self.failure_logging,
+            self.get_combined_callback_list(
+                dynamic_success_callbacks=self.dynamic_async_failure_callbacks,
+                global_callbacks=litellm._async_failure_callback,
+            ),
         )
 
-        result: Final = None  # result sent to all loggers, init this to None incase it's not created
-
-        self.mark_logging_complete(event_type="async_failure")
-        for callback in callbacks:
+        times: Final[tuple[object, object]] = (start_time, end_time)  # pyright: ignore[reportUnknownVariableType]  # untyped _failure_handler_helper_fn
+        self._mark_failure_logged("async_failure", exception)
+        for started, callback in enumerate(callbacks):
             try:
-                litellm_params = self.model_call_details.get("litellm_params", {})
-                should_run = self.should_run_callback(
-                    callback=callback,
-                    litellm_params=litellm_params,
-                    event_hook="async_failure_handler",
-                )
-                if not should_run:
-                    continue
-                if isinstance(callback, CustomLogger):  # custom logger class
-                    await callback.async_log_failure_event(
-                        kwargs=self.model_call_details,
-                        response_obj=result,
-                        start_time=start_time,
-                        end_time=end_time,
-                    )
-                if callable(callback):  # custom logger functions
-                    global customLogger
-                    if customLogger is None:
-                        customLogger = CustomLogger()
-                    await customLogger.async_log_event(
-                        kwargs=self.model_call_details,
-                        response_obj=result,
-                        start_time=start_time,
-                        end_time=end_time,
-                        print_verbose=print_verbose,
-                        callback_func=callback,
-                    )
-            except Exception as e:
-                verbose_logger.exception(
-                    "LiteLLM.LoggingError: [Non-Blocking] Exception occurred while failure                         logging %s\nCallback=%s",
-                    e,
-                    callback,
-                )
-                # Track callback logging failures in Prometheus
-                self._handle_callback_failure(callback=callback)
+                await self._deliver_async_failure(callback, *times)
+            except asyncio.CancelledError:
+                with contextlib.suppress(Exception):
+                    self._hand_off_async_failures(callbacks[started + 1 :], *times)
+                raise
         await flush_post_call_redis_batches()
+
+    def _hand_off_async_failures(
+        self, callbacks: Sequence[litellm.CALLBACK_TYPES], start_time: object, end_time: object
+    ) -> None:
+        rest: Final = (
+            self._remaining_failure_delivery(asyncio.get_running_loop(), callbacks, start_time, end_time)
+            if GLOBAL_LOGGING_WORKER.runs_work_enqueued_now()
+            else None
+        )
+        if rest is not None and GLOBAL_LOGGING_WORKER.enqueue_if_run_now(rest):
+            return
+        verbose_logger.warning(
+            "A failure event was cancelled before %d more logger(s) heard it. No logging worker on this loop could "
+            "take them, so they will not hear it",
+            len(callbacks),
+        )
+
+    def _remaining_failure_delivery(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        callbacks: Sequence[litellm.CALLBACK_TYPES],
+        start_time: object,
+        end_time: object,
+    ) -> Coroutine[object, None, None] | None:
+        try:
+            event: Final = self._failure_event_copy()
+        except ValidationError:
+            verbose_logger.exception(
+                "The call details of a cancelled failure event could not be copied for its loggers"
+            )
+            return None
+        return event._deliver_async_failures(loop, callbacks, start_time, end_time)
+
+    def _failure_event_copy(self) -> "Logging":
+        """For the loggers that hear this failure after its caller moved on. A later failure on this object replaces
+        the call details and updates the request metadata in place"""
+        event: Final = copy.copy(self)
+        params: Final = self.model_call_details.get("litellm_params")
+        event.model_call_details = (
+            {
+                **self.model_call_details,
+                "litellm_params": _with_own_metadata(_LITELLM_PARAMS.validate_python(params)),
+            }
+            if isinstance(params, dict)
+            else dict(self.model_call_details)
+        )
+        return event
+
+    async def _deliver_async_failures(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        callbacks: Sequence[litellm.CALLBACK_TYPES],
+        start_time: object,
+        end_time: object,
+    ) -> None:
+        """The loggers a failure event had not reached when its caller was cancelled. They run only on the caller's
+        loop, since they may await its objects, and a worker shared by another running loop can move its queue there"""
+        if asyncio.get_running_loop() is not loop:
+            verbose_logger.warning(
+                "%d logger(s) left by a cancelled failure event reached another event loop than their caller's, so "
+                "they will not hear it",
+                len(callbacks),
+            )
+            return
+        for callback in callbacks:
+            await self._deliver_async_failure(callback, start_time, end_time)
+        await flush_post_call_redis_batches()
+
+    async def _deliver_async_failure(
+        self, callback: litellm.CALLBACK_TYPES, start_time: object, end_time: object
+    ) -> None:
+        result: Final = None  # result sent to all loggers, init this to None incase it's not created
+        try:
+            litellm_params: Final = self.model_call_details.get("litellm_params", {})
+            should_run: Final = self.should_run_callback(
+                callback=callback,
+                litellm_params=litellm_params,
+                event_hook="async_failure_handler",
+            )
+            if not should_run:
+                return
+            if isinstance(callback, CustomLogger):  # custom logger class
+                await callback.async_log_failure_event(
+                    kwargs=self.model_call_details,
+                    response_obj=result,
+                    start_time=start_time,
+                    end_time=end_time,
+                )
+            if callable(callback):  # custom logger functions
+                global customLogger
+                if customLogger is None:
+                    customLogger = CustomLogger()  # rebind-ok: lazily built module logger
+                await customLogger.async_log_event(
+                    kwargs=self.model_call_details,
+                    response_obj=result,
+                    start_time=start_time,
+                    end_time=end_time,
+                    print_verbose=print_verbose,
+                    callback_func=callback,
+                )
+        except Exception as e:
+            verbose_logger.exception(
+                "LiteLLM.LoggingError: [Non-Blocking] Exception occurred while failure                         logging %s\nCallback=%s",
+                e,
+                callback,
+            )
+            # Track callback logging failures in Prometheus
+            self._handle_callback_failure(callback=callback)
 
     def get_trace_id(self, service_name: Literal["langfuse"]) -> str | None:
         """
@@ -6414,12 +6741,21 @@ class StandardLoggingPayloadSetup:
             return None
 
     @staticmethod
+    def get_error_traceback_frames(original_exception: BaseException | None) -> str:
+        from litellm.constants import MAXIMUM_TRACEBACK_LINES_TO_LOG
+
+        if original_exception is None or not (
+            litellm.log_client_error_tracebacks or not is_expected_client_error(original_exception)
+        ):
+            return ""
+        tb: Final[TracebackType | None] = getattr(original_exception, "__traceback__", None)
+        return "".join(traceback.format_tb(tb)[:MAXIMUM_TRACEBACK_LINES_TO_LOG]) if tb else ""
+
+    @staticmethod
     def get_error_information(
         original_exception: Exception | None,
         traceback_str: str | None = None,
     ) -> StandardLoggingPayloadErrorInformation:
-        from litellm.constants import MAXIMUM_TRACEBACK_LINES_TO_LOG
-
         # ProxyException uses .code, LiteLLM exceptions use .status_code,
         # httpx.HTTPStatusError exposes status only as .response.status_code.
         # Stringified for Prisma JSON compatibility.
@@ -6435,14 +6771,9 @@ class StandardLoggingPayloadSetup:
         error_class: Final[str] = str(original_exception.__class__.__name__) if original_exception else ""
         _llm_provider_in_exception: Final = getattr(original_exception, "llm_provider", "")
 
-        traceback_info = traceback_str or ""
-        if original_exception and (
-            litellm.log_client_error_tracebacks or not is_expected_client_error(original_exception)
-        ):
-            tb: Final[TracebackType | None] = getattr(original_exception, "__traceback__", None)
-            if tb:
-                tb_lines: Final = traceback.format_tb(tb)
-                traceback_info += "".join(tb_lines[:MAXIMUM_TRACEBACK_LINES_TO_LOG])  # Limit to first 100 lines
+        traceback_info: Final = (traceback_str or "") + StandardLoggingPayloadSetup.get_error_traceback_frames(
+            original_exception
+        )
 
         # Prefer the `.message` attribute (set by ProxyException and every
         # litellm.exceptions.* class) over str(exc); ProxyException does not

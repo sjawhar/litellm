@@ -12,6 +12,12 @@ from urllib.parse import urlsplit
 
 from typing_extensions import ReadOnly, TypedDict
 
+from litellm.cost.shared.cache_tokens import (
+    reported_cache_read_tokens,
+    reported_cache_write_tokens,
+    reported_token_count,
+    usage_object_from_metadata,
+)
 from litellm.integrations.otel.model.metadata import RequestContext, RequestIdentity, allowlisted_metadata
 from litellm.integrations.otel.model.semconv import (
     GenAIOperation,
@@ -67,31 +73,6 @@ _EMPTY_METADATA: Final[Mapping[str, str]] = MappingProxyType({})
 # --- typed sub-structures ---------------------------------------------------- #
 
 
-def _cache_token_value(*values: object) -> int | None:
-    explicit_zero = False
-    invalid_before_zero = False
-    for raw_value in values:
-        if raw_value is None:
-            continue
-        if isinstance(raw_value, bool):
-            parsed = None
-        else:
-            try:
-                parsed = as_int(raw_value)
-            except (OverflowError, ValueError):
-                parsed = None
-        if parsed is None:
-            if not explicit_zero:
-                invalid_before_zero = True
-        elif parsed > 0:
-            return parsed
-        elif parsed == 0:
-            explicit_zero = True
-        elif not explicit_zero:
-            invalid_before_zero = True
-    return 0 if explicit_zero and not invalid_before_zero else None
-
-
 @dataclass(frozen=True)
 class LLMRequestParams:
     temperature: float | None = None
@@ -145,13 +126,8 @@ class LLMUsage:
     @classmethod
     def from_standard_logging_payload(cls, payload: StandardLoggingPayload) -> LLMUsage:
         # Cache token counts only exist on the raw provider usage object under metadata
-        metadata: Final[Mapping[str, object]] = payload.get("metadata") or {}
-        raw_usage: Final = metadata.get("usage_object")
+        raw_usage: Final = usage_object_from_metadata(payload.get("metadata"))
         usage_object: Final[Mapping[str, object]] = raw_usage if isinstance(raw_usage, Mapping) else {}
-        raw_details: Final = usage_object.get("prompt_tokens_details")
-        prompt_details: Final[Mapping[str, object]] = (
-            raw_details if isinstance(raw_details, Mapping) else MappingProxyType({})
-        )
         raw_completion_details: Final = usage_object.get("completion_tokens_details")
         completion_details: Final[Mapping[str, object]] = (
             raw_completion_details if isinstance(raw_completion_details, Mapping) else MappingProxyType({})
@@ -160,18 +136,9 @@ class LLMUsage:
             input_tokens=as_int(payload.get("prompt_tokens")),
             output_tokens=as_int(payload.get("completion_tokens")),
             total_tokens=as_int(payload.get("total_tokens")),
-            cache_creation_input_tokens=_cache_token_value(
-                usage_object.get("cache_creation_input_tokens"),
-                prompt_details.get("cache_write_tokens"),
-                prompt_details.get("cache_creation_tokens"),
-                prompt_details.get("cache_creation_input_tokens"),
-            ),
-            cache_read_input_tokens=_cache_token_value(
-                usage_object.get("cache_read_input_tokens"),
-                prompt_details.get("cached_tokens"),
-                usage_object.get("prompt_cache_hit_tokens"),
-            ),
-            reasoning_tokens=_cache_token_value(completion_details.get("reasoning_tokens")),
+            cache_creation_input_tokens=reported_cache_write_tokens(raw_usage),
+            cache_read_input_tokens=reported_cache_read_tokens(raw_usage),
+            reasoning_tokens=reported_token_count(completion_details.get("reasoning_tokens")),
         )
 
 
@@ -810,7 +777,39 @@ def _output_choices(response: Mapping[str, object]) -> tuple[Mapping[str, object
         or _search_choices(response)
         or _image_choices(response)
         or _binary_choices(response)
+        or _responses_item_stub_choices(response)
     )
+
+
+_ITEM_STUB_FIELDS: Final = ("type", "id")
+_UNSTUBBED_ITEM_TYPES: Final = frozenset({"reasoning"})
+
+
+def _item_stub(item: Mapping[str, object]) -> Mapping[str, str]:
+    return {name: value for name in _ITEM_STUB_FIELDS if isinstance(value := item.get(name), str)}
+
+
+def _responses_item_stub_choices(response: Mapping[str, object]) -> tuple[_Choice, ...]:
+    """A Responses output with no text or tool call, such as a lone compaction item, names its items other than
+    reasoning and never logs their content."""
+    items: Final = tuple(
+        item for item in _dicts(response.get("output")) if item.get("type") not in _UNSTUBBED_ITEM_TYPES
+    )
+    stubs: Final = tuple(stub for item in items if (stub := _item_stub(item)))
+    return (_text_choice(json.dumps(stubs)),) if stubs else ()
+
+
+def _reply_mapping(response: object) -> Mapping[str, object] | None:
+    dump: Final = getattr(response, "model_dump", None)
+    return as_str_mapping(dump(mode="json", fallback=str) if callable(dump) else response)
+
+
+def responses_output_choices(response: object) -> tuple[Mapping[str, object], ...]:
+    """A Responses reply's output as chat-shaped choices, for an exporter that renders only chat choices."""
+    mapping: Final = _reply_mapping(response)
+    if mapping is None:
+        return ()
+    return _responses_choices(mapping) or _responses_item_stub_choices(mapping)
 
 
 def _text_choice(content: str, finish_reason: str | None = None) -> _Choice:

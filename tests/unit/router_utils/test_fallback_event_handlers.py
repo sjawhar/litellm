@@ -54,8 +54,8 @@ class FakeRouter:
     fallback_access_check = None
     fallback_budget_check = None
 
-    def log_retry(self, kwargs, e):
-        return kwargs
+    def trace_retry(self, request, e):
+        pass
 
     async def async_function_with_fallbacks(self, *args, **kwargs):
         return StreamingWrapper()
@@ -65,8 +65,8 @@ class AlwaysFailRouter:
     fallback_access_check = None
     fallback_budget_check = None
 
-    def log_retry(self, kwargs, e):
-        return kwargs
+    def trace_retry(self, request, e):
+        pass
 
     async def async_function_with_fallbacks(self, *args, **kwargs):
         raise RuntimeError("fallback model also failed")
@@ -133,8 +133,8 @@ class RecordingRouter:
     def __init__(self):
         self.received_kwargs = None
 
-    def log_retry(self, kwargs, e):
-        return kwargs
+    def trace_retry(self, request, e):
+        pass
 
     async def async_function_with_fallbacks(self, *args, **kwargs):
         self.received_kwargs = kwargs
@@ -196,8 +196,8 @@ class AttemptRecordingRouter:
         self.attempted_model_groups = []
         self.received_kwargs = None
 
-    def log_retry(self, kwargs, e):
-        return kwargs
+    def trace_retry(self, request, e):
+        pass
 
     async def async_function_with_fallbacks(self, *args, **kwargs):
         self.attempted_model_groups.append(kwargs.get("model"))
@@ -582,8 +582,8 @@ class RecordingFailRouter:
     def __init__(self):
         self.attempted_models = []
 
-    def log_retry(self, kwargs, e):
-        return kwargs
+    def trace_retry(self, request, e):
+        pass
 
     async def async_function_with_fallbacks(self, *args, **kwargs):
         self.attempted_models.append(kwargs.get("model"))
@@ -1092,8 +1092,8 @@ class TestRunAsyncFallbackTriggersCooldown:
         def __init__(self):
             self.cooldown_time = 60.0
 
-        def log_retry(self, kwargs, e):
-            return kwargs
+        def trace_retry(self, request, e):
+            pass
 
         def get_model_info(self, id):
             return None
@@ -1891,13 +1891,17 @@ def test_committed_retry_budget_for_request_is_the_budget_a_retry_stamped(kwargs
     assert committed_retry_budget_for_request(kwargs) == expected
 
 
-def test_carry_over_routed_deployment_copies_model_info_into_the_snapshot():
+def test_carry_over_routed_deployment_copies_model_info_and_model_into_the_snapshot():
     live_kwargs = {"litellm_metadata": {"model_info": {"id": "dep-1"}, "deployment": "anthropic/glm-a"}}
     snapshot = {"litellm_metadata": {"model_group": "glm"}}
 
     carry_over_routed_deployment(live_kwargs=live_kwargs, snapshot=snapshot)
 
-    assert snapshot["litellm_metadata"] == {"model_group": "glm", "model_info": {"id": "dep-1"}}
+    assert snapshot["litellm_metadata"] == {
+        "model_group": "glm",
+        "model_info": {"id": "dep-1"},
+        "deployment": "anthropic/glm-a",
+    }
     assert snapshot["litellm_metadata"]["model_info"] is not live_kwargs["litellm_metadata"]["model_info"]
     assert routed_deployment_id(snapshot) == "dep-1"
 

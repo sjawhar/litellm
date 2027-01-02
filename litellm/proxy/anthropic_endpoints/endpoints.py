@@ -314,14 +314,15 @@ async def anthropic_response(
             ),
         )
     except Exception as e:
-        await proxy_logging_obj.post_call_failure_hook(
+        hook_answer: Final = await proxy_logging_obj.post_call_failure_hook(
             user_api_key_dict=user_api_key_dict, original_exception=e, request_data=base_llm_response_processor.data
         )
         log_llm_api_exception(e, base_llm_response_processor.litellm_call_id)
+        failure: Final[Exception] = e if hook_answer is None else hook_answer
 
-        if isinstance(e, ProxyException):
+        if isinstance(failure, ProxyException):
             return _anthropic_error_json_response(
-                with_litellm_call_id(e, base_llm_response_processor.litellm_call_id), request
+                with_litellm_call_id(failure, base_llm_response_processor.litellm_call_id), request
             )
 
         # Extract model_id from request metadata (same as success path)
@@ -338,26 +339,26 @@ async def anthropic_response(
             response_cost=0,
             model_region=getattr(user_api_key_dict, "allowed_model_region", ""),
             request_data=data,
-            timeout=getattr(e, "timeout", None),
+            timeout=getattr(failure, "timeout", None),
             litellm_logging_obj=None,
         )
 
-        if isinstance(e, HTTPException):
-            return _anthropic_error_json_response(proxy_exception_from_http_exception(e, headers), request)
+        if isinstance(failure, HTTPException):
+            return _anthropic_error_json_response(proxy_exception_from_http_exception(failure, headers), request)
 
-        message: Final = str(attribute_of(e, "message", e))
-        status_code: Final = error_status_code(e, 500)
+        message: Final = str(attribute_of(failure, "message", failure))
+        status_code: Final = error_status_code(failure, 500)
         delay: Final = (
-            _retry_after_for(headers, status_code, e)
-            if attribute_of(e, "llm_provider") == LlmProviders.ANTHROPIC.value
+            _retry_after_for(headers, status_code, failure)
+            if attribute_of(failure, "llm_provider") == LlmProviders.ANTHROPIC.value
             and proxy_exception_status_code(message, str(status_code)) == "429"
             else None
         )
         return _anthropic_error_json_response(
             ProxyException(
                 message=message,
-                type=openai_error_type(e, status_code),
-                param=openai_error_param(e),
+                type=openai_error_type(failure, status_code),
+                param=openai_error_param(failure),
                 code=status_code,
                 headers=headers if delay is None else {**headers, RETRY_AFTER_HEADER: delay},
             ),

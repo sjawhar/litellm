@@ -1,6 +1,8 @@
 import base64
+import itertools
 import json
 import os
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final, Optional
 
@@ -11,12 +13,14 @@ from litellm.integrations.langfuse.langfuse_otel_attributes import (
 )
 from litellm.integrations.opentelemetry import OpenTelemetry, OpenTelemetryConfig
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
+from litellm.llms.base_llm.guardrail_translation.utils import stream_item_field, stream_item_items
 from litellm.types.integrations.langfuse_otel import (
     LangfuseSpanAttributes,
 )
 from litellm.types.utils import StandardCallbackDynamicParams
 
 if TYPE_CHECKING:
+    from opentelemetry.sdk.trace import SpanLimits
     from opentelemetry.trace import Span as _Span
 
     Span = _Span | Any
@@ -28,6 +32,58 @@ LANGFUSE_CLOUD_EU_ENDPOINT: Final = "https://cloud.langfuse.com/api/public/otel"
 LANGFUSE_CLOUD_US_ENDPOINT: Final = "https://us.cloud.langfuse.com/api/public/otel"
 LANGFUSE_INGESTION_VERSION_HEADER: Final = "x-langfuse-ingestion-version"
 LANGFUSE_INGESTION_VERSION: Final = "4"
+_ITEM_STUB_FIELDS: Final = ("type", "id")
+
+
+def _item_stub(item: object) -> Mapping[str, str]:
+    return {name: value for name in _ITEM_STUB_FIELDS if isinstance(value := stream_item_field(item, name), str)}
+
+
+def _responses_output_entries(item: object) -> tuple[object, ...]:
+    match stream_item_field(item, "type"):
+        case "reasoning":
+            summary_texts: Final = (
+                stream_item_field(summary, "text") for summary in stream_item_items(item, "summary")
+            )
+            return tuple({"role": "reasoning_summary", "content": text} for text in summary_texts if text is not None)
+        case "message":
+            return (
+                {
+                    "role": stream_item_field(item, "role") or "assistant",
+                    "content": _utils.responses_message_text(item),
+                },
+            )
+        case "function_call":
+            arguments: Final = stream_item_field(item, "arguments") or "{}"
+            return (
+                {
+                    "id": stream_item_field(item, "id"),
+                    "name": stream_item_field(item, "name"),
+                    "call_id": stream_item_field(item, "call_id"),
+                    "type": "function_call",
+                    "arguments": safe_json_loads(arguments, default={}) if isinstance(arguments, str) else arguments,
+                },
+            )
+        case "custom_tool_call":
+            return (
+                {
+                    "id": stream_item_field(item, "id"),
+                    "name": stream_item_field(item, "name"),
+                    "call_id": stream_item_field(item, "call_id"),
+                    "type": "custom_tool_call",
+                    "input": stream_item_field(item, "input"),
+                },
+            )
+        case _:
+            return ()
+
+
+def _responses_output_data(output: Sequence[object]) -> tuple[object, ...]:
+    return tuple(itertools.chain.from_iterable(map(_responses_output_entries, output)))
+
+
+def _output_item_stubs(output: Sequence[object]) -> tuple[Mapping[str, str], ...]:
+    return tuple(stub for stub in map(_item_stub, output) if stub)
 
 
 class LangfuseOtelLogger(OpenTelemetry):
@@ -37,6 +93,14 @@ class LangfuseOtelLogger(OpenTelemetry):
         if config is None:
             config = self._create_open_telemetry_config_from_langfuse_env()
         super().__init__(config=config, *args, **kwargs)
+
+    def _span_limits(self) -> "SpanLimits":
+        """The SDK drops a full span's oldest attributes first, and those are the call's identity. The
+        OTEL_SPAN_ATTRIBUTE_* limits are meant for the host application's own tracing, so a Langfuse generation
+        keeps every attribute"""
+        from opentelemetry.sdk.trace import SpanLimits
+
+        return SpanLimits(max_span_attributes=SpanLimits.UNSET, max_span_attribute_length=SpanLimits.UNSET)
 
     @staticmethod
     def set_langfuse_otel_attributes(span: Span, kwargs, response_obj):
@@ -134,89 +198,47 @@ class LangfuseOtelLogger(OpenTelemetry):
         if not response_obj or not hasattr(response_obj, "get"):
             return
 
-        choices: Final = response_obj.get("choices", [])
-        if choices:
-            first_choice: Final = choices[0]
-            message: Final = first_choice.get("message", {})
-            tool_calls: Final = message.get("tool_calls")
-            if tool_calls:
-                transformed_tool_calls: Final = []
-                for tool_call in tool_calls:
-                    function = tool_call.get("function", {})
-                    arguments_str = function.get("arguments", "{}")
-                    try:
-                        arguments_obj = json.loads(arguments_str) if isinstance(arguments_str, str) else arguments_str
-                    except json.JSONDecodeError:
-                        arguments_obj = {}
-                    langfuse_tool_call = {
-                        "id": response_obj.get("id", ""),
-                        "name": function.get("name", ""),
-                        "call_id": tool_call.get("id", ""),
-                        "type": "function_call",
-                        "arguments": arguments_obj,
-                    }
-                    transformed_tool_calls.append(langfuse_tool_call)
-                safe_set_attribute(
-                    span,
-                    LangfuseSpanAttributes.OBSERVATION_OUTPUT.value,
-                    safe_dumps(transformed_tool_calls),
-                )
-            else:
-                output_data: Final = {}
-                if message.get("role"):
-                    output_data["role"] = message.get("role")
-                if message.get("content") is not None:
-                    output_data["content"] = message.get("content")
-                if output_data:
-                    safe_set_attribute(
-                        span,
-                        LangfuseSpanAttributes.OBSERVATION_OUTPUT.value,
-                        safe_dumps(output_data),
-                    )
+        output: Final = stream_item_items(response_obj, "output")
+        output_items_data: Final = _responses_output_data(output)
+        if output_items_data:
+            safe_set_attribute(span, LangfuseSpanAttributes.OBSERVATION_OUTPUT.value, safe_dumps(output_items_data))
+            return
 
-        output: Final = response_obj.get("output", [])
-        if output:
-            output_items_data: Final[list[dict]] = []
-            for item in output:
-                if hasattr(item, "type"):
-                    item_type = item.type
-                    if item_type == "reasoning" and hasattr(item, "summary"):
-                        for summary in item.summary:
-                            if hasattr(summary, "text"):
-                                output_items_data.append(
-                                    {
-                                        "role": "reasoning_summary",
-                                        "content": summary.text,
-                                    }
-                                )
-                    elif item_type == "message":
-                        output_items_data.append(
-                            {
-                                "role": getattr(item, "role", "assistant"),
-                                "content": getattr(getattr(item, "content", [{}])[0], "text", ""),
-                            }
-                        )
-                    elif item_type == "function_call":
-                        arguments_str = getattr(item, "arguments", "{}")
-                        arguments_obj = (
-                            safe_json_loads(arguments_str, default={})
-                            if isinstance(arguments_str, str)
-                            else arguments_str
-                        )
-                        langfuse_tool_call = {
-                            "id": getattr(item, "id", ""),
-                            "name": getattr(item, "name", ""),
-                            "call_id": getattr(item, "call_id", ""),
-                            "type": "function_call",
-                            "arguments": arguments_obj,
-                        }
-                        output_items_data.append(langfuse_tool_call)
-            if output_items_data:
-                safe_set_attribute(
-                    span,
-                    LangfuseSpanAttributes.OBSERVATION_OUTPUT.value,
-                    safe_dumps(output_items_data),
-                )
+        choices: Final = response_obj.get("choices", [])
+        message: Final = choices[0].get("message", {}) if choices else {}
+        tool_calls: Final = message.get("tool_calls")
+        if tool_calls:
+            transformed_tool_calls: Final = []
+            for tool_call in tool_calls:
+                function = tool_call.get("function", {})
+                arguments_str = function.get("arguments", "{}")
+                try:
+                    arguments_obj = json.loads(arguments_str) if isinstance(arguments_str, str) else arguments_str
+                except json.JSONDecodeError:
+                    arguments_obj = {}
+                langfuse_tool_call = {
+                    "id": response_obj.get("id", ""),
+                    "name": function.get("name", ""),
+                    "call_id": tool_call.get("id", ""),
+                    "type": "function_call",
+                    "arguments": arguments_obj,
+                }
+                transformed_tool_calls.append(langfuse_tool_call)
+            safe_set_attribute(
+                span,
+                LangfuseSpanAttributes.OBSERVATION_OUTPUT.value,
+                safe_dumps(transformed_tool_calls),
+            )
+            return
+
+        output_data: Final = {}
+        if message.get("role"):
+            output_data["role"] = message.get("role")
+        if message.get("content") is not None:
+            output_data["content"] = message.get("content")
+        observed: Final = output_data or _output_item_stubs(output)
+        if observed:
+            safe_set_attribute(span, LangfuseSpanAttributes.OBSERVATION_OUTPUT.value, safe_dumps(observed))
 
     @staticmethod
     def _set_langfuse_specific_attributes(span: Span, kwargs, response_obj):

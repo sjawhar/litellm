@@ -12,8 +12,9 @@ from typing import TYPE_CHECKING, Final, Literal, Protocol, cast, runtime_checka
 from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 
 import litellm
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import redact_string, verbose_proxy_logger
 from litellm.constants import (
+    BILLED_RETRY_ATTEMPT_METADATA_KEY,
     CLI_SESSION_KEY_PREFIX,
     EMPTY_MAPPING,
     LITELLM_PROXY_MASTER_KEY_ALIAS,
@@ -23,6 +24,7 @@ from litellm.constants import (
     LITTELM_INTERNAL_HEALTH_SERVICE_ACCOUNT_NAME,
     MAX_SPEND_LOG_MODEL_NAME_LENGTH,
     MCP_SPEND_LOG_MODEL_PREFIX,
+    REDACTED_BY_LITELLM,
     REDACTED_BY_LITELM_STRING,
     SESSION_ID_OMITTED_METADATA_KEY,
     UNKNOWN_MODEL_SPEND_LOG_MODEL,
@@ -33,6 +35,7 @@ from litellm.constants import (
 from litellm.litellm_core_utils.classifier_logging import classifier_audit_fields, without_classifier_audit
 from litellm.litellm_core_utils.core_helpers import (
     get_litellm_metadata_from_kwargs,
+    is_litellm_limit_rejection,
     proxy_stamped_used_client_oauth_token,
     reconstruct_model_name,
 )
@@ -47,17 +50,24 @@ from litellm.litellm_core_utils.litellm_logging import (
 from litellm.litellm_core_utils.ptu_pricing import azure_spillover
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps, strip_null_bytes
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
-from litellm.llms.anthropic.common_utils import resolve_used_client_oauth_token
+from litellm.llms.anthropic.common_utils import AnthropicError, resolve_used_client_oauth_token
 from litellm.proxy._types import (
+    ProxyErrorTypes,
+    ProxyException,
     SpendLogsMetadata,
     SpendLogsMetadataFields,
     SpendLogsPayload,
     SpendLogsRouterMetadata,
 )
 from litellm.proxy.route_llm_request import ProxyModelNotFoundError
-from litellm.proxy.spend_tracking.spend_log_error_logger import spend_log_error
+from litellm.proxy.spend_tracking.spend_log_error_logger import should_suppress_spend_log_tracebacks, spend_log_error
 from litellm.proxy.utils import PrismaClient, hash_token
-from litellm.types.router import DeploymentTypedDict, LiteLLM_Params
+from litellm.types.router import (
+    DeploymentTypedDict,
+    LiteLLM_Params,
+    RouterRateLimitError,
+    RouterRateLimitErrorBasic,
+)
 from litellm.types.utils import (
     NO_FAILED_ATTEMPT,
     PROMPT_CARRYING_GUARDRAIL_FIELDS,
@@ -173,6 +183,7 @@ _STAMPED_METADATA_KEYS: Final = frozenset(
         "used_client_oauth_token",
         "litellm_roi_estimator",
         "usage_source",
+        BILLED_RETRY_ATTEMPT_METADATA_KEY,
     )
 )
 
@@ -229,6 +240,7 @@ def _get_spend_logs_metadata(
             guardrail_information=None,
             internal_call_origin=None,
             litellm_roi_estimator=False,
+            billed_retry_attempt=False,
             eval_information=None,
             cold_storage_object_key=cold_storage_object_key,
             litellm_overhead_time_ms=None,
@@ -251,6 +263,8 @@ def _get_spend_logs_metadata(
         "getting payload for SpendLogs, available keys in metadata: " + str(list(metadata.keys()))
     )
 
+    retry_key: Final = BILLED_RETRY_ATTEMPT_METADATA_KEY
+    billed_retry_attempt: Final = retry_key in metadata and metadata[retry_key] is True
     # Filter the metadata dictionary to include only the specified keys
     clean_metadata: Final = SpendLogsMetadata(
         **MappingProxyType(
@@ -264,6 +278,7 @@ def _get_spend_logs_metadata(
         used_client_oauth_token=used_client_oauth_token,
         usage_source=usage_source,
         litellm_roi_estimator=metadata.get("litellm_roi_estimator") is True,
+        billed_retry_attempt=billed_retry_attempt,
     )
     _raw_key: Final = clean_metadata.get("user_api_key")
     _trusted_hash: Final = metadata.get("user_api_key_hash")
@@ -298,6 +313,11 @@ def _get_spend_logs_metadata(
 BATCH_COST_REQUEST_ID_SUFFIX: Final = "_batch_cost"
 
 
+def batch_cost_request_id(batch_id: str) -> str:
+    """The request_id of the one spend row a batch's cost is charged on"""
+    return f"{batch_id}{BATCH_COST_REQUEST_ID_SUFFIX}"
+
+
 def get_spend_logs_id(call_type: str, response_obj: dict, kwargs: dict) -> str | None:
     standard_logging_payload = kwargs.get("standard_logging_object")
     candidate_ids: Final = (
@@ -309,7 +329,7 @@ def get_spend_logs_id(call_type: str, response_obj: dict, kwargs: dict) -> str |
         (candidate for candidate in candidate_ids if isinstance(candidate, str) and candidate), None
     )
     if resolved_id is not None and call_type == CallTypes.aretrieve_batch.value:
-        return f"{resolved_id}{BATCH_COST_REQUEST_ID_SUFFIX}"
+        return batch_cost_request_id(resolved_id)
     return resolved_id
 
 
@@ -414,7 +434,12 @@ def _sl_attribution_fallback(
 
 
 def _deployment_provider(deployment: DeploymentTypedDict) -> str | None:
-    litellm_params: Final = LiteLLM_Params.model_validate(deployment["litellm_params"])
+    litellm_params: Final[LiteLLM_Params] = LiteLLM_Params.model_validate(deployment["litellm_params"])
+    return deployment_params_provider(litellm_params)
+
+
+def deployment_params_provider(litellm_params: LiteLLM_Params) -> str | None:
+    """The provider a deployment's ``litellm_params`` authenticate against, None when its model cannot be resolved."""
     if litellm.LiteLLMProxyChatConfig.should_use_litellm_proxy_by_default(litellm_params=litellm_params):
         return LlmProviders.LITELLM_PROXY.value
     declared: Final = declared_authenticating_provider(litellm_params.model, litellm_params.custom_llm_provider)
@@ -1542,6 +1567,59 @@ def _redact_prompt_fields_in_guardrail_entry(
     return {**redacted, "guardrail_response": preserved_stats}
 
 
+_LITELLM_OWNED_PROXY_ERROR_TYPES: Final = frozenset(
+    error_type.value
+    for error_type in (
+        ProxyErrorTypes.budget_exceeded,
+        ProxyErrorTypes.no_db_connection,
+        ProxyErrorTypes.token_not_found_in_db,
+        ProxyErrorTypes.key_model_access_denied,
+        ProxyErrorTypes.team_model_access_denied,
+        ProxyErrorTypes.user_model_access_denied,
+        ProxyErrorTypes.customer_model_access_denied,
+        ProxyErrorTypes.org_model_access_denied,
+        ProxyErrorTypes.project_model_access_denied,
+        ProxyErrorTypes.agent_model_access_denied,
+        ProxyErrorTypes.routing_preflight_denied,
+        ProxyErrorTypes.model_cost_map_missing,
+        ProxyErrorTypes.expired_key,
+        ProxyErrorTypes.auth_error,
+        ProxyErrorTypes.auth_provider_unavailable,
+        ProxyErrorTypes.team_member_permission_error,
+        ProxyErrorTypes.key_vector_store_access_denied,
+        ProxyErrorTypes.team_vector_store_access_denied,
+        ProxyErrorTypes.org_vector_store_access_denied,
+        ProxyErrorTypes.user_vector_store_access_denied,
+        ProxyErrorTypes.key_search_tool_access_denied,
+        ProxyErrorTypes.team_search_tool_access_denied,
+        ProxyErrorTypes.user_search_tool_access_denied,
+        ProxyErrorTypes.tool_access_denied,
+    )
+)
+
+
+def _is_litellm_owned_error_text(original_exception: BaseException | None) -> bool:
+    if isinstance(original_exception, ProxyException):
+        return original_exception.type in _LITELLM_OWNED_PROXY_ERROR_TYPES
+    if isinstance(original_exception, (RouterRateLimitError, RouterRateLimitErrorBasic)):
+        return True
+    return original_exception is not None and is_litellm_limit_rejection(original_exception)
+
+
+def _without_error_text(
+    error_information: StandardLoggingPayloadErrorInformation, original_exception: BaseException | None
+) -> StandardLoggingPayloadErrorInformation:
+    message_withheld: Final[StandardLoggingPayloadErrorInformation] = (
+        {**error_information, "error_message": REDACTED_BY_LITELLM}
+        if error_information.get("error_message")
+        else error_information
+    )
+    if "traceback" not in error_information:
+        return message_withheld
+    frames: Final = StandardLoggingPayloadSetup.get_error_traceback_frames(original_exception)
+    return {**message_withheld, "traceback": redact_string(frames)}
+
+
 def sanitize_error_information_for_spend_logs(
     error_information: StandardLoggingPayloadErrorInformation | None,
     original_exception: BaseException | None = None,
@@ -1555,7 +1633,11 @@ def sanitize_error_information_for_spend_logs(
 
     - Always: cap ``error_message`` and ``traceback`` with the existing
       ``MAX_STRING_LENGTH_PROMPT_IN_DB`` DB-storage safeguard.
-    - When ``store_prompts_in_spend_logs`` is False: additionally redact
+    - When ``store_prompts_in_spend_logs`` is False: replace the ``error_message``
+      with ``REDACTED_BY_LITELLM`` and keep only the stack frames in ``traceback``,
+      unless LiteLLM wrote the text itself (its budget, rate-limit, router
+      no-deployments and owned-type ``ProxyException`` denials), since any other
+      error text can quote the request or the provider's reply. Then redact
       ``'input'`` / ``'messages'`` / ``'prompt'`` values *and* Pydantic v2
       ``input_value=...`` assignments inside both ``error_message`` and
       ``traceback`` so prompts cannot leak through either field.
@@ -1566,14 +1648,20 @@ def sanitize_error_information_for_spend_logs(
     if error_information is None:
         return None
 
+    stores_prompts: Final = should_store_prompts_and_responses_in_spend_logs()
+    withheld: Final = (
+        error_information
+        if stores_prompts or _is_litellm_owned_error_text(original_exception)
+        else _without_error_text(error_information, original_exception)
+    )
     persisted: Final = (
-        {**error_information, "error_message": original_exception.spend_log_error_message}
+        {**withheld, "error_message": original_exception.spend_log_error_message}
         if isinstance(original_exception, ProxyModelNotFoundError)
-        else error_information
+        else withheld
     )
     sanitized = cast(dict, {**persisted})
 
-    if not should_store_prompts_and_responses_in_spend_logs():
+    if not stores_prompts:
         for field in ("error_message", "traceback"):
             value = sanitized.get(field)
             if isinstance(value, str):
@@ -1584,6 +1672,28 @@ def sanitize_error_information_for_spend_logs(
 
 
 _sanitize_error_information_for_spend_logs: Final = sanitize_error_information_for_spend_logs
+
+
+def spend_log_frame_error_information(
+    error_frame: tuple[str, str, int], *, llm_provider: str
+) -> StandardLoggingPayloadErrorInformation | None:
+    """The error information a spend row stores for an Anthropic `event: error` frame ``(error_type, message,
+    status_code)`` that ``llm_provider`` sent: its ``error_code`` is the frame's HTTP status and its ``error_class`` is
+    the frame's own error type. The frame's message is a provider string, so it goes, as the provider sent it, through
+    the same spend-log sanitizing and traceback suppression the proxy's own failure writer applies before storing one."""
+    error_type, message, status_code = error_frame
+    frame_error: Final = AnthropicError(status_code=status_code, message=message)
+    raw_information: Final = {
+        **StandardLoggingPayloadSetup.get_error_information(original_exception=frame_error),
+        "error_class": error_type,
+        "llm_provider": llm_provider,
+    }
+    if should_suppress_spend_log_tracebacks():
+        raw_information.pop("traceback", None)
+    return sanitize_error_information_for_spend_logs(
+        raw_information,  # pyright: ignore[reportArgumentType]  # the error information dict with the frame's own error class
+        original_exception=frame_error,
+    )
 
 
 def _convert_to_json_serializable_dict(obj: object, visited: set[int] | None = None, max_depth: int = 20) -> object:

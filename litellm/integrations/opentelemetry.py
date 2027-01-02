@@ -26,11 +26,14 @@ from litellm.integrations.opentelemetry_utils.gen_ai_semconv import (
     OTELSemconvCategory,
     parse_semconv_opt_in,
 )
+from litellm.integrations.otel.mappers.base import AttrValue
 from litellm.integrations.otel.mappers.utils import drop_none
 from litellm.integrations.otel.model.baggage import promoted_metadata
 from litellm.integrations.otel.model.db_endpoint import db_span_attributes
 from litellm.integrations.otel.model.metadata import flatten_metadata
+from litellm.integrations.otel.model.payloads import responses_output_choices
 from litellm.integrations.otel.model.semconv import LiteLLM, Metric
+from litellm.integrations.otel.model.utils import as_str
 from litellm.integrations.otel.plumbing.otlp_tls import resolve_otlp_http_tls
 from litellm.integrations.otel.routing import routing_decision_attributes
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
@@ -56,12 +59,14 @@ from litellm.types.utils import (
 
 if TYPE_CHECKING:
     from opentelemetry.sdk.resources import Resource as _Resource
+    from opentelemetry.sdk.trace import SpanLimits as _SpanLimits
     from opentelemetry.sdk.trace import TracerProvider as _SDKTracerProvider
     from opentelemetry.sdk.trace.export import SpanExporter as _SpanExporter
     from opentelemetry.trace import Context as _Context
     from opentelemetry.trace import Span as _Span
     from opentelemetry.trace import SpanKind as _SpanKind
     from opentelemetry.trace import Tracer as _Tracer
+    from opentelemetry.util.types import AnyValue
 
     from litellm.proxy._types import (
         ManagementEndpointLoggingPayload as _ManagementEndpointLoggingPayload,
@@ -392,6 +397,33 @@ class OpenTelemetryConfig:
         )
 
 
+def _event_field(value: object, name: str) -> object:
+    return value.get(name) if isinstance(value, Mapping) else getattr(value, name, None)
+
+
+def _completion_event(
+    choice: object, index: int, provider: str | None, capture_content: bool
+) -> tuple[Mapping[str, AttrValue | None], Mapping[str, "AnyValue"]]:
+    message: Final = _event_field(choice, "message")
+    finish_reason: Final = as_str(_event_field(choice, "finish_reason"))
+    content: Final = _event_field(message, "content") if capture_content else None
+    text: Final = content if isinstance(content, str) and content else None
+    role: Final = as_str(_event_field(message, "role")) or "assistant"
+    attributes: Final[Mapping[str, AttrValue | None]] = {
+        "event_name": "gen_ai.content.completion",
+        "gen_ai.system": provider,
+        "index": index,
+        "finish_reason": finish_reason,
+        "message.content": text,
+    }
+    body: Final[Mapping[str, AnyValue]] = {
+        "index": index,
+        "finish_reason": finish_reason,
+        "message": {"role": role, "content": text} if text else {"role": role},
+    }
+    return attributes, body
+
+
 class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
     def __init__(
         self,
@@ -594,6 +626,9 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
 
         return provider
 
+    def _span_limits(self) -> "_SpanLimits | None":
+        return None
+
     def _skip_set_global(self) -> bool:
         # langfuse_otel relies on the Langfuse SDK's providers; don't overwrite them.
         return self.config.skip_set_global or (hasattr(self, "callback_name") and self.callback_name == "langfuse_otel")
@@ -656,7 +691,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         from opentelemetry.trace import SpanKind
 
         def create_tracer_provider():
-            provider: Final = TracerProvider(resource=self._litellm_resource())
+            provider: Final = TracerProvider(resource=self._litellm_resource(), span_limits=self._span_limits())
             provider.add_span_processor(self._get_span_processor())
             return provider
 
@@ -1206,7 +1241,9 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         owns_exporter: Final = _provider_owns_exporter(dynamic_config.exporter)
 
         def _build() -> "_SDKTracerProvider":
-            provider: Final = TracerProvider(resource=self._litellm_resource(), shutdown_on_exit=owns_exporter)
+            provider: Final = TracerProvider(
+                resource=self._litellm_resource(), shutdown_on_exit=owns_exporter, span_limits=self._span_limits()
+            )
             provider.add_span_processor(self._get_span_processor(config_override=dynamic_config))
             return provider
 
@@ -1222,7 +1259,9 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         owns_exporter: Final = _provider_owns_exporter(self.OTEL_EXPORTER)
 
         def _build() -> "_SDKTracerProvider":
-            provider: Final = TracerProvider(resource=self._litellm_resource(), shutdown_on_exit=owns_exporter)
+            provider: Final = TracerProvider(
+                resource=self._litellm_resource(), shutdown_on_exit=owns_exporter, span_limits=self._span_limits()
+            )
             provider.add_span_processor(self._get_span_processor(dynamic_headers=dynamic_headers))
             return provider
 
@@ -1957,25 +1996,9 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             otel_logger.emit(log_record)
 
         # per-choice events
-        for idx, choice in enumerate(response_obj.get("choices", [])):
-            attrs = {
-                "event_name": "gen_ai.content.completion",
-                "gen_ai.system": provider,
-                "index": idx,
-                "finish_reason": choice.get("finish_reason"),
-            }
-            body_msg = choice.get("message", {})
-            capture_event_content = self._capture_in_event()
-            if capture_event_content and body_msg.get("content"):
-                attrs["message.content"] = body_msg["content"]
-            body = {
-                "index": idx,
-                "finish_reason": choice.get("finish_reason"),
-                "message": {"role": body_msg.get("role", "assistant")},
-            }
-            if capture_event_content and body_msg.get("content"):
-                body["message"]["content"] = body_msg["content"]
-
+        choices: Final = response_obj.get("choices") or responses_output_choices(response_obj)
+        for idx, choice in enumerate(choices):
+            event_attributes, event_body = _completion_event(choice, idx, provider, self._capture_in_event())
             log_record = SdkLogRecord(
                 timestamp=self._to_ns(datetime.now()),
                 trace_id=parent_ctx.trace_id,
@@ -1983,8 +2006,8 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                 trace_flags=parent_ctx.trace_flags,
                 severity_number=SeverityNumber.INFO,
                 severity_text="INFO",
-                body=body,
-                attributes=drop_none(attrs),
+                body=event_body,
+                attributes=drop_none(event_attributes),
             )
             otel_logger.emit(log_record)
 
@@ -2712,12 +2735,13 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                     tool_calls = []
                     for out_item in output_items:
                         item_d = self._to_dict(out_item)
-                        if item_d and item_d.get("type") == "function_call":
+                        if item_d and item_d.get("type") in ("function_call", "custom_tool_call"):
+                            arguments_field = "input" if item_d["type"] == "custom_tool_call" else "arguments"
                             tool_calls.append(
                                 {
                                     "function": {
                                         "name": item_d.get("name", ""),
-                                        "arguments": item_d.get("arguments", ""),
+                                        "arguments": item_d.get(arguments_field, ""),
                                     }
                                 }
                             )
@@ -2884,12 +2908,12 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                             parts.append({"type": "text", "content": text})
                 if parts:
                     transformed.append({"role": role, "parts": parts})
-            elif item.get("type") == "function_call":
+            elif item.get("type") in ("function_call", "custom_tool_call"):
                 # Surface tool calls from Responses API output
                 part: dict = {
                     "type": "tool_call",
                     "name": item.get("name", ""),
-                    "arguments": item.get("arguments", ""),
+                    "arguments": item.get("input" if item["type"] == "custom_tool_call" else "arguments", ""),
                 }
                 if item.get("call_id"):
                     part["id"] = item["call_id"]

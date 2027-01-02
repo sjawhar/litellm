@@ -6,7 +6,7 @@ import logging
 import re
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Final
+from typing import Final, cast
 
 import pytest
 
@@ -47,6 +47,7 @@ from litellm.integrations.otel.model.spans import (
     validate_registry,
 )
 from litellm.integrations.otel.model.trace_controls import TraceControls, caller_trace_controls
+from litellm.types.utils import StandardLoggingPayload
 
 
 @pytest.fixture(autouse=True)
@@ -550,6 +551,14 @@ def test_llm_call_adapter_normalizes_nested_cache_tokens():
         ({"prompt_tokens_details": {"cache_write_tokens": 7}}, None, 7),
         ({"prompt_tokens_details": {"cache_creation_tokens": 13}}, None, 13),
         ({"prompt_tokens_details": {"cache_creation_input_tokens": 17}}, None, 17),
+        (
+            {
+                "prompt_tokens_details": {"audio_tokens": 2},
+                "input_tokens_details": {"cached_tokens": 3, "cache_write_tokens": 7},
+            },
+            3,
+            7,
+        ),
     )
     for usage_object, expected_read, expected_creation in cases:
         case_payload = _sample_payload(metadata={"usage_object": usage_object})
@@ -588,11 +597,12 @@ def test_llm_call_adapter_ignores_invalid_cache_values_before_valid_fallbacks():
     assert data.usage.cache_creation_input_tokens == 7
 
 
-def test_llm_call_adapter_ignores_non_finite_cache_values():
+@pytest.mark.parametrize("non_finite", [float("nan"), float("inf")], ids=["nan", "inf"])
+def test_llm_call_adapter_ignores_non_finite_cache_values(non_finite: float):
     payload = _sample_payload(
         metadata={
             "usage_object": {
-                "prompt_tokens_details": {"cached_tokens": float("nan")},
+                "prompt_tokens_details": {"cached_tokens": non_finite},
             }
         }
     )
@@ -1801,3 +1811,27 @@ def test_upstream_address_port(resource, expected):
     origin yields nothing at all because the redactor rebuilds it without its brackets;
     both are why the mapper gates ``rpc.system`` on the complete pair."""
     assert _upstream_address_port(resource) == expected
+
+
+def _stub_choice_texts(output: list[object]) -> list[str]:
+    payload: Final = cast(StandardLoggingPayload, _responses_payload(output))
+    choices: Final = LLMCallSpanData.from_standard_logging_payload(payload, capture_content=True).choices_out
+    messages: Final = [choice.get("message") for choice in choices]
+    return [str(message.get("content")) for message in messages if isinstance(message, Mapping)]
+
+
+def test_responses_output_without_text_or_tool_calls_names_each_item_and_never_its_content():
+    texts: Final = _stub_choice_texts(
+        [
+            {"type": "compaction", "id": "cmp_1", "encrypted_content": "opaque-compacted-state"},
+            {"type": "reasoning", "summary": []},
+        ]
+    )
+
+    assert [json.loads(text) for text in texts] == [[{"type": "compaction", "id": "cmp_1"}]]
+
+
+def test_responses_item_stub_keeps_only_a_string_type_and_id():
+    texts: Final = _stub_choice_texts([{"type": "compaction", "id": {"debug": "provider text"}}])
+
+    assert [json.loads(text) for text in texts] == [[{"type": "compaction"}]]

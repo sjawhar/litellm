@@ -122,6 +122,7 @@ def _write_config(directory: Path, name: str, model_list: list[dict[str, JsonVal
         **base,
         "model_list": model_list,
         "router_settings": {"disable_cooldowns": True, "num_retries": 0},
+        "general_settings": {**object_value(base["general_settings"]), "store_prompts_in_spend_logs": True},
     }
     path: Final = directory / f"{name}.yaml"
     path.write_text(yaml.safe_dump(configuration))

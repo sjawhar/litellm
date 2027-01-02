@@ -120,6 +120,7 @@ from litellm.llms.base_llm.base_model_iterator import (
     convert_model_response_to_streaming,
 )
 from litellm.llms.base_llm.chat.transformation import with_attribution_headers
+from litellm.llms.base_llm.embedding.transformation import with_base64_embedding_result
 from litellm.llms.bedrock.common_utils import (
     BedrockModelInfo,
     bedrock_route_for_request,
@@ -6504,6 +6505,13 @@ def embedding(
 
     if mock_response is not None:
         return mock_embedding(model=model, mock_response=mock_response)
+    google_base64: Final = (  # pyright: ignore[reportUnknownVariableType]  # the legacy params getter is untyped
+        azure is not True
+        and custom_llm_provider in ("gemini", "vertex_ai")
+        and optional_params.get("encoding_format") == "base64"  # pyright: ignore[reportUnknownMemberType]  # legacy params
+    )
+    if google_base64:
+        optional_params.pop("encoding_format")  # pyright: ignore[reportUnknownMemberType]  # legacy params
     try:
         response: EmbeddingResponse | Coroutine[object, object, EmbeddingResponse] | None = None
 
@@ -7419,7 +7427,7 @@ def embedding(
 
         if response is None:
             raise LiteLLMUnknownProvider(model=model, custom_llm_provider=custom_llm_provider)
-        return response
+        return with_base64_embedding_result(response) if google_base64 else response
     except Exception as e:
         ## LOGGING
         litellm_logging_obj.post_call(

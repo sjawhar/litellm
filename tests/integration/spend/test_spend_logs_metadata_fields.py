@@ -330,7 +330,10 @@ def test_failed_request_keeps_its_error_and_status_but_drops_excluded_metadata(
         assert row["status"] == "failure", row
         metadata: Final = _assert_filtered(row, "error_information")
         assert metadata["status"] == "failure", metadata
-        assert "scripted upstream failure" in json.dumps(metadata["error_information"]), metadata
+        error_information: Final = object_value(metadata["error_information"])
+        assert error_information["llm_provider"] == "openai", metadata
+        assert error_information["error_message"] == "redacted-by-litellm", metadata
+        assert "scripted upstream failure" not in json.dumps(metadata), metadata
 
 
 def test_response_cache_hit_row_is_filtered_and_charged_nothing(gateway: Gateway, tmp_path: Path) -> None:

@@ -607,12 +607,12 @@ async def test_native_messages_stream_logging_fires_when_guardrail_blocks_after_
 
 
 def _armed_chat_stream(
-    test_name: str, request_data: dict[str, object], events: list[str]
+    test_name: str, request_data: dict[str, object], events: list[str], model: str = "gpt-4o-mini"
 ) -> tuple[LiteLLMLoggingObj, AsyncIterator[dict[str, object]]]:
     """A /chat/completions stream whose CSW shape parks ``(assembled ModelResponse, cache_hit)``
     at upstream exhaustion, with the deferred dispatch recording into ``events``."""
     logging_obj = LiteLLMLoggingObj(
-        model="gpt-4o-mini",
+        model=model,
         messages=[{"role": "user", "content": "hi"}],
         stream=True,
         call_type="acompletion",
@@ -631,7 +631,7 @@ def _armed_chat_stream(
     request_data["litellm_logging_obj"] = logging_obj
 
     assembled = litellm.ModelResponse(
-        model="gpt-4o-mini",
+        model=model,
         choices=[{"index": 0, "message": {"role": "assistant", "content": "BANANA"}}],
         usage=Usage(prompt_tokens=3, completion_tokens=5, total_tokens=8),
     )
@@ -699,6 +699,37 @@ async def test_chat_stream_guardrail_block_after_stream_end_logs_failure_not_suc
         "combined_usage_total_tokens": 8,
         "response_cost_positive": True,
     }
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_blocked_after_stream_end_on_a_model_without_a_price_is_billed_unpriced_not_free(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
+    events: list[str] = []
+    request_data: dict[str, object] = {"metadata": {}}
+    unpriced_model = "model-without-a-price"
+    logging_obj, upstream = _armed_chat_stream(
+        "test_chat_stream_blocked_unpriced", request_data, events, model=unpriced_model
+    )
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [_raising_at_end_of_stream(GuardrailRaisedException(guardrail_name="g", message="blocked"))],
+    )
+    assert unpriced_model not in litellm.model_cost
+
+    with pytest.raises(GuardrailRaisedException):
+        async for _ in proxy_logging.async_post_call_streaming_iterator_hook(
+            response=upstream,
+            user_api_key_dict=make_user_api_key_auth(),
+            request_data=request_data,
+        ):
+            pass
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+
+    assert logging_obj.model_call_details["combined_usage_object"].total_tokens == 8
+    assert logging_obj.model_call_details["response_cost"] is None
 
 
 @pytest.mark.asyncio

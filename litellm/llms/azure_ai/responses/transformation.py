@@ -1,4 +1,4 @@
-from typing import Final
+from typing import ClassVar, Final
 
 import httpx
 
@@ -9,6 +9,7 @@ from litellm.llms.azure_ai.common_utils import (
     api_key_header_for_base,
     get_azure_ai_auth_headers,
 )
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
 
@@ -24,6 +25,8 @@ def _responses_url(api_base: str) -> str:
 
 
 class AzureAIResponsesAPIConfig(AzureOpenAIResponsesAPIConfig):
+    error_exception_class: ClassVar[type[BaseLLMException]] = BaseLLMException
+
     @property
     def custom_llm_provider(self) -> LlmProviders:
         return LlmProviders.AZURE_AI

@@ -19,11 +19,16 @@ import litellm
 import litellm.proxy.pass_through_endpoints.llm_provider_handlers.tinyfish_passthrough_logging_handler as tinyfish_handler_module
 from litellm.caching.dual_cache import DualCache
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.litellm_logging import (
+    Logging as LiteLLMLoggingObj,
+    StandardLoggingPayloadSetup,
+    failed_attempts_spend,
+)
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.llms.anthropic.common_utils import anthropic_error_frame_exception, anthropic_error_frame_of
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
-from litellm.proxy.hooks.proxy_track_cost_callback import _ProxyDBLogger
+from litellm.proxy.hooks.proxy_track_cost_callback import _failed_attempt_row, _ProxyDBLogger
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.tinyfish_passthrough_logging_handler import (
     mark_sse_poller_spawned,
     sse_poller_spawned,
@@ -767,6 +772,37 @@ async def test_chunk_processor_logs_failure_not_success_on_mid_stream_exception(
     assert failure_payload["prompt_tokens"] == 52
     assert failure_payload["response_cost"] > 0
     assert isinstance(recorder.failure_kwargs[0]["exception"], httpx.ReadTimeout)
+
+
+@pytest.mark.asyncio
+async def test_a_stream_that_drops_mid_stream_hands_its_own_error_to_the_retry_that_carries_its_spend():
+    logging_obj = LiteLLMLoggingObj(
+        model="claude-sonnet-5",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime.now(),
+        litellm_call_id="test-dropped-then-retried",
+        function_id="test-dropped-then-retried",
+    )
+
+    with pytest.raises(httpx.ReadTimeout) as dropped:
+        async for _ in PassThroughStreamingHandler.chunk_processor(
+            response=_anthropic_stream_that_times_out_mid_stream(),
+            request_body={"model": "claude-sonnet-5", "stream": True},
+            litellm_logging_obj=logging_obj,
+            endpoint_type=EndpointType.ANTHROPIC,
+            start_time=datetime.now(),
+            passthrough_success_handler_obj=MagicMock(),
+            url_route="/v1/messages",
+            route_streaming_logging=AsyncMock(),
+        ):
+            pass
+    logging_obj.carry_failed_attempt_spend()
+
+    (attempt,) = failed_attempts_spend(logging_obj.model_call_details)
+    assert attempt.exception is dropped.value
+    assert attempt.usage.prompt_tokens == 52
 
 
 def _recorded_logging_obj(call_id):
@@ -1647,10 +1683,6 @@ async def test_chunk_processor_leaves_the_budget_reservation_for_the_request_end
     assert reservation["callback_bound"] is False
 
 
-def _anthropic_sse(event: str, payload: dict) -> bytes:
-    return f"event: {event}\ndata: {json.dumps(payload)}\n\n".encode()
-
-
 def _frame(event: str, payload: dict, line_break: bytes) -> bytes:
     """One SSE frame whose lines and closing blank line use ``line_break`` (CRLF, LF or CR), so the last-frame
     decision can be exercised under each SSE line ending."""
@@ -1713,6 +1745,7 @@ def _error_frame(error_type: str) -> bytes:
 
 
 _API_ERROR_FRAME: Final = _error_frame("api_error")
+_API_ERROR_HEAD, _API_ERROR_TAIL = _API_ERROR_FRAME[:24], _API_ERROR_FRAME[24:]
 
 _Heard = tuple[str, str | None, int | None]
 _Read = bytes | Exception
@@ -1770,6 +1803,7 @@ class _HeldLoggingTasks:
 
 @dataclass(frozen=True, slots=True)
 class _SpendRow:
+    request_id: str
     model_id: str | None
     status: str
     error_code: object
@@ -1801,6 +1835,7 @@ class _SpendRows:
         )
         error_information: Final = json.loads(spend_log["metadata"]).get("error_information") or {}
         row: Final = _SpendRow(
+            request_id=spend_log["request_id"],
             model_id=spend_log["model_id"],
             status=spend_log["status"],
             error_code=error_information.get("error_code"),
@@ -1949,8 +1984,8 @@ async def _stream_through_proxy(
         [outcomes, *extra_callbacks, request_failures, _ProxyDBLogger(spend_writer=lambda: spend_rows)],
     )
     ProxyLogging._callback_capabilities_cache.clear()
-    monkeypatch.setattr(
-        proxy_server.proxy_logging_obj.db_spend_update_writer, "update_database", spend_rows.update_database
+    monkeypatch.setitem(
+        vars(proxy_server.proxy_logging_obj.db_spend_update_writer), "update_database", spend_rows.update_database
     )
     deployments: Final = (
         *((deployment, "claude") for deployment in answers),
@@ -2050,8 +2085,8 @@ async def _base_success_row(monkeypatch: pytest.MonkeyPatch, body: bytes) -> _Sp
 
     _isolate_global_callbacks(monkeypatch)
     spend_rows: Final = _SpendRows()
-    monkeypatch.setattr(
-        proxy_server.proxy_logging_obj.db_spend_update_writer, "update_database", spend_rows.update_database
+    monkeypatch.setitem(
+        vars(proxy_server.proxy_logging_obj.db_spend_update_writer), "update_database", spend_rows.update_database
     )
     logging_obj: Final = _messages_logging_obj(
         _StreamOutcomes(),
@@ -2206,6 +2241,9 @@ def test_the_mark_writes_the_frames_status_and_type_into_the_spend_bucket(bucket
     assert bucket["status"] == "failure"
     assert bucket["error_information"]["error_code"] == "503"
     assert bucket["error_information"]["error_class"] == "overloaded_error"
+    assert bucket["error_information"]["llm_provider"] == logging_obj.model_call_details["custom_llm_provider"], (
+        "the mark names the provider of the stream that sent the frame"
+    )
 
 
 def test_the_mark_lands_in_the_litellm_metadata_bucket_the_spend_log_reads_first():
@@ -2220,6 +2258,109 @@ def test_the_mark_lands_in_the_litellm_metadata_bucket_the_spend_log_reads_first
     params: Final = logging_obj.model_call_details["litellm_params"]
     assert params["litellm_metadata"]["status"] == "failure", "the bucket get_litellm_metadata_from_kwargs reads"
     assert "status" not in params["metadata"]
+
+
+def test_a_stream_that_ends_on_another_error_frame_logs_the_failure_of_its_last_frame() -> None:
+    forwarded: Final = anthropic_error_frame_exception(
+        "overloaded_error", "the router read this", 503, "claude-test", llm_provider="bedrock"
+    )
+
+    ending: Final = PassThroughStreamingHandler.anthropic_stream_ending_failure(
+        forwarded, (_MESSAGE_OPENING, _API_ERROR_FRAME)
+    )
+
+    assert anthropic_error_frame_of(ending) == ("api_error", "the deployment answered api_error", 500)
+    assert getattr(ending, "llm_provider", None) == "bedrock", "the last frame's failure keeps the serving provider"
+
+
+def test_a_stream_that_ends_on_the_forwarded_frame_logs_the_forwarded_failure_itself() -> None:
+    forwarded: Final = anthropic_error_frame_exception(
+        "api_error", "the deployment answered api_error", 500, "claude-test"
+    )
+
+    ending: Final = PassThroughStreamingHandler.anthropic_stream_ending_failure(
+        forwarded, (_MESSAGE_OPENING, _API_ERROR_FRAME)
+    )
+
+    assert ending is forwarded
+
+
+@pytest.mark.parametrize(("error_type", "status"), [("api_error", 500), ("overloaded_error", 503)])
+def test_an_error_framed_attempts_own_row_carries_its_frames_status_and_type(error_type: str, status: int) -> None:
+    failure: Final = anthropic_error_frame_exception(error_type, "boom", status, "claude-test")
+
+    row: Final = _failed_attempt_row({"litellm_params": {"metadata": {"user_api_key": "sk"}}}, failure)
+
+    error_information: Final = row["litellm_params"]["metadata"]["error_information"]
+    mapped: Final = StandardLoggingPayloadSetup.get_error_information(original_exception=failure)
+    assert (error_information["error_code"], error_information["error_class"]) == (str(status), error_type)
+    assert mapped["llm_provider"], "the mapped exception names the provider that sent the frame"
+    assert error_information["llm_provider"] == mapped["llm_provider"], "the row keeps the failure's provider"
+    assert type(failure).__name__ == "InternalServerError", "the exception stays the class a retry policy reads"
+
+
+@pytest.mark.asyncio
+async def test_a_deferred_stream_past_its_forwarded_error_frame_parks_its_success_and_keeps_no_failure() -> None:
+    logging_obj: Final = _messages_logging_obj(
+        _StreamOutcomes(), "anthropic_messages", {"user_api_key": "sk"}, AsyncMock()
+    )
+    logging_obj.forward_stream_failure(
+        anthropic_error_frame_exception("api_error", "the deployment answered api_error", 500, "claude-sonnet-4-5")
+    )
+    stream: Final = PassThroughStreamingHandler.chunk_processor(
+        response=_make_streaming_response([_MESSAGE_OPENING, _API_ERROR_FRAME, _WHOLE_MESSAGE]),
+        request_body={"model": "claude-sonnet-4-5"},
+        litellm_logging_obj=logging_obj,
+        endpoint_type=EndpointType.ANTHROPIC,
+        start_time=datetime.now(timezone.utc),
+        passthrough_success_handler_obj=MagicMock(),
+        url_route="/v1/messages",
+        route_streaming_logging=AsyncMock(),
+    )
+    ProxyBaseLLMRequestProcessing(data={})._arm_deferred_stream_dispatch(
+        response=stream, route_type="anthropic_messages", user_api_key_dict=MagicMock(), logging_obj=logging_obj
+    )
+
+    delivered: Final = [chunk async for chunk in stream]
+
+    assert delivered == [_MESSAGE_OPENING, _API_ERROR_FRAME, _WHOLE_MESSAGE]
+    (parked_success,) = logging_obj._deferred_stream_complete_args
+    parked_success.close()
+    assert logging_obj.take_forwarded_stream_failure() is None, "no failure is left for the router to log"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deferred_dispatch_armed", [False, True], ids=["unarmed", "armed"])
+async def test_a_non_anthropic_stream_logs_the_failure_forwarded_to_it(deferred_dispatch_armed: bool) -> None:
+    """The last-frame decision reads Anthropic `event: error` frames, so it decides only an Anthropic stream's ending.
+    Another endpoint's stream logs the failure forwarded to it, and not a success."""
+    hook: Final = _FailureHookStatuses()
+    logging_obj: Final = _messages_logging_obj(_StreamOutcomes(), "aresponses", {"user_api_key": "sk"}, hook)
+    logging_obj.forward_stream_failure(
+        litellm.ServiceUnavailableError(message="the deployment went away", llm_provider="openai", model="gpt-test")
+    )
+    route: Final = _LoggedStreams()
+    stream: Final = PassThroughStreamingHandler.chunk_processor(
+        response=_make_streaming_response(_openai_passthrough_stream_chunks()),
+        request_body={"model": "gpt-test"},
+        litellm_logging_obj=logging_obj,
+        endpoint_type=EndpointType.OPENAI,
+        start_time=datetime.now(timezone.utc),
+        passthrough_success_handler_obj=PassThroughEndpointLogging(),
+        url_route="/v1/responses",
+        route_streaming_logging=route,
+    )
+    if deferred_dispatch_armed:
+        ProxyBaseLLMRequestProcessing(data={})._arm_deferred_stream_dispatch(
+            response=stream, route_type="aresponses", user_api_key_dict=MagicMock(), logging_obj=logging_obj
+        )
+
+    delivered: Final = [chunk async for chunk in stream]
+    await GLOBAL_LOGGING_WORKER.flush()
+
+    assert delivered == _openai_passthrough_stream_chunks()
+    assert hook.statuses == (503,), "the forwarded failure is logged"
+    assert route.streams == (), "and the stream is not logged a success"
 
 
 @pytest.mark.asyncio
@@ -2252,12 +2393,60 @@ async def test_a_redacted_thinking_stream_that_ends_on_an_error_frame_is_a_failu
 
 
 @pytest.mark.asyncio
-async def test_an_error_frame_split_across_transport_reads_is_still_the_ending(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize(
+    ("before_the_frame", "num_retries"),
+    [(_MESSAGE_OPENING, 0), (_MESSAGE_OPENING + _CONTENT_STARTED, 1)],
+    ids=["no-retry-left", "after-content"],
+)
+async def test_an_error_frame_split_across_transport_reads_is_still_the_ending(
+    monkeypatch: pytest.MonkeyPatch, before_the_frame: bytes, num_retries: int
+) -> None:
+    """A stream the router can no longer retry reads an error frame whose data line two transport reads split. The
+    frame still ends the stream, so its callbacks hear the failure event its spend row records."""
     call: Final = await _stream_through_proxy(
-        monkeypatch, {"hdo": [(_MESSAGE_OPENING + _API_ERROR_FRAME[:24], _API_ERROR_FRAME[24:])]}, num_retries=0
+        monkeypatch, {"hdo": [(before_the_frame + _API_ERROR_HEAD, _API_ERROR_TAIL)]}, num_retries=num_retries
     )
 
     assert [(row.status, row.error_code) for row in call.rows] == [("failure", "500")]
+    assert call.heard == (("failure", "hdo", 500),), "the callbacks hear the failure the row records"
+
+
+@pytest.mark.asyncio
+async def test_a_committed_stream_carries_a_bounded_unfinished_line_and_still_hears_a_split_error_frame(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stream the router can no longer retry sends one content line longer than the router's carry limit across many
+    transport reads, then an error frame whose data line two reads split. What the router carries from one read into
+    the next stays within the limit, and the split frame still ends the stream."""
+    from litellm import router as router_module
+
+    parse_window: Final = router_module._anthropic_stream_parse_window
+    carried: Final[list[int]] = []  # mutable-ok: the spy records the line each read had carried in
+
+    def recording_parse_window(
+        chunk: object, buffered_chunks: tuple[object, ...], unfinished_line: bytes, has_generated_content: bool
+    ) -> object:
+        carried.append(len(unfinished_line))
+        return parse_window(chunk, buffered_chunks, unfinished_line, has_generated_content)
+
+    monkeypatch.setattr(router_module, "_anthropic_stream_parse_window", recording_parse_window)
+    limit: Final = router_module.MAX_UNFINISHED_ANTHROPIC_SSE_LINE_BYTES
+    long_delta: Final = _anthropic_sse(
+        "content_block_delta",
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "y" * (4 * limit)}},
+    )
+    reads: Final = tuple(long_delta[start : start + 4096] for start in range(0, len(long_delta), 4096))
+
+    call: Final = await _stream_through_proxy(
+        monkeypatch,
+        {"hdo": [(_MESSAGE_OPENING + _CONTENT_STARTED, *reads, _API_ERROR_HEAD, _API_ERROR_TAIL)]},
+        num_retries=0,
+    )
+
+    assert len(carried) >= len(reads), "each transport read reached the router's parse"
+    assert 0 < max(carried) <= limit, "the router carries unfinished lines, and never more than its limit"
+    assert [(row.status, row.error_code) for row in call.rows] == [("failure", "500")]
+    assert call.heard == (("failure", "hdo", 500),), "the split error frame after the long line still ends the stream"
 
 
 @pytest.mark.asyncio
@@ -2300,8 +2489,8 @@ async def test_an_error_ended_stream_settles_the_reservation_once_on_the_success
     reservation: Final = {"reserved_cost": 0.5, "entries": [], "finalized": False, "callback_bound": False}
     _isolate_global_callbacks(monkeypatch)
     spend_rows: Final = _SpendRows()
-    monkeypatch.setattr(
-        proxy_server.proxy_logging_obj.db_spend_update_writer, "update_database", spend_rows.update_database
+    monkeypatch.setitem(
+        vars(proxy_server.proxy_logging_obj.db_spend_update_writer), "update_database", spend_rows.update_database
     )
     logging_obj: Final = _messages_logging_obj(
         outcomes,
@@ -2343,8 +2532,8 @@ async def test_an_anthropic_pass_through_stream_that_ends_on_an_error_frame_stay
     outcomes: Final = _StreamOutcomes()
     _isolate_global_callbacks(monkeypatch)
     spend_rows: Final = _SpendRows()
-    monkeypatch.setattr(
-        proxy_server.proxy_logging_obj.db_spend_update_writer, "update_database", spend_rows.update_database
+    monkeypatch.setitem(
+        vars(proxy_server.proxy_logging_obj.db_spend_update_writer), "update_database", spend_rows.update_database
     )
     logging_obj: Final = _messages_logging_obj(
         outcomes,
@@ -2467,13 +2656,14 @@ async def test_a_routed_requests_stream_leaves_its_logging_to_a_later_stream_on_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("error_type", ["api_error", "overloaded_error"])
+@pytest.mark.parametrize(("error_type", "status"), [("api_error", 500), ("overloaded_error", 503)])
 @pytest.mark.parametrize(("recovery", "served_by"), [("retry", "hdo"), ("fallback", "recovery")])
 async def test_an_attempt_that_serves_the_request_after_an_error_framed_attempt_writes_its_own_success_row(
-    monkeypatch: pytest.MonkeyPatch, recovery: str, served_by: str, error_type: str
+    monkeypatch: pytest.MonkeyPatch, recovery: str, served_by: str, error_type: str, status: int
 ) -> None:
-    """A router retry or fallback on an error frame before content serves the request. Its one row is the serving
-    attempt's, billed at the 42 tokens the serving stream reported, never the framed attempt's 11."""
+    """A router retry or fallback on an error frame before content serves the request. The serving attempt writes the
+    request's row, billed at the 42 tokens the serving stream reported, and the framed attempt writes its own
+    -attempt-0 failure row under its frame's status and type, billed at its own 11."""
     framed: Final = (_MESSAGE_OPENING, _error_frame(error_type))
     call: Final = (
         await _stream_through_proxy(monkeypatch, {"hdo": [framed, _SERVED_MESSAGE]}, num_retries=1, ordered=True)
@@ -2483,16 +2673,21 @@ async def test_an_attempt_that_serves_the_request_after_an_error_framed_attempt_
         )
     )
     served: Final = await _base_success_row(monkeypatch, _SERVED_MESSAGE)
+    framed_alone: Final = await _base_success_row(monkeypatch, b"".join(framed))
 
     assert call.reached == ("hdo", served_by)
     assert _WHOLE_MESSAGE in call.delivered, "the client got the served stream"
     assert _error_frame(error_type) not in call.delivered, "and not the framed attempt's error frame"
     assert [(row.model_id, row.status, row.error_code, row.error_class) for row in call.rows] == [
-        (served_by, "success", None, None)
+        ("hdo", "failure", str(status), error_type),
+        (served_by, "success", None, None),
     ]
-    assert (call.rows[0].spend, call.rows[0].total_tokens) == (served.spend, served.total_tokens), (
-        "billed at the served stream's usage, not the framed attempt's"
-    )
+    assert [(row.spend, row.total_tokens) for row in call.rows] == [
+        (framed_alone.spend, framed_alone.total_tokens),
+        (served.spend, served.total_tokens),
+    ], "each attempt billed at its own stream's usage"
+    request_id: Final = call.rows[1].request_id
+    assert [row.request_id for row in call.rows] == [f"{request_id}-attempt-0", request_id]
 
 
 @pytest.mark.asyncio
@@ -2503,7 +2698,8 @@ async def test_a_served_request_bills_the_serving_stream_when_the_framed_attempt
 ) -> None:
     """v1.106.3 queues the framed attempt's logging after the serving stream's and lets whichever task runs first write
     the request's one row. Running them last-queued first forces the order in which the framed attempt's 11 tokens win.
-    The serving stream's task is the only one queued here, so the row bills the serving stream's 12 tokens."""
+    The serving stream's task is the only one queued here, so the request's row bills the serving stream's 12 tokens,
+    and the framed attempt's 11 go to its own -attempt-0 failure row."""
     framed: Final = (_MESSAGE_OPENING, _error_frame("overloaded_error"))
     served_body: Final = (_MESSAGE_OPENING + _WHOLE_MESSAGE).replace(b"\n\n", frame_end)
     call: Final = (
@@ -2528,8 +2724,11 @@ async def test_a_served_request_bills_the_serving_stream_when_the_framed_attempt
 
     assert served.total_tokens != framed_alone.total_tokens, "the two streams report different usage"
     assert [(row.model_id, row.status, row.spend, row.total_tokens) for row in call.rows] == [
-        (served_by, "success", served.spend, served.total_tokens)
+        ("hdo", "failure", framed_alone.spend, framed_alone.total_tokens),
+        (served_by, "success", served.spend, served.total_tokens),
     ]
+    request_id: Final = call.rows[1].request_id
+    assert [row.request_id for row in call.rows] == [f"{request_id}-attempt-0", request_id]
 
 
 @pytest.mark.asyncio
@@ -2537,19 +2736,26 @@ async def test_a_served_request_bills_the_serving_stream_when_the_framed_attempt
 async def test_a_request_whose_retries_run_out_on_error_frames_writes_the_last_attempts_failure_row(
     monkeypatch: pytest.MonkeyPatch, error_type: str, status: int
 ) -> None:
+    """Each error-framed attempt writes a failure row under its frame's status and type. The request's row bills the
+    last attempt's 41 tokens, and the first attempt's 11 go to its own -attempt-0 row."""
     first: Final = (_MESSAGE_OPENING, _error_frame(error_type))
     last_reads: Final = (_message_opening(40), _error_frame(error_type))
     call: Final = await _stream_through_proxy(monkeypatch, {"hdo": [first, last_reads]}, num_retries=1, ordered=True)
     last: Final = await _base_success_row(monkeypatch, b"".join(last_reads))
+    first_alone: Final = await _base_success_row(monkeypatch, b"".join(first))
 
     assert call.reached == ("hdo", "hdo")
     assert _error_frame(error_type) in call.delivered, "the last attempt's error frame reached the client"
     assert [(row.model_id, row.status, row.error_code, row.error_class) for row in call.rows] == [
-        ("hdo", "failure", str(status), error_type)
+        ("hdo", "failure", str(status), error_type),
+        ("hdo", "failure", str(status), error_type),
     ]
-    assert (call.rows[0].spend, call.rows[0].total_tokens) == (last.spend, last.total_tokens), (
-        "billed at the last attempt's 41 tokens, not the first attempt's 11"
-    )
+    assert [(row.spend, row.total_tokens) for row in call.rows] == [
+        (last.spend, last.total_tokens),
+        (first_alone.spend, first_alone.total_tokens),
+    ], "the request's row billed at the last attempt's 41 tokens, the first attempt's own row at its 11"
+    request_id: Final = call.rows[0].request_id
+    assert [row.request_id for row in call.rows] == [request_id, f"{request_id}-attempt-0"]
 
 
 @pytest.mark.asyncio
@@ -2559,7 +2765,12 @@ async def test_a_framed_attempt_whose_fallback_fails_before_its_stream_logs_its_
     """The fallback opened on the request's Logging object and failed before its stream, so no later stream took over:
     the framed attempt logs its own row, billed at its usage as v1.106.3 bills it and marked a failure under its
     frame's status. The router then raises the framed attempt's error, not the fallback's 401, and the proxy's request
-    failure hook writes it as a $0 failure row."""
+    failure hook writes it as a $0 failure row under the same frame."""
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(
+        proxy_server, "general_settings", {**proxy_server.general_settings, "store_prompts_in_spend_logs": True}
+    )
     call: Final = await _stream_through_proxy(
         monkeypatch,
         {"hdo": [(_MESSAGE_OPENING, _error_frame("overloaded_error"))]},
@@ -2567,16 +2778,17 @@ async def test_a_framed_attempt_whose_fallback_fails_before_its_stream_logs_its_
         fallback_answers={"recovery": [401]},
     )
     framed: Final = await _base_success_row(monkeypatch, _MESSAGE_OPENING + _error_frame("overloaded_error"))
-    framed_rows: Final = [row for row in call.rows if row.error_class == "overloaded_error"]
-    raised_rows: Final = [row for row in call.rows if row.error_class != "overloaded_error"]
+    framed_rows: Final = [row for row in call.rows if row.spend]
+    raised_rows: Final = [row for row in call.rows if not row.spend]
 
     assert call.reached == ("hdo", "recovery")
-    assert [(row.status, row.error_code, row.spend, row.total_tokens) for row in framed_rows] == [
-        ("failure", "503", framed.spend, framed.total_tokens)
+    assert [(row.status, row.error_code, row.error_class, row.spend, row.total_tokens) for row in framed_rows] == [
+        ("failure", "503", "overloaded_error", framed.spend, framed.total_tokens)
     ]
-    assert [(row.status, row.spend) for row in raised_rows] == [("failure", 0)]
+    assert [(row.status, row.error_code, row.error_class) for row in raised_rows] == [
+        ("failure", "503", "overloaded_error")
+    ], "the router raises the framed attempt's frame, not the fallback's 401"
     assert "the deployment answered overloaded_error" in str(raised_rows[0].error_message)
-    assert raised_rows[0].error_code != "401", "the fallback's own error is not the one the router raises"
 
 
 @pytest.mark.asyncio
@@ -2650,39 +2862,53 @@ async def test_a_stream_the_proxy_rejects_with_its_own_error_keeps_the_row_that_
 
 
 class _SloStatuses(CustomLogger):
-    """The status on the standard logging object each success event carried, which LiteLLM's own prometheus callback
-    reads to count the request."""
+    """The status on the standard logging object each success or failure event carried, which LiteLLM's own
+    prometheus callback reads to count the request."""
 
     def __init__(self) -> None:
         super().__init__()
         self.statuses: tuple[object, ...] = ()
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
-        standard_logging_object: Final = kwargs.get("standard_logging_object") or {}
-        self.statuses = (*self.statuses, standard_logging_object.get("status"))
+        self._record(kwargs)
+
+    async def async_log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self._record(kwargs)
+
+    def _record(self, kwargs: Mapping[str, object]) -> None:
+        standard_logging_object: Final = kwargs.get("standard_logging_object")
+        status: Final = standard_logging_object.get("status") if isinstance(standard_logging_object, Mapping) else None
+        self.statuses = (*self.statuses, status)
+
+
+_ERROR_ENDED_ANSWERS: Final = pytest.mark.parametrize(
+    "answer",
+    [_MESSAGE_OPENING + _API_ERROR_FRAME, (_MESSAGE_OPENING + _API_ERROR_HEAD, _API_ERROR_TAIL)],
+    ids=["one-read", "split-read"],
+)
 
 
 @pytest.mark.asyncio
-async def test_an_error_ended_streams_per_attempt_callbacks_hear_the_success_event(monkeypatch: pytest.MonkeyPatch):
-    # Known limit, unchanged from the base: the spend row carries the failure; the attempt's own callbacks still hear
-    # a success event. Green on v1.106.3's handler and on the member head, which proves it is the base's behaviour.
-    call: Final = await _stream_through_proxy(
-        monkeypatch, {"hdo": [_MESSAGE_OPENING + _API_ERROR_FRAME]}, num_retries=0
-    )
+@_ERROR_ENDED_ANSWERS
+async def test_an_error_ended_streams_per_attempt_callbacks_hear_its_failure_event(
+    monkeypatch: pytest.MonkeyPatch, answer: _Answer
+) -> None:
+    call: Final = await _stream_through_proxy(monkeypatch, {"hdo": [answer]}, num_retries=0)
 
-    assert call.heard == (("success", "hdo", None),)
+    assert call.heard == (("failure", "hdo", 500),)
 
 
 @pytest.mark.asyncio
-async def test_an_error_ended_streams_standard_logging_object_status_stays_success(monkeypatch: pytest.MonkeyPatch):
-    # Known limit, unchanged from the base: the standard logging object LiteLLM's own prometheus callback reads keeps
-    # status "success", so that callback counts the request a success. Green on v1.106.3's handler and the member head.
+@_ERROR_ENDED_ANSWERS
+async def test_an_error_ended_streams_standard_logging_object_status_is_failure(
+    monkeypatch: pytest.MonkeyPatch, answer: _Answer
+) -> None:
     slo: Final = _SloStatuses()
-    await _stream_through_proxy(
-        monkeypatch, {"hdo": [_MESSAGE_OPENING + _API_ERROR_FRAME]}, num_retries=0, extra_callbacks=(slo,)
-    )
+    await _stream_through_proxy(monkeypatch, {"hdo": [answer]}, num_retries=0, extra_callbacks=(slo,))
 
-    assert slo.statuses == ("success",)
+    assert slo.statuses == ("failure",)
 
 
 @pytest.mark.asyncio

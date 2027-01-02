@@ -9,6 +9,7 @@ import asyncio
 import datetime
 import hashlib
 import json
+import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from unittest.mock import AsyncMock, MagicMock
 
@@ -28,6 +29,7 @@ from litellm.caching.redis_batch import (
 )
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy.auth.auth_object_prefetch import AUTH_OBJECTS_TARGET
 from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     PARALLEL_RELEASE_SCRIPT,
@@ -442,6 +444,59 @@ async def test_the_success_handler_closes_the_post_call_batch_after_the_last_cal
 
     with request_redis_batch_scope():
         await logging_obj.async_success_handler(result=ModelResponse(), standard_logging_object=payload)
+
+    assert pipelines_seen_by_callbacks == [0, 0]
+    assert len(client.pipelines) == 1 and _names(client) == ["INCRBYFLOAT", "INCRBYFLOAT"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    sys.version_info < (3, 11), reason="Task.cancelling() is needed to hand the callbacks left to the logging worker"
+)
+async def test_a_failure_event_cancelled_in_one_callback_closes_the_post_call_batch_after_its_other_callbacks(
+    monkeypatch,
+):
+    client = FakeClient(_ok_replies)
+    dual_cache = DualCache()
+    dual_cache.attach_redis_cache(PostCallFakeRedisCache(client))
+    pipelines_seen_by_callbacks: list[int] = []
+    held_entered = asyncio.Event()
+
+    class Held(CustomLogger):
+        async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+            held_entered.set()
+            await asyncio.Event().wait()
+
+    class Counter(CustomLogger):
+        async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+            await dual_cache.async_increment_cache_post_call("counted", 1, ttl=None)
+            pipelines_seen_by_callbacks.append(len(client.pipelines))
+
+    monkeypatch.setattr(litellm, "_async_failure_callback", [])
+    monkeypatch.setattr(litellm, "failure_callback", [])
+    logging_obj = LitellmLogging(
+        model="test-model",
+        messages=[],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.datetime.now(),
+        litellm_call_id="cancelled-post-call",
+        function_id="cancelled-post-call",
+        dynamic_async_failure_callbacks=[Held(), Counter(), Counter()],
+    )
+    logging_obj.update_environment_variables(litellm_params={"acompletion": True, "metadata": {}}, optional_params={})
+
+    GLOBAL_LOGGING_WORKER.start()
+    with request_redis_batch_scope(post_call_deadline=60):
+        failure = asyncio.create_task(logging_obj.async_failure_handler(Exception("the call failed"), ""))
+        await asyncio.wait_for(held_entered.wait(), 5)
+        failure.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await failure
+    for _ in range(300):
+        if client.pipelines:
+            break
+        await asyncio.sleep(0.01)
 
     assert pipelines_seen_by_callbacks == [0, 0]
     assert len(client.pipelines) == 1 and _names(client) == ["INCRBYFLOAT", "INCRBYFLOAT"]

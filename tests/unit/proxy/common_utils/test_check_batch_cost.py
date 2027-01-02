@@ -11,6 +11,7 @@ import json
 from contextlib import contextmanager
 from copy import copy
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -20,7 +21,11 @@ from fastapi import HTTPException
 from litellm.types.utils import LiteLLMBatch
 
 if TYPE_CHECKING:
+    import respx
+    from litellm_enterprise.proxy.common_utils.check_batch_cost import CheckBatchCost
+
     from litellm.batches.batch_utils import BatchCostUsageResult
+    from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
 
 _IS_B64 = "litellm.proxy.openai_files_endpoints.common_utils._is_base64_encoded_unified_file_id"
 _CLAIM_UNIFIED_BATCH_ID = "dW5pZmllZF9iYXRjaF9pZA=="
@@ -54,7 +59,7 @@ def test_batch_output_file_object_derives_metadata():
 
 
 def _batch_cost_result(
-    cost: float,
+    cost: float | None,
     usage: dict,
     models: list[str],
     successful_requests: int = 1,
@@ -70,6 +75,123 @@ def _batch_cost_result(
         models=models,
         successful_requests=successful_requests,
         failed_requests=failed_requests,
+    )
+
+
+class _FakeSpendLogsTable:
+    """A LiteLLM_SpendLogs double keyed by request_id, with the insert, lookup and conditional update the writer uses"""
+
+    def __init__(self) -> None:
+        self.rows: Final[dict[str, SimpleNamespace]] = {}
+
+    async def create_many(self, *, data: list[dict[str, object]], skip_duplicates: bool) -> int:
+        fresh: Final = [row for row in data if row["request_id"] not in self.rows]
+        self.rows.update({str(row["request_id"]): SimpleNamespace(**row) for row in fresh})
+        return len(fresh)
+
+    async def find_unique(self, *, where: dict[str, object]) -> SimpleNamespace | None:
+        return self.rows.get(str(where["request_id"]))
+
+    async def update_many(self, *, where: dict[str, object], data: dict[str, object]) -> int:
+        row: Final = self.rows.get(str(where["request_id"]))
+        if row is None or any(getattr(row, field, None) != value for field, value in where.items()):
+            return 0
+        self.rows[row.request_id] = SimpleNamespace(**{**vars(row), **data})
+        return 1
+
+
+def _prisma_double() -> MagicMock:
+    """A prisma client double whose spend logs hold no row until the code under test writes one"""
+    prisma: Final = MagicMock()
+    prisma.db.litellm_spendlogs = _FakeSpendLogsTable()
+    return prisma
+
+
+class _FaultySpendLogsTable(_FakeSpendLogsTable):
+    """A LiteLLM_SpendLogs double whose first take-over of a batch's cost row, or first lookup of a row an insert
+    found already there, goes wrong the way `fault` names. Under `lookup_then_winner` another retrieve takes the row
+    over and charges it while that lookup fails"""
+
+    def __init__(self, fault: str | None) -> None:
+        super().__init__()
+        self.fault: str | None = fault
+        self.refused_row: dict[str, object] | None = None
+
+    def _fires(self, fault: str) -> bool:
+        fires: Final = self.fault == fault
+        if fires:
+            self.fault = None
+        return fires
+
+    async def create_many(self, *, data: list[dict[str, object]], skip_duplicates: bool) -> int:
+        inserted: Final = await super().create_many(data=data, skip_duplicates=skip_duplicates)
+        self.refused_row = None if inserted else data[0]
+        return inserted
+
+    async def find_unique(self, *, where: dict[str, object]) -> SimpleNamespace | None:
+        refused_row: Final = self.refused_row
+        self.refused_row = None
+        if refused_row is not None and self._fires("lookup"):
+            raise RuntimeError("connection reset during the lookup")
+        if refused_row is not None and self._fires("lookup_then_winner"):
+            await super().update_many(where=where, data={"status": "success", "spend": refused_row["spend"]})
+            raise RuntimeError("connection reset during the lookup")
+        return await super().find_unique(where=where)
+
+    async def update_many(self, *, where: dict[str, object], data: dict[str, object]) -> int:
+        if "spend" not in data:
+            return await super().update_many(where=where, data=data)
+        if self._fires("before_write"):
+            raise RuntimeError("update refused before it ran")
+        if self._fires("lost_race"):
+            await super().update_many(where={"request_id": where["request_id"]}, data=data)
+            return await super().update_many(where=where, data=data)
+        taken_over: Final = await super().update_many(where=where, data=data)
+        if self._fires("after_write"):
+            raise RuntimeError("connection lost after the update committed")
+        return taken_over
+
+
+class _AccountingDependency:
+    """The proxy logging a real ProxyDBLogger charges a batch through, with `writer` as its spend writer"""
+
+    def __init__(self, writer: "DBSpendUpdateWriter") -> None:
+        self.db_spend_update_writer: Final = writer
+        self.failed_tracking_alert: Final = AsyncMock()
+        self.slack_alerting_instance: Final = MagicMock()
+        self.slack_alerting_instance.customer_spend_alert = AsyncMock()
+
+    def get_proxy_hook(self, name: str) -> None:
+        return None
+
+
+def _register_batch_price(model: str, rate: float) -> None:
+    """Price `model`'s batch tokens at `rate` each, input and output alike"""
+    import litellm
+
+    litellm.register_model(
+        {
+            model: {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "input_cost_per_token_batches": rate,
+                "output_cost_per_token_batches": rate,
+            }
+        }
+    )
+
+
+def _batch_results_route(batch_id: str, model: str) -> "respx.Route":
+    """Serve the results file of the job `_real_batch_job` builds for `batch_id`: one line for `model`, 100 prompt
+    tokens and no completion tokens"""
+    import httpx
+    import respx
+
+    body: Final = {"model": model, "usage": {"prompt_tokens": 100, "completion_tokens": 0, "total_tokens": 100}}
+    return respx.get(f"https://api.openai.com/v1/files/file-{batch_id}/content").mock(
+        return_value=httpx.Response(
+            200, content=json.dumps({"response": {"status_code": 200, "body": body}, "error": None}).encode()
+        )
     )
 
 
@@ -119,8 +241,7 @@ class TestCheckBatchCost:
 
     @pytest.fixture
     def mock_prisma_client(self):
-        client = MagicMock()
-        client.db = MagicMock()
+        client = _prisma_double()
         client.db.litellm_managedobjecttable = MagicMock()
         client.db.litellm_usertable = MagicMock()
         return client
@@ -1694,7 +1815,7 @@ class TestUnmanagedVertexRouting:
 
         return CheckBatchCost(
             proxy_logging_obj=MagicMock(),
-            prisma_client=MagicMock(),
+            prisma_client=_prisma_double(),
             llm_router=router,
             track_unmanaged_batch_cost=track_unmanaged,
         )
@@ -1890,7 +2011,6 @@ class TestUnmanagedVertexRouting:
         instance._has_batch_processed_column = True
 
         prisma = instance.prisma_client
-        prisma.db = MagicMock()
         prisma.db.litellm_managedobjecttable = MagicMock()
         prisma.db.litellm_managedobjecttable.update_many = AsyncMock(return_value=1)
         prisma.db.litellm_managedobjecttable.update = AsyncMock()
@@ -1958,7 +2078,7 @@ class TestUnmanagedBedrockRouting:
 
         return CheckBatchCost(
             proxy_logging_obj=MagicMock(),
-            prisma_client=MagicMock(),
+            prisma_client=_prisma_double(),
             llm_router=router,
             track_unmanaged_batch_cost=track_unmanaged,
         )
@@ -2107,7 +2227,6 @@ class TestUnmanagedBedrockRouting:
         instance._has_batch_processed_column = True
 
         prisma = instance.prisma_client
-        prisma.db = MagicMock()
         prisma.db.litellm_managedobjecttable = MagicMock()
         prisma.db.litellm_managedobjecttable.update_many = AsyncMock(return_value=1)
         prisma.db.litellm_managedobjecttable.update = AsyncMock()
@@ -2194,7 +2313,7 @@ class TestUnmanagedBatchCostFlagIsGeneralized:
 
         instance = CheckBatchCost(
             proxy_logging_obj=MagicMock(),
-            prisma_client=MagicMock(),
+            prisma_client=_prisma_double(),
             llm_router=router,
             track_unmanaged_batch_cost=True,
         )
@@ -2284,7 +2403,7 @@ class TestManagedOutputFileIdEncodesPublicModelGroup:
         proxy_logging_obj = MagicMock()
         proxy_logging_obj.get_proxy_hook.return_value = hook
 
-        prisma_client = MagicMock()
+        prisma_client = _prisma_double()
         prisma_client.db.litellm_usertable.find_unique = AsyncMock(return_value=None)
 
         instance = CheckBatchCost(
@@ -2393,7 +2512,7 @@ class TestBatchCostAttribution:
     def _instance(self, key_row=None, team_row=None, user_row=None):
         from litellm_enterprise.proxy.common_utils.check_batch_cost import CheckBatchCost
 
-        prisma = MagicMock()
+        prisma = _prisma_double()
         prisma.db.litellm_verificationtoken.find_unique = AsyncMock(return_value=key_row)
         prisma.db.litellm_teamtable.find_unique = AsyncMock(return_value=team_row)
         prisma.db.litellm_usertable.find_unique = AsyncMock(return_value=user_row)
@@ -2688,7 +2807,7 @@ class TestPollPageStarvation:
         )
 
     def _prisma(self, jobs):
-        prisma = MagicMock()
+        prisma = _prisma_double()
         prisma.db.litellm_managedobjecttable.update_many = AsyncMock(return_value=0)
         prisma.db.litellm_managedobjecttable.update = AsyncMock()
         prisma.db.litellm_managedobjecttable.find_many = AsyncMock(return_value=jobs)
@@ -2987,7 +3106,7 @@ class TestMultiPodBatchCostClaim:
 
     @staticmethod
     def _prisma(row: _FakeManagedObjectRow, journal: list):
-        prisma = MagicMock()
+        prisma = _prisma_double()
         prisma.db.litellm_managedobjecttable = _FakeManagedObjectTable(row, journal)
         prisma.db.litellm_managedfiletable.find_many = AsyncMock(return_value=[])
         prisma.db.litellm_managedfiletable.find_first = AsyncMock(return_value=None)
@@ -3608,6 +3727,251 @@ class TestMultiPodBatchCostClaim:
         assert self._claim_calls(prisma) == []
         assert journal == ["fetch", "bill", "finalize"]
         logging_obj.async_success_handler.assert_awaited_once()
+
+    def _real_batch_job(
+        self,
+        spend_logs: _FakeSpendLogsTable,
+        dependency: _AccountingDependency,
+        clock: list[datetime],
+        batch_id: str,
+        model: str,
+    ) -> tuple[_FakeManagedObjectRow, "CheckBatchCost", str]:
+        """A completed job whose results file `_batch_results_route` serves, the poller that charges it through the
+        real writer behind `dependency` at the time `clock` holds, and the request id of its cost row in `spend_logs`"""
+        import base64
+
+        from litellm_enterprise.proxy.common_utils.check_batch_cost import CheckBatchCost
+
+        from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
+        from litellm.types.utils import SpecialEnums
+
+        model_id: Final = f"model-{batch_id}"
+        row: Final = _FakeManagedObjectRow()
+        row.id = f"job-{batch_id}"
+        row.unified_object_id = (
+            base64.urlsafe_b64encode(
+                SpecialEnums.LITELLM_MANAGED_BATCH_COMPLETE_STR.value.format(model_id, batch_id).encode()
+            )
+            .decode()
+            .rstrip("=")
+        )
+        prisma: Final = self._prisma(row, [])
+        prisma.db.litellm_spendlogs = spend_logs
+        prisma.jsonify_object = lambda data: dict(data)
+        router: Final = self._router()
+        router.aretrieve_batch.return_value = router.aretrieve_batch.return_value.model_copy(
+            update={"id": batch_id, "output_file_id": f"file-{batch_id}"}
+        )
+        router.get_deployment.return_value = Deployment(
+            model_name=f"{model}-alias",
+            litellm_params=LiteLLM_Params(model=f"openai/{model}"),
+            model_info=ModelInfo(id=model_id),
+        )
+        worker: Final = CheckBatchCost(
+            proxy_logging_obj=dependency, prisma_client=prisma, llm_router=router, clock=lambda: clock[0]
+        )
+        return row, worker, f"{row.unified_object_id}_batch_cost"
+
+    @staticmethod
+    @contextmanager
+    def _charging_through(dependency: _AccountingDependency, worker: "CheckBatchCost"):
+        """Charge batches through a real ProxyDBLogger and the writer behind `dependency`, with the provider's files
+        served by respx"""
+        import respx
+
+        import litellm
+        from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+
+        litellm.logging_callback_manager.add_litellm_async_success_callback(ProxyDBLogger(spend_event_producer=None))
+        with (
+            respx.mock,
+            patch("litellm.proxy.proxy_server.proxy_logging_obj", dependency),
+            patch("litellm.proxy.proxy_server.prisma_client", worker.prisma_client),
+        ):
+            yield
+
+    @pytest.mark.asyncio
+    async def test_a_batch_litellm_cannot_price_waits_unpriced_apart_from_a_free_batch_and_is_charged_once(
+        self,
+    ) -> None:
+        """
+        A batch LiteLLM cannot price keeps its cost in a row that charges nothing and reads as unpriced, never as the
+        $0 row of a batch that is free. Its results are fetched again on a schedule that thins out, so the fetches stay
+        few, and once a price appears the next fetch charges it exactly once, however often it is recovered again
+        """
+        from datetime import timedelta
+
+        from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+
+        spend_logs: Final = _FakeSpendLogsTable()
+        writer: Final = DBSpendUpdateWriter()
+        writer._batch_database_updates = AsyncMock()
+        dependency: Final = _AccountingDependency(writer)
+        clock: Final = [datetime(2027, 1, 1, tzinfo=timezone.utc)]
+        _register_batch_price("batch-free-model", 0.0)
+        unpriced_row, unpriced_worker, unpriced_id = self._real_batch_job(
+            spend_logs, dependency, clock, "batch-456", "batch-unpriced-model"
+        )
+        free_row, free_worker, free_id = self._real_batch_job(
+            spend_logs, dependency, clock, "batch-789", "batch-free-model"
+        )
+        with self._charging_through(dependency, unpriced_worker):
+            unpriced_fetches: Final = _batch_results_route("batch-456", "batch-unpriced-model")
+            _batch_results_route("batch-789", "batch-free-model")
+            await free_worker.check_batch_cost()
+            for _ in range(10):
+                await unpriced_worker.check_batch_cost()
+                clock[0] += timedelta(hours=1)
+
+            held: Final = spend_logs.rows[unpriced_id]
+            assert (held.status, held.spend) == ("unpriced", 0.0)
+            assert (spend_logs.rows[free_id].status, spend_logs.rows[free_id].spend) == ("success", 0.0)
+            assert (unpriced_row.batch_processed, free_row.batch_processed) == (False, True)
+            assert unpriced_fetches.call_count == 5
+            assert writer._batch_database_updates.await_count == 1
+
+            rate: Final = 0.000002
+            _register_batch_price("batch-unpriced-model", rate)
+            for _ in range(10):
+                await unpriced_worker.check_batch_cost()
+                clock[0] += timedelta(hours=1)
+            assert unpriced_fetches.call_count == 6
+            unpriced_row.batch_processed = False
+            await unpriced_worker.check_batch_cost()
+
+        charged: Final = spend_logs.rows[unpriced_id]
+        assert unpriced_fetches.call_count == 7
+        assert (charged.status, charged.spend) == ("success", pytest.approx(100 * rate))
+        assert unpriced_row.batch_processed is True
+        assert [call.kwargs["response_cost"] for call in writer._batch_database_updates.await_args_list] == [
+            0.0,
+            pytest.approx(100 * rate),
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("fault", "rate", "charged", "fetches", "released"),
+        [
+            ("before_write", 0.000002, True, 3, True),
+            ("lookup", 0.000002, True, 3, True),
+            ("lookup_then_winner", 0.000002, False, 3, True),
+            ("after_write", 0.000002, False, 2, False),
+            ("lost_race", 0.000002, False, 2, False),
+            (None, 0.0, True, 2, False),
+        ],
+        ids=[
+            "take_over_refused_before_it_wrote",
+            "row_unreadable_after_the_insert_found_it",
+            "another_retrieve_won_while_the_row_was_unreadable",
+            "take_over_failed_after_it_wrote",
+            "another_retrieve_took_the_row_over",
+            "priced_free",
+        ],
+    )
+    async def test_a_priced_batch_whose_charge_the_db_refused_before_writing_is_charged_on_a_later_poll(
+        self, fault: str | None, rate: float, charged: bool, fetches: int, released: bool
+    ) -> None:
+        """
+        Once a batch that waited unpriced has a price, a DB that refuses the take-over of its row before writing it, or
+        cannot show the row the insert found, leaves the job to the next poll, which charges it once, or nothing when
+        another retrieve charged it meanwhile. A take-over that may have been written and one another retrieve won
+        charge nothing again, and a batch priced at $0 is charged its $0 once
+        """
+        from datetime import timedelta
+
+        from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+
+        spend_logs: Final = _FaultySpendLogsTable(fault)
+        writer: Final = DBSpendUpdateWriter()
+        writer._batch_database_updates = AsyncMock()
+        dependency: Final = _AccountingDependency(writer)
+        clock: Final = [datetime(2027, 1, 1, tzinfo=timezone.utc)]
+        row, worker, request_id = self._real_batch_job(spend_logs, dependency, clock, "batch-456", "batch-late-model")
+        with self._charging_through(dependency, worker):
+            results: Final = _batch_results_route("batch-456", "batch-late-model")
+            await worker.check_batch_cost()
+            _register_batch_price("batch-late-model", rate)
+            clock[0] += timedelta(hours=1)
+            await worker.check_batch_cost()
+            processed_after_the_fault: Final = row.batch_processed
+            for _ in range(2):
+                clock[0] += timedelta(hours=1)
+                await worker.check_batch_cost()
+
+        assert processed_after_the_fault is not released
+        assert results.call_count == fetches
+        assert row.batch_processed is True
+        assert (spend_logs.rows[request_id].status, spend_logs.rows[request_id].spend) == (
+            "success",
+            pytest.approx(100 * rate),
+        )
+        assert [call.kwargs["response_cost"] for call in writer._batch_database_updates.call_args_list] == (
+            [pytest.approx(100 * rate)] if charged else []
+        )
+
+    @contextmanager
+    def _unpriced_poll(self, row: _FakeManagedObjectRow, journal: list, clock: list):
+        """A poller over one completed job whose batch LiteLLM cannot price, its spend logs in a fake table"""
+        from litellm_enterprise.proxy.common_utils.check_batch_cost import CheckBatchCost
+
+        prisma: Final = self._prisma(row, journal)
+        prisma.jsonify_object = lambda data: dict(data)
+        proxy_logging_obj: Final = MagicMock()
+        proxy_logging_obj.get_proxy_hook.return_value = None
+        worker: Final = CheckBatchCost(
+            proxy_logging_obj=proxy_logging_obj, prisma_client=prisma, llm_router=self._router(), clock=lambda: clock[0]
+        )
+        unpriced: Final = _batch_cost_result(None, {"prompt_tokens": 10, "completion_tokens": 5}, ["gpt-4"])
+        with (
+            self._billing_patches(journal),
+            patch(
+                "litellm.batches.batch_utils.calculate_batch_cost_and_usage",
+                new_callable=AsyncMock,
+                return_value=unpriced,
+            ),
+        ):
+            yield worker, prisma.db.litellm_spendlogs
+
+    @pytest.mark.asyncio
+    async def test_a_batch_whose_cost_stays_unpriced_leaves_the_poll_with_its_row_still_unpriced(self) -> None:
+        """A batch that stays unpriced past the staleness cutoff from its first attempt stops being fetched, its row
+        left unpriced"""
+        from datetime import timedelta
+
+        from litellm.constants import MANAGED_OBJECT_STALENESS_CUTOFF_DAYS
+
+        row: Final = _FakeManagedObjectRow()
+        journal: Final = []
+        first: Final = datetime(2027, 1, 1, tzinfo=timezone.utc)
+        clock: Final = [first]
+
+        with self._unpriced_poll(row, journal, clock) as (worker, spend_logs):
+            await worker.check_batch_cost()
+            clock[0] = first + timedelta(hours=1)
+            await worker.check_batch_cost()
+            clock[0] = first + timedelta(days=MANAGED_OBJECT_STALENESS_CUTOFF_DAYS, minutes=30)
+            await worker.check_batch_cost()
+            await worker.check_batch_cost()
+
+        held: Final = spend_logs.rows[f"{_CLAIM_UNIFIED_BATCH_ID}_batch_cost"]
+        assert journal == ["fetch", "fetch", "finalize"]
+        assert (row.batch_processed, held.status) == (True, "unpriced")
+        assert (held.startTime, held.endTime) == (first, first + timedelta(hours=1))
+
+    @pytest.mark.asyncio
+    async def test_a_proxy_that_records_no_spend_writes_no_unpriced_row_for_a_batch(self) -> None:
+        """With spend updates off the proxy writes no spend row at all, so an unpriced batch is costed like any other"""
+        row: Final = _FakeManagedObjectRow()
+        journal: Final = []
+
+        with (
+            self._unpriced_poll(row, journal, [datetime(2027, 1, 1, tzinfo=timezone.utc)]) as (worker, spend_logs),
+            patch("litellm.proxy.proxy_server.general_settings", {"disable_spend_updates": True}),
+        ):
+            await worker.check_batch_cost()
+
+        assert spend_logs.rows == {}
+        assert journal == ["fetch", "claim", "bill"]
 
 
 @pytest.mark.asyncio

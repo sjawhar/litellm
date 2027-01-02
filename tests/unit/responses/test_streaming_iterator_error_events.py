@@ -20,12 +20,13 @@ Pydantic ValidationError (previously typed as Optional[str]).
 """
 
 import json
+import time
 from functools import partial
 from importlib import import_module
-from unittest.mock import Mock, patch
+from typing import Final
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
-
 
 import litellm
 from litellm.exceptions import MidStreamFallbackError
@@ -37,11 +38,13 @@ from litellm.responses.streaming_iterator import (
     ResponsesAPIStreamingIterator,
     SyncResponsesAPIStreamingIterator,
     _status_code_for_error_fields,
+    raise_for_failed_response,
 )
 from litellm.types.llms.openai import (
     ErrorEvent,
     ErrorEventError,
     ResponseAPIUsage,
+    ResponsesAPIResponse,
     ResponsesAPIStreamEvents,
 )
 
@@ -168,6 +171,7 @@ def test_maybe_raise_for_response_failed_event_wraps_content_policy_violation():
     "error_type,error_code,expected_exception",
     [
         ("invalid_request_error", "content_policy_violation", litellm.ContentPolicyViolationError),
+        ("invalid_request_error", "cyber_policy", litellm.ContentPolicyViolationError),
         ("tokens", "rate_limit_exceeded", litellm.RateLimitError),
         ("invalid_request_error", "insufficient_quota", litellm.RateLimitError),
         ("server_error", "internal_error", litellm.InternalServerError),
@@ -276,6 +280,23 @@ async def test_async_iterator_raises_mid_stream_fallback_on_rate_limit_error_eve
 
 
 @pytest.mark.asyncio
+async def test_async_iterator_logs_the_provider_error_its_fallback_wrapper_carries():
+    iterator = _make_async_iterator_with_events(
+        [{"type": "error", "error": {"type": "tokens", "code": "rate_limit_exceeded", "message": "rate limited"}}]
+    )
+    failure_handler: Final = AsyncMock()
+    iterator.logging_obj.async_failure_handler = failure_handler
+
+    with pytest.raises(MidStreamFallbackError) as raised:
+        async for _ in iterator:
+            pass
+    await iterator._await_pending_logging()
+
+    assert failure_handler.await_args is not None
+    assert failure_handler.await_args.kwargs["exception"] is raised.value.original_exception
+
+
+@pytest.mark.asyncio
 async def test_async_iterator_content_policy_violation_after_first_chunk_carries_generated_content():
     """The customer's case: text streams, then the provider halts the stream with a
     content_policy_violation error event. The iterator must surface ContentPolicyViolationError
@@ -359,20 +380,22 @@ def test_response_failed_numeric_code_maps_to_its_http_status(code: int | str):
     assert isinstance(exc_info.value.original_exception, litellm.RateLimitError)
 
 
-def test_response_failed_unknown_code_keeps_upstream_code_and_message_on_mapped_exception():
+@pytest.mark.parametrize("code", ["cyber_policy", "unrecognized_failure"])
+def test_response_failed_keeps_upstream_code_and_uses_content_policy_fallback_for_cyber_policy(code: str):
     iterator = _make_iterator()
     upstream_message = "This content was flagged for possible cybersecurity risk."
     mock_response_obj = Mock()
-    mock_response_obj.error = {"code": "cyber_policy", "message": upstream_message}
+    mock_response_obj.error = {"code": code, "message": upstream_message}
     chunk = Mock()
     chunk.type = "response.failed"
     chunk.response = mock_response_obj
     with pytest.raises(MidStreamFallbackError) as exc_info:
         iterator._maybe_raise_for_error_event(chunk)
     mapped = exc_info.value.original_exception
-    assert isinstance(mapped, litellm.InternalServerError)
-    assert mapped.code == "cyber_policy"
-    assert mapped.body == {"message": upstream_message, "type": None, "code": "cyber_policy"}
+    expected = litellm.ContentPolicyViolationError if code == "cyber_policy" else litellm.InternalServerError
+    assert isinstance(mapped, expected)
+    assert mapped.code == code
+    assert mapped.body == {"message": upstream_message, "type": None, "code": code}
 
 
 def test_maybe_raise_for_error_event_null_error_obj():
@@ -486,6 +509,22 @@ def test_handle_logging_failed_response_without_usage_skips_recording():
     iterator.logging_obj.response_cost_calculator.assert_not_called()
 
 
+def test_handle_logging_failed_response_that_cannot_be_priced_records_usage_at_an_unknown_cost():
+    iterator = _make_iterator()
+    iterator.completed_response = _make_failed_chunk(
+        {"type": "server_error", "code": "server_error", "message": "boom"},
+        usage=ResponseAPIUsage(input_tokens=10, output_tokens=5, total_tokens=15),
+    )
+    iterator.logging_obj.response_cost_calculator.return_value = None
+    with (
+        patch.object(import_module("litellm.responses.streaming_iterator"), "run_async_function"),
+        patch.object(import_module("litellm.responses.streaming_iterator"), "executor"),
+    ):
+        iterator._handle_logging_failed_response()
+    assert iterator.logging_obj.model_call_details["combined_usage_object"].total_tokens == 15
+    assert iterator.logging_obj.model_call_details["response_cost"] is None
+
+
 def test_sync_iterator_raises_mid_stream_fallback_on_rate_limit_error_event():
     """SyncResponsesAPIStreamingIterator must wrap retriable error events for fallback."""
     error_payload = {
@@ -590,3 +629,34 @@ def test_maybe_raise_for_error_event_maps_vector_store_timeout_to_retriable_504(
     with pytest.raises(MidStreamFallbackError) as exc_info:
         iterator._maybe_raise_for_error_event(chunk)
     assert exc_info.value.status_code == 504
+
+
+def test_a_failed_response_on_a_model_without_a_price_is_billed_unpriced_not_free():
+    unpriced_model: Final = "model-without-a-price"
+    logging_obj: Final = LiteLLMLoggingObj(
+        model=unpriced_model,
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="responses",
+        start_time=time.time(),
+        litellm_call_id="failed-response-unpriced",
+        function_id="failed-response-unpriced",
+    )
+    logging_obj.optional_params = {}
+    failed: Final = ResponsesAPIResponse(
+        id="resp_failed_unpriced",
+        created_at=int(time.time()),
+        model=unpriced_model,
+        object="response",
+        status="failed",
+        output=[],
+        error={"code": "server_error", "message": "boom"},
+        usage=ResponseAPIUsage(input_tokens=10, output_tokens=5, total_tokens=15),
+    )
+    assert unpriced_model not in litellm.model_cost
+
+    with pytest.raises(litellm.InternalServerError):
+        raise_for_failed_response(failed, unpriced_model, "openai", logging_obj)
+
+    assert logging_obj.model_call_details["combined_usage_object"].total_tokens == 15
+    assert logging_obj.model_call_details["response_cost"] is None

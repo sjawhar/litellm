@@ -52,6 +52,12 @@ def _error_information(call_id: str) -> dict[str, JsonValue]:
     return object_value(parsed["error_information"])
 
 
+def _stored_prompts_config() -> dict[str, JsonValue]:
+    config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+    config["general_settings"]["store_prompts_in_spend_logs"] = True
+    return config
+
+
 @dataclass(frozen=True, slots=True)
 class _Served:
     response: httpx.Response
@@ -101,7 +107,7 @@ async def _fire_burst(
 
 
 async def test_passthrough_upstream_outage_mid_burst_still_logs_errors_once(gateway: Gateway, tmp_path: Path) -> None:
-    config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+    config: Final = _stored_prompts_config()
     path: Final = tmp_path / "chaos-outage.yaml"
     with wire_server(_chaos_reply) as wire:
         port: Final = int(wire.url.rsplit(":", 1)[1])
@@ -130,7 +136,7 @@ async def test_passthrough_upstream_outage_mid_burst_still_logs_errors_once(gate
 
 
 async def test_passthrough_worker_sigkill_leaves_sibling_serving_and_logging(gateway: Gateway, tmp_path: Path) -> None:
-    config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+    config: Final = _stored_prompts_config()
     path: Final = tmp_path / "chaos-kill.yaml"
     with wire_server(_chaos_reply) as wire:
         config["environment_variables"] = {"GEMINI_API_BASE": wire.url, "GEMINI_API_KEY": "scripted"}

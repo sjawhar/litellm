@@ -23,6 +23,7 @@ DAILY_ACTIVITY_ROUTE_PAIRS: Final[tuple[tuple[str, str], ...]] = (
     ("/user/daily/activity", "/user/daily/activity/aggregated/keys"),
     ("/user/daily/activity", "/user/daily/activity/aggregated/search"),
     ("/user/daily/activity", "/user/daily/activity/aggregated/model_top_keys"),
+    ("/user/daily/activity", "/user/daily/activity/model_speed"),
     ("/user/daily/activity", "/user/daily/activity/export"),
     ("/user/daily/activity", "/user/daily/activity/aggregated/cache_leakage_keys"),
     ("/team/daily/activity", "/team/daily/activity/aggregated"),

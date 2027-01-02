@@ -1,3 +1,4 @@
+from collections.abc import Coroutine
 from typing import Final, Literal
 
 import httpx
@@ -45,7 +46,7 @@ class VertexEmbedding(VertexBase):
         gemini_api_key: str | None = None,
         extra_headers: dict | None = None,
         litellm_params: dict | None = None,
-    ) -> EmbeddingResponse:
+    ) -> EmbeddingResponse | Coroutine[object, object, EmbeddingResponse]:
         if aembedding is True:
             return self.async_embedding(
                 model=model,

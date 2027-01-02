@@ -1287,6 +1287,53 @@ async def test_add_litellm_data_to_request_strips_user_control_fields():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "path, metadata_variable_name",
+    [
+        ("/v1/messages", "litellm_metadata"),
+        ("/v1/chat/completions", "metadata"),
+    ],
+)
+async def test_a_caller_cannot_mark_its_own_request_as_a_billed_retry_attempt(
+    path: str, metadata_variable_name: str
+) -> None:
+    """The daily spend tables count no request for a row marked billed_retry_attempt, so a caller who could
+    send the mark would keep its own requests out of the request counts."""
+    from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+
+    updated = await _add_litellm_data_after_sign_in(
+        data={
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "hello"}],
+            metadata_variable_name: {"billed_retry_attempt": True},
+        },
+        request=_make_request_mock(path, {"Content-Type": "application/json"}),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", user_id="u1"),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+    row = get_logging_payload(
+        kwargs={
+            "model": "gpt-4o",
+            "custom_llm_provider": "openai",
+            "litellm_params": {"metadata": {**updated[metadata_variable_name], "model_group": "gpt-4o"}},
+        },
+        response_obj=litellm.ModelResponse(id="chatcmpl-caller", choices=[], usage=litellm.Usage()),
+        start_time=datetime.now(timezone.utc),
+        end_time=datetime.now(timezone.utc),
+    )
+    prisma = MagicMock()
+    prisma.get_request_status = MagicMock(return_value="success")
+    daily = await DBSpendUpdateWriter()._common_add_spend_log_transaction_to_daily_transaction(
+        payload=row, prisma_client=prisma, type="user"
+    )
+
+    assert daily is not None
+    assert (daily["api_requests"], daily["successful_requests"]) == (1, 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "key_value, expected",
     [(True, True), (False, False), ("yes", None), (None, None)],
 )

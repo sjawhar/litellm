@@ -23,13 +23,45 @@ _UPSTREAM_ERROR: Final[dict[str, JsonValue]] = {
 }
 
 
-def test_gemini_passthrough_upstream_error_body_reaches_proxy_log_and_spend_row(
+def _stored_prompts_config() -> dict[str, JsonValue]:
+    config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+    config["general_settings"]["store_prompts_in_spend_logs"] = True
+    return config
+
+
+def test_gemini_passthrough_error_body_withheld_from_spend_row_when_prompts_are_not_stored(
     gateway: Gateway, tmp_path: Path
 ) -> None:
     def respond(request: Request) -> Reply:
         return Reply(status=404, body=json.dumps(_UPSTREAM_ERROR).encode())
 
     config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+    path: Final = tmp_path / "gemini-withheld.yaml"
+    with wire_server(respond) as wire:
+        config["environment_variables"] = {"GEMINI_API_BASE": wire.url, "GEMINI_API_KEY": "scripted"}
+        path.write_text(yaml.safe_dump(config))
+        with owned_proxy_process(gateway, tmp_path, {}, config=path, workers=2) as owned:
+            candidate: Final = owned.gateway
+            response: Final = candidate.request(
+                "POST", _GEMINI_MODEL_PATH, _GENERATE_CONTENT, headers={"x-goog-api-key": candidate.key}
+            )
+            assert response.status_code == 404, response.text
+            assert response.json() == _UPSTREAM_ERROR, response.text
+            assert "was not found or your project" in _upstream_warning(owned.log)
+            error_information: Final = _spend_error_information(response.headers["x-litellm-call-id"])
+            assert error_information["error_message"] == "redacted-by-litellm", error_information
+            assert error_information["error_code"] == "404", error_information
+            assert error_information["normalized_error"] == "500_UPSTREAM_PASSTHROUGH", error_information
+
+
+
+def test_gemini_passthrough_upstream_error_body_reaches_proxy_log_and_spend_row(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    def respond(request: Request) -> Reply:
+        return Reply(status=404, body=json.dumps(_UPSTREAM_ERROR).encode())
+
+    config: Final = _stored_prompts_config()
     path: Final = tmp_path / "gemini-passthrough.yaml"
     with wire_server(respond) as wire:
         config["environment_variables"] = {"GEMINI_API_BASE": wire.url, "GEMINI_API_KEY": "scripted"}
@@ -79,7 +111,7 @@ _UPSTREAM_500_BODY: Final = (
 
 
 def _gemini_config(path: Path, wire_url: str) -> None:
-    config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+    config: Final = _stored_prompts_config()
     config["environment_variables"] = {"GEMINI_API_BASE": wire_url, "GEMINI_API_KEY": "scripted"}
     path.write_text(yaml.safe_dump(config))
 
@@ -229,7 +261,7 @@ def test_config_pass_through_route_logs_body_and_strips_query(gateway: Gateway, 
     def respond(request: Request) -> Reply:
         return Reply(status=403, body=json.dumps(upstream_error).encode())
 
-    config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+    config: Final = _stored_prompts_config()
     path: Final = tmp_path / "config-route.yaml"
     with wire_server(respond) as wire:
         config["general_settings"]["pass_through_endpoints"] = [
@@ -261,7 +293,7 @@ _OPENAI_UPSTREAM_404: Final[dict[str, JsonValue]] = {
 
 
 def _openai_config(path: Path, wire_url: str) -> None:
-    config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+    config: Final = _stored_prompts_config()
     config["environment_variables"] = {"OPENAI_API_BASE": wire_url, "OPENAI_API_KEY": "scripted"}
     path.write_text(yaml.safe_dump(config))
 

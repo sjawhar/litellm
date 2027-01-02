@@ -3,11 +3,14 @@ Tests for the LoggingWorker class to ensure graceful shutdown handling.
 """
 
 import asyncio
+import contextlib
 import contextvars
 import inspect
 import io
 import json
 import logging
+import sys
+import threading
 from collections.abc import Coroutine
 from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -72,6 +75,278 @@ def test_exit_flush_bounds_optional_work_and_restores_callers_budget() -> None:
     assert observed.qsize() == 1
     assert 0 < observed.get_nowait() <= worker.timeout / 4
     assert optional_callback_budget(3.0) == 3.0
+
+
+def test_exit_flush_runs_each_callback_in_the_context_it_was_queued_from() -> None:
+    worker: Final = LoggingWorker(timeout=1.0)
+    identity: Final = contextvars.ContextVar("test_exit_identity", default="outside")
+    seen: Final[list[str]] = []  # mutable-ok: records what the callback saw, which is the assertion
+
+    async def callback() -> None:
+        seen.append(identity.get())
+
+    async def enqueue_from_a_request() -> None:
+        worker._ensure_queue()
+        _ = identity.set("request")
+        worker.enqueue(callback())
+
+    asyncio.run(enqueue_from_a_request())
+    try:
+        worker._flush_on_exit()
+    finally:
+        asyncio.set_event_loop(None)
+
+    assert seen == ["request"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("state", "runs"),
+    [
+        ("never-started", False),
+        ("queue-without-worker", False),
+        pytest.param(
+            "running",
+            True,
+            marks=pytest.mark.skipif(sys.version_info < (3, 11), reason="Task.cancelling() is needed to take work"),
+        ),
+        ("full", False),
+        ("being-stopped", False),
+        ("stopped", False),
+    ],
+)
+async def test_work_enqueued_now_runs_only_on_a_worker_alive_on_this_loop_with_room(state: str, runs: bool) -> None:
+    worker: Final = LoggingWorker(timeout=1.0, max_queue_size=1)
+    if state == "queue-without-worker":
+        worker._ensure_queue()
+    if state in ("running", "full", "being-stopped", "stopped"):
+        worker.start()
+    if state == "full":
+        worker.enqueue(asyncio.sleep(0))
+    if state == "stopped":
+        await worker.stop()
+    stopping: Final = asyncio.create_task(worker.stop(discard_pending=True)) if state == "being-stopped" else None
+    if stopping is not None:
+        await asyncio.sleep(0)
+    try:
+        assert worker.runs_work_enqueued_now() is runs
+    finally:
+        await (stopping if stopping is not None else worker.stop(discard_pending=True))
+
+
+def test_work_enqueued_now_does_not_run_on_a_worker_left_on_another_loop() -> None:
+    worker: Final = LoggingWorker(timeout=1.0)
+    other_loop: Final = asyncio.new_event_loop()
+
+    async def start_the_worker() -> None:
+        worker.start()
+        await asyncio.sleep(0)
+
+    async def runs_here() -> bool:
+        return worker.runs_work_enqueued_now()
+
+    other_loop.run_until_complete(start_the_worker())
+    try:
+        assert asyncio.run(runs_here()) is False
+    finally:
+        other_loop.run_until_complete(worker.stop())
+        other_loop.close()
+
+
+async def _cancel_what_this_loop_left() -> None:
+    left: Final = [task for task in asyncio.all_tasks() if task is not asyncio.current_task()]
+    for task in left:
+        _ = task.cancel()
+    _ = await asyncio.wait(left, timeout=5) if left else None
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        pytest.param(
+            "enqueue-if-run-now",
+            marks=pytest.mark.skipif(sys.version_info < (3, 11), reason="Task.cancelling() is needed to take work"),
+        ),
+        "ensure-initialized-and-enqueue",
+    ],
+)
+def test_another_threads_loop_cannot_take_the_queue_between_the_check_and_the_enqueue(
+    monkeypatch: pytest.MonkeyPatch, entry: str
+) -> None:
+    worker: Final = LoggingWorker(timeout=1.0)
+    checked: Final = threading.Event()
+    taken: Final = threading.Event()
+    enqueued: Final = threading.Event()
+    ran: Final[list[str]] = []  # mutable-ok: records which callbacks ran, which is the assertion
+    errors: Final[list[BaseException]] = []  # mutable-ok: records what each thread raised, which is the assertion
+
+    async def callback() -> None:
+        ran.append("callback")
+
+    def wait_for_the_other_thread() -> None:
+        checked.set()
+        _ = taken.wait(1)
+
+    def check_then_wait_for_the_other_thread() -> bool:
+        runs: Final = LoggingWorker.runs_work_enqueued_now(worker)
+        wait_for_the_other_thread()
+        return runs
+
+    def enqueue_after_the_check(coroutine: Coroutine[object, None, object]) -> None:
+        wait_for_the_other_thread()
+        LoggingWorker.enqueue(worker, coroutine)
+
+    async def enqueue_here() -> None:
+        worker.start()
+        await asyncio.sleep(0)
+        try:
+            if entry == "enqueue-if-run-now":
+                monkeypatch.setattr(worker, "runs_work_enqueued_now", check_then_wait_for_the_other_thread)
+                assert worker.enqueue_if_run_now(callback())
+                return
+            monkeypatch.setattr(worker, "enqueue", enqueue_after_the_check)
+            worker.ensure_initialized_and_enqueue(callback())
+        finally:
+            enqueued.set()
+
+    async def take_the_worker() -> None:
+        _ = checked.wait(5)
+        worker.start()
+        await asyncio.sleep(0.05)
+        taken.set()
+        _ = enqueued.wait(5)
+        try:
+            await asyncio.wait_for(worker.flush(), 5)
+        finally:
+            await worker.stop(timeout=5)
+
+    def other_thread() -> None:
+        try:
+            asyncio.run(take_the_worker(), debug=True)
+        except BaseException as error:  # noqa: BLE001  # the assertion reports what this thread raised
+            errors.append(error)
+
+    here: Final = asyncio.new_event_loop()
+    here.set_debug(True)
+    other: Final = threading.Thread(target=other_thread, daemon=True)
+    other.start()
+    try:
+        here.run_until_complete(enqueue_here())
+    except BaseException as error:  # noqa: BLE001  # the assertion reports what this thread raised
+        errors.append(error)
+    finally:
+        other.join(10)
+        here.run_until_complete(_cancel_what_this_loop_left())
+        here.close()
+
+    assert ([type(error).__name__ for error in errors], ran) == ([], ["callback"])
+
+
+@pytest.mark.asyncio
+async def test_work_enqueued_now_is_closed_when_the_queue_fills_after_the_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worker: Final = LoggingWorker(timeout=1.0, max_queue_size=1, concurrency=1)
+    release: Final = asyncio.Event()
+    ran: Final[list[str]] = []
+
+    async def record(name: str) -> None:
+        ran.append(name)
+
+    def check_then_fill_the_queue() -> bool:
+        runs: Final = LoggingWorker.runs_work_enqueued_now(worker)
+        worker.enqueue(record("filled after the check"))
+        return runs
+
+    worker.start()
+    await asyncio.sleep(0)
+    worker.enqueue(release.wait())
+    await asyncio.sleep(0)
+    monkeypatch.setattr(worker, "runs_work_enqueued_now", check_then_fill_the_queue)
+    declined: Final = record("declined")
+    try:
+        queued: Final = worker.enqueue_if_run_now(declined)
+        state: Final = inspect.getcoroutinestate(declined)
+        release.set()
+        await asyncio.wait_for(worker.flush(), 5)
+    finally:
+        await worker.stop(discard_pending=True)
+
+    assert (queued, state, ran) == (False, inspect.CORO_CLOSED, ["filled after the check"])
+
+
+@pytest.mark.asyncio
+async def test_a_worker_stopped_while_idle_runs_work_after_it_starts_again() -> None:
+    worker: Final = LoggingWorker(timeout=1.0, concurrency=1)
+    ran: Final = asyncio.Event()
+
+    async def callback() -> None:
+        ran.set()
+
+    worker.start()
+    await asyncio.sleep(0)
+    await worker.stop()
+    worker.start()
+    worker.enqueue(callback())
+    try:
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(ran.wait(), 5)
+        ran_before_the_stop: Final = ran.is_set()
+    finally:
+        await worker.stop()
+
+    assert ran_before_the_stop
+
+
+@pytest.mark.asyncio
+async def test_a_worker_stopped_before_a_dequeued_callback_starts_runs_work_after_it_starts_again() -> None:
+    worker: Final = LoggingWorker(timeout=1.0, concurrency=1)
+    ran: Final = asyncio.Event()
+
+    async def callback() -> None:
+        ran.set()
+
+    worker.start()
+    await asyncio.sleep(0)
+    worker.enqueue(asyncio.sleep(0))
+    await asyncio.sleep(0)
+    await worker.stop()
+    worker.start()
+    worker.enqueue(callback())
+    try:
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(ran.wait(), 5)
+        ran_before_the_stop: Final = ran.is_set()
+    finally:
+        await worker.stop(discard_pending=True)
+
+    assert ran_before_the_stop
+
+
+@pytest.mark.asyncio
+async def test_a_callback_error_in_a_full_queue_clear_is_logged() -> None:
+    worker: Final = LoggingWorker(timeout=2.0, max_queue_size=2, concurrency=1)
+
+    async def failing_callback() -> None:
+        raise RuntimeError("the callback failed")
+
+    logger: Final = logging.getLogger("LiteLLM")
+    collector: Final = _RecordCollector()
+    previous_level: Final = logger.level
+    logger.addHandler(collector)
+    logger.setLevel(logging.DEBUG)
+    worker._ensure_queue()
+    try:
+        worker.enqueue(failing_callback())
+        worker.enqueue(asyncio.sleep(0))
+        worker.enqueue(asyncio.sleep(0))
+        await asyncio.wait_for(worker.flush(), timeout=10)
+    finally:
+        logger.removeHandler(collector)
+        logger.setLevel(previous_level)
+        await worker.stop()
+
+    assert "the callback failed" in [str(record.exc_info[1]) for record in collector.records if record.exc_info]
 
 
 @pytest.mark.asyncio

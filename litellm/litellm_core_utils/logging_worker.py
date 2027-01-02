@@ -3,9 +3,12 @@
 
 import asyncio
 import atexit
+import contextlib
 import contextvars
 import inspect
 import logging
+import sys
+import threading
 from collections.abc import Awaitable, Callable, Coroutine, Iterator
 from typing import Final
 
@@ -92,6 +95,7 @@ class LoggingWorker:
         self._timeout_burst_count: int = 0
         self._timeout_last_callback: str | None = None
         self._timeout_summary_task: asyncio.Task[None] | None = None
+        self._binding: Final = threading.RLock()
 
         # Register cleanup handler to flush remaining events on exit
         atexit.register(self._flush_on_exit)
@@ -127,15 +131,17 @@ class LoggingWorker:
                 return index
         return len(revived)
 
-    def _run_coroutine_silently(self, loop: asyncio.AbstractEventLoop, coroutine: Coroutine) -> bool:
-        token: Final = _CALLBACK_DEADLINE.set(loop.time() + self.timeout)
+    def _run_task_silently(self, loop: asyncio.AbstractEventLoop, task: LoggingTask) -> bool:
         try:
-            loop.run_until_complete(asyncio.wait_for(coroutine, timeout=self.timeout))
+            loop.run_until_complete(self._await_within_timeout(task))
         except (Exception, asyncio.CancelledError):  # noqa: BLE001  # atexit flush must never break the user's program
             return False
         finally:
-            _CALLBACK_DEADLINE.reset(token)
+            self._close_if_unstarted(task)
         return True
+
+    async def _await_within_timeout(self, task: LoggingTask) -> None:
+        await asyncio.wait_for(self._create_callback_task(task), timeout=self.timeout)
 
     def _create_callback_task(self, task: LoggingTask) -> asyncio.Task[object]:
         context: Final = task["context"].copy()
@@ -167,7 +173,10 @@ class LoggingWorker:
         except RuntimeError:
             # No running loop, can't initialize
             return
+        with self._binding:
+            self._bind_queue_to(current_loop)
 
+    def _bind_queue_to(self, current_loop: asyncio.AbstractEventLoop) -> None:
         # The queue, semaphore and worker task are all bound to the loop that created them. On a
         # loop change we hand the still-pending tasks to a fresh queue instead of dropping them,
         # so queued spend-logging coroutines are not silently discarded (and never left un-awaited).
@@ -211,31 +220,30 @@ class LoggingWorker:
             for pending in tuple(self._pending_enqueues.values()):
                 self._schedule_delayed_enqueue_retry(pending)
 
-    async def _process_log_task(
-        self, task: LoggingTask, sem: asyncio.Semaphore, queue: "asyncio.Queue[LoggingTask]"
-    ) -> None:
-        """Runs the logging task and handles cleanup. Releases semaphore when done."""
+    async def _process_log_task(self, task: LoggingTask, queue: "asyncio.Queue[LoggingTask]") -> None:
+        """Runs the logging task and handles cleanup."""
+        if self._queue is not None:
+            try:
+                await self._await_callback(task)
+            finally:
+                self._close_if_unstarted(task)
+                self._untrack_dequeued(task)
+                queue.task_done()
+
+    async def _await_callback(self, task: LoggingTask) -> None:
+        """Runs one queued callback in its original context within the worker's timeout, and reports its timeout or
+        error instead of raising it"""
         try:
-            if self._queue is not None:
-                try:
-                    # Run the coroutine in its original context
-                    callback_task: Final = self._create_callback_task(task)
-                    try:
-                        await asyncio.wait_for(callback_task, timeout=self.timeout)
-                    except asyncio.TimeoutError as e:
-                        if callback_task.cancelled():
-                            self._record_callback_timeout(task["coroutine"])
-                        else:
-                            verbose_logger.exception("LoggingWorker error: %s", e)
-                except Exception as e:
+            callback_task: Final = self._create_callback_task(task)
+            try:
+                await asyncio.wait_for(callback_task, timeout=self.timeout)
+            except asyncio.TimeoutError as e:
+                if callback_task.cancelled():
+                    self._record_callback_timeout(task["coroutine"])
+                else:
                     verbose_logger.exception("LoggingWorker error: %s", e)
-                finally:
-                    self._close_if_unstarted(task)
-                    self._untrack_dequeued(task)
-                    queue.task_done()
-        finally:
-            # Always release semaphore, even if queue is None
-            sem.release()
+        except Exception as e:
+            verbose_logger.exception("LoggingWorker error: %s", e)
 
     def _record_callback_timeout(self, coroutine: Coroutine) -> None:
         """Count a callback timeout and arm a debounced summary, so a burst of timeouts
@@ -270,24 +278,27 @@ class LoggingWorker:
         """Main worker loop that gets tasks and schedules them to run concurrently."""
         try:
             queue: Final = self._queue
-            if queue is None or self._sem is None:
+            sem: Final = self._sem
+            if queue is None or sem is None:
                 return
 
             while True:
                 # Acquire semaphore before removing task from queue to prevent
                 # unbounded growth of waiting tasks
-                await self._sem.acquire()
+                await sem.acquire()
                 try:
                     task = await queue.get()
                     self._track_dequeued(task)
-                    # Track each spawned coroutine so we can cancel on shutdown.
-                    processing_task = asyncio.create_task(self._process_log_task(task, self._sem, queue))
-                    self._running_tasks.add(processing_task)
-                    processing_task.add_done_callback(self._running_tasks.discard)
-                except Exception:
-                    # If task creation fails, release semaphore to prevent deadlock
-                    self._sem.release()
+                    processing_task = asyncio.create_task(self._process_log_task(task, queue))
+                except BaseException:
+                    # A worker cancelled while it waits for a task, or one that fails to start it, gives its permit back
+                    sem.release()
                     raise
+                # The processing task gives the permit back when it ends, even if it is cancelled before it starts
+                processing_task.add_done_callback(lambda _: sem.release())
+                # Track each spawned coroutine so we can cancel on shutdown.
+                self._running_tasks.add(processing_task)
+                processing_task.add_done_callback(self._running_tasks.discard)
 
         except asyncio.CancelledError:
             verbose_logger.debug("LoggingWorker cancelled during shutdown")
@@ -478,13 +489,7 @@ class LoggingWorker:
             return
 
         try:
-            await asyncio.wait_for(
-                self._create_callback_task(task),
-                timeout=self.timeout,
-            )
-        except Exception:
-            # Suppress errors during processing to ensure we keep going
-            pass
+            await self._await_callback(task)
         finally:
             self._close_if_unstarted(task)
             self._untrack_dequeued(task)
@@ -498,12 +503,47 @@ class LoggingWorker:
             + len(self._pending_enqueues)
         )
 
+    def runs_work_enqueued_now(self) -> bool:
+        """Whether a coroutine enqueued now is run by a worker task already alive on the running loop, with no task
+        started for it and no cancel requested of the worker. A worker being cancelled by a loop shutdown or a stop
+        may drain, discard, or strand what it is given. Python 3.10 cannot tell that a task is being cancelled, so
+        there it is never true"""
+        try:
+            loop: Final = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        worker: Final = self._worker_task
+        return (
+            sys.version_info >= (3, 11)
+            and self._bound_loop is loop
+            and self._queue is not None
+            and not self._queue.full()
+            and worker is not None
+            and not worker.done()
+            and worker.cancelling() == 0
+        )
+
+    def enqueue_if_run_now(self, coroutine: Coroutine[object, None, object]) -> bool:
+        """Queues the coroutine, and says whether it did, only while runs_work_enqueued_now() holds and the queue takes
+        it. No other thread's loop can take the queue between the check and the enqueue, but one can still fill it. A
+        coroutine it does not queue is closed"""
+        with self._binding:
+            runs: Final = self.runs_work_enqueued_now()
+            queue: Final = self._queue
+            if runs and queue is not None:
+                with contextlib.suppress(asyncio.QueueFull):
+                    queue.put_nowait(LoggingTask(coroutine=coroutine, context=contextvars.copy_context()))
+                    return True
+        coroutine.close()
+        return False
+
     def ensure_initialized_and_enqueue(self, async_coroutine: Coroutine[object, None, object]):
         """
         Ensure the logging worker is initialized and enqueue the coroutine.
         """
-        self.start()
-        self.enqueue(async_coroutine)
+        with self._binding:
+            self.start()
+            self.enqueue(async_coroutine)
 
     async def stop(self, *, discard_pending: bool = False, timeout: float | None = None) -> None:
         """Stop the logging worker and clean up resources."""
@@ -695,7 +735,7 @@ class LoggingWorker:
                         or loop.time() - start_time >= MAX_TIME_TO_CLEAR_QUEUE
                     ):
                         break
-                    if self._run_coroutine_silently(loop, pending["coroutine"]):
+                    if self._run_task_silently(loop, pending):
                         processed += 1
                     self._untrack_dequeued(pending)
 
@@ -712,11 +752,8 @@ class LoggingWorker:
                     except asyncio.QueueEmpty:
                         break
 
-                    # Run the coroutine synchronously in new loop
-                    # Note: We run the coroutine directly, not via create_task,
-                    # since we're in a new event loop context
                     try:
-                        if self._run_coroutine_silently(loop, task["coroutine"]):
+                        if self._run_task_silently(loop, task):
                             processed += 1
                     finally:
                         # Clear reference to prevent memory leaks

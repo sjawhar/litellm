@@ -1,11 +1,12 @@
 """Tests for litellm_core_utils.core_helpers module."""
 
 import logging
-from typing import Final
+from typing import Final, TypeVar
 
 import httpx
 import pytest
 
+from litellm.exceptions import APIConnectionError
 from litellm.litellm_core_utils.core_helpers import (
     _FINISH_REASON_MAP,
     RESPONSE_COST_HEADER,
@@ -13,8 +14,8 @@ from litellm.litellm_core_utils.core_helpers import (
     budget_reservation_from_metadata,
     drop_params_env_flag,
     drop_params_flag,
-    get_parent_otel_span_from_kwargs,
     get_or_create_metadata_bucket,
+    get_parent_otel_span_from_kwargs,
     get_provider_response_headers_from_hidden_params,
     map_finish_reason,
     normalize_drop_params,
@@ -22,6 +23,7 @@ from litellm.litellm_core_utils.core_helpers import (
     reconstruct_model_name,
     redact_nested_match_and_regex_keys,
     set_provider_response_headers_in_hidden_params,
+    timed_out_reading_from_provider,
     unbind_budget_reservation_from_callbacks,
 )
 from litellm.proxy._types import UserAPIKeyAuth
@@ -586,3 +588,75 @@ class TestProviderResponseHeadersInHiddenParams:
 
         assert get_provider_response_headers_from_hidden_params(sibling) is None
         assert "additional_headers" not in sibling._hidden_params
+
+
+_Raised = TypeVar("_Raised", bound=Exception)
+
+
+def _mapped_stream_error() -> APIConnectionError:
+    return APIConnectionError(message="Timeout on reading data from socket", llm_provider="openai", model="gpt-4.1")
+
+
+def _raised_while_handling(link: httpx.TransportError, raised: _Raised) -> _Raised:
+    def raise_while_handling_the_link() -> None:
+        try:
+            raise link
+        except httpx.TransportError:
+            raise raised
+
+    with pytest.raises(type(raised)) as caught:
+        raise_while_handling_the_link()
+    return caught.value
+
+
+def _raised_from(link: httpx.TransportError) -> APIConnectionError:
+    with pytest.raises(APIConnectionError) as caught:
+        raise _mapped_stream_error() from link
+    return caught.value
+
+
+_HANDLED_BEFORE: Final = httpx.ReadTimeout("the earlier attempt timed out reading the answer")
+_STREAM_READ_TIMEOUT_CASES: Final = {
+    "mapped-while-handling-its-read-timeout": (
+        _raised_while_handling(httpx.ReadTimeout("the stream timed out reading"), _mapped_stream_error()),
+        None,
+        True,
+    ),
+    "mapped-from-its-read-timeout": (_raised_from(httpx.ReadTimeout("the stream timed out reading")), None, True),
+    "mapped-while-handling-a-connect-timeout": (
+        _raised_while_handling(httpx.ConnectTimeout("the attempt never connected"), _mapped_stream_error()),
+        None,
+        False,
+    ),
+    "mapped-while-handling-a-read-error": (
+        _raised_while_handling(httpx.ReadError("the connection dropped"), _mapped_stream_error()),
+        None,
+        False,
+    ),
+    "raised-over-the-read-timeout-handled-before-the-attempt": (
+        _raised_while_handling(_HANDLED_BEFORE, _mapped_stream_error()),
+        _HANDLED_BEFORE,
+        False,
+    ),
+    "a-read-timeout-under-its-own-read-error": (
+        _raised_while_handling(
+            _raised_while_handling(
+                httpx.ReadTimeout("an earlier read timed out"), httpx.ReadError("the connection dropped")
+            ),
+            _mapped_stream_error(),
+        ),
+        None,
+        False,
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("error", "handled_before", "read_timeout"),
+    list(_STREAM_READ_TIMEOUT_CASES.values()),
+    ids=list(_STREAM_READ_TIMEOUT_CASES),
+)
+def test_a_mapped_stream_error_is_a_read_timeout_only_over_its_own_read_timeout(
+    error: APIConnectionError, handled_before: BaseException | None, read_timeout: bool
+) -> None:
+    assert timed_out_reading_from_provider(error, handled_before) is read_timeout

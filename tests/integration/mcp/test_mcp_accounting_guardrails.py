@@ -643,7 +643,7 @@ def test_a_schema_past_the_scan_depth_is_not_published_while_one_at_the_limit_is
         ], rows
         assert [_tool_metadata(row)["name"] for row in rows[1:]] == ["shallow", "deep"], rows
         failed: Final = object_value(JSON_OBJECT.validate_python(rows[2]["metadata"])["error_information"])
-        assert failed["error_message"] == "404: Tool 'deep' not found", failed
+        assert (failed["error_code"], failed["error_message"]) == ("404", "redacted-by-litellm"), failed
 
 
 def test_an_adapter_returning_the_wrong_number_of_texts_fails_closed_before_the_peer(hooks_rig: HooksRig) -> None:

@@ -20,13 +20,16 @@ from unittest.mock import patch
 import pytest
 
 from litellm.llms.vertex_ai.batches.transformation import (  # noqa: E402
+    NativeVertexBatchRowStats,
     VertexAIBatchTransformation,
+    native_vertex_batch_row_stats,
 )
 from litellm.llms.vertex_ai.common_utils import (  # noqa: E402
     VertexAIError,
     convert_vertex_datetime_to_openai_datetime,
 )
-from litellm.types.utils import LiteLLMBatch  # noqa: E402
+from litellm.types.llms.vertex_ai import GenerateContentResponseBody
+from litellm.types.utils import LiteLLMBatch, ModelInfo, Usage  # noqa: E402
 
 T = VertexAIBatchTransformation
 
@@ -499,3 +502,52 @@ def test_get_gcs_uri_prefix_keeps_passthrough_segment_so_output_lands_beside_inp
         T._get_gcs_uri_prefix_from_file(PASSTHROUGH_INPUT_FILE)
         == "gs://litellm-testing-bucket/litellm-vertex-files/passthrough/publishers/google/models/gemini-2.5-flash"
     )
+
+
+def _usage_calculation_that_raises(response: GenerateContentResponseBody) -> Usage:
+    raise KeyError("promptTokensDetails")
+
+
+def _cost_calculator_that_must_not_run(
+    usage: Usage,
+    model: str,
+    custom_llm_provider: str | None = None,
+    model_info: ModelInfo | None = None,
+    *,
+    vertex_location: str | None = None,
+) -> tuple[float, float]:
+    raise AssertionError("a row without readable usage was priced")
+
+
+_SERVED_ROW_WITH_UNKNOWN_COST: Final = NativeVertexBatchRowStats(
+    usage=Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0),
+    total_tokens=0,
+    model="gemini-2.5-flash",
+    prompt_cost=None,
+    completion_cost=None,
+)
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [("", _SERVED_ROW_WITH_UNKNOWN_COST), ("Internal error", None)],
+    ids=["served-row", "row-with-an-error-status"],
+)
+def test_a_native_vertex_row_whose_usage_calculation_raises_has_an_unknown_cost_unless_it_failed(
+    status: str, expected: NativeVertexBatchRowStats | None
+):
+    row: Final = {
+        "request": {"contents": []},
+        "status": status,
+        "response": {"candidates": [], "usageMetadata": {"promptTokenCount": 3}, "modelVersion": "gemini-2.5-flash"},
+    }
+
+    stats: Final = native_vertex_batch_row_stats(
+        row,
+        None,
+        model_info=None,
+        calculate_usage=_usage_calculation_that_raises,
+        cost_calculator=_cost_calculator_that_must_not_run,
+    )
+
+    assert stats == expected

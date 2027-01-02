@@ -64,6 +64,7 @@ import type { AgentRow } from "./overview/agentCatalog";
 import SpendByProvider from "./EntityUsage/SpendByProvider";
 import { useTagSummary } from "@/app/(dashboard)/hooks/tags/useTagSummary";
 import { Panel } from "./overview/Primitives";
+import ModelSpeedPanel from "./overview/ModelSpeedPanel";
 import UsageOverview from "./overview/UsageOverview";
 
 interface UsagePageProps {
@@ -378,6 +379,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations }) => {
                 </div>
                 <TabsContent value="cost" keepMounted>
                   <UsageOverview
+                    modelSpeed={dailyActivityRequest && <ModelSpeedPanel request={dailyActivityRequest} />}
                     results={sortedDailyResults}
                     totals={totals}
                     loading={loading}

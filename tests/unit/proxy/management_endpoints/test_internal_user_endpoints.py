@@ -5797,3 +5797,29 @@ async def test_delete_user_without_last_good_entries_reads_and_writes_in_the_ord
         "delete team memberships",
         "delete users",
     ]
+
+
+@pytest.mark.asyncio
+async def test_model_speed_respects_user_scope_and_converts_offsets(monkeypatch):
+    from litellm.proxy.management_endpoints.internal_user_endpoints import get_user_model_speed
+
+    query = AsyncMock(return_value=[{"model": "m", "streams": 3, "otps": 50.5, "ttft_seconds": 0.25}])
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=SimpleNamespace(query_raw=query)))
+    caller = UserAPIKeyAuth(user_id="alice", user_role=LitellmUserRoles.INTERNAL_USER)
+    start = datetime.fromisoformat("2026-03-08T00:00:00-08:00")
+    end = datetime.fromisoformat("2026-03-09T00:00:00-07:00")
+    with pytest.raises(HTTPException) as denied:
+        await get_user_model_speed(start, end, user_id="bob", user_api_key_dict=caller)
+    assert denied.value.status_code == 403
+    query.assert_not_awaited()
+
+    rows = await get_user_model_speed(start, end, user_api_key_dict=caller)
+    assert query.await_args.args[1:] == (datetime(2026, 3, 8, 8), datetime(2026, 3, 9, 7), "alice")
+    assert rows[0].otps == 50.5
+    assert rows[0].ttft_seconds == 0.25
+
+    admin = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+    await get_user_model_speed(start, end, user_api_key_dict=admin)
+    assert query.await_args.args[-1] is None
+    await get_user_model_speed(start, end, user_id="bob", user_api_key_dict=admin)
+    assert query.await_args.args[-1] == "bob"

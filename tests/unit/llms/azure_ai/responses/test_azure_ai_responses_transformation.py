@@ -8,6 +8,8 @@ import respx
 import litellm
 from litellm.llms.azure.responses.transformation import AzureOpenAIResponsesAPIConfig
 from litellm.llms.azure_ai.responses.transformation import AzureAIResponsesAPIConfig
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.responses.main import _will_bridge_to_chat_completions
 from litellm.types.llms.openai import ResponsesAPIOptionalRequestParams
 from litellm.types.router import GenericLiteLLMParams
@@ -383,3 +385,17 @@ def test_foundry_responses_none_unlocks_temperature_off_the_azure_ai_row(
 
     assert params["temperature"] == 0.2
     assert params["reasoning"] == {"effort": "none"}
+
+
+def _raised_error_body(config: OpenAIResponsesAPIConfig) -> object:
+    rejection: Final = json.dumps({"error": {"type": "invalid_request_error", "code": "fixture_code", "message": "no"}})
+    with pytest.raises(BaseLLMException) as raised:
+        config.get_error_class(error_message=rejection, status_code=400, headers={})
+    return raised.value.body
+
+
+def test_an_azure_ai_responses_error_keeps_the_provider_error_object_as_openai_does():
+    openai_body: Final = _raised_error_body(OpenAIResponsesAPIConfig())
+
+    assert openai_body is not None
+    assert _raised_error_body(AzureAIResponsesAPIConfig()) == openai_body

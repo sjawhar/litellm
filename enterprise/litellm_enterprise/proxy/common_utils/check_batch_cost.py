@@ -4,7 +4,7 @@ Polls LiteLLM_ManagedObjectTable to check if the batch job is complete, and if t
 
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace as dataclasses_replace
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
@@ -16,6 +16,7 @@ from litellm.constants import (
     CLI_SESSION_KEY_PREFIX,
     MANAGED_OBJECT_STALENESS_CUTOFF_DAYS,
     MAX_OBJECTS_PER_POLL_CYCLE,
+    PROXY_BATCH_POLLING_INTERVAL,
 )
 from litellm.repositories.table_repositories import ManagedObjectRepository
 from litellm.repositories.team_repository import TeamRepository
@@ -119,6 +120,10 @@ def _team_table(prisma_client: "PrismaClient") -> "TableActions[prisma_models.Li
     return TeamRepository(prisma_client).table
 
 
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 class CheckBatchCost:
     def __init__(
         self,
@@ -126,6 +131,7 @@ class CheckBatchCost:
         prisma_client: "PrismaClient",
         llm_router: "Router",
         track_unmanaged_batch_cost: bool = False,
+        clock: Callable[[], datetime] = _utc_now,
     ):
         from litellm.proxy.utils import PrismaClient, ProxyLogging
         from litellm.router import Router
@@ -134,6 +140,7 @@ class CheckBatchCost:
         self.prisma_client: PrismaClient = prisma_client
         self.llm_router: Router = llm_router
         self._track_unmanaged_batch_cost = track_unmanaged_batch_cost
+        self._clock: Final = clock
         # Cached after the first poll cycle. Once we know the column is absent we skip
         # the guaranteed-failing primary query on every subsequent cycle.
         self._has_batch_processed_column: bool = True
@@ -781,6 +788,25 @@ class CheckBatchCost:
         except Exception:
             return None
 
+    async def _unpriced_batch_cost_is_due(self, job: "_ManagedObjectRow", cost_row_id: str) -> bool:
+        """
+        Whether to fetch a completed batch's results now. A batch whose cost waits unpriced is
+        fetched again once the time since its last attempt reaches both the poll interval and
+        the time it has waited so far, so the fetches thin out as it waits. After
+        MANAGED_OBJECT_STALENESS_CUTOFF_DAYS it leaves the poll, its cost row still unpriced.
+        """
+        from litellm.proxy.db.db_spend_update_writer import unpriced_batch_cost
+
+        held: Final = await unpriced_batch_cost(cost_row_id, self.prisma_client)
+        if held is None:
+            return True
+        now: Final = self._clock()
+        if now - held.first_attempt > timedelta(days=MANAGED_OBJECT_STALENESS_CUTOFF_DAYS):
+            await self._retire_job(job, f"its cost stayed unpriced for {MANAGED_OBJECT_STALENESS_CUTOFF_DAYS} days")
+            return False
+        waited: Final = held.last_attempt - held.first_attempt
+        return now - held.last_attempt >= max(timedelta(seconds=PROXY_BATCH_POLLING_INTERVAL), waited)
+
     async def _track_completed_batch_cost(
         self,
         job: "_ManagedObjectRow",
@@ -792,8 +818,9 @@ class CheckBatchCost:
         """
         Fetch a completed batch's results, compute cost/usage, and emit the
         aretrieve_batch spend log. Returns (model_name, llm_provider) on
-        success, None when the job can't be routed to a deployment or when
-        another pod claimed it. Raises on results-fetch or cost-computation
+        success, None when the job can't be routed to a deployment, when
+        another pod claimed it, or when the batch's cost could not be priced
+        and waits for a later attempt. Raises on results-fetch or cost-computation
         failures so the caller can leave the job unprocessed and retry it on a
         later poll.
 
@@ -815,6 +842,9 @@ class CheckBatchCost:
         from litellm.proxy.openai_files_endpoints.common_utils import (
             _is_base64_encoded_unified_file_id,
         )
+        from litellm.proxy.db.db_spend_update_writer import hold_unpriced_batch_cost
+        from litellm.proxy.spend_tracking.spend_tracking_utils import batch_cost_request_id
+        from litellm.proxy.utils import ProxyUpdateSpend
 
         verbose_proxy_logger.info(
             f"Batch ID: {batch_id} is complete, tracking cost and usage"
@@ -834,6 +864,9 @@ class CheckBatchCost:
         # (async_post_call_success_hook). CheckBatchCost bypasses that hook entirely,
         # so we do it explicitly here.
         response.id = job.unified_object_id
+        cost_row_id: Final = batch_cost_request_id(job.unified_object_id)
+        if not await self._unpriced_batch_cost_is_due(job, cost_row_id):
+            return None
 
         # This background job runs as default_user_id, so going through the HTTP endpoint
         # would trigger check_managed_file_id_access and get 403. Instead, extract the raw
@@ -948,6 +981,13 @@ class CheckBatchCost:
                 model=model_name,
             ),
         )
+        if output_file_result.cost is None and not ProxyUpdateSpend.disable_spend_updates():
+            await hold_unpriced_batch_cost(cost_row_id, self._clock(), self.prisma_client)
+            verbose_proxy_logger.warning(
+                f"CheckBatchCost: LiteLLM could not price batch {batch_id} (job {job.id}), "
+                "so its cost waits unpriced for a later attempt"
+            )
+            return None
         error_file_failed_requests: Final = await count_error_file_failed_requests(
             response,
             custom_llm_provider=batch_file_provider,

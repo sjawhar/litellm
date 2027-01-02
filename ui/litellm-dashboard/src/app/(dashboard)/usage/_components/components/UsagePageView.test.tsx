@@ -61,6 +61,7 @@ vi.mock("@/components/networking", () => ({
   dailyActivityModelTopKeysCall: vi.fn(),
   dailyActivityExportCall: vi.fn(),
   gatewayDailyActivityCall: vi.fn(),
+  modelSpeedCall: vi.fn(),
   tagListCall: vi.fn(),
 }));
 
@@ -599,6 +600,20 @@ describe("UsagePage", () => {
     });
     expect(screen.queryByText("424,242")).not.toBeInTheDocument();
     expect(screen.queryByTestId("gateway-requests-by-endpoint")).not.toBeInTheDocument();
+  });
+
+  it("loads streaming speed for the current user only when expanded", async () => {
+    mockUseAuthorized.mockReturnValue(nonAdminSession);
+    const speed = vi.mocked(networking.modelSpeedCall);
+    speed.mockResolvedValue([{ model: "example-model", streams: 23, otps: 36.47, ttft_seconds: 0.324 }]);
+    renderWithProviders(<UsagePage {...defaultProps} />);
+    expect(speed).not.toHaveBeenCalled();
+    fireEvent.click(await screen.findByRole("button", { name: /Model speed/ }));
+    const row = within(await screen.findByRole("row", { name: /example-model/ }));
+    expect(speed).toHaveBeenCalledWith(expect.objectContaining({ entityIds: ["user-123"] }));
+    expect(row.getByText("36.5")).toBeInTheDocument();
+    expect(row.getByText("0.32 s")).toBeInTheDocument();
+    expect(row.getByText("23")).toBeInTheDocument();
   });
 
   it("should display usage metrics and charts", async () => {

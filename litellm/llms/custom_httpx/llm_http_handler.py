@@ -122,6 +122,7 @@ from litellm.responses.streaming_iterator import (
     ResponsesAPIStreamingIterator,
     ResponsesWebSocketStreaming,
     SyncResponsesAPIStreamingIterator,
+    raise_for_failed_response,
 )
 from litellm.types.containers.main import (
     ContainerFileListResponse,
@@ -2888,19 +2889,7 @@ class BaseLLMHTTPHandler:
                     stream=stream,
                     **body_kwargs,
                 )
-                if caller_requested_stream:
-                    if fake_stream is True:
-                        return MockResponsesAPIStreamingIterator(
-                            response=response,
-                            model=model,
-                            logging_obj=logging_obj,
-                            responses_api_provider_config=responses_api_provider_config,
-                            litellm_metadata=litellm_metadata,
-                            custom_llm_provider=custom_llm_provider,
-                            request_data=request_context,
-                            call_type=CallTypes.responses.value,
-                        )
-
+                if caller_requested_stream and fake_stream is not True:
                     return SyncResponsesAPIStreamingIterator(
                         response=response,
                         model=model,
@@ -2925,10 +2914,27 @@ class BaseLLMHTTPHandler:
                 provider_config=responses_api_provider_config,
             )
 
-        initial_response: Final = responses_api_provider_config.transform_response_api_response(
-            model=model,
-            raw_response=response,
-            logging_obj=logging_obj,
+        if is_stream_request and caller_requested_stream:
+            return MockResponsesAPIStreamingIterator(
+                response=response,
+                model=model,
+                logging_obj=logging_obj,
+                responses_api_provider_config=responses_api_provider_config,
+                litellm_metadata=litellm_metadata,
+                custom_llm_provider=custom_llm_provider,
+                request_data=request_context,
+                call_type=CallTypes.responses.value,
+            )
+
+        initial_response: Final = raise_for_failed_response(
+            responses_api_provider_config.transform_response_api_response(
+                model=model,
+                raw_response=response,
+                logging_obj=logging_obj,
+            ),
+            model,
+            custom_llm_provider or "",
+            logging_obj,
         )
 
         if self._has_agentic_completion_hook(logging_obj):
@@ -3085,19 +3091,7 @@ class BaseLLMHTTPHandler:
                     **body_kwargs,
                 )
 
-                if caller_requested_stream:
-                    if fake_stream is True:
-                        return MockResponsesAPIStreamingIterator(
-                            response=response,
-                            model=model,
-                            logging_obj=logging_obj,
-                            responses_api_provider_config=responses_api_provider_config,
-                            litellm_metadata=litellm_metadata,
-                            custom_llm_provider=custom_llm_provider,
-                            request_data=request_context,
-                            call_type=CallTypes.responses.value,
-                        )
-
+                if caller_requested_stream and fake_stream is not True:
                     return ResponsesAPIStreamingIterator(
                         response=response,
                         model=model,
@@ -3124,10 +3118,27 @@ class BaseLLMHTTPHandler:
                 provider_config=responses_api_provider_config,
             )
 
-        initial_response: Final = responses_api_provider_config.transform_response_api_response(
-            model=model,
-            raw_response=response,
-            logging_obj=logging_obj,
+        if is_stream_request and caller_requested_stream:
+            return MockResponsesAPIStreamingIterator(
+                response=response,
+                model=model,
+                logging_obj=logging_obj,
+                responses_api_provider_config=responses_api_provider_config,
+                litellm_metadata=litellm_metadata,
+                custom_llm_provider=custom_llm_provider,
+                request_data=request_context,
+                call_type=CallTypes.responses.value,
+            )
+
+        initial_response: Final = raise_for_failed_response(
+            responses_api_provider_config.transform_response_api_response(
+                model=model,
+                raw_response=response,
+                logging_obj=logging_obj,
+            ),
+            model,
+            custom_llm_provider or "",
+            logging_obj,
         )
 
         agentic_kwargs: Final = dict(litellm_params)

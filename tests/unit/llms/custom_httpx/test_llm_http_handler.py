@@ -9,9 +9,12 @@ import time
 from collections.abc import Iterator
 from types import MappingProxyType
 from typing import Final, NoReturn
+from collections.abc import Awaitable, Callable
+from datetime import datetime
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
+import openai
 import pytest
 import respx
 from botocore.credentials import RefreshableCredentials
@@ -20,6 +23,8 @@ import litellm
 from litellm._internal_context import single_attempt
 from litellm._logging import verbose_logger
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.exceptions import MidStreamFallbackError
 from litellm.integrations.code_interpreter_interception.handler import (
     CodeInterpreterInterceptionLogger,
     LITELLM_CODE_EXECUTION_TOOL_NAME,
@@ -57,6 +62,7 @@ from litellm.llms.bedrock.files.transformation import BedrockFilesConfig
 from litellm.llms.anthropic.skills.transformation import AnthropicSkillsConfig
 from litellm.llms.anthropic.pass_through.messages.transformation import AnthropicMessagesConfig
 from litellm.llms.openai.evals.transformation import OpenAIEvalsConfig
+from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.llms.mistral.files.transformation import MistralFilesConfig
 from litellm.llms.openai.vector_store_files.transformation import OpenAIVectorStoreFilesConfig
 from litellm.llms.openai.vector_stores.transformation import OpenAIVectorStoreConfig
@@ -678,6 +684,143 @@ async def test_async_responses_records_llm_api_duration():
 
     assert response._hidden_params["litellm_overhead_time_ms"] is not None
     assert response._hidden_params["_response_ms"] >= response._hidden_params["litellm_overhead_time_ms"]
+
+
+def _responses_answer(status: str) -> dict[str, object]:
+    return {
+        "id": "resp_1",
+        "object": "response",
+        "created_at": 1,
+        "model": "gpt-4o-mini",
+        "status": status,
+        "error": {"code": "server_error", "message": "the provider failed"} if status == "failed" else None,
+        "output": [],
+        "usage": {"input_tokens": 11, "output_tokens": 4, "total_tokens": 15},
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "tools": [],
+    }
+
+
+def _client_answering(*answers: httpx.Response) -> AsyncHTTPHandler:
+    remaining: Final = iter(answers)
+    client: Final = AsyncHTTPHandler()
+    client.client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _request: next(remaining)))
+    return client
+
+
+def _streamed(answer: dict[str, object]) -> httpx.Response:
+    events: Final = (
+        {"type": "response.created", "sequence_number": 0, "response": {**answer, "status": "in_progress"}},
+        {"type": f"response.{answer['status']}", "sequence_number": 1, "response": answer},
+    )
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        content="".join(f"data: {json.dumps(event)}\n\n" for event in events).encode(),
+    )
+
+
+def _responses_logging_obj() -> LiteLLMLoggingObj:
+    return LiteLLMLoggingObj(
+        model="gpt-4o-mini",
+        messages=[],
+        stream=False,
+        call_type="aresponses",
+        start_time=datetime.now(),
+        litellm_call_id="failed-responses-answer",
+        function_id="failed-responses-answer",
+    )
+
+
+async def _raised_by_streamed_failure() -> Exception:
+    events: Final = await litellm.aresponses(
+        model="openai/gpt-4o-mini",
+        input="ping",
+        api_key="fake-key",
+        client=_client_answering(_streamed(_responses_answer("failed"))),
+        stream=True,
+    )
+    with pytest.raises(openai.APIStatusError) as raised:
+        async for _event in events:
+            pass
+    if isinstance(raised.value, MidStreamFallbackError) and raised.value.original_exception is not None:
+        return raised.value.original_exception
+    return raised.value
+
+
+async def _fake_streamed_failed_answer(logging_obj: LiteLLMLoggingObj) -> None:
+    logging_obj.update_environment_variables(litellm_params={}, optional_params={}, model="gpt-4o-mini")
+    await BaseLLMHTTPHandler().async_response_api_handler(
+        model="gpt-4o-mini",
+        input="ping",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        response_api_optional_request_params={"stream": True},
+        custom_llm_provider="openai",
+        litellm_params=GenericLiteLLMParams(api_key="fake-key"),
+        logging_obj=logging_obj,
+        client=_client_answering(httpx.Response(200, json=_responses_answer("failed"))),
+        fake_stream=True,
+    )
+
+
+async def _non_streamed_failed_answer(logging_obj: LiteLLMLoggingObj) -> None:
+    await litellm.aresponses(
+        model="openai/gpt-4o-mini",
+        input="ping",
+        api_key="fake-key",
+        client=_client_answering(httpx.Response(200, json=_responses_answer("failed"))),
+        litellm_logging_obj=logging_obj,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed_answer", [_non_streamed_failed_answer, _fake_streamed_failed_answer])
+async def test_a_failed_responses_answer_raises_what_its_streamed_failure_raises_and_bills_its_usage(
+    failed_answer: Callable[[LiteLLMLoggingObj], Awaitable[None]],
+):
+    completed: Final = await litellm.aresponses(
+        model="openai/gpt-4o-mini",
+        input="ping",
+        api_key="fake-key",
+        client=_client_answering(httpx.Response(200, json=_responses_answer("completed"))),
+    )
+    streamed_failure: Final = await _raised_by_streamed_failure()
+    logging_obj: Final = _responses_logging_obj()
+
+    with pytest.raises(openai.APIStatusError) as raised:
+        await failed_answer(logging_obj)
+
+    assert (type(raised.value), raised.value.status_code) == (type(streamed_failure), streamed_failure.status_code)
+    assert "the provider failed" in str(raised.value)
+    billed_usage: Final = logging_obj.model_call_details["combined_usage_object"]
+    assert completed.usage is not None
+    assert billed_usage.total_tokens == completed.usage.total_tokens
+    assert logging_obj.model_call_details["response_cost"] == completed._hidden_params["response_cost"]
+
+
+@pytest.mark.asyncio
+async def test_a_retry_after_a_failed_responses_answer_logs_only_its_own_usage():
+    logging_obj: Final = _responses_logging_obj()
+    with pytest.raises(openai.APIStatusError):
+        await _non_streamed_failed_answer(logging_obj)
+    answer: Final = {
+        **_responses_answer("completed"),
+        "usage": {"input_tokens": 20, "output_tokens": 5, "total_tokens": 25},
+    }
+
+    retried: Final = await litellm.aresponses(
+        model="openai/gpt-4o-mini",
+        input="ping",
+        api_key="fake-key",
+        client=_client_answering(httpx.Response(200, json=answer)),
+        litellm_logging_obj=logging_obj,
+    )
+    await asyncio.sleep(0.5)
+
+    logged: Final = logging_obj.model_call_details["standard_logging_object"]
+    assert retried.usage is not None
+    assert (logged["status"], logged["total_tokens"]) == ("success", retried.usage.total_tokens)
 
 
 def test_get_agentic_loop_settings_defaults_and_overrides():

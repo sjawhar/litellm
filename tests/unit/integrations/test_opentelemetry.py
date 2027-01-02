@@ -1067,6 +1067,17 @@ class TestOpenTelemetrySemconvStability(unittest.TestCase):
         self.assertEqual(keys.get("gen_ai.usage.cache_creation.input_tokens"), 12)
         self.assertEqual(keys.get("gen_ai.usage.cache_read.input_tokens"), 34)
 
+    def test_semconv_cache_token_attributes_read_counts_nested_in_prompt_token_details(self):
+        h = self._make(env="gen_ai_latest_experimental")
+        span = MagicMock()
+        std_log = {
+            "metadata": {"usage_object": {"prompt_tokens_details": {"cached_tokens": 34, "cache_write_tokens": 12}}}
+        }
+        h._set_semconv_cache_token_attributes(span, std_log)
+        keys = {c.args[0]: c.args[1] for c in span.set_attribute.call_args_list if c.args}
+        self.assertEqual(keys.get("gen_ai.usage.cache_creation.input_tokens"), 12)
+        self.assertEqual(keys.get("gen_ai.usage.cache_read.input_tokens"), 34)
+
     def test_semconv_cache_token_attributes_handles_none_metadata(self):
         # standard_logging_payload["metadata"] = None should not crash.
         h = self._make(env="gen_ai_latest_experimental")
@@ -4405,6 +4416,22 @@ class TestTransformResponsesAPIOutput(unittest.TestCase):
         self.assertEqual(result[0]["parts"][0]["name"], "search")
         self.assertEqual(result[0]["parts"][0]["id"], "call_1")
 
+    def test_custom_tool_call_item_renders_like_a_function_call(self):
+        otel = OpenTelemetry()
+        output = [{"type": "custom_tool_call", "name": "apply_patch", "call_id": "call_1", "input": "*** Begin Patch"}]
+        result = otel._transform_responses_api_output_to_otel(output)
+        self.assertEqual(
+            result,
+            [
+                {
+                    "role": "assistant",
+                    "parts": [
+                        {"type": "tool_call", "name": "apply_patch", "arguments": "*** Begin Patch", "id": "call_1"}
+                    ],
+                }
+            ],
+        )
+
     def test_function_call_without_call_id(self):
         otel = OpenTelemetry()
         output = [
@@ -7337,3 +7364,139 @@ class TestOpentelemetryUnitTests(BaseLoggingCallbackTest):
 
         # Assert: error.message should be set from error_str using ErrorAttributes constant
         mock_span.set_attribute.assert_called_with(ErrorAttributes.ERROR_MESSAGE, "Fallback error message")
+
+
+def _completion_events(reply: object, capture: str | None = None) -> list[tuple[object, dict[str, object]]]:
+    log_exporter: Final = InMemoryLogExporter()
+    logger_provider: Final = OTLoggerProvider()
+    logger_provider.add_log_record_processor(SimpleLogRecordProcessor(log_exporter))
+    handler: Final = OpenTelemetry(
+        config=OpenTelemetryConfig(exporter="console", enable_events=True, capture_message_content=capture),
+        logger_provider=logger_provider,
+    )
+    handler.message_logging = True
+
+    span: Final = handler.tracer.start_span("responses")
+    handler._emit_semantic_logs({"messages": [], "litellm_params": {"custom_llm_provider": "openai"}}, reply, span)
+    span.end()
+    handler._logger_provider.force_flush(2000)
+
+    return [
+        (record.log_record.body, dict(record.log_record.attributes or {}))
+        for record in log_exporter.get_finished_logs()
+        if (record.log_record.attributes or {}).get("event_name") == "gen_ai.content.completion"
+    ]
+
+
+def _completion_event_bodies(reply: object) -> list[object]:
+    return [body for body, _ in _completion_events(reply)]
+
+
+_RESPONSES_REPLY: Final = {
+    "id": "resp_1",
+    "object": "response",
+    "created_at": 1,
+    "status": "completed",
+    "output": [
+        {
+            "type": "message",
+            "id": "msg_1",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "pong", "annotations": []}],
+        }
+    ],
+}
+
+
+@pytest.mark.parametrize("typed", [False, True], ids=["dict_reply", "typed_reply"])
+def test_semantic_completion_events_render_responses_output(typed: bool) -> None:
+    reply: Final = litellm.ResponsesAPIResponse(**_RESPONSES_REPLY) if typed else _RESPONSES_REPLY
+
+    assert _completion_event_bodies(reply) == [
+        {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "pong"}}
+    ]
+
+
+def test_semantic_completion_events_name_output_items_without_a_rendering() -> None:
+    reply: Final = {
+        **_RESPONSES_REPLY,
+        "output": [{"type": "compaction", "id": "cmp_1", "encrypted_content": "opaque"}],
+    }
+
+    assert _completion_event_bodies(reply) == [
+        {
+            "index": 0,
+            "finish_reason": None,
+            "message": {"role": "assistant", "content": json.dumps([{"type": "compaction", "id": "cmp_1"}])},
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    ("capture", "message", "content_attribute"),
+    [
+        pytest.param("SPAN_AND_EVENT", {"role": "assistant", "content": "pong"}, "pong", id="captured"),
+        pytest.param("SPAN_ONLY", {"role": "assistant"}, None, id="not_captured"),
+    ],
+)
+def test_semantic_completion_events_carry_the_reply_text_only_when_events_capture_content(
+    capture: str, message: dict[str, str], content_attribute: str | None
+) -> None:
+    ((body, attributes),) = _completion_events(_RESPONSES_REPLY, capture)
+
+    assert body == {"index": 0, "finish_reason": "stop", "message": message}
+    assert attributes.get("message.content") == content_attribute
+
+
+def test_semantic_completion_events_leave_out_reply_content_that_is_not_text() -> None:
+    parts: Final = [{"type": "text", "text": "pong"}]
+    reply: Final = {
+        "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": parts}}]
+    }
+
+    ((body, attributes),) = _completion_events(reply, "SPAN_AND_EVENT")
+
+    assert (body, attributes.get("message.content")) == (
+        {"index": 0, "finish_reason": "stop", "message": {"role": "assistant"}},
+        None,
+    )
+
+
+@pytest.mark.parametrize("typed", [False, True], ids=["dict_reply", "typed_reply"])
+def test_semantic_completion_events_render_each_chat_choice_as_the_reply_gives_it(typed: bool) -> None:
+    choice: Final = {"index": 0, "finish_reason": "length", "message": {"role": "tool", "content": "pong"}}
+    reply: Final = ModelResponse(id="chat_1", choices=[choice]) if typed else {"id": "chat_1", "choices": [choice]}
+
+    assert _completion_event_bodies(reply) == [
+        {"index": 0, "finish_reason": "length", "message": {"role": "tool", "content": "pong"}}
+    ]
+
+
+def test_responses_custom_tool_call_sets_the_flattened_tool_call_attributes() -> None:
+    otel: Final = OpenTelemetry()
+    span: Final = MagicMock()
+    reply: Final = {
+        "id": "resp_ctc",
+        "model": "gpt-4o",
+        "status": "completed",
+        "output": [
+            {"type": "custom_tool_call", "name": "apply_patch", "call_id": "call_1", "input": "*** Begin Patch"}
+        ],
+    }
+
+    kwargs: Final = {
+        "model": "gpt-4o",
+        "litellm_params": {"custom_llm_provider": "openai"},
+        "standard_logging_object": {"id": "resp_ctc", "call_type": "responses", "metadata": {}},
+    }
+    otel.set_attributes(span=span, kwargs=kwargs, response_obj=reply)
+
+    attributes: Final = {
+        call.args[0]: call.args[1] for call in span.set_attribute.call_args_list if len(call.args) == 2
+    }
+    flattened: Final = {
+        key: value for key, value in attributes.items() if "function_call" in str(key) or "tool_calls" in str(key)
+    }
+    assert "apply_patch" in flattened.values()
+    assert "*** Begin Patch" in flattened.values()

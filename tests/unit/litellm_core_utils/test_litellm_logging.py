@@ -7,10 +7,11 @@ import json
 import logging
 import os
 import sys
+import threading
 import time
 import traceback
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, ItemsView, Iterator, Mapping, Sequence
 from datetime import datetime as datetime_standard_logging, datetime as datetime_unit_test, datetime as dt_object
 from importlib.machinery import ModuleSpec
 from types import MappingProxyType, ModuleType
@@ -20,6 +21,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 import pytest_asyncio
+import respx
 from mcp.types import AudioContent, CallToolResult, ImageContent, TextContent
 from openai import AsyncOpenAI
 from openai._legacy_response import HttpxBinaryResponseContent
@@ -42,8 +44,10 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.litellm_core_utils.litellm_logging import (
     Logging,
     StandardLoggingPayloadSetup,
+    failed_attempts_spend,
     _extract_response_obj_and_hidden_params,
     _get_status_fields,
+    failed_attempts_spend,
     get_standard_logging_object_payload,
     set_callbacks,
 )
@@ -1077,6 +1081,25 @@ class TestGetRouterModelId:
         assert obj.get_router_model_id() is None
 
 
+class TestAStreamFailureAfterTheRouterStopsReading:
+    """A pass-through stream can fail after the client left and the router stopped reading it. No router decision
+    comes for that failure, so its stream logs it at once instead of leaving it parked."""
+
+    def test_a_stream_failure_after_the_router_window_closes_is_not_parked(self, logging_obj: LitellmLogging) -> None:
+        from litellm.litellm_core_utils.litellm_logging import ParkedStreamFailure
+
+        with logging_obj.router_settles_stream_failures():
+            assert logging_obj.park_stream_failure(
+                ParkedStreamFailure(record_usage=MagicMock(), log_failure=MagicMock())
+            )
+
+        log_failure: Final = MagicMock()
+        assert not logging_obj.park_stream_failure(
+            ParkedStreamFailure(record_usage=MagicMock(), log_failure=log_failure)
+        )
+        log_failure.assert_not_called()
+
+
 class TestGetRouterDeploymentModelInfo:
     """Pricing a deployment registered under its own model_info.id."""
 
@@ -1194,6 +1217,28 @@ class TestGetRouterDeploymentModelInfo:
             info = obj.get_router_deployment_model_info()
             assert info is not None
             assert dict(litellm.get_model_info(model=deployment_id)) == cached_before
+        finally:
+            litellm.model_cost.pop(deployment_id, None)
+
+    def test_a_declared_batch_rate_still_inherits_the_published_standard_rate(self) -> None:
+        from litellm.litellm_core_utils.litellm_logging import deployment_pricing_model_info
+
+        model = "ft:gpt-3.5-turbo"
+        published = litellm.get_model_info(model=model)
+        assert published["input_cost_per_token"] is not None
+        deployment_id = "deploy-batch-input-only-1"
+        litellm.model_cost[deployment_id] = {
+            "id": deployment_id,
+            "input_cost_per_token_batches": 1e-07,
+            "litellm_provider": "openai",
+            "mode": "chat",
+        }
+        try:
+            info = deployment_pricing_model_info(model_id=deployment_id, deployment_model=model)
+            assert info is not None
+            assert info["input_cost_per_token"] == published["input_cost_per_token"]
+            assert info["input_cost_per_token_batches"] == 1e-07
+            assert info["output_cost_per_token"] == published["output_cost_per_token"]
         finally:
             litellm.model_cost.pop(deployment_id, None)
 
@@ -11932,3 +11977,648 @@ def test_a_failure_payload_rebuilt_for_a_later_attempt_keeps_the_error_its_failu
     assert rebuilt["error_str"] == logged["error_str"]
     assert rebuilt["error_information"] == logged["error_information"]
     assert rebuilt["error_information"]["error_class"] == "InternalServerError"
+
+
+@pytest.mark.parametrize("billed", ["an estimate", "nothing"])
+def test_the_failure_payload_for_a_row_that_bills_no_recorded_usage_describes_that_row(billed: str) -> None:
+    """
+    A fallback carried the first attempt's recorded usage to that attempt's own row, and the request's failure row bills
+    the final attempt an estimate of its input, or nothing. The payload for that row names the final attempt and bills
+    what the row bills, not the carried attempt's usage
+    """
+    logging_obj: Final = Logging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="aresponses",
+        start_time=datetime.datetime.now(),
+        litellm_call_id="payload-over-the-row",
+        function_id="1",
+    )
+
+    def run_attempt(name: str) -> None:
+        logging_obj.update_environment_variables(
+            litellm_params={
+                "api_base": f"https://{name}.example/v1",
+                "metadata": {"model_group": f"group-{name}", "model_info": {"id": f"dep-{name}"}},
+                "model_info": {"id": f"dep-{name}"},
+            },
+            optional_params={},
+            model="gpt-4o-mini",
+            custom_llm_provider="openai",
+        )
+
+    run_attempt("a")
+    logging_obj.record_partial_usage_for_failure(
+        litellm.Usage(prompt_tokens=9, completion_tokens=1, total_tokens=10).as_estimate(), 0.001
+    )
+    logging_obj.failure_handler(
+        exception=litellm.InternalServerError(message="attempt a failed", llm_provider="openai", model="gpt-4o-mini"),
+        traceback_exception="traceback of attempt a",
+    )
+    logging_obj.carry_failed_attempt_spend()
+    run_attempt("b")
+    estimate: Final = (
+        litellm.Usage(prompt_tokens=7, completion_tokens=0, total_tokens=7).as_estimate()
+        if billed == "an estimate"
+        else None
+    )
+
+    payload: Final = logging_obj.failure_payload_billing(estimate, None if estimate is None else 0.0)
+
+    assert payload is not None
+    assert (payload["model_id"], payload["model_group"]) == ("dep-b", "group-b")
+    assert (payload["prompt_tokens"], payload["completion_tokens"], payload["response_cost"]) == (
+        (0, 0, 0.0) if estimate is None else (estimate.prompt_tokens, 0, 0.0)
+    )
+
+
+@pytest.mark.parametrize("recorded_cost", [0.0042, 0.0, None], ids=["priced", "free", "unpriced"])
+def test_an_earlier_attempt_is_carried_at_its_recorded_cost_priced_free_or_unpriced(recorded_cost: float | None):
+    logging_obj: Final = LitellmLogging(
+        model="model-without-a-price",
+        messages=[{"role": "user", "content": "Hey"}],
+        stream=True,
+        call_type="completion",
+        start_time=time.time(),
+        litellm_call_id="carried-unpriced",
+        function_id="1245",
+    )
+    logging_obj.record_partial_usage_for_failure(
+        Usage(prompt_tokens=30, completion_tokens=1, total_tokens=31), recorded_cost
+    )
+
+    logging_obj.carry_failed_attempt_spend()
+
+    carried: Final = failed_attempts_spend(logging_obj.model_call_details)
+    assert [attempt.usage for attempt in carried] == [Usage(prompt_tokens=30, completion_tokens=1, total_tokens=31)]
+    assert [attempt.response_cost for attempt in carried] == [recorded_cost]
+
+
+@pytest.mark.parametrize(
+    "field", ["failed_attempts_spend", "failed_attempts_usage", "combined_usage_object", "response_cost"]
+)
+@pytest.mark.parametrize("passed_as", ["optional_params", "additional_params"])
+def test_a_request_param_named_like_a_billing_field_leaves_what_logging_recorded(field: str, passed_as: str) -> None:
+    logging_obj: Final = Logging(
+        model="gemini/gemini-2.5-flash",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.datetime.now(),
+        litellm_call_id="request-param-named-like-a-billing-field",
+        function_id="1",
+    )
+    logging_obj.model_call_details[field] = "recorded-by-logging"
+    sent: Final = {field: "sent-by-the-caller", "top_k": 3}
+
+    logging_obj.update_environment_variables(
+        litellm_params={},
+        optional_params=sent if passed_as == "optional_params" else {},
+        **(sent if passed_as == "additional_params" else {}),
+    )
+
+    assert (logging_obj.model_call_details[field], logging_obj.model_call_details["top_k"]) == (
+        "recorded-by-logging",
+        3,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sent", [{}, {"failed_attempts_spend": 1}], ids=["nothing-sent", "billing-field-sent"])
+async def test_an_attempt_carried_to_its_own_row_stays_carried_whatever_the_next_attempt_sends(
+    litellm_http_upstream: respx.MockRouter, sent: dict[str, object]
+) -> None:
+    logging_obj: Final = Logging(
+        model="gemini/gemini-2.5-flash",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.datetime.now(),
+        litellm_call_id="carried-past-a-sent-billing-field",
+        function_id="1",
+    )
+    logging_obj.update_environment_variables(
+        litellm_params={
+            "metadata": {"model_group": "group-a", "model_info": {"id": "dep-a"}},
+            "model_info": {"id": "dep-a"},
+        },
+        optional_params={},
+        model="gemini/gemini-2.5-flash",
+        custom_llm_provider="gemini",
+    )
+    logging_obj.record_partial_usage_for_failure(
+        litellm.Usage(prompt_tokens=9, completion_tokens=1, total_tokens=10), 0.001
+    )
+    logging_obj.failure_handler(
+        exception=litellm.InternalServerError(message="attempt a failed", llm_provider="gemini", model="gemini"),
+        traceback_exception="traceback of attempt a",
+    )
+    logging_obj.carry_failed_attempt_spend()
+    litellm_http_upstream.route(host="sent-billing-field.test").mock(
+        side_effect=httpx.ReadTimeout("attempt b timed out")
+    )
+
+    with pytest.raises(litellm.Timeout):
+        await litellm.acompletion(
+            model="gemini/gemini-2.5-flash",
+            messages=[{"role": "user", "content": "hi"}],
+            api_key="fake",
+            api_base="http://sent-billing-field.test/v1",
+            max_retries=0,
+            litellm_logging_obj=logging_obj,
+            **sent,
+        )
+
+    assert [attempt.deployment_id for attempt in failed_attempts_spend(logging_obj.model_call_details)] == ["dep-a"]
+
+
+class _HeldFailureLogger(CustomLogger):
+    """Holds each failure until released, then records it, or records that its wait was cancelled."""
+
+    def __init__(self, name: str, journal: list[str], *, cleanup_seconds: float = 0.0) -> None:
+        super().__init__()
+        self.name: Final = name
+        self.journal: Final = journal
+        self.cleanup_seconds: Final = cleanup_seconds
+        self.entered: Final = asyncio.Event()
+        self.release: Final = asyncio.Event()
+
+    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.entered.set()
+        try:
+            await self.release.wait()
+        except asyncio.CancelledError:
+            if self.cleanup_seconds:
+                await asyncio.sleep(self.cleanup_seconds)
+            self.journal.append(f"{self.name}: cancelled")
+            raise
+        attempt: Final = kwargs["litellm_params"]["metadata"].get("attempt")
+        self.journal.append(f"{self.name}: {kwargs['exception']}" + ("" if attempt is None else f" ({attempt})"))
+
+
+class _SlowFailureLogger(CustomLogger):
+    def __init__(self, name: str, journal: list[str]) -> None:
+        super().__init__()
+        self.name: Final = name
+        self.journal: Final = journal
+
+    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        await asyncio.sleep(0.5)
+        self.journal.append(f"{self.name}: {kwargs['exception']}")
+
+
+class _FailureWithHeaders(Exception):
+    def __init__(self, message: str, headers: Mapping[str, str]) -> None:
+        super().__init__(message)
+        self.headers: Final = dict(headers)
+
+
+def _failing_request(name: str, *loggers: CustomLogger, metadata: Mapping[object, str] | None = None) -> LitellmLogging:
+    logging_obj: Final = LitellmLogging(
+        model="gpt-5.4-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.datetime.now(),
+        litellm_call_id=name,
+        function_id=name,
+        dynamic_async_failure_callbacks=list(loggers),
+    )
+    logging_obj.update_environment_variables(
+        litellm_params={"acompletion": True, "metadata": {"request": name} if metadata is None else metadata},
+        optional_params={},
+    )
+    return logging_obj
+
+
+async def _until(done: Callable[[], bool]) -> None:
+    for _ in range(300):
+        if done():
+            return
+        await asyncio.sleep(0.01)
+
+
+_HANDS_OFF_TO_THE_WORKER: Final = pytest.mark.skipif(
+    sys.version_info < (3, 11), reason="Task.cancelling() is needed to hand the loggers left to the logging worker"
+)
+
+
+@pytest.mark.asyncio
+@_HANDS_OFF_TO_THE_WORKER
+@pytest.mark.parametrize(
+    "metadata",
+    [None, MappingProxyType({"request": "read-only"}), {17: "integer key"}],
+    ids=["dict", "read-only", "integer-key"],
+)
+@pytest.mark.parametrize("logged_by", ["request-failure-event", "dispatch", "direct-handler"])
+async def test_a_failure_event_cancelled_in_one_logger_still_reaches_the_loggers_after_it_without_holding_its_caller(
+    monkeypatch: pytest.MonkeyPatch, logged_by: str, metadata: Mapping[object, str] | None
+) -> None:
+    monkeypatch.setattr(litellm, "_async_failure_callback", [])
+    monkeypatch.setattr(litellm, "failure_callback", [])
+    journal: Final[list[str]] = []
+    first: Final = _HeldFailureLogger("first", journal)
+    second: Final = _HeldFailureLogger("second", journal)
+    logging_obj: Final = _failing_request("cancelled-failure-event", first, second, metadata=metadata)
+    failure: Final = Exception("the request failed")
+    if logged_by == "request-failure-event":
+        logging_obj.defer_failure_logging_to_request_end()
+    GLOBAL_LOGGING_WORKER.start()
+    event: Final = asyncio.create_task(
+        logging_obj.log_request_failure(failure, "", billed=None)
+        if logged_by == "request-failure-event"
+        else logging_obj.dispatch_failure_handlers(failure, "", prefer_async_handlers=True)
+        if logged_by == "dispatch"
+        else logging_obj.async_failure_handler(failure, "")
+    )
+
+    await asyncio.wait_for(first.entered.wait(), 30)
+    _ = event.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(event, 5)
+    await asyncio.wait_for(second.entered.wait(), 5)
+    second.release.set()
+    await _until(lambda: len(journal) == 2)
+
+    assert journal == ["first: cancelled", "second: the request failed"]
+
+
+@pytest.mark.asyncio
+@_HANDS_OFF_TO_THE_WORKER
+async def test_the_loggers_a_cancelled_failure_event_left_hear_the_failure_it_claimed_after_a_later_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "_async_failure_callback", [])
+    monkeypatch.setattr(litellm, "failure_callback", [])
+    journal: Final[list[str]] = []
+    first: Final = _HeldFailureLogger("first", journal)
+    second: Final = _HeldFailureLogger("second", journal)
+    logging_obj: Final = _failing_request("claimed-failure", first, second)
+    GLOBAL_LOGGING_WORKER.start()
+    event: Final = asyncio.create_task(
+        logging_obj.async_failure_handler(_FailureWithHeaders("the first attempt failed", {"attempt": "first"}), "")
+    )
+
+    await asyncio.wait_for(first.entered.wait(), 30)
+    _ = event.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await event
+    logging_obj.failure_handler(_FailureWithHeaders("the next attempt failed", {"attempt": "next"}), "")
+    second.release.set()
+    await _until(lambda: len(journal) == 2)
+
+    assert journal == ["first: cancelled", "second: the first attempt failed (first)"]
+
+
+@pytest.mark.asyncio
+@_HANDS_OFF_TO_THE_WORKER
+async def test_a_logging_worker_flush_waits_for_the_loggers_a_cancelled_failure_event_left(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "_async_failure_callback", [])
+    monkeypatch.setattr(litellm, "failure_callback", [])
+    journal: Final[list[str]] = []
+    first: Final = _HeldFailureLogger("first", journal)
+    second: Final = _HeldFailureLogger("second", journal)
+    logging_obj: Final = _failing_request("flushed-failure", first, second)
+    GLOBAL_LOGGING_WORKER.start()
+    event: Final = asyncio.create_task(logging_obj.async_failure_handler(Exception("the call failed"), ""))
+
+    await asyncio.wait_for(first.entered.wait(), 30)
+    _ = event.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await event
+    await asyncio.wait_for(second.entered.wait(), 5)
+    flushed: Final = asyncio.create_task(GLOBAL_LOGGING_WORKER.flush())
+    await asyncio.sleep(0.05)
+    flushed_while_held: Final = flushed.done()
+    second.release.set()
+    await asyncio.wait_for(flushed, 5)
+
+    assert (flushed_while_held, journal) == (False, ["first: cancelled", "second: the call failed"])
+
+
+@pytest.mark.parametrize(
+    "worker_running", [False, True], ids=["worker-never-started", "worker-stopped-by-the-shutdown"]
+)
+def test_a_failure_event_cancelled_as_its_loop_shuts_down_leaves_no_logging_work_behind(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, worker_running: bool
+) -> None:
+    monkeypatch.setattr(litellm, "_async_failure_callback", [])
+    monkeypatch.setattr(litellm, "failure_callback", [])
+    journal: Final[list[str]] = []
+    first: Final = _HeldFailureLogger("first", journal, cleanup_seconds=0.05)
+    logging_obj: Final = _failing_request("shutdown", first, _SlowFailureLogger("second", journal))
+
+    async def request_cut_short_by_shutdown() -> asyncio.Task[None]:
+        if worker_running:
+            GLOBAL_LOGGING_WORKER.start()
+        failure: Final = asyncio.create_task(logging_obj.async_failure_handler(Exception("the call failed"), ""))
+        await first.entered.wait()
+        return failure
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        failure: Final = asyncio.run(request_cut_short_by_shutdown())
+
+    warned: Final = [record for record in caplog.records if "cancelled before 1 more logger(s)" in record.getMessage()]
+    assert (failure.cancelled(), journal, GLOBAL_LOGGING_WORKER.pending_count, len(warned)) == (
+        True,
+        ["first: cancelled"],
+        0,
+        1,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_failure_event_cancelled_as_the_logging_worker_stops_is_not_handed_to_it(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(litellm, "_async_failure_callback", [])
+    monkeypatch.setattr(litellm, "failure_callback", [])
+    journal: Final[list[str]] = []
+    first: Final = _HeldFailureLogger("first", journal)
+    second: Final = _HeldFailureLogger("second", journal)
+    second.release.set()
+    logging_obj: Final = _failing_request("stopping-worker", first, second)
+    GLOBAL_LOGGING_WORKER.start()
+    event: Final = asyncio.create_task(logging_obj.async_failure_handler(Exception("the call failed"), ""))
+    await asyncio.wait_for(first.entered.wait(), 30)
+
+    _ = event.cancel()
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        await GLOBAL_LOGGING_WORKER.stop(discard_pending=True)
+        with pytest.raises(asyncio.CancelledError):
+            await event
+
+    warned: Final = [record for record in caplog.records if "cancelled before 1 more logger(s)" in record.getMessage()]
+    assert (journal, GLOBAL_LOGGING_WORKER.pending_count, len(warned)) == (["first: cancelled"], 0, 1)
+
+
+class _UnreadableMetadata(Mapping[object, str]):
+    def __getitem__(self, key: object) -> str:
+        raise KeyError(key)
+
+    def __iter__(self) -> Iterator[object]:
+        return iter(())
+
+    def __len__(self) -> int:
+        return 0
+
+    def items(self) -> ItemsView[object, str]:
+        raise OSError("the metadata cannot be read")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("worker_running", [False, True], ids=["worker-never-started", "worker-running"])
+async def test_a_failure_event_cancelled_with_metadata_it_cannot_copy_still_ends_its_caller_as_cancelled(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, worker_running: bool
+) -> None:
+    monkeypatch.setattr(litellm, "_async_failure_callback", [])
+    monkeypatch.setattr(litellm, "failure_callback", [])
+    journal: Final[list[str]] = []
+    first: Final = _HeldFailureLogger("first", journal)
+    second: Final = _HeldFailureLogger("second", journal)
+    second.release.set()
+    logging_obj: Final = _failing_request("unreadable-metadata", first, second, metadata=_UnreadableMetadata())
+    if worker_running:
+        GLOBAL_LOGGING_WORKER.start()
+    event: Final = asyncio.create_task(logging_obj.async_failure_handler(Exception("the call failed"), ""))
+    await asyncio.wait_for(first.entered.wait(), 30)
+
+    _ = event.cancel()
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"), pytest.raises(asyncio.CancelledError):
+        await event
+
+    warned: Final = [record for record in caplog.records if "cancelled before 1 more logger(s)" in record.getMessage()]
+    not_copied: Final = [record for record in caplog.records if "could not be copied" in record.getMessage()]
+    assert (journal, GLOBAL_LOGGING_WORKER.pending_count, len(warned), len(not_copied)) == (
+        ["first: cancelled"],
+        0,
+        1,
+        1 if worker_running else 0,
+    )
+
+
+class _MetadataThatQueuesWorkWhenRead(Mapping[object, str]):
+    def __init__(self, work: Callable[[], None]) -> None:
+        self.armed = False
+        self.work: Final = work
+
+    def __getitem__(self, key: object) -> str:
+        raise KeyError(key)
+
+    def __iter__(self) -> Iterator[object]:
+        return iter(())
+
+    def __len__(self) -> int:
+        return 0
+
+    def items(self) -> ItemsView[object, str]:
+        if self.armed:
+            self.armed = False
+            self.work()
+        return super().items()
+
+
+@pytest.mark.asyncio
+@_HANDS_OFF_TO_THE_WORKER
+async def test_the_loggers_a_cancelled_failure_event_left_are_not_queued_once_copying_it_fills_the_queue(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(litellm, "_async_failure_callback", [])
+    monkeypatch.setattr(litellm, "failure_callback", [])
+    monkeypatch.setattr(GLOBAL_LOGGING_WORKER, "concurrency", 1)
+    monkeypatch.setattr(GLOBAL_LOGGING_WORKER, "max_queue_size", 1)
+    journal: Final[list[str]] = []
+    ordinary: Final[list[str]] = []
+    first: Final = _HeldFailureLogger("first", journal)
+    second: Final = _HeldFailureLogger("second", journal)
+    second.release.set()
+    worker_busy: Final = asyncio.Event()
+
+    async def ordinary_work() -> None:
+        ordinary.append("ordinary")
+
+    metadata: Final = _MetadataThatQueuesWorkWhenRead(lambda: GLOBAL_LOGGING_WORKER.enqueue(ordinary_work()))
+    logging_obj: Final = _failing_request("full-after-copy", first, second, metadata=metadata)
+    GLOBAL_LOGGING_WORKER.start()
+    GLOBAL_LOGGING_WORKER.enqueue(worker_busy.wait())
+    await asyncio.sleep(0)
+    event: Final = asyncio.create_task(logging_obj.async_failure_handler(Exception("the call failed"), ""))
+    await asyncio.wait_for(first.entered.wait(), 30)
+
+    metadata.armed = True
+    _ = event.cancel()
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        with pytest.raises(asyncio.CancelledError):
+            await event
+        worker_busy.set()
+        await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), 5)
+
+    warned: Final = [record for record in caplog.records if "cancelled before 1 more logger(s)" in record.getMessage()]
+    overflowed: Final = [record for record in caplog.records if "queue is full" in record.getMessage()]
+    assert (journal, ordinary, len(warned), len(overflowed)) == (["first: cancelled"], ["ordinary"], 1, 0)
+
+
+class _FailingLogHandler(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        raise OSError("the log handler failed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("worker_running", [False, True], ids=["worker-never-started", "worker-running"])
+async def test_a_failure_event_cancelled_while_a_log_handler_fails_still_ends_its_caller_as_cancelled(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, worker_running: bool
+) -> None:
+    monkeypatch.setattr(litellm, "_async_failure_callback", [])
+    monkeypatch.setattr(litellm, "failure_callback", [])
+    journal: Final[list[str]] = []
+    first: Final = _HeldFailureLogger("first", journal)
+    second: Final = _HeldFailureLogger("second", journal)
+    second.release.set()
+    logging_obj: Final = _failing_request("failing-log-handler", first, second, metadata=_UnreadableMetadata())
+    if worker_running:
+        GLOBAL_LOGGING_WORKER.start()
+    event: Final = asyncio.create_task(logging_obj.async_failure_handler(Exception("the call failed"), ""))
+    await asyncio.wait_for(first.entered.wait(), 30)
+
+    logger: Final = logging.getLogger("LiteLLM")
+    failing: Final = _FailingLogHandler(logging.WARNING)
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        logger.addHandler(failing)
+        try:
+            _ = event.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await event
+        finally:
+            logger.removeHandler(failing)
+
+    assert (journal, GLOBAL_LOGGING_WORKER.pending_count) == (["first: cancelled"], 0)
+
+
+@_HANDS_OFF_TO_THE_WORKER
+def test_the_loggers_a_cancelled_failure_event_left_never_run_on_another_event_loop(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(litellm, "_async_failure_callback", [])
+    monkeypatch.setattr(litellm, "failure_callback", [])
+    monkeypatch.setattr(GLOBAL_LOGGING_WORKER, "concurrency", 1)
+    journal: Final[list[str]] = []
+    first: Final = _HeldFailureLogger("first", journal)
+    second: Final = _HeldFailureLogger("second", journal)
+    second.release.set()
+    logging_obj: Final = _failing_request("moved", first, second)
+    worker_busy: Final = asyncio.Event()
+    request_loop: Final = asyncio.new_event_loop()
+    other_loop: Final = asyncio.new_event_loop()
+
+    async def cancelled_while_the_worker_is_busy() -> None:
+        GLOBAL_LOGGING_WORKER.start()
+        GLOBAL_LOGGING_WORKER.enqueue(worker_busy.wait())
+        event: Final = asyncio.create_task(logging_obj.async_failure_handler(Exception("the call failed"), ""))
+        await asyncio.wait_for(first.entered.wait(), 30)
+        _ = event.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await event
+
+    async def another_loop_takes_the_worker() -> None:
+        GLOBAL_LOGGING_WORKER.start()
+        await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), 30)
+
+    async def cancel_what_the_request_loop_left() -> None:
+        left: Final = [task for task in asyncio.all_tasks() if task is not asyncio.current_task()]
+        for task in left:
+            _ = task.cancel()
+        _ = await asyncio.gather(*left, return_exceptions=True)
+
+    try:
+        with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+            request_loop.run_until_complete(cancelled_while_the_worker_is_busy())
+            other_loop.run_until_complete(another_loop_takes_the_worker())
+    finally:
+        request_loop.run_until_complete(cancel_what_the_request_loop_left())
+        request_loop.close()
+        other_loop.run_until_complete(GLOBAL_LOGGING_WORKER.stop())
+        other_loop.close()
+
+    warned: Final = [record for record in caplog.records if "reached another event loop" in record.getMessage()]
+    assert (journal, GLOBAL_LOGGING_WORKER.pending_count, len(warned)) == (["first: cancelled"], 0, 1)
+
+
+@_HANDS_OFF_TO_THE_WORKER
+def test_a_failure_event_cancelled_as_another_threads_loop_takes_the_logging_worker_still_ends_cancelled(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(litellm, "_async_failure_callback", [])
+    monkeypatch.setattr(litellm, "failure_callback", [])
+    journal: Final[list[str]] = []
+    first: Final = _HeldFailureLogger("first", journal)
+    second: Final = _HeldFailureLogger("second", journal)
+    second.release.set()
+    logging_obj: Final = _failing_request("other-thread", first, second)
+    checked: Final = threading.Event()
+    taken: Final = threading.Event()
+    handed_off: Final = threading.Event()
+    errors: Final[list[BaseException]] = []
+    runs_work_enqueued_now: Final = GLOBAL_LOGGING_WORKER.runs_work_enqueued_now
+
+    def check_then_let_the_other_thread_in() -> bool:
+        runs: Final = runs_work_enqueued_now()
+        if runs:
+            checked.set()
+            _ = taken.wait(1)
+        return runs
+
+    monkeypatch.setattr(GLOBAL_LOGGING_WORKER, "runs_work_enqueued_now", check_then_let_the_other_thread_in)
+
+    async def cancelled_here() -> None:
+        GLOBAL_LOGGING_WORKER.start()
+        event: Final = asyncio.create_task(logging_obj.async_failure_handler(Exception("the call failed"), ""))
+        await asyncio.wait_for(first.entered.wait(), 30)
+        _ = event.cancel()
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                await event
+        finally:
+            handed_off.set()
+
+    async def take_the_worker() -> None:
+        _ = checked.wait(5)
+        GLOBAL_LOGGING_WORKER.start()
+        await asyncio.sleep(0.05)
+        taken.set()
+        _ = handed_off.wait(5)
+        try:
+            await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), 5)
+        finally:
+            await GLOBAL_LOGGING_WORKER.stop(timeout=5)
+
+    def other_thread() -> None:
+        try:
+            asyncio.run(take_the_worker(), debug=True)
+        except BaseException as error:  # noqa: BLE001  # the assertion reports what this thread raised
+            errors.append(error)
+
+    async def cancel_what_this_loop_left() -> None:
+        left: Final = [task for task in asyncio.all_tasks() if task is not asyncio.current_task()]
+        for task in left:
+            _ = task.cancel()
+        _ = await asyncio.wait(left, timeout=5) if left else None
+
+    here: Final = asyncio.new_event_loop()
+    here.set_debug(True)
+    other: Final = threading.Thread(target=other_thread, daemon=True)
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        other.start()
+        try:
+            here.run_until_complete(cancelled_here())
+        except BaseException as error:  # noqa: BLE001  # the assertion reports what this thread raised
+            errors.append(error)
+        finally:
+            other.join(10)
+            here.run_until_complete(cancel_what_this_loop_left())
+            here.close()
+
+    warned: Final = [record for record in caplog.records if "cancelled before 1 more logger(s)" in record.getMessage()]
+    assert ([type(error).__name__ for error in errors], journal, len(warned)) == ([], ["first: cancelled"], 1)

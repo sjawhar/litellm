@@ -3229,6 +3229,49 @@ class TestNativeWebSocketEncryptedContentAffinity:
         logging_obj.dispatch_failure_handlers.assert_awaited_once()
 
     @pytest.mark.asyncio
+    async def test_backend_to_client_bills_turns_that_cannot_be_priced_at_an_unknown_cost(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+
+        import websockets.exceptions  # noqa: F401  (lazy submodule must be importable)
+
+        websocket = MagicMock()
+        websocket.send_text = AsyncMock()
+        backend_ws = MagicMock()
+        backend_ws.recv = AsyncMock(
+            side_effect=[
+                json.dumps(
+                    {
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_1",
+                            "status": "completed",
+                            "output": [],
+                            "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+                        },
+                    }
+                ),
+                json.dumps({"type": "error", "error": {"type": "invalid_request_error", "message": "bad turn"}}),
+                Exception("stop"),
+            ]
+        )
+        logging_obj = MagicMock()
+        logging_obj.dispatch_success_handlers = AsyncMock()
+        logging_obj.dispatch_failure_handlers = AsyncMock()
+        logging_obj.response_cost_calculator = MagicMock(return_value=None)
+        handler = _make_streaming(websocket=websocket, backend_ws=backend_ws, logging_obj=logging_obj, request_data={})
+
+        await handler.backend_to_client()
+        await asyncio.sleep(0)
+
+        logging_obj.record_partial_usage_for_failure.assert_called_once()
+        usage, response_cost = logging_obj.record_partial_usage_for_failure.call_args[0]
+        assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (10, 5, 15)
+        assert response_cost is None
+        logging_obj.dispatch_success_handlers.assert_not_awaited()
+        logging_obj.dispatch_failure_handlers.assert_awaited_once()
+
+    @pytest.mark.asyncio
     async def test_bidirectional_forward_returns_the_provider_failure(self):
         import asyncio
         from unittest.mock import AsyncMock

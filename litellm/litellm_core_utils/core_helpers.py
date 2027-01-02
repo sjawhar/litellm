@@ -128,7 +128,7 @@ def safe_divide(
     return numerator / denominator
 
 
-def _is_litellm_limit_rejection(exception: BaseException) -> bool:
+def is_litellm_limit_rejection(exception: BaseException) -> bool:
     from litellm.exceptions import RateLimitErrorCategory
 
     litellm_limit_categories: Final = frozenset(
@@ -138,7 +138,7 @@ def _is_litellm_limit_rejection(exception: BaseException) -> bool:
 
 
 def _is_proxy_rejection(exception: BaseException) -> bool:
-    if _is_litellm_limit_rejection(exception):
+    if is_litellm_limit_rejection(exception):
         return True
     try:
         from starlette.exceptions import HTTPException
@@ -187,6 +187,54 @@ def is_expected_client_error(exception: BaseException | None) -> bool:
     except ValueError:
         return False
     return 400 <= status < 500
+
+
+_EXCEPTION_CHAIN_MAX_DEPTH: Final = 16
+
+
+def _exception_chain(exception: BaseException, handled_before: BaseException | None) -> tuple[BaseException, ...]:
+    chain: Final[list[BaseException]] = [exception]  # mutable-ok: built once, returned frozen
+    for _ in range(_EXCEPTION_CHAIN_MAX_DEPTH):
+        following = chain[-1].__cause__ or chain[-1].__context__
+        if following is None or following is handled_before or following in chain:
+            break
+        chain.append(following)
+    return tuple(chain)
+
+
+def _maps_a_stream_read_timeout(exception: BaseException, handled_before: BaseException | None) -> bool:
+    """A stream reads the provider's answer outside the SDK, so a read timeout reaches it as httpx's own error, which
+    exception_type turns into an APIConnectionError raised while handling it. The error the caller was handling before
+    the attempt started is an earlier attempt's, never this one's"""
+    from litellm.exceptions import APIConnectionError
+
+    link: Final = exception.__cause__ or exception.__context__
+    return (
+        isinstance(exception, APIConnectionError) and link is not handled_before and isinstance(link, httpx.ReadTimeout)
+    )
+
+
+def timed_out_reading_from_provider(exception: BaseException, handled_before: BaseException | None = None) -> bool:
+    """A read timeout means the request was sent and the provider was working on it; a connect
+    timeout (``httpx.ConnectTimeout``) never reached the provider, so it is not billed. Only the
+    nearest timeout under the exception is its own: the router runs a retry while it still handles
+    the earlier attempt's error, so that error and its timeout follow further down the chain. The
+    chain stops at ``handled_before``, the error the caller was handling when the attempt started,
+    so an attempt that raised no timeout of its own never takes the earlier attempt's. A stream's read timeout
+    arrives as the APIConnectionError LiteLLM maps it to, with the timeout as its immediate link."""
+    from litellm.exceptions import Timeout
+
+    if _maps_a_stream_read_timeout(exception, handled_before):
+        return True
+    own_timeout: Final = next(
+        (
+            cause
+            for cause in _exception_chain(exception, handled_before)
+            if isinstance(cause, (httpx.TimeoutException, TimeoutError))
+        ),
+        None,
+    )
+    return isinstance(exception, Timeout) and isinstance(own_timeout, httpx.ReadTimeout)
 
 
 def coerce_token_limit(value: object) -> int | None:

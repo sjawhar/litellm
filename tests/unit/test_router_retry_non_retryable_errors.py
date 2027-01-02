@@ -12,7 +12,7 @@ Regression tests for https://github.com/BerriAI/litellm/issues/21343
 
 import asyncio
 import datetime
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Final
 from unittest.mock import AsyncMock, patch
 
@@ -28,6 +28,12 @@ from litellm.litellm_core_utils.llm_response_utils.response_metadata import (
 from litellm.litellm_core_utils.logging_utils import track_llm_api_timing
 from litellm.litellm_core_utils.rules import Rules
 from litellm.utils import function_setup
+
+
+def _kwargs_unchanged(
+    kwargs: Mapping[str, object], e: Exception, handled_before: BaseException | None
+) -> Mapping[str, object]:
+    return kwargs
 
 
 def _make_rate_limit_error(message="Rate limited"):
@@ -132,7 +138,7 @@ async def test_non_retryable_error_in_retry_loop_raises_immediately():
             return_value=(["d1", "d2"], ["d1", "d2"]),
         ),
         patch.object(router, "_time_to_sleep_before_retry", return_value=0),
-        patch.object(router, "log_retry", side_effect=lambda kwargs, e: kwargs),
+        patch.object(router, "log_retry", side_effect=_kwargs_unchanged),
     ):
         with pytest.raises(litellm.ContextWindowExceededError):
             await router.async_function_with_retries(
@@ -170,7 +176,7 @@ async def test_bad_request_error_in_retry_loop_raises_immediately():
             return_value=(["d1", "d2"], ["d1", "d2"]),
         ),
         patch.object(router, "_time_to_sleep_before_retry", return_value=0),
-        patch.object(router, "log_retry", side_effect=lambda kwargs, e: kwargs),
+        patch.object(router, "log_retry", side_effect=_kwargs_unchanged),
     ):
         with pytest.raises(litellm.BadRequestError):
             await router.async_function_with_retries(
@@ -202,7 +208,7 @@ async def test_original_exception_updated_to_latest_error():
             return_value=(["d1", "d2"], ["d1", "d2"]),
         ),
         patch.object(router, "_time_to_sleep_before_retry", return_value=0),
-        patch.object(router, "log_retry", side_effect=lambda kwargs, e: kwargs),
+        patch.object(router, "log_retry", side_effect=_kwargs_unchanged),
     ):
         with pytest.raises(litellm.RateLimitError) as exc_info:
             await router.async_function_with_retries(
@@ -236,7 +242,7 @@ async def test_retryable_errors_still_retry_normally():
             return_value=(["d1", "d2"], ["d1", "d2"]),
         ),
         patch.object(router, "_time_to_sleep_before_retry", return_value=0),
-        patch.object(router, "log_retry", side_effect=lambda kwargs, e: kwargs),
+        patch.object(router, "log_retry", side_effect=_kwargs_unchanged),
     ):
         with pytest.raises(litellm.RateLimitError):
             await router.async_function_with_retries(
@@ -276,7 +282,7 @@ async def test_not_found_error_in_retry_loop_raises_immediately():
             return_value=(["d1", "d2"], ["d1", "d2"]),
         ),
         patch.object(router, "_time_to_sleep_before_retry", return_value=0),
-        patch.object(router, "log_retry", side_effect=lambda kwargs, e: kwargs),
+        patch.object(router, "log_retry", side_effect=_kwargs_unchanged),
     ):
         with pytest.raises(litellm.NotFoundError):
             await router.async_function_with_retries(

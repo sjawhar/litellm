@@ -760,6 +760,7 @@ class LiteLLMRoutes(enum.Enum):
             "/user/daily/activity/aggregated/keys",
             "/user/daily/activity/aggregated/search",
             "/user/daily/activity/aggregated/model_top_keys",
+            "/user/daily/activity/model_speed",
             "/user/daily/activity/export",
             "/user/daily/activity/aggregated/cache_leakage_keys",
             # team
@@ -987,6 +988,7 @@ class LiteLLMRoutes(enum.Enum):
         "/user/daily/activity/aggregated/keys",
         "/user/daily/activity/aggregated/search",
         "/user/daily/activity/aggregated/model_top_keys",
+        "/user/daily/activity/model_speed",
         "/user/daily/activity/export",
         "/user/daily/activity/aggregated/cache_leakage_keys",
         # Endpoint restricts results to organizations the caller is ORG_ADMIN
@@ -1081,6 +1083,7 @@ class LiteLLMRoutes(enum.Enum):
             "/user/daily/activity/aggregated/keys",
             "/user/daily/activity/aggregated/search",
             "/user/daily/activity/aggregated/model_top_keys",
+            "/user/daily/activity/model_speed",
             "/user/daily/activity/export",
             "/user/daily/activity/aggregated/cache_leakage_keys",
             "/team/daily/activity",
@@ -4416,6 +4419,7 @@ class SpendLogsMetadata(TypedDict):
     vector_store_request_metadata: list[StandardLoggingVectorStoreRequest] | None
     routing_decision: StandardLoggingRoutingDecision | None
     internal_call_origin: InternalCallOrigin | None
+    billed_retry_attempt: ReadOnly[NotRequired[bool | None]]
     litellm_roi_estimator: ReadOnly[NotRequired[bool | None]]
     guardrail_information: list[StandardLoggingGuardrailInformation] | None
     eval_information: Any | None

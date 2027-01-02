@@ -21,7 +21,7 @@ import pytest
 import respx
 from fastapi import HTTPException
 from opentelemetry import trace
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
 
 import litellm
 from litellm import APIConnectionError, Router
@@ -78,6 +78,7 @@ from litellm.types.router import (
     ModelGroupInfo,
     ModelInfo,
     PreRoutingHookResponse,
+    RetryAttemptRecord,
     RetryPolicy,
     RoutingContext,
 )
@@ -13212,9 +13213,7 @@ async def test_cyclic_fallback_graph_does_not_amplify_one_request():
     assert sum(len(message) for message in capture.messages) < 5_000
 
 
-_FLAT_ATTEMPT_RECORD_KEYS = frozenset(
-    {"model_group", "deployment_id", "model", "base_model", "exception_type", "exception_string", "attempted_retries"}
-)
+_FLAT_ATTEMPT_RECORD_KEYS = RetryAttemptRecord.__required_keys__ | RetryAttemptRecord.__optional_keys__
 _BREADCRUMB_CREDENTIAL_CANARY = "Bearer sk-ant-oat01-RETRY-BREADCRUMB-CANARY-doNotShip"
 
 
@@ -13222,8 +13221,8 @@ _BREADCRUMB_CREDENTIAL_CANARY = "Bearer sk-ant-oat01-RETRY-BREADCRUMB-CANARY-doN
 async def test_retry_records_are_flat_and_name_the_failed_group_on_fallback_hops():
     """Each failed attempt leaves a flat record in previous_models, which reaches spend logs and
     logging callbacks. Nothing downstream reads the failed attempt's kwargs or metadata, and copying
-    them is what carried client credentials and multiplied the payload on every retry. A fallback hop
-    calls log_retry too, so the record has to name the group that failed, not the one taken next."""
+    them is what carried client credentials and multiplied the payload on every retry. Each attempt
+    is recorded where it fails, so a record names the group that failed, not the one taken next."""
     router = _cyclic_fallback_router(num_retries=1)
     capture = _LogCapture(logging.ERROR)
     recorder = _FallbackAttemptRecorder()
@@ -13401,8 +13400,13 @@ def _failing_group_with_healthy_fallback_router(num_retries: int) -> litellm.Rou
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "cap, planted_count, hop_refused",
-    [(2, None, True), (4, None, False), (2, -100, True)],
-    ids=["cap-spent-before-the-hop", "cap-not-reached-by-the-hop", "planted-negative-count-does-not-lift-the-cap"],
+    [(2, None, True), (3, None, False), (4, None, False), (2, -100, True)],
+    ids=[
+        "cap-spent-before-the-hop",
+        "cap-reached-only-after-the-hop",
+        "cap-not-reached-by-the-hop",
+        "planted-negative-count-does-not-lift-the-cap",
+    ],
 )
 async def test_num_retries_per_request_counts_retries_across_fallback_hops(
     monkeypatch: pytest.MonkeyPatch, cap: int, planted_count: int | None, hop_refused: bool
@@ -13435,6 +13439,51 @@ async def test_num_retries_per_request_counts_retries_across_fallback_hops(
         if record["model_group"] == "healthy-group" and "Max retries per request hit!" in record["exception_string"]
     ]
     assert hop_refusals == [0, 1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("num_retries", "fallbacks"), [(1, []), (0, [{"primary": ["backup"]}])], ids=["retry", "fallback-hop"]
+)
+async def test_a_retry_or_a_fallback_hop_that_answers_counts_once_toward_num_retries_per_request(
+    num_retries: int, fallbacks: list[dict[str, list[str]]]
+) -> None:
+    failure: Final = litellm.InternalServerError(
+        message="the first attempt failed", llm_provider="openai", model="primary-model"
+    )
+    provider: Final = AsyncMock(side_effect=[failure, litellm.ModelResponse()])
+
+    with patch("litellm.acompletion", new=provider):
+        await _primary_and_backup_router(fallbacks=fallbacks).acompletion(  # pyright: ignore[reportUnknownMemberType]  # Router.acompletion's overloads take untyped kwargs
+            model="primary", messages=[{"role": "user", "content": "hi"}], num_retries=num_retries
+        )
+    call: Final = provider.await_args
+    assert call is not None
+
+    assert call.kwargs["metadata"]["request_retry_count"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("num_retries", [0, 1, 2], ids=["no-retries", "one-retry", "two-retries"])
+async def test_a_fallback_hop_after_spent_retries_counts_each_failed_attempt_once(num_retries: int) -> None:
+    """
+    request_retry_count counts each failed attempt once, the one that spent the group's retries included, so the
+    fallback's call carries as many counted attempts as the router recorded
+    """
+    failure: Final = litellm.InternalServerError(
+        message="the attempt failed", llm_provider="openai", model="primary-model"
+    )
+    provider: Final = AsyncMock(side_effect=[*(failure for _ in range(num_retries + 1)), litellm.ModelResponse()])
+
+    with patch("litellm.acompletion", new=provider):
+        await _primary_and_backup_router(fallbacks=[{"primary": ["backup"]}]).acompletion(  # pyright: ignore[reportUnknownMemberType]  # Router.acompletion's overloads take untyped kwargs
+            model="primary", messages=[{"role": "user", "content": "hi"}], num_retries=num_retries
+        )
+    call: Final = provider.await_args
+    assert call is not None
+
+    metadata: Final = call.kwargs["metadata"]
+    assert (metadata["request_retry_count"], len(metadata["previous_models"])) == (num_retries + 1, num_retries + 1)
 
 
 @pytest.mark.asyncio
@@ -14852,6 +14901,47 @@ async def test_anthropic_messages_streaming_iterator_passthrough():
 
 
 @pytest.mark.asyncio
+async def test_anthropic_messages_stream_that_forwards_an_error_frame_logs_its_failure_without_a_proxy_hook():
+    class _Failures(CustomLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.exceptions: list[object] = []
+
+        async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+            self.exceptions.append(kwargs.get("exception"))
+
+    failures: Final = _Failures()
+    logging_obj: Final = LiteLLMLogging(
+        model="claude-sonnet-4-5",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime.now(),
+        litellm_call_id="forwarded-error-frame",
+        function_id="f",
+        dynamic_async_failure_callbacks=[failures],
+    )
+    logging_obj.model_call_details["litellm_params"] = {}
+    router: Final = _anthropic_messages_make_router(fallbacks=[])
+    wrapped: Final = await router._aanthropic_messages_streaming_iterator(
+        response=_AnthropicMessagesFakeByteStream(
+            [
+                _anthropic_messages_message_start_chunk(),
+                _anthropic_messages_content_chunk("partial"),
+                _anthropic_messages_overloaded_error_chunk(),
+            ]
+        ),
+        initial_kwargs={"model": "primary", "litellm_logging_obj": logging_obj},
+    )
+
+    collected: Final = [chunk async for chunk in wrapped]
+
+    assert collected[-1] == _anthropic_messages_overloaded_error_chunk()
+    (exception,) = failures.exceptions
+    assert "Overloaded" in str(exception)
+
+
+@pytest.mark.asyncio
 async def test_anthropic_messages_streaming_iterator_flushes_buffered_lifecycle_frames_in_order():
     """Regression: lifecycle frames held back to guard against a mid-stream
     fallback must still reach the client, in order, once real content
@@ -16061,6 +16151,168 @@ async def test_anthropic_messages_retries_stop_at_num_retries_and_raise_the_last
     assert [(attempted, budget) for _, attempted, budget in provider.calls] == [(0, 2), (1, 2), (2, 2)]
 
 
+def _anthropic_messages_timed_out_in(transport: type[httpx.TimeoutException]) -> litellm.Timeout:
+    timed_out: Final = litellm.Timeout(message="the attempt timed out", model="glm", llm_provider="anthropic")
+    timed_out.__cause__ = transport("the attempt timed out")
+    return timed_out
+
+
+def _anthropic_messages_answered_408() -> litellm.Timeout:
+    return litellm.Timeout(
+        message="the provider answered 408", model="glm", llm_provider="anthropic", exception_status_code=408
+    )
+
+
+_RETRY_RECORDS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+
+
+def _anthropic_messages_read_timeout_records(provider: AsyncMock) -> set[tuple[object, object]]:
+    call: Final = provider.await_args
+    assert call is not None
+    records: Final = _RETRY_RECORDS.validate_python(call.kwargs["litellm_metadata"]["previous_models"])
+    return {(record["attempted_retries"], record["read_timeout"]) for record in records}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("transport", "read_timeout"), [(httpx.ReadTimeout, True), (httpx.ConnectTimeout, False)])
+async def test_anthropic_messages_retry_answered_408_is_not_recorded_as_the_dropped_streams_read_timeout(
+    transport: type[httpx.TimeoutException], read_timeout: bool
+) -> None:
+    dropped: Final = _AnthropicMessagesRaisingByteStream(
+        [_anthropic_messages_message_start_chunk()], _anthropic_messages_timed_out_in(transport)
+    )
+    provider: Final = AsyncMock(
+        side_effect=[dropped, _anthropic_messages_answered_408(), _anthropic_messages_retried_stream()]
+    )
+
+    stream: Final = await _anthropic_messages_stream_through_router(
+        _anthropic_messages_retry_router(num_retries=2), provider
+    )
+    assert isinstance(stream, AsyncIterable)
+    body: Final = [chunk async for chunk in stream]
+
+    assert body == [_anthropic_messages_message_start_chunk(), _anthropic_messages_content_chunk("pong")]
+    assert _anthropic_messages_read_timeout_records(provider) == {(0, read_timeout), (1, False)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stream_transport", "last_retry_read_timeout"), [(httpx.ReadTimeout, False), (httpx.ConnectTimeout, True)]
+)
+async def test_anthropic_messages_last_retry_is_recorded_by_its_own_error_when_the_budget_runs_out(
+    stream_transport: type[httpx.TimeoutException], last_retry_read_timeout: bool
+) -> None:
+    dropped: Final = _AnthropicMessagesRaisingByteStream(
+        [_anthropic_messages_message_start_chunk()], _anthropic_messages_timed_out_in(stream_transport)
+    )
+    last_retry: Final = (
+        _anthropic_messages_timed_out_in(httpx.ReadTimeout)
+        if last_retry_read_timeout
+        else _anthropic_messages_answered_408()
+    )
+    provider: Final = AsyncMock(side_effect=[dropped, last_retry])
+
+    stream: Final = await _anthropic_messages_stream_through_router(
+        _anthropic_messages_retry_router(num_retries=1), provider
+    )
+    assert isinstance(stream, AsyncIterable)
+    with pytest.raises(litellm.Timeout):
+        [chunk async for chunk in stream]
+
+    assert _anthropic_messages_read_timeout_records(provider) == {
+        (0, stream_transport is httpx.ReadTimeout),
+        (1, last_retry_read_timeout),
+    }
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_stream_retries_are_counted_for_num_retries_per_request() -> None:
+    provider: Final = AsyncMock(
+        side_effect=[
+            _anthropic_messages_dropped_before_content(),
+            _anthropic_messages_answered_408(),
+            _anthropic_messages_retried_stream(),
+        ]
+    )
+
+    stream: Final = await _anthropic_messages_stream_through_router(
+        _anthropic_messages_retry_router(num_retries=2), provider
+    )
+    assert isinstance(stream, AsyncIterable)
+    body: Final = [chunk async for chunk in stream]
+    call: Final = provider.await_args
+    assert call is not None
+
+    assert body == [_anthropic_messages_message_start_chunk(), _anthropic_messages_content_chunk("pong")]
+    assert call.kwargs["litellm_metadata"]["request_retry_count"] == 2
+
+
+_HEADERS_THEN_NO_BODY: Final = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 64\r\n\r\n"
+_ANSWERED_408: Final = (
+    b"HTTP/1.1 408 Request Timeout\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+)
+
+
+def _provider_replying_in_turn(
+    replies: tuple[bytes, ...],
+) -> Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]]:
+    turns: Final = iter(replies)
+
+    async def reply(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        head: Final = await reader.readuntil(b"\r\n\r\n")
+        body_length: Final = next(
+            (int(line.split(b":", 1)[1]) for line in head.split(b"\r\n") if line.lower().startswith(b"content-length:")),
+            0,
+        )
+        await reader.readexactly(body_length)
+        writer.write(next(turns))
+        await writer.drain()
+        await asyncio.sleep(1)
+        writer.close()
+
+    return reply
+
+
+@pytest.mark.asyncio
+async def test_a_retry_that_times_out_reading_the_answer_is_recorded_as_a_read_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The router runs each retry while it handles the first attempt's error, and on the aiohttp transport asyncio
+    delivers a read timeout by throwing it into the awaiting coroutines. The retry that answers 408 has no read timeout
+    of its own"""
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", False)
+    replies: Final = (_HEADERS_THEN_NO_BODY, _ANSWERED_408, _HEADERS_THEN_NO_BODY)
+    metadata: Final[dict[str, object]] = {}
+    async with await asyncio.start_server(_provider_replying_in_turn(replies), "127.0.0.1", 0) as provider:
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "stalled",
+                    "litellm_params": {
+                        "model": "openai/gpt-4.1",
+                        "api_key": "fake",
+                        "api_base": f"http://127.0.0.1:{provider.sockets[0].getsockname()[1]}/v1",
+                        "timeout": 0.3,
+                        "max_retries": 0,
+                    },
+                }
+            ],
+            num_retries=2,
+            retry_after=0,
+        )
+        with pytest.raises(litellm.Timeout):
+            await router.acompletion(  # pyright: ignore[reportUnknownMemberType]  # Router.acompletion's overloads take untyped kwargs
+                model="stalled", messages=[{"role": "user", "content": "ping"}], metadata=metadata
+            )
+
+    records: Final = _RETRY_RECORDS.validate_python(metadata["previous_models"])
+    assert [(record["attempted_retries"], record["read_timeout"]) for record in records] == [
+        (0, True),
+        (1, False),
+        (2, True),
+    ]
+
+
 @pytest.mark.asyncio
 async def test_anthropic_messages_retries_run_out_before_the_fallback_chain_is_consulted():
     """Same-group retries come first; the fallback group is reached only once num_retries is spent."""
@@ -17132,7 +17384,7 @@ async def test_aanthropic_messages_recover_stream_error_flushes_buffered_frames_
 
     with patch.object(router, "_aanthropic_messages_fallback_attempt") as mock_attempt:
         recovery = router._aanthropic_messages_recover_stream_error(
-            declined, True, buffered, "primary", {"model": "primary"}, _anthropic_messages_make_wrapper()
+            declined, True, buffered, "primary", {"model": "primary"}, _anthropic_messages_make_wrapper(), None
         )
         with pytest.raises(BedrockError) as exc_info:
             await drain(recovery)
@@ -17153,7 +17405,7 @@ async def test_aanthropic_messages_recover_stream_error_hands_converted_raise_to
 
     with patch.object(router, "_aanthropic_messages_fallback_attempt", new=fake_attempt):
         recovery = router._aanthropic_messages_recover_stream_error(
-            raised, False, (), "primary", {"model": "primary"}, _anthropic_messages_make_wrapper()
+            raised, False, (), "primary", {"model": "primary"}, _anthropic_messages_make_wrapper(), None
         )
         collected = [chunk async for chunk in recovery]
     assert collected == [b"fallback"]
@@ -21231,6 +21483,7 @@ class TestAutoRouterTraceProvenance:
                 model="public-router", request_kwargs=request, messages=[{"role": "user", "content": "hello"}]
             )
             router.log_retry({**request, "model": "answer"}, ValueError("retry"))
+            router.trace_retry({**request, "model": "answer"}, ValueError("retry"))
         decision: Final = request["metadata"]["routing_decision"]
         assert decision["router_model_name"] == router.model_list[0]["model_name"]
         assert decision["router_config_id"] == router.model_list[0]["model_info"]["id"]
@@ -21261,6 +21514,7 @@ class TestAutoRouterTraceProvenance:
             assert decision["router_config_fingerprint"] == router.complexity_routers["traced-router"][1].definition_fingerprint
             assert "routing_decision" not in request["metadata"]
             router.log_retry({**request, "model": "answer"}, ValueError("private-error-text"))
+            router.trace_retry({**request, "model": "answer"}, ValueError("private-error-text"))
             await pick(model="answer", request_kwargs=request, messages=[{"role": "user", "content": "hello"}])
         assert "routing_decision" not in request["litellm_metadata"]
         spans: Final = {span.name: span for span in exporter.get_finished_spans()}
@@ -21271,6 +21525,35 @@ class TestAutoRouterTraceProvenance:
         assert retry.attributes["error.type"] == "ValueError"
         assert retry.attributes["litellm.retry.count"] == 1
         assert "private-error-text" not in str(retry.attributes)
+
+    @pytest.mark.asyncio
+    async def test_a_fallback_after_spent_retries_marks_each_retry_and_hop_once(
+        self, _tracing: "tuple[OpenTelemetryV2, InMemorySpanExporter]"
+    ) -> None:
+        logger, exporter = _tracing
+        failure: Final = litellm.InternalServerError(
+            message="the attempt failed", llm_provider="openai", model="primary-model"
+        )
+
+        async def provider(**kwargs: object) -> litellm.ModelResponse:
+            if kwargs["model"] == "primary":
+                raise failure
+            return litellm.ModelResponse()
+
+        with logger.tracer.start_as_current_span("request"):
+            await _primary_and_backup_router(fallbacks=[{"primary": ["backup"]}]).async_function_with_fallbacks(
+                original_function=provider,
+                model="primary",
+                messages=[{"role": "user", "content": "hi"}],
+                num_retries=1,
+                metadata={"model_group": "primary", "routing_decision": {"router_model_name": "traced-router"}},
+            )
+        spans: Final = {span.name: span for span in exporter.get_finished_spans()}
+        marks: Final = [event.attributes for event in spans["request"].events if event.name == "litellm.routing.retry"]
+        assert [(mark["litellm.deployment.model_group"], mark["litellm.retry.count"]) for mark in marks] == [
+            ("primary", 1),
+            ("primary", 2),
+        ]
 
 
 @pytest.fixture()
@@ -25315,6 +25598,37 @@ class _SharedRowCollector(CustomLogger):
         return row["prompt_tokens"], row["completion_tokens"], row["total_tokens"], source
 
 
+class _SharedRowAndSpendCollector(_SharedRowCollector):
+    """The success and failure events, and each spend row the proxy's DB logger writes from them"""
+
+    def __init__(self) -> None:
+        from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+
+        super().__init__()
+        self.spend_rows: tuple[tuple[object, ...], ...] = ()
+        self._db_logger: Final = ProxyDBLogger(spend_writer=lambda: SimpleNamespace(update_database=self._write))
+
+    async def _write(self, **values) -> None:
+        from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+
+        row: Final = get_logging_payload(
+            kwargs=values["kwargs"],
+            response_obj=values["completion_response"],
+            start_time=values["start_time"],
+            end_time=values["end_time"],
+        )
+        written: Final = (row["request_id"], row["prompt_tokens"], row["completion_tokens"], row["spend"])
+        self.spend_rows = (*self.spend_rows, written)
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+        await self._db_logger.async_log_success_event(kwargs, response_obj, start_time, end_time)
+        await super().async_log_success_event(kwargs, response_obj, start_time, end_time)
+
+    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+        await self._db_logger.async_log_failure_event(kwargs, response_obj, start_time, end_time)
+        await super().async_log_failure_event(kwargs, response_obj, start_time, end_time)
+
+
 async def _run_on_a_shared_logging_object(
     monkeypatch: pytest.MonkeyPatch,
     collector: _SharedRowCollector,
@@ -25389,8 +25703,9 @@ async def test_responses_mid_stream_fallback_bills_each_attempt_its_own_usage_on
 ):
     """
     The proxy hands every attempt of a request one logging object. A primary that relays text and then gets an
-    `error` event, or a `response.failed` that reports 77/5/82, writes a failure row with its estimate or its usage,
-    and the fallback that completes with 1234/56/1290 bills its own usage as the provider's, never the dead attempt's
+    `error` event, or a `response.failed` that reports 77/5/82, is recovered by the fallback, so no failure callback
+    fires. The primary's estimate or usage is billed on its own -attempt-0 spend row, and the fallback that completes
+    with 1234/56/1290 bills its own usage as the provider's, never the dead attempt's
     """
     relayed: Final = "hello primary"
     respx_mock.post("https://primary.example/v1/responses").mock(
@@ -25411,18 +25726,22 @@ async def test_responses_mid_stream_fallback_bills_each_attempt_its_own_usage_on
     usage: Final = {"input_tokens": 1234, "output_tokens": 56, "total_tokens": 1290}
     completed: Final = {"type": "response.completed", "response": _shared_response_body("completed", [answer], usage)}
     respx_mock.post("https://fallback.example/v1/responses").mock(return_value=_shared_sse("hello world", completed))
-    collector: Final = _SharedRowCollector()
+    collector: Final = _SharedRowAndSpendCollector()
 
-    events, _ = await _run_on_a_shared_logging_object(monkeypatch, collector, want_rows=2)
+    events, _ = await _run_on_a_shared_logging_object(monkeypatch, collector, want_rows=1)
 
     prompt, relayed_tokens = _shared_counted(relayed)
+    primary_usage: Final = (prompt, relayed_tokens) if primary_end == "error-event" else (77, 5)
+    rates: Final = litellm.model_cost["gpt-4o-mini"]
     assert events[-1] == "response.completed"
-    assert collector.rows["failure"] == (
-        (prompt, relayed_tokens, prompt + relayed_tokens, "estimated")
-        if primary_end == "error-event"
-        else (77, 5, 82, "provider")
-    )
+    assert "failure" not in collector.rows
     assert collector.rows["success"] == (1234, 56, 1290, "provider")
+    ((request_id, prompt_tokens, completion_tokens, spend),) = collector.spend_rows
+    assert str(request_id).endswith("-attempt-0")
+    assert (prompt_tokens, completion_tokens) == primary_usage
+    assert spend == pytest.approx(
+        prompt_tokens * rates["input_cost_per_token"] + completion_tokens * rates["output_cost_per_token"]
+    )
 
 
 _FALLBACK_TEXT: Final = "a considerably longer relayed answer from the second deployment " * 5
@@ -25433,14 +25752,14 @@ _FALLBACK_TEXT: Final = "a considerably longer relayed answer from the second de
     "fallback_end",
     ["relays-then-error-event", "relays-then-failed-with-usage", "fails-before-output", "failed-usage-before-output"],
 )
-async def test_responses_request_whose_attempts_all_fail_after_text_bills_one_attempt(
+async def test_responses_request_whose_attempts_all_fail_after_text_bills_each_attempt_on_its_own_row(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, fallback_end: str
 ):
     """
-    Every attempt of a request on one shared logging object fails, so the request writes one failure row. It bills the
-    last attempt that relayed output, under that attempt's own deployment: the fallback when it relayed text before
-    failing, the primary when the fallback failed before any output. Its usage, cost, logged payload and stored row
-    agree, and the row bills the price of its own tokens
+    Every attempt of a request on one shared logging object fails. The primary relayed text before it failed, so its
+    usage moves to its own earlier row under its own deployment. The request's failure row bills the fallback, the final
+    attempt, under its own deployment: what it relayed or reported, or no cost when it failed with HTTP 500 before any
+    output, where the row keeps the request's estimated input. Its usage, cost, logged payload and stored row agree
     """
     from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
     from litellm.proxy.utils import _failure_fields_to_lift
@@ -25479,25 +25798,30 @@ async def test_responses_request_whose_attempts_all_fail_after_text_bills_one_at
             _FALLBACK_TEXT, Router._build_responses_continuation_input(_SHARED_PROMPT, primary_text)
         ),
         "relays-then-failed-with-usage": (1234, 56),
-        "fails-before-output": _shared_counted(primary_text),
-        "failed-usage-before-output": _shared_counted(primary_text),
+        "fails-before-output": (_shared_counted(primary_text)[0], 0),
+        "failed-usage-before-output": (1234, 56),
     }[fallback_end]
-    billed_deployment, billed_group = (
-        ("dep-a", "group-a")
-        if fallback_end in ("fails-before-output", "failed-usage-before-output")
-        else ("dep-b", "group-b")
-    )
+    final_attempt_billed: Final = fallback_end != "fails-before-output"
     prompt_price, completion_price = litellm.cost_per_token(
         model="gpt-4o-mini", prompt_tokens=tokens[0], completion_tokens=tokens[1]
+    )
+    primary_prompt, primary_completion = _shared_counted(primary_text)
+    primary_price: Final = sum(
+        litellm.cost_per_token(model="gpt-4o-mini", prompt_tokens=primary_prompt, completion_tokens=primary_completion)
+    )
+    earlier_rows: Final = tuple(
+        (attempt.deployment_id, attempt.usage.prompt_tokens, attempt.usage.completion_tokens, attempt.response_cost)
+        for attempt in lifted["billed_failed_attempts"]
     )
     assert isinstance(outcome, str)
     assert tokens == (*billed_sides, sum(billed_sides))
     assert (lifted_usage.prompt_tokens, lifted_usage.completion_tokens) == tokens[:2]
     assert (logged["prompt_tokens"], logged["completion_tokens"]) == tokens[:2]
     assert lifted["response_cost"] == pytest.approx(logged["response_cost"])
-    assert row["spend"] == pytest.approx(prompt_price + completion_price)
-    assert (row["model_id"], row["model_group"]) == (billed_deployment, billed_group)
-    assert (logged["model_id"], logged["model_group"]) == (billed_deployment, billed_group)
+    assert row["spend"] == pytest.approx(prompt_price + completion_price if final_attempt_billed else 0.0)
+    assert (row["model_id"], row["model_group"]) == ("dep-b", "group-b")
+    assert (logged["model_id"], logged["model_group"]) == ("dep-b", "group-b")
+    assert earlier_rows == (("dep-a", primary_prompt, primary_completion, pytest.approx(primary_price)),)
 
 
 @pytest.mark.asyncio
@@ -25537,13 +25861,14 @@ async def test_responses_request_whose_attempts_all_fail_before_output_bills_the
 
 
 @pytest.mark.asyncio
-async def test_responses_request_whose_bridged_chat_fallback_fails_before_output_bills_the_relaying_attempt(
+async def test_responses_request_whose_bridged_chat_fallback_fails_before_output_bills_each_attempt_on_its_own_row(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ):
     """
     The primary relays text and fails, and the fallback, a Chat model the Responses API reaches through the completion
-    bridge, reads message_start's usage and fails before any output reaches the client. The request's one failure row
-    bills the primary, the last attempt that relayed output, under the primary's own deployment
+    bridge, reads message_start's usage and fails before any output reaches the client. The request's failure row bills
+    the fallback the input its message_start reported, under the fallback's own deployment, and the primary keeps what
+    it relayed on its own earlier row under its own deployment
     """
     from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
     from litellm.proxy.utils import _failure_fields_to_lift
@@ -25583,5 +25908,10 @@ async def test_responses_request_whose_bridged_chat_fallback_fails_before_output
 
     assert isinstance(outcome, str)
     assert fallback_route.called
-    assert (row["prompt_tokens"], row["completion_tokens"]) == _shared_counted(primary_text)
-    assert (row["model_id"], row["model_group"]) == ("dep-a", "group-a")
+    assert (row["prompt_tokens"], row["completion_tokens"]) == (message["usage"]["input_tokens"], 0)
+    assert json.loads(row["metadata"])["usage_source"] == "provider"
+    assert (row["model_id"], row["model_group"]) == ("dep-b", "group-b")
+    assert tuple(
+        (attempt.deployment_id, attempt.usage.prompt_tokens, attempt.usage.completion_tokens)
+        for attempt in lifted["billed_failed_attempts"]
+    ) == (("dep-a", *_shared_counted(primary_text)),)

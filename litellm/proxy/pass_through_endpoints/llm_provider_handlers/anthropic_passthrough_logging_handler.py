@@ -23,6 +23,11 @@ from litellm.llms.anthropic.chat.handler import (
     ModelResponseIterator as AnthropicModelResponseIterator,
 )
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+from litellm.llms.anthropic.common_utils import (
+    REFUSAL_STOP_FIELDS,
+    RefusalStopFields,
+    refusal_provider_specific_fields,
+)
 from litellm.proxy._types import PassThroughEndpointLoggingTypedDict
 from litellm.proxy.auth.auth_utils import get_end_user_id_from_request_body
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.batch_attribution import (
@@ -717,29 +722,29 @@ class AnthropicPassthroughLoggingHandler:
             return
         litellm_logging_obj.record_partial_usage_for_failure(
             usage=usage if served else _unserved_usage(usage, events),
-            response_cost=AnthropicPassthroughLoggingHandler._cost_partial_stream_or_zero(
+            response_cost=AnthropicPassthroughLoggingHandler._cost_partial_stream(
                 partial_response=partial_response, model=model, logging_obj=litellm_logging_obj
             ),
             relayed_output=served,
         )
 
     @staticmethod
-    def _cost_partial_stream_or_zero(
+    def _cost_partial_stream(
         partial_response: ModelResponse | TextCompletionResponse, model: str, logging_obj: LiteLLMLoggingObj
-    ) -> float:
+    ) -> float | None:
         try:
             return AnthropicPassthroughLoggingHandler._compute_response_cost(
                 litellm_model_response=partial_response,
                 model=AnthropicPassthroughLoggingHandler._resolve_costing_model(model, logging_obj),
                 logging_obj=logging_obj,
             )
-        except Exception as e:  # noqa: BLE001  # an uncostable partial stream still bills its tokens, at zero cost
+        except Exception as e:  # noqa: BLE001  # an uncostable partial stream still bills its tokens, at an unknown cost
             verbose_proxy_logger.warning(
                 "Anthropic passthrough: could not cost the partial usage of an interrupted stream (model=%s): %s",
                 model,
                 e,
             )
-            return 0.0
+            return None
 
     @staticmethod
     def _compute_response_cost(
@@ -842,8 +847,11 @@ class AnthropicPassthroughLoggingHandler:
         placeholder (typically 1-3), so completion tokens and spend are
         undercounted ~20x. Re-tokenize the buffered output text to recover a
         realistic ``output_tokens`` for usage/cost, as a copy of the streamed usage.
-        Completed streams are untouched because their terminal ``message_delta``
-        short-circuits here.
+        The count replaces the placeholder whether it is higher or lower, as the failure
+        path counts the same output. A response that holds no text, such as the usage-only
+        fallback of a stream that ended on an error frame, counts the text, tool input and
+        thinking its events relayed instead. Completed streams are untouched because their
+        terminal ``message_delta`` short-circuits here.
         """
         if not isinstance(response, ModelResponse):
             return None
@@ -852,7 +860,9 @@ class AnthropicPassthroughLoggingHandler:
         usage: Final = getattr(response, "usage", None)
         if not isinstance(usage, Usage):
             return None
-        output_text: Final = get_content_from_model_response(response)
+        output_text: Final = get_content_from_model_response(response) or "".join(
+            map(_relayed_content, AnthropicPassthroughLoggingHandler._stream_events(all_chunks))
+        )
         if not output_text:
             return None
         try:
@@ -861,8 +871,6 @@ class AnthropicPassthroughLoggingHandler:
             verbose_proxy_logger.warning(
                 "Could not re-tokenize interrupted stream output; keeping placeholder completion token count."
             )
-            return None
-        if recovered_output_tokens <= (usage.completion_tokens or 0):
             return None
         # Anthropic costing reads completion_tokens_details.text_tokens, so the
         # stale message_start placeholder there must be corrected too or spend
@@ -1296,7 +1304,7 @@ class AnthropicPassthroughLoggingHandler:
         tool_search_requests: int | None = None
         inference_geo: str | None = None
         speed_from_stream: str | None = None
-        stop_reason: str | None = None
+        stop_delta: RefusalStopFields = {}
         found_usage = False
         resolved_model = model
         for _chunk_str in all_chunks:
@@ -1325,9 +1333,9 @@ class AnthropicPassthroughLoggingHandler:
                         output_tokens = usage.get("output_tokens")
                     found_usage = True
                 elif event_type == "message_delta":
-                    _delta_stop = (data.get("delta") or {}).get("stop_reason")
-                    if _delta_stop:
-                        stop_reason = _delta_stop
+                    _delta = REFUSAL_STOP_FIELDS.validate_python(data.get("delta"))
+                    if _delta.get("stop_reason"):
+                        stop_delta = _delta
                     usage = data.get("usage") or {}
                     if usage.get("output_tokens") is not None:
                         output_tokens = usage.get("output_tokens")
@@ -1379,16 +1387,21 @@ class AnthropicPassthroughLoggingHandler:
         usage_obj: Final = AnthropicConfig().calculate_usage(
             usage_object=usage_object, reasoning_content=None, speed=speed
         )
+        stop_reason: Final = stop_delta.get("stop_reason")
+        stop_fields: Final = refusal_provider_specific_fields(stop_delta)
+        provider_reported: Final = any(
+            map(reports_a_usage_count, map(_event_usage, AnthropicPassthroughLoggingHandler._stream_events(all_chunks)))
+        )
         return ModelResponse(
             model=resolved_model,
             choices=[
                 Choices(
-                    finish_reason=(map_finish_reason(stop_reason) if stop_reason else "stop"),
+                    finish_reason=(map_finish_reason(stop_reason) if isinstance(stop_reason, str) else "stop"),
                     index=0,
-                    message=Message(role="assistant", content=""),
+                    message=Message(role="assistant", content="", provider_specific_fields=dict(stop_fields) or None),
                 )
             ],
-            usage=usage_obj,
+            usage=usage_obj if provider_reported else usage_obj.as_reporting_no_count(),
         )
 
     _build_usage_only_response_from_chunks = build_usage_only_response_from_chunks

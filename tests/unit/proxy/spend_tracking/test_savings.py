@@ -1374,3 +1374,29 @@ def test_modeled_baseline_uses_recorded_prices_and_preserves_other_actual_charge
     assert result.savings == pytest.approx(-0.09)
     assert price_baseline_comparison(snapshot.model_copy(update={"prices": None}), usage, "modeled") is None
     assert marks_gateway_injection({"litellm_gateway_injected_cache": True}, "dep-a") is False
+
+
+def test_an_unreadable_rate_claims_no_savings_and_does_not_fail_the_spend_write() -> None:
+    litellm.register_model(
+        {
+            "anthropic/unreadable-savings-model": {
+                "input_cost_per_token": "n/a",
+                "output_cost_per_token": 1.5e-05,
+                "cache_read_input_token_cost": 3e-07,
+                "litellm_provider": "anthropic",
+                "mode": "chat",
+            }
+        }
+    )
+    usage: Final = {"prompt_tokens": 1000, "cache_read_input_tokens": 400}
+
+    result: Final = compute_savings_spend(
+        model="unreadable-savings-model",
+        custom_llm_provider="anthropic",
+        compression_saved_tokens=1000,
+        gateway_injected_cache=True,
+        usage_object=usage,
+    )
+
+    assert (result.compression, result.prompt_caching, result.gateway_injected_caching) == (0.0, 0.0, 0.0)
+    assert prompt_caching_savings_for_request("unreadable-savings-model", "anthropic", usage) is None

@@ -1724,15 +1724,17 @@ def routed_deployment_id(kwargs: Mapping[str, object]) -> str | None:
 
 def carry_over_routed_deployment(live_kwargs: Mapping[str, object], snapshot: Mapping[str, object]) -> None:
     """
-    Copy the deployment this attempt routed to into the snapshot's metadata bucket, which was
-    taken before routing: a same-group retry reads the deployment's own num_retries off it and
-    records which deployment failed.
+    Copy the deployment this attempt routed to, its model_info and its model, into the snapshot's metadata bucket,
+    which was taken before routing: a same-group retry reads the deployment's own num_retries off it, and the record
+    of a failed attempt names the deployment and the model it priced at
     """
     snapshot_bucket: Final = snapshot.get(get_metadata_variable_name_from_kwargs(snapshot))
+    live_bucket: Final = _request_metadata_bucket(live_kwargs)
     model_info: Final = _routed_model_info(live_kwargs)
-    if not isinstance(snapshot_bucket, dict) or model_info is None:
+    if not isinstance(snapshot_bucket, dict) or live_bucket is None or model_info is None:
         return
     snapshot_bucket["model_info"] = dict(model_info)
+    snapshot_bucket["deployment"] = live_bucket.get("deployment")
 
 
 DISABLE_FALLBACKS_METADATA_KEY: Final = "_disable_fallbacks"
@@ -2066,7 +2068,7 @@ async def run_async_fallback(
             attempted.record(attempt_key)
         try:
             # LOGGING
-            kwargs = litellm_router.log_retry(kwargs=kwargs, e=original_exception)
+            litellm_router.trace_retry(kwargs, original_exception)  # pyright: ignore[reportUnknownArgumentType]  # the Router's untyped call kwargs
             verbose_router_logger.info("Falling back to model_group = %s", mask_sensitive_structure(mg))
             kwargs.pop("_target_order", None)
             if isinstance(mg, str):
